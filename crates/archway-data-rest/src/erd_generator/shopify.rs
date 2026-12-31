@@ -45,7 +45,7 @@ fn pack(provider: &str, auth: AuthSpec, streams: Vec<StreamBlueprint>) -> ErdBlu
 }
 
 pub(super) fn shopify() -> ErdBlueprint {
-    pack(
+    let mut blueprint = pack(
         "shopify",
         AuthSpec::ApiKeyHeader {
             header: TOKEN_HEADER.into(),
@@ -62,7 +62,13 @@ pub(super) fn shopify() -> ErdBlueprint {
             collections(),
             abandoned_checkouts(),
         ],
-    )
+    );
+    blueprint.improvements.push(improvement(
+        "Using the inventory item timestamp to detect stock changes",
+        "Inventory items and inventory levels have separate update timestamps.",
+        "Run a full merge refresh of inventory_items and inventory_levels on every sync. Stock changes can advance InventoryLevel.updatedAt without changing InventoryItem.updatedAt. Keep both updated_at columns as timestamps.",
+    ));
+    blueprint
 }
 
 // Keep the response path, projected column and DuckDB type together.
@@ -90,6 +96,7 @@ fn connection(
     let (filter, incremental) = match root {
         "orders" => (r#", query: "status:any updated_at:>={{since}}""#, true),
         "locations" => (", includeInactive: true", false),
+        "inventoryItems" => ("", false),
         _ => (r#", query: "updated_at:>={{since}}""#, true),
     };
     let query = format!(
@@ -97,13 +104,16 @@ fn connection(
           pageInfo {{ hasNextPage endCursor }} nodes {{ {fields} }}
         }} }}"
     );
-    let source = stream(
+    let mut source = stream(
         name, PATH, &format!("data.{root}.nodes"),
         if incremental { table.cursor("updated_at") } else { table },
         json!({"data":{(root):{"pageInfo":{"hasNextPage":false,"endCursor":"end"},"nodes":[node]}}}),
     )
     .post(json!({"query":query, "variables":{"after":"{{after}}"}}))
     .pagination(body_cursor(&format!("data.{root}.pageInfo.endCursor"), "after"));
+    if matches!(root, "orders" | "products" | "inventoryItems") {
+        source.spec.max_pages = 10_000;
+    }
     if !incremental {
         return source;
     }
@@ -284,7 +294,7 @@ fn orders() -> StreamBlueprint {
     // The parent fan-out reads the raw id. Bulk exports instead need the original GID for __parentId.
     let fields = format!(
         "id: legacyResourceId {ORDER_FIELDS}
-         lineItems(first: 20) {{ pageInfo {{ hasNextPage }} nodes {{ {LINE_FIELDS} }} }}
+         lineItems(first: 25) {{ pageInfo {{ hasNextPage }} nodes {{ {LINE_FIELDS} }} }}
          shippingLines(first: 5) {{ pageInfo {{ hasNextPage }} nodes {{
            id title code source originalPriceSet {{ shopMoney {{ amount }} }}
            discountedPriceSet {{ shopMoney {{ amount }} }}
@@ -319,7 +329,7 @@ fn orders() -> StreamBlueprint {
     connection(
         "orders",
         "orders",
-        50,
+        10,
         &fields,
         order().fk("customer_id", "customers.id"),
         node,
@@ -572,7 +582,7 @@ fn products() -> StreamBlueprint {
     connection(
         "products",
         "products",
-        100,
+        15,
         fields,
         typed(
             "product",
@@ -672,7 +682,7 @@ fn inventory_items() -> StreamBlueprint {
     connection(
         "inventory_items",
         "inventoryItems",
-        100,
+        25,
         fields,
         typed(
             "inventory_item",
@@ -820,13 +830,14 @@ pub(super) fn shopify_bulk() -> ErdBlueprint {
         job_id_path: "data.bulkOperationRunQuery.bulkOperation.id".into(),
         poll_path: PATH.into(),
         poll_method: HttpMethod::Post,
-        poll_body: Some(
-            json!({"query":"query { currentBulkOperation { id status errorCode objectCount url } }"}),
-        ),
-        status_path: "data.currentBulkOperation.status".into(),
+        poll_body: Some(json!({
+            "query":"query PollBulk($id: ID!) { node(id: $id) { ... on BulkOperation { id status errorCode objectCount url } } }",
+            "variables":{"id":"{{job_id}}"}
+        })),
+        status_path: "data.node.status".into(),
         done_values: vec!["COMPLETED".into()],
         failed_values: vec!["FAILED".into(), "CANCELED".into(), "EXPIRED".into()],
-        download_url_path: Some("data.currentBulkOperation.url".into()),
+        download_url_path: Some("data.node.url".into()),
         download_path: None,
         allowed_download_hosts: vec!["storage.googleapis.com".into()],
         allow_empty_download: true,
@@ -848,7 +859,7 @@ pub(super) fn shopify_bulk() -> ErdBlueprint {
             json!({"data":{"bulkOperationRunQuery":{
                 "bulkOperation":{"id":job_id,"status":"CREATED"},"userErrors":[]
             }}}),
-            json!({"data":{"currentBulkOperation":{
+            json!({"data":{"node":{
                 "id":job_id,"status":"COMPLETED","errorCode":null,
                 "objectCount":"2","url":"{{mock_download_url}}"
             }}}),

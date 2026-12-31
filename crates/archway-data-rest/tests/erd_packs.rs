@@ -123,6 +123,8 @@ fn shopify_bulk_replays_oauth_ndjson_into_typed_orders_and_lines() {
     let job = orders.async_job.as_ref().unwrap();
     assert_eq!(job.submit_path, SHOPIFY_PATH);
     assert_eq!(job.poll_path, SHOPIFY_PATH);
+    assert_eq!(job.status_path, "data.node.status");
+    assert_eq!(job.download_url_path.as_deref(), Some("data.node.url"));
     assert_eq!(job.format, AsyncDownloadFormat::Ndjson);
     assert_eq!(job.allowed_download_hosts, ["storage.googleapis.com"]);
     assert!(job.allow_empty_download);
@@ -148,18 +150,35 @@ async fn shopify_resumes_orders_and_preserves_net_sales_and_inventory_joins() {
     assert_eq!(spec.vars["shop_domain"].env, "SHOPIFY_SHOP_DOMAIN");
     spec.auth = AuthSpec::None;
     for stream in &mut spec.streams {
+        if stream.name == "inventory_items" {
+            assert!(stream.incremental.is_none());
+            assert_eq!(stream.column_types["updated_at"], ColumnType::Timestamptz);
+        }
         stream
             .headers
             .insert("x-fixture-stream".into(), stream.name.clone());
     }
-    let fixtures = Arc::new(pack.fixtures);
+    let mut fixtures = Arc::new(pack.fixtures);
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().canonicalize().unwrap().join("shop.duckdb");
     let env = BTreeMap::from([(
         "SHOPIFY_SHOP_DOMAIN".into(),
         "example-shop.myshopify.com".into(),
     )]);
-    for since in ["1970-01-01T00:00:00Z", "2026-01-02T11:50:00Z"] {
+    for (sync, since) in ["1970-01-01T00:00:00Z", "2026-01-02T11:50:00Z"]
+        .into_iter()
+        .enumerate()
+    {
+        if sync == 1 {
+            // A stock movement changes the level without touching InventoryItem.updatedAt.
+            let page = Arc::make_mut(&mut fixtures)
+                .get_mut("inventory_items_page1.json")
+                .unwrap();
+            let level =
+                &mut page["data"]["inventoryItems"]["nodes"][0]["inventoryLevels"]["nodes"][0];
+            level["updatedAt"] = json!("2026-01-03T12:00:00Z");
+            level["quantities"][0]["quantity"] = json!(7);
+        }
         let app = Router::new()
             .route(
                 SHOPIFY_PATH,
@@ -176,7 +195,9 @@ async fn shopify_resumes_orders_and_preserves_net_sales_and_inventory_joins() {
                             "refunds" => {
                                 assert_eq!(body["variables"]["order_id"], "gid://shopify/Order/101")
                             }
-                            "locations" => assert!(!query.contains("updated_at:")),
+                            "locations" | "inventory_items" => {
+                                assert!(!query.contains("updated_at:"))
+                            }
                             _ => assert!(query.contains(&format!("updated_at:>={since}"))),
                         }
                         assert!(!query.contains("abandonedCheckoutUrl"));
@@ -274,7 +295,7 @@ async fn shopify_resumes_orders_and_preserves_net_sales_and_inventory_joins() {
            WHERE o.id = 101 AND o.order_number = 1001 AND r.total_refunded = o.total_refunded
              AND a.order_id = o.id AND a.kind = 'refund_discrepancy' AND d.code = 'SAVE'
              AND tx.kind = 'sale' AND tx.status = 'success' AND f.tracking_number IS NOT NULL
-             AND q.name = 'available' AND q.quantity = 10"#,
+             AND q.name = 'available' AND q.quantity = 7 AND il.updated_at > i.updated_at"#,
         [], |r| r.get(0)
     ).unwrap();
     assert_eq!(cost, "12.3400");
@@ -386,7 +407,7 @@ fn rejects_inconsistent_contracts_and_unsafe_artifacts() {
 #[test]
 fn shopify_inline_limits_fail_closed_on_incomplete_children() {
     for (stream, parent, collection, limit) in [
-        ("orders", "/data/orders/nodes/0", "lineItems", 20),
+        ("orders", "/data/orders/nodes/0", "lineItems", 25),
         ("orders", "/data/orders/nodes/0", "shippingLines", 5),
         ("products", "/data/products/nodes/0", "variants", 25),
         (
