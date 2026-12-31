@@ -5,8 +5,9 @@ use std::time::{Duration, SystemTime};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
-use reqwest::{Client, RequestBuilder, StatusCode};
+use reqwest::{Client, RequestBuilder};
 use serde_json::Value;
+use tokio::time::Instant;
 use url::{Host, Url};
 
 use crate::auth::AuthResolver;
@@ -86,6 +87,7 @@ impl Resolve for PublicDns {
 
 pub(crate) struct Transport {
     client: Client,
+    pace_until: Option<Instant>,
     options: ExecutionOptions,
     pub(crate) requests_made: u64,
 }
@@ -97,7 +99,7 @@ impl Transport {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .dns_resolver(Arc::new(PublicDns))
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_millis(options.request_timeout_ms))
             .user_agent(concat!("archway-data/", env!("CARGO_PKG_VERSION")));
         if options.allow_loopback_http {
             builder = builder.resolve_to_addrs(
@@ -113,6 +115,7 @@ impl Transport {
             client,
             options,
             requests_made: 0,
+            pace_until: None,
         })
     }
 
@@ -124,19 +127,45 @@ impl Transport {
         headers: &BTreeMap<String, String>,
         body: Option<&Value>,
     ) -> Result<(HeaderMap, Value)> {
-        let (headers, bytes) = self.request_bytes(auth, method, url, headers, body).await?;
-        Ok((headers, decode_json(&bytes)?))
+        let mut retries = 0;
+        loop {
+            let request = self
+                .authenticated(auth, method, url.clone(), headers, body)
+                .await?;
+            let (response_headers, bytes) = self.request_bytes(request, &mut retries).await?;
+            let json = decode_json(&bytes)?;
+            let throttled = json
+                .get("errors")
+                .and_then(Value::as_array)
+                .is_some_and(|errors| errors.iter().any(is_throttle));
+            let wait = cost_delay(&json, throttled, self.options.max_retry_wait_ms);
+            if throttled && retries < self.options.max_retries {
+                self.backoff(&mut retries, wait).await;
+                continue;
+            }
+            if !has_errors(&json)
+                && let Some(wait) = wait
+            {
+                self.pace_until = Instant::now().checked_add(wait);
+            }
+            return Ok((response_headers, json));
+        }
     }
 
-    pub(crate) async fn request_bytes(
+    async fn authenticated(
         &mut self,
         auth: &mut AuthResolver<'_>,
         method: HttpMethod,
         url: Url,
         headers: &BTreeMap<String, String>,
         body: Option<&Value>,
-    ) -> Result<(HeaderMap, Vec<u8>)> {
+    ) -> Result<RequestBuilder> {
         validate_url(&url, self.options.allow_loopback_http)?;
+        if let Some(until) = self.pace_until.take()
+            && until > Instant::now()
+        {
+            tokio::time::sleep_until(until).await;
+        }
         let mut map = HeaderMap::new();
         for (name, value) in headers {
             let name = HeaderName::from_bytes(name.as_bytes())
@@ -150,7 +179,7 @@ impl Transport {
             .resolve(self)
             .await?
             .into_iter()
-            .chain(auth.secondary.clone())
+            .chain(auth.extra_headers.iter().cloned())
         {
             map.try_insert(name, value)
                 .map_err(|_| RestError::Invalid("too many headers"))?;
@@ -163,31 +192,112 @@ impl Transport {
         if let Some(body) = body {
             request = request.json(body);
         }
-        self.send(request).await
+        Ok(request)
     }
 
     pub(crate) async fn exchange(&mut self, url: &Url, form: &[(&str, &str)]) -> Result<Value> {
         validate_url(url, self.options.allow_loopback_http)?;
         let request = self.client.post(url.clone()).form(form);
-        decode_json(&self.send(request).await?.1)
+        decode_json(&self.request_bytes(request, &mut 0).await?.1)
     }
 
-    async fn send(&mut self, request: RequestBuilder) -> Result<(HeaderMap, Vec<u8>)> {
-        let mut retries = 0;
-        let mut response = loop {
+    pub(crate) async fn download(
+        &mut self,
+        auth: &mut AuthResolver<'_>,
+        url: Url,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<RequestBuilder> {
+        self.authenticated(auth, HttpMethod::Get, url, headers, None)
+            .await
+    }
+
+    pub(crate) fn request_stream_anonymous(&self, url: Url) -> Result<RequestBuilder> {
+        validate_url(&url, self.options.allow_loopback_http)?;
+        Ok(self.client.get(url))
+    }
+
+    pub(crate) async fn request_stream<T>(
+        &mut self,
+        request: RequestBuilder,
+        read: impl AsyncFnMut(Download) -> Result<T>,
+    ) -> Result<T> {
+        self.send(request, &mut 0, self.options.max_async_download_bytes, read)
+            .await
+    }
+
+    pub(crate) async fn request_bytes(
+        &mut self,
+        request: RequestBuilder,
+        retries: &mut u32,
+    ) -> Result<(HeaderMap, Vec<u8>)> {
+        let limit = self.options.max_response_bytes.min(MAX_RESPONSE_BYTES);
+        self.send(request, retries, limit, async |mut download| {
+            let mut bytes = Vec::new();
+            while let Some(chunk) = download.chunk().await? {
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok((std::mem::take(download.response.headers_mut()), bytes))
+        })
+        .await
+    }
+
+    async fn backoff(&self, retries: &mut u32, delay: Option<Duration>) {
+        let backoff = Duration::from_millis(250_u64.saturating_mul(1_u64 << (*retries).min(63)));
+        let cap = Duration::from_millis(self.options.max_retry_wait_ms);
+        tokio::time::sleep(delay.unwrap_or(backoff).min(cap)).await;
+        *retries += 1;
+    }
+
+    async fn send<T>(
+        &mut self,
+        request: RequestBuilder,
+        retries: &mut u32,
+        limit: usize,
+        mut read: impl AsyncFnMut(Download) -> Result<T>,
+    ) -> Result<T> {
+        loop {
             let attempt = request.try_clone().ok_or(RestError::Transport)?;
             self.requests_made += 1;
-            let response = attempt.send().await.map_err(|_| RestError::Transport)?;
+            let response = match attempt.send().await {
+                Ok(response) => response,
+                Err(err)
+                    if *retries < self.options.max_retries
+                        && (err.is_timeout()
+                            || err.is_connect()
+                            || err.is_body()
+                            || err.is_request()) =>
+                {
+                    self.backoff(retries, None).await;
+                    continue;
+                }
+                Err(_) => return Err(RestError::Transport),
+            };
             let status = response.status();
             if status.is_success() {
-                break response;
+                if response
+                    .content_length()
+                    .is_some_and(|length| length > limit as u64)
+                {
+                    return Err(OVERSIZED);
+                }
+                let download = Download {
+                    response,
+                    remaining: limit,
+                };
+                match read(download).await {
+                    Err(RestError::Transport) if *retries < self.options.max_retries => {
+                        self.backoff(retries, None).await;
+                        continue;
+                    }
+                    result => return result,
+                }
             }
-            if retries >= self.options.max_retries
+            if *retries >= self.options.max_retries
                 || !matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
             {
                 return Err(RestError::Http(status.as_u16()));
             }
-            let retry_after = if status == StatusCode::TOO_MANY_REQUESTS {
+            let retry_after = if matches!(status.as_u16(), 429 | 503) {
                 response
                     .headers()
                     .get(RETRY_AFTER)
@@ -197,29 +307,63 @@ impl Transport {
                 None
             };
             drop(response);
-            let backoff = Duration::from_millis(250_u64.saturating_mul(1_u64 << retries.min(63)));
-            let cap = Duration::from_millis(self.options.max_retry_wait_ms);
-            tokio::time::sleep(retry_after.unwrap_or(backoff).min(cap)).await;
-            retries += 1;
-        };
-
-        let limit = self.options.max_response_bytes.min(MAX_RESPONSE_BYTES);
-        let oversized = RestError::Response("response exceeds byte limit");
-        if response
-            .content_length()
-            .is_some_and(|length| length > limit as u64)
-        {
-            return Err(oversized);
+            self.backoff(retries, retry_after).await;
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| RestError::Transport)? {
-            if chunk.len() > limit - bytes.len() {
-                return Err(oversized);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok((std::mem::take(response.headers_mut()), bytes))
     }
+}
+
+const OVERSIZED: RestError = RestError::Response("response exceeds byte limit");
+
+pub(crate) struct Download {
+    response: reqwest::Response,
+    remaining: usize,
+}
+
+impl Download {
+    pub(crate) async fn chunk(&mut self) -> Result<Option<axum::body::Bytes>> {
+        let chunk = self
+            .response
+            .chunk()
+            .await
+            .map_err(|_| RestError::Transport)?;
+        if let Some(bytes) = &chunk {
+            self.remaining = self.remaining.checked_sub(bytes.len()).ok_or(OVERSIZED)?;
+        }
+        Ok(chunk)
+    }
+}
+
+pub(crate) fn has_errors(json: &Value) -> bool {
+    json.get("errors")
+        .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+}
+
+fn is_throttle(error: &Value) -> bool {
+    let Some(code) = error.pointer("/extensions/code").and_then(Value::as_str) else {
+        return false;
+    };
+    ["THROTTLED", "RATELIMITED", "RATE_LIMITED"]
+        .iter()
+        .any(|name| code.eq_ignore_ascii_case(name))
+}
+
+fn cost_delay(json: &Value, throttled: bool, cap_ms: u64) -> Option<Duration> {
+    let cost = json.pointer("/extensions/cost")?;
+    let status = cost.get("throttleStatus")?;
+    let rate = status.get("restoreRate")?.as_f64()?;
+    if !rate.is_finite() || rate <= 0.0 {
+        return None;
+    }
+    let available = status.get("currentlyAvailable")?.as_f64()?;
+    let requested = cost.get("requestedQueryCost").and_then(Value::as_f64);
+    let actual = cost.get("actualQueryCost").and_then(Value::as_f64);
+    let seconds = if throttled {
+        ((requested.or(actual).unwrap_or(rate) - available) / rate).max(0.5)
+    } else {
+        (actual.or(requested).unwrap_or(rate) - available) / rate
+    };
+    let cap = Duration::from_millis(cap_ms);
+    (seconds > 0.0).then(|| Duration::try_from_secs_f64(seconds).unwrap_or(cap).min(cap))
 }
 
 pub(crate) fn decode_json(bytes: &[u8]) -> Result<Value> {
@@ -237,6 +381,29 @@ fn retry_delay(value: &str, now: SystemTime) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cost_wait_prefers_requested_on_throttle_and_actual_on_success() {
+        let mut json = serde_json::json!({"extensions":{"cost":{
+            "requestedQueryCost": 125, "actualQueryCost": 30,
+            "throttleStatus":{"currentlyAvailable":25,"restoreRate":100}
+        }}});
+        assert_eq!(cost_delay(&json, true, 2000), Some(Duration::from_secs(1)));
+        assert_eq!(
+            cost_delay(&json, false, 2000),
+            Some(Duration::from_millis(50))
+        );
+        json["extensions"]["cost"]["requestedQueryCost"] = Value::Null;
+        assert_eq!(
+            cost_delay(&json, true, 2000),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(cost_delay(&json, true, 40), Some(Duration::from_millis(40)));
+        json["extensions"]["cost"]["actualQueryCost"] = Value::from(25);
+        assert_eq!(cost_delay(&json, false, 2000), None);
+        json["extensions"]["cost"]["throttleStatus"]["restoreRate"] = Value::from(0);
+        assert_eq!(cost_delay(&json, true, 2000), None);
+    }
 
     #[test]
     fn retry_after_accepts_http_dates_and_delta_seconds() {

@@ -5,42 +5,115 @@ use tokio::time::{sleep, timeout};
 use url::Url;
 
 use crate::{
-    AsyncDownloadFormat, AsyncJobSpec, HttpMethod,
+    AsyncDownloadFormat, AsyncJobSpec,
     RestError::Response,
     RestStreamSpec, Result,
     auth::AuthResolver,
-    http::{Transport, decode_json},
-    page::{Page, Reply, endpoint, substitute_path},
+    http::{Transport, decode_json, has_errors},
+    page::{Page, Reply, endpoint, poll_body, substitute_path},
     spec::{MAX_POLL_INTERVAL_MS, field, scalar},
 };
 
-pub(crate) async fn run(
-    http: &mut Transport,
-    auth: &mut AuthResolver<'_>,
-    stream: &RestStreamSpec,
-    job: &AsyncJobSpec,
-    headers: &BTreeMap<String, String>,
-    submit: &mut Page,
-    base: &str,
-) -> Result<Reply> {
-    let deadline = Duration::from_secs(job.timeout_seconds.unwrap_or(300));
-    timeout(deadline, async {
-        let origin = submit.url.origin();
+mod ndjson;
+
+pub(crate) struct Job<'a> {
+    pub stream: &'a RestStreamSpec,
+    pub spec: &'a AsyncJobSpec,
+    pub headers: &'a BTreeMap<String, String>,
+    pub base: &'a str,
+}
+
+impl Job<'_> {
+    pub async fn run(
+        &self,
+        http: &mut Transport,
+        auth: &mut AuthResolver<'_>,
+        page: &mut Page,
+        first: bool,
+        mut emit: impl AsyncFnMut(Vec<Value>) -> Result<()>,
+    ) -> Result<Reply> {
+        let deadline = Duration::from_secs(self.spec.timeout_seconds.unwrap_or(300));
+        timeout(deadline, async {
+            if first {
+                let Some(url) = self.submit_and_poll(http, auth, page).await? else {
+                    return Reply::extract(Default::default(), Value::Array(vec![]), "", true);
+                };
+                page.url = url;
+                page.body = None;
+            }
+            // Apply the same credential boundary to every paginated download.
+            let origin = Url::parse(self.base)
+                .map_err(|_| crate::RestError::Invalid("base URL"))?
+                .origin();
+            let request = if page.url.origin() == origin {
+                http.download(auth, page.url.clone(), self.headers).await?
+            } else if page
+                .url
+                .host_str()
+                .is_some_and(|host| self.spec.allowed_download_hosts.iter().any(|h| h == host))
+            {
+                http.request_stream_anonymous(page.url.clone())?
+            } else {
+                return Err(Response("cross-origin job download"));
+            };
+            if self.spec.format == AsyncDownloadFormat::Ndjson {
+                return http
+                    .request_stream(request, async |download| {
+                        ndjson::read(
+                            download,
+                            self.stream,
+                            self.spec.ndjson_parent_id_field.as_deref(),
+                            &mut emit,
+                        )
+                        .await
+                    })
+                    .await;
+            }
+            let (headers, bytes) = http.request_bytes(request, &mut 0).await?;
+            let json = if self.spec.format == AsyncDownloadFormat::Csv {
+                csv(&bytes)?
+            } else {
+                decode_json(&bytes)?
+            };
+            Reply::extract(headers, json, &self.stream.records_path, true)
+        })
+        .await
+        .map_err(|_| Response("async job timed out"))?
+    }
+
+    async fn submit_and_poll(
+        &self,
+        http: &mut Transport,
+        auth: &mut AuthResolver<'_>,
+        submit: &Page,
+    ) -> Result<Option<Url>> {
+        let job = self.spec;
         let (_, submitted) = http
             .request(
                 auth,
                 job.submit_method,
                 submit.url.clone(),
-                headers,
+                self.headers,
                 submit.body.as_ref(),
             )
             .await?;
+        if has_errors(&submitted)
+            || job
+                .submit_errors_path
+                .as_ref()
+                .and_then(|path| field(&submitted, path, true))
+                .and_then(Value::as_array)
+                .is_some_and(|errors| !errors.is_empty())
+        {
+            return Err(Response("async job submission failed"));
+        }
         let id = field(&submitted, &job.job_id_path, true)
             .and_then(scalar)
             .filter(|id| !id.trim().is_empty())
             .ok_or(Response("missing job ID"))?;
-        let job_url = |path: &str| endpoint(base, &substitute_path(path, "{job_id}", &id)?);
+        let job_url = |path: &str| endpoint(self.base, &substitute_path(path, "{job_id}", &id)?);
         let poll = job_url(&job.poll_path)?;
+        let body = poll_body(job, &id)?;
         let mut interval = job.poll_interval_ms.unwrap_or(500);
         for attempt in 0..job.max_polls.unwrap_or(60) {
             if attempt > 0 {
@@ -48,55 +121,38 @@ pub(crate) async fn run(
                 interval = (interval * 2).min(MAX_POLL_INTERVAL_MS);
             }
             let (_, status) = http
-                .request(auth, HttpMethod::Get, poll.clone(), headers, None)
+                .request(
+                    auth,
+                    job.poll_method,
+                    poll.clone(),
+                    self.headers,
+                    body.as_ref(),
+                )
                 .await?;
+            if has_errors(&status) {
+                return Err(Response("async job poll failed"));
+            }
             let state = field(&status, &job.status_path, true)
                 .and_then(scalar)
                 .ok_or(Response("missing job status"))?;
             if job.failed_values.contains(&state) {
                 return Err(Response("async job failed"));
             }
-            if !job.done_values.contains(&state) {
-                continue;
+            if job.done_values.contains(&state) {
+                return match (&job.download_path, &job.download_url_path) {
+                    (Some(path), None) => job_url(path).map(Some),
+                    (None, Some(key))
+                        if job.allow_empty_download
+                            && field(&status, key, true) == Some(&Value::Null) =>
+                    {
+                        Ok(None)
+                    }
+                    (None, Some(key)) => download_url(&poll, &status, key).map(Some),
+                    _ => Err(crate::RestError::Invalid("job download endpoint")),
+                };
             }
-            let download = match (&job.download_path, &job.download_url_path) {
-                (Some(path), None) => job_url(path)?,
-                (None, Some(key)) => download_url(&poll, &status, key)?,
-                _ => return Err(crate::RestError::Invalid("job download endpoint")),
-            };
-            if download.origin() != origin {
-                return Err(Response("cross-origin job download"));
-            }
-            // Resolve relative result links against the download, never the submission.
-            submit.url = download.clone();
-            submit.body = None;
-            let (headers, bytes) = http
-                .request_bytes(auth, HttpMethod::Get, download, headers, None)
-                .await?;
-            return Reply::extract(
-                headers,
-                decode(&bytes, job.format)?,
-                &stream.records_path,
-                true,
-            );
         }
         Err(Response("async job poll limit exceeded"))
-    })
-    .await
-    .map_err(|_| Response("async job timed out"))?
-}
-
-fn decode(bytes: &[u8], format: AsyncDownloadFormat) -> Result<Value> {
-    match format {
-        AsyncDownloadFormat::Json => decode_json(bytes),
-        AsyncDownloadFormat::Ndjson => Ok(Value::Array(
-            bytes
-                .split(|b| *b == b'\n')
-                .filter(|line| !line.trim_ascii().is_empty())
-                .map(decode_json)
-                .collect::<Result<_>>()?,
-        )),
-        AsyncDownloadFormat::Csv => csv(bytes),
     }
 }
 

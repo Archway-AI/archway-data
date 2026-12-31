@@ -9,8 +9,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    HttpMethod, ParentStreamSpec, RestError, RestSourceSpec, RestStreamSpec, Result,
-    SOURCE_SCHEMA_V2,
+    ParentStreamSpec, RestError, RestSourceSpec, RestStreamSpec, Result, SOURCE_SCHEMA_V2,
     auth::AuthResolver,
     http::{MAX_RESPONSE_BYTES, Transport},
     loader::{self, Batch},
@@ -22,6 +21,8 @@ use crate::{
 pub struct ExecutionOptions {
     pub allow_loopback_http: bool,
     pub max_response_bytes: usize,
+    pub request_timeout_ms: u64,
+    pub max_async_download_bytes: usize,
     pub max_retries: u32,
     pub max_retry_wait_ms: u64,
 }
@@ -31,6 +32,8 @@ impl Default for ExecutionOptions {
         Self {
             allow_loopback_http: false,
             max_response_bytes: MAX_RESPONSE_BYTES,
+            request_timeout_ms: 30_000,
+            max_async_download_bytes: 256 * 1024 * 1024,
             max_retries: 4,
             max_retry_wait_ms: 60_000,
         }
@@ -144,7 +147,6 @@ impl<'a> Window<'a> {
     }
 
     fn accept(&mut self, rows: &mut Vec<Value>, parent: Option<&Value>, v2: bool) -> Result<bool> {
-        self.pages += 1;
         let sliced = rows.len() as u64 > self.remaining;
         if sliced {
             rows.truncate(self.remaining as usize);
@@ -201,6 +203,7 @@ impl<'a> Session<'a> {
         stream: &RestStreamSpec,
         page: &mut Page,
         first: bool,
+        emit: impl AsyncFnMut(Vec<Value>) -> Result<()>,
     ) -> Result<Reply> {
         let headers = self
             .spec
@@ -209,27 +212,21 @@ impl<'a> Session<'a> {
             .chain(&stream.headers)
             .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
             .collect();
-        if first && let Some(job) = &stream.async_job {
-            return crate::job::run(
-                &mut self.http,
-                &mut self.auth,
+        if let Some(spec) = &stream.async_job {
+            return crate::job::Job {
                 stream,
-                job,
-                &headers,
-                page,
-                &self.spec.base_url,
-            )
+                spec,
+                headers: &headers,
+                base: &self.spec.base_url,
+            }
+            .run(&mut self.http, &mut self.auth, page, first, emit)
             .await;
         }
         let (headers, mut json) = self
             .http
             .request(
                 &mut self.auth,
-                if stream.async_job.is_some() {
-                    HttpMethod::Get
-                } else {
-                    stream.method
-                },
+                stream.method,
                 page.url.clone(),
                 &headers,
                 page.body.as_ref(),
@@ -301,15 +298,26 @@ impl<'a> Session<'a> {
             }
             let mut page = Page::new(base, stream, start.as_deref(), 0, None, parent)?;
             for index in 1..=stream.max_pages {
-                let mut reply = self.fetch(stream, &mut page, index == 1).await?;
-                let sliced = window.accept(
-                    &mut reply.records,
-                    parent,
-                    self.spec.schema == SOURCE_SCHEMA_V2,
-                )?;
-                for (_, spec, output) in &mut outputs {
-                    output.collect(spec, &reply.records)?;
-                }
+                // One async download is one page, even if it emits many batches.
+                let v2 = self.spec.schema == SOURCE_SCHEMA_V2;
+                let mut accept = |rows: &mut Vec<Value>| -> Result<bool> {
+                    let sliced = window.accept(rows, parent, v2)?;
+                    for (_, spec, output) in &mut outputs {
+                        output.collect(spec, rows)?;
+                    }
+                    Ok(sliced)
+                };
+                let mut sliced = false;
+                let mut reply = self
+                    .fetch(stream, &mut page, index == 1, async |mut rows| {
+                        sliced |= accept(&mut rows)?;
+                        tx.send(Batch::Page(rows))
+                            .await
+                            .map_err(|_| RestError::Database)
+                    })
+                    .await?;
+                sliced |= accept(&mut reply.records)?;
+                window.pages += 1;
                 let next = if sliced {
                     None
                 } else {
@@ -363,11 +371,17 @@ impl RestSourceExecutor {
             .as_ref()
             .and_then(|i| i.initial_value.as_deref());
         let mut page = Page::new(&spec.base_url, stream, initial, 0, None, None)?;
-        let reply = session.fetch(stream, &mut page, true).await?;
+        let mut records_found = 0;
+        let reply = session
+            .fetch(stream, &mut page, true, async |rows| {
+                records_found += rows.len() as u64;
+                Ok(())
+            })
+            .await?;
         Ok(RestProbeReport {
             schema: "archway.rest-probe/1",
             source_name: session.auth.scrub(&spec.name),
-            records_found: reply.records.len() as u64,
+            records_found: records_found + reply.records.len() as u64,
             requests_made: session.http.requests_made,
         })
     }

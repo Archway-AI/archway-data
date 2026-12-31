@@ -266,3 +266,345 @@ async fn refuses_malformed_rows_and_oversized_downloads() {
         }
     }
 }
+
+async fn bulk_source(url: Option<String>, failure: Option<&'static str>) -> RestSourceSpec {
+    const START: &str = r#"mutation Start {
+        bulkOperationRunQuery(query: """{ orders { edges { node { id lineItems { edges { node { id } } } refunds { id __typename } } } } }""") {
+            bulkOperation { id } userErrors { message }
+        }
+    }"#;
+    const POLL: &str =
+        "query Status($id: ID!) { node(id: $id) { ... on BulkOperation { status url } } }";
+    const ID: &str = "gid://shopify/BulkOperation/1";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handler = post(move |headers: HeaderMap, Json(body): Json<Value>| {
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        let url = url.clone();
+        async move {
+            if !["x-shopify-access-token", "x-scope", "x-report"]
+                .iter()
+                .all(|h| headers.contains_key(*h))
+            {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            if call == 0 {
+                if body["query"] != START {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                let errors = if failure == Some("user") {
+                    json!([{"message":"rejected"}])
+                } else {
+                    json!([])
+                };
+                let mut response = json!({"data":{"bulkOperationRunQuery":{"bulkOperation":{"id": ID},"userErrors":errors}}});
+                if failure == Some("submit") {
+                    response["errors"] = json!([{"message":"invalid"}]);
+                }
+                return Ok(Json(response));
+            }
+            if body != json!({"query":POLL,"variables":{"id":ID}}) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            if failure == Some("poll") {
+                return Ok(Json(
+                    json!({"errors":[{}],"data":{"node":{"status":"COMPLETED","url":null}}}),
+                ));
+            }
+            if failure == Some("throttle") && call == 1 {
+                return Ok(Json(
+                    json!({"errors":[{"extensions":{"code":"THROTTLED"}}]}),
+                ));
+            }
+            let status = if call == 1 { "RUNNING" } else { "COMPLETED" };
+            Ok(Json(json!({"data":{"node":{"status":status,"url":url}}})))
+        }
+    });
+    let mut spec = source(Router::new().route("/api/graphql", handler), "ndjson").await;
+    spec.default_headers
+        .insert("X-Scope".into(), "orders".into());
+    spec.auth = serde_json::from_value(
+        json!({"type":"api_key_header","header":"X-Shopify-Access-Token","env":"ACCESS"}),
+    )
+    .unwrap();
+    let stream = &mut spec.streams[0];
+    stream.name = "orders".into();
+    stream.async_job = Some(serde_json::from_value(json!({
+        "submit_path":"/graphql","submit_method":"POST","submit_body":{"query":START},
+        "job_id_path":"data.bulkOperationRunQuery.bulkOperation.id",
+        "submit_errors_path":"data.bulkOperationRunQuery.userErrors",
+        "poll_path":"/graphql","poll_method":"POST","poll_body":{"query":POLL,"variables":{"id":"{{job_id}}"}},
+        "status_path":"data.node.status","done_values":["COMPLETED"],"failed_values":["FAILED"],
+        "download_url_path":"data.node.url","allowed_download_hosts":["127.0.0.1"],
+        "allow_empty_download":true,"format":"ndjson","ndjson_parent_id_field":"__parentId",
+        "poll_interval_ms":1,"max_polls":2
+    })).unwrap());
+    stream.projection = Some(serde_json::from_value(json!({})).unwrap());
+    stream.column_map.insert("id".into(), "id".into());
+    stream.child_tables = serde_json::from_value(json!([
+        {"name":"order_line_items","array_path":"lineItems.nodes","ndjson_id_prefix":"gid://shopify/LineItem/",
+        "primary_key":["id"],"parent_fk_column":"order_id","column_map":{"id":"id"}},
+        {"name":"refunds","array_path":"refunds","ndjson_type_field":"__typename","ndjson_type_value":"Refund",
+        "primary_key":["id"],"parent_fk_column":"order_id","column_map":{"id":"id"}}
+    ])).unwrap();
+    spec
+}
+
+fn bulk_env() -> BTreeMap<String, String> {
+    BTreeMap::from([("ACCESS".into(), "test_placeholder".into())])
+}
+
+#[tokio::test]
+async fn bulk_download_is_anonymous_and_reassembles_depth_first_children() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/export", listener.local_addr().unwrap());
+    let storage = Router::new().route(
+        "/export",
+        get(|headers: HeaderMap| async move {
+            if [
+                "x-shopify-access-token",
+                "authorization",
+                "x-report",
+                "x-scope",
+            ]
+            .iter()
+            .any(|h| headers.contains_key(*h))
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            Ok(r#"{"id":"o1"}
+{"id":"gid://shopify/LineItem/1","__parentId":"o1"}
+{"id":"nested","__typename":"Refund","__parentId":"gid://shopify/LineItem/1"}
+{"id":"gid://shopify/LineItem/2","__parentId":"o1"}
+{"id":"r1","__typename":"Refund","__parentId":"o1"}
+{"id":"o2"}
+{"id":"gid://shopify/LineItem/3","__parentId":"o2"}"#)
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, storage).await.unwrap() });
+    let spec = bulk_source(Some(url), None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("bulk.duckdb");
+    let receipt = RestSourceExecutor::sync(&spec, &bulk_env(), &path, "reports", options())
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            receipt.rows_loaded,
+            receipt.requests_made,
+            receipt.pages_fetched
+        ),
+        (2, 4, 1)
+    );
+    let db = Connection::open(path).unwrap();
+    let rows: (i64, i64, String) = db
+        .query_row(
+            "SELECT count(*) FILTER (WHERE order_id='o1'), count(*) FILTER (WHERE order_id='o2'),
+        (SELECT order_id FROM reports.refunds WHERE id='r1') FROM reports.order_line_items",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(rows, (2, 1, "o1".into()));
+    let mut statement = db
+        .prepare("SELECT _archway_raw_json FROM reports.orders ORDER BY id")
+        .unwrap();
+    let raw: Vec<Value> = statement
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|row| serde_json::from_str(&row.unwrap()).unwrap())
+        .collect();
+    assert_eq!(
+        raw[0]["lineItems"]["nodes"][0]["refunds"][0]["id"],
+        "nested"
+    );
+    assert_eq!(raw[1]["refunds"], json!([]));
+}
+
+#[tokio::test]
+async fn empty_bulk_download_and_graphql_job_errors_are_distinct() {
+    for failure in [
+        None,
+        Some("throttle"),
+        Some("submit"),
+        Some("user"),
+        Some("poll"),
+    ] {
+        let spec = bulk_source(None, failure).await;
+        let result = RestSourceExecutor::probe(
+            &spec,
+            &bulk_env(),
+            ExecutionOptions {
+                max_retry_wait_ms: 1,
+                ..options()
+            },
+        )
+        .await;
+        match failure {
+            Some("submit" | "user") => assert!(matches!(
+                result,
+                Err(RestError::Response("async job submission failed"))
+            )),
+            Some("poll") => assert!(matches!(
+                result,
+                Err(RestError::Response("async job poll failed"))
+            )),
+            _ => {
+                let report = result.unwrap();
+                assert_eq!((report.records_found, report.requests_made), (0, 3));
+            }
+        }
+    }
+    let mut spec = bulk_source(None, None).await;
+    spec.streams[0]
+        .async_job
+        .as_mut()
+        .unwrap()
+        .allow_empty_download = false;
+    assert!(matches!(
+        RestSourceExecutor::probe(&spec, &bulk_env(), options()).await,
+        Err(RestError::Response("missing job download URL"))
+    ));
+}
+
+async fn ndjson_source(payload: String) -> RestSourceSpec {
+    let router = Router::new()
+        .route(
+            "/api/jobs/42",
+            get(|| async { Json(json!({"job":{"state":"done"}, "result":{"url":"/download"}})) }),
+        )
+        .route("/download", get(move || async move { payload }));
+    source(router, "ndjson").await
+}
+
+#[tokio::test]
+async fn ndjson_batches_share_one_page_and_one_record_budget() {
+    let payload: String = (0..2003).map(|id| format!("{{\"id\":{id}}}\n")).collect();
+    let mut spec = ndjson_source(payload.clone()).await;
+    let opts = ExecutionOptions {
+        max_response_bytes: 128,
+        max_async_download_bytes: payload.len(),
+        ..options()
+    };
+    let report = RestSourceExecutor::probe(&spec, &BTreeMap::new(), opts)
+        .await
+        .unwrap();
+    assert_eq!(report.records_found, 2003);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("batches.duckdb");
+    spec.streams[0].max_records = Some(1001);
+    let receipt = RestSourceExecutor::sync(&spec, &BTreeMap::new(), &path, "reports", opts)
+        .await
+        .unwrap();
+    assert_eq!((receipt.pages_fetched, receipt.rows_loaded), (1, 1001));
+    assert!(receipt.streams[0].truncated);
+    let error = RestSourceExecutor::probe(
+        &spec,
+        &BTreeMap::new(),
+        ExecutionOptions {
+            max_async_download_bytes: payload.len() - 1,
+            ..opts
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        RestError::Response("response exceeds byte limit")
+    ));
+}
+
+#[tokio::test]
+async fn malformed_tail_rolls_back_already_streamed_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("rollback.duckdb");
+    let first = ndjson_source(r#"{"id":42}"#.into()).await;
+    RestSourceExecutor::sync(&first, &BTreeMap::new(), &path, "reports", options())
+        .await
+        .unwrap();
+    let mut payload: String = (0..1000).map(|id| format!("{{\"id\":{id}}}\n")).collect();
+    payload.push_str("invalid");
+    let second = ndjson_source(payload).await;
+    let result =
+        RestSourceExecutor::sync(&second, &BTreeMap::new(), &path, "reports", options()).await;
+    assert!(matches!(
+        result,
+        Err(RestError::Response("invalid JSON response"))
+    ));
+    let db = Connection::open(path).unwrap();
+    let rows: (i64, i64) = db
+        .query_row("SELECT count(*), min(id) FROM reports.report", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(rows, (1, 42));
+}
+
+#[tokio::test]
+async fn ndjson_limits_lines_and_rejects_orphans() {
+    let spec = ndjson_source(" ".repeat(4 * 1024 * 1024 + 1)).await;
+    assert!(matches!(
+        RestSourceExecutor::probe(&spec, &BTreeMap::new(), options()).await,
+        Err(RestError::Response("NDJSON line exceeds byte limit"))
+    ));
+    let mut spec = ndjson_source(r#"{"id":1,"__parentId":2}"#.into()).await;
+    spec.streams[0]
+        .async_job
+        .as_mut()
+        .unwrap()
+        .ndjson_parent_id_field = Some("__parentId".into());
+    assert!(matches!(
+        RestSourceExecutor::probe(&spec, &BTreeMap::new(), options()).await,
+        Err(RestError::Response("unknown NDJSON parent"))
+    ));
+}
+
+#[tokio::test]
+async fn interrupted_bulk_download_only_retries_before_emitting_rows() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    for emitted in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/export", listener.local_addr().unwrap());
+        let spec = bulk_source(Some(url), None).await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let calls = attempts.clone();
+        let server = tokio::spawn(async move {
+            let payload: String = (0..1001).map(|id| format!("{{\"id\":{id}}}\n")).collect();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap() > 2 {
+                    line.clear();
+                }
+                let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                let body = if first && !emitted { "{" } else { &payload };
+                let length = payload.len() + usize::from(first);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n{body}"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let result = RestSourceExecutor::probe(
+            &spec,
+            &bulk_env(),
+            ExecutionOptions {
+                max_retry_wait_ms: 1,
+                ..options()
+            },
+        )
+        .await;
+        server.abort();
+        if emitted {
+            assert!(matches!(
+                result,
+                Err(RestError::Response("interrupted NDJSON download"))
+            ));
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(result.unwrap().records_found, 1001);
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        }
+    }
+}

@@ -29,13 +29,16 @@ enum Credentials<'a> {
     OAuth {
         url: Url,
         form: Vec<(&'static str, &'a str)>,
+        header_name: HeaderName,
+        prefix: String,
+        check_bearer: bool,
         cached: Option<CachedToken>,
     },
 }
 
 pub(crate) struct AuthResolver<'a> {
     credentials: Credentials<'a>,
-    pub(crate) secondary: Option<Header>,
+    pub(crate) extra_headers: Vec<Header>,
     secrets: Vec<String>,
 }
 
@@ -59,13 +62,17 @@ impl<'a> AuthResolver<'a> {
         for value in env.values() {
             remember(&mut secrets, value);
         }
-        let credential = |key: &str| {
+        let optional = |key: &str| {
             env.get(key)
                 .map(String::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .ok_or(RestError::Invalid("missing credential"))
         };
-        let mut secondary = None;
+        let credential = |key: &str| optional(key).ok_or(RestError::Invalid("missing credential"));
+        let header_name = |name: &str| {
+            HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| RestError::Invalid("invalid authentication header name"))
+        };
+        let mut extra_headers = Vec::new();
         let credentials = match spec {
             AuthSpec::None => Credentials::Anonymous,
             AuthSpec::BearerWithHeader {
@@ -73,9 +80,7 @@ impl<'a> AuthResolver<'a> {
                 header,
                 header_env,
             } => {
-                let name = HeaderName::from_bytes(header.as_bytes())
-                    .map_err(|_| RestError::Invalid("secondary auth header"))?;
-                secondary = Some((name, sensitive(credential(header_env)?)?));
+                extra_headers.push((header_name(header)?, sensitive(credential(header_env)?)?));
                 Credentials::Fixed((
                     AUTHORIZATION,
                     sensitive(&format!("Bearer {}", credential(env)?))?,
@@ -90,8 +95,7 @@ impl<'a> AuthResolver<'a> {
                 env,
                 prefix,
             } => {
-                let name = HeaderName::from_bytes(header.as_bytes())
-                    .map_err(|_| RestError::Invalid("invalid API key header name"))?;
+                let name = header_name(header)?;
                 let value = format!(
                     "{}{}",
                     prefix.as_deref().unwrap_or_default(),
@@ -116,14 +120,30 @@ impl<'a> AuthResolver<'a> {
                 token_url,
                 client_id_env,
                 client_secret_env,
+                token_header,
+                token_prefix,
+                extra_headers: required_headers,
+                optional_extra_headers,
                 ..
             }
             | AuthSpec::OAuth2RefreshToken {
                 token_url,
                 client_id_env,
                 client_secret_env,
+                token_header,
+                token_prefix,
+                extra_headers: required_headers,
+                optional_extra_headers,
                 ..
             } => {
+                for (name, key) in required_headers {
+                    extra_headers.push((header_name(name)?, sensitive(credential(key)?)?));
+                }
+                for (name, key) in optional_extra_headers {
+                    if let Some(value) = optional(key) {
+                        extra_headers.push((header_name(name)?, sensitive(value)?));
+                    }
+                }
                 let url = Url::parse(token_url)
                     .map_err(|_| RestError::Invalid("invalid token endpoint"))?;
                 let mut form = vec![
@@ -148,13 +168,16 @@ impl<'a> AuthResolver<'a> {
                 Credentials::OAuth {
                     url,
                     form,
+                    header_name: header_name(token_header.as_deref().unwrap_or("authorization"))?,
+                    prefix: token_prefix.as_deref().unwrap_or("Bearer ").to_owned(),
+                    check_bearer: token_header.is_none() && token_prefix.is_none(),
                     cached: None,
                 }
             }
         };
         Ok(Self {
             credentials,
-            secondary,
+            extra_headers,
             secrets,
         })
     }
@@ -167,11 +190,18 @@ impl<'a> AuthResolver<'a> {
         match &mut self.credentials {
             Credentials::Anonymous => Ok(None),
             Credentials::Fixed(header) => Ok(Some(header.clone())),
-            Credentials::OAuth { url, form, cached } => {
+            Credentials::OAuth {
+                url,
+                form,
+                header_name,
+                prefix,
+                check_bearer,
+                cached,
+            } => {
                 if let Some(token) = cached
                     && token.requested_at.elapsed() < token.lifetime
                 {
-                    return Ok(Some((AUTHORIZATION, token.header.clone())));
+                    return Ok(Some((header_name.clone(), token.header.clone())));
                 }
                 let requested_at = Instant::now();
                 let payload = transport.exchange(url, form).await?;
@@ -182,10 +212,11 @@ impl<'a> AuthResolver<'a> {
                 if token.is_empty()
                     || token.len() > 8192
                     || token.contains(char::is_whitespace)
-                    || payload.get("token_type").is_some_and(|kind| {
-                        kind.as_str()
-                            .is_none_or(|s| !s.eq_ignore_ascii_case("bearer"))
-                    })
+                    || (*check_bearer
+                        && payload.get("token_type").is_some_and(|kind| {
+                            kind.as_str()
+                                .is_none_or(|s| !s.eq_ignore_ascii_case("bearer"))
+                        }))
                 {
                     return Err(invalid);
                 }
@@ -196,14 +227,14 @@ impl<'a> AuthResolver<'a> {
                         .ok_or(invalid)?,
                     None => 300,
                 };
-                let header = sensitive(&format!("Bearer {token}"))?;
+                let header = sensitive(&format!("{prefix}{token}"))?;
                 remember(&mut self.secrets, token);
                 *cached = Some(CachedToken {
                     header: header.clone(),
                     requested_at,
                     lifetime: cache_lifetime(seconds),
                 });
-                Ok(Some((AUTHORIZATION, header)))
+                Ok(Some((header_name.clone(), header)))
             }
         }
     }

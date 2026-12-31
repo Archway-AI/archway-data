@@ -86,6 +86,16 @@ fn render(value: &mut Value, vars: &Variables, parent_token: Option<&str>) {
     }
 }
 
+pub(crate) fn poll_body(job: &crate::AsyncJobSpec, id: &str) -> Result<Option<Value>> {
+    let mut body = job.poll_body.clone();
+    if let Some(value) = &mut body {
+        let vars = Variables::from([(placeholder("job_id"), Value::from(id))]);
+        render(value, &vars, None);
+        crate::spec::read_only_query(value)?;
+    }
+    Ok(body)
+}
+
 fn bind(
     stream: &RestStreamSpec,
     query: &mut BTreeMap<String, String>,
@@ -214,7 +224,9 @@ impl Page {
                 obj.remove(param);
             }
             render(value, &vars, parent_token.as_deref());
-            if parent.is_some() || stream.async_job.is_some() {
+            if stream.async_job.is_some() {
+                crate::spec::validate_submit_body(value)?;
+            } else {
                 crate::spec::read_only_query(value)?;
             }
         }
@@ -330,9 +342,7 @@ pub(crate) struct Reply {
 
 impl Reply {
     pub fn extract(headers: HeaderMap, mut json: Value, path: &str, v2: bool) -> Result<Self> {
-        if json
-            .get("errors")
-            .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+        if crate::http::has_errors(&json)
             || json
                 .get("code")
                 .and_then(Value::as_i64)

@@ -269,6 +269,111 @@ fn jobs_require_safe_paths_disjoint_statuses_and_bounded_polling() {
 }
 
 #[test]
+fn only_bulk_export_submissions_can_use_a_read_only_mutation() {
+    let mut source = bulk_source();
+    let job = &mut source["streams"][0]["async_job"];
+    job["submit_body"] = json!({"query":r#"mutation Start {
+        bulkOperationRunQuery(query: """{ orders(query: "status:open") { nodes { id } } }""") {
+          bulkOperation { id } userErrors { field message }
+        }
+    }"#});
+    assert!(!rejected(source.clone()));
+    let variable =
+        "mutation Start($q: String!) { bulkOperationRunQuery(query: $q) { bulkOperation { id } } }";
+    for body in [
+        json!({"query":r#"mutation { bulkOperationRunQuery(query: "{ orders(query: \"status:open\") { nodes { id } } }") { bulkOperation { id } } }"#}),
+        json!({"query":variable, "variables":{"q":"query { orders { nodes { id } } }"}}),
+    ] {
+        let mut valid = source.clone();
+        valid["streams"][0]["async_job"]["submit_body"] = body;
+        assert!(!rejected(valid));
+    }
+    for body in [
+        json!({"query":"mutation { orderCancel(id: 1) { id } }"}),
+        json!({"query":r#"mutation { bulkOperationRunQuery: orderCancel(id: 1) { id } }"#}),
+        json!({"query":r#"mutation { bulkOperationRunQuery(query: "mutation { orderCancel }") { id } }"#}),
+        json!({"query":r#"mutation { bulkOperationRunQuery(query: "\u006dutation { orderCancel }") { id } }"#}),
+        json!({"query":r#"mutation { bulkOperationRunQuery(query: """subscription { events }""") { id } }"#}),
+        json!({"query":r#"mutation { bulkOperationRunQuery(query: "{ orders { id } }") { id } orderCancel { id } }"#}),
+        json!({"query":r#"mutation { bulkOperationRunQuery(query: "{ orders { id } }") { id } } mutation { orderCancel }"#}),
+        json!({"query":variable, "variables":{"q":"mutation { orderCancel }"}}),
+        json!({"query":variable}),
+    ] {
+        let mut invalid = source.clone();
+        invalid["streams"][0]["async_job"]["submit_body"] = body;
+        assert!(rejected(invalid));
+    }
+    let stream = &mut source["streams"][0];
+    stream["async_job"]["poll_body"] = stream["async_job"]["submit_body"].clone();
+    assert!(rejected(source.clone()));
+    let stream = &mut source["streams"][0];
+    stream["body"] = stream["async_job"]["submit_body"].clone();
+    stream["method"] = json!("post");
+    stream["path"] = json!("graphql");
+    stream["async_job"] = Value::Null;
+    assert!(rejected(source));
+}
+
+fn bulk_source() -> Value {
+    v2(json!([{
+        "name":"orders","primary_key":["id"],"async_job":{
+            "submit_path":"graphql","submit_method":"post","job_id_path":"job.id",
+            "poll_path":"graphql","poll_method":"post","poll_body":{"query":"query { currentBulkOperation { id status } }"},
+            "status_path":"job.status","done_values":["done"],"failed_values":["failed"],
+            "format":"ndjson","download_url_path":"job.url","allowed_download_hosts":["files.example.com"],
+            "ndjson_parent_id_field":"__parentId"
+        }
+    }]))
+}
+
+#[test]
+fn bulk_jobs_validate_exact_hosts_polling_and_child_routing() {
+    let mut source = bulk_source();
+    source["streams"][0]["child_tables"] = json!([{
+        "name":"items", "array_path":"items.nodes","parent_fk_column":"order_id","primary_key":["id"],
+        "ndjson_id_prefix":"gid://shopify/LineItem/","ndjson_type_field":"__typename","ndjson_type_value":"LineItem"
+    }]);
+    assert!(!rejected(source.clone()));
+    for host in [
+        "https://files.example.com",
+        "files.example.com:443",
+        "*.example.com",
+        "files.example.com/",
+        "Files.example.com",
+        "files..example.com",
+        "-bad.example.com",
+        "files.localhost",
+        "192.0.2.1",
+        "127.1",
+        "[2001:db8::1]",
+    ] {
+        let mut s = source.clone();
+        s["streams"][0]["async_job"]["allowed_download_hosts"] = json!([host]);
+        assert!(rejected(s), "{host}");
+    }
+    for (key, value) in [
+        ("poll_method", json!("get")),
+        ("poll_body", json!({"query":"mutation { orderCancel }"})),
+        ("submit_errors_path", json!("data..errors")),
+        ("format", json!("csv")),
+        ("ndjson_parent_id_field", Value::Null),
+    ] {
+        let mut s = source.clone();
+        s["streams"][0]["async_job"][key] = value;
+        assert!(rejected(s), "{key}");
+    }
+    for (key, value) in [
+        ("ndjson_id_prefix", json!("")),
+        ("ndjson_type_field", Value::Null),
+        ("ndjson_type_value", Value::Null),
+    ] {
+        let mut s = source.clone();
+        s["streams"][0]["child_tables"][0][key] = value;
+        assert!(rejected(s), "{key}");
+    }
+}
+
+#[test]
 fn insert_only_is_v2_only() {
     let mut source = valid();
     source["streams"][0]["write_disposition"] = json!("insert_only");
