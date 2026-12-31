@@ -1,10 +1,34 @@
 # Configure and test a connector
 
-Choose a packaged provider when its account binding and incremental options
-fit the source. Use `dlt_source` for a Python module or script you maintain.
-Both paths require an interpreter with the source dependencies installed.
-The manifest names credential variables in `required_env`. Supply their
-values through the process environment.
+Use native connectors to load DuckDB without Python.
+
+- For REST or GraphQL, use `rest_source`. Start with a built-in pack using
+  `init` or use `generate-source` for a pack based on a published
+  [Fivetran entity relationship diagram](fivetran-erd-packs.md). Each
+  generated pack includes optional Fivetran-compatible views.
+- For PostgreSQL, MySQL, or MariaDB snapshots, use `sql_source`. For
+  PostgreSQL change data capture (CDC), run [`cdc`](#run-a-postgresql-cdc-cycle).
+
+## Try the Shopify starter offline
+
+Run these commands from the repository root. They need no credentials.
+
+```sh
+archway-data validate --manifest fixtures/shopify-starter-manifest.example.json
+archway-data test-connector --spec fixtures/sources/shopify.rest.json --fixtures fixtures/shopify
+```
+
+The first command validates the manifest and the GraphQL spec. The second
+loads a synthetic order twice into a temporary DuckDB database. The
+`orders` stream merges on `id`, so both runs should report one row.
+
+For live use, copy the [manifest](../fixtures/shopify-starter-manifest.example.json)
+and its [source spec](../fixtures/sources/shopify.rest.json) together. Keep
+the relative `sources/` path. Replace the entire `.invalid` origin with
+your shop's HTTPS origin and supply `SHOPIFY_ACCESS_TOKEN` through the
+environment. Use read-only access to orders. The starter pages through orders on each
+run, up to the [stream limit](declarative-rest-sources.md#stream-limits-and-recovery).
+It stores data under `~/archway-shopify/`.
 
 ## Create a native project
 
@@ -39,11 +63,30 @@ JSON files up to 256 KiB without symlinks or parent traversal. Both `rest_source
 (alias `rest_api`) and `sql_source` run without `venv_python`. Use source cursors
 for incremental reads. Native sources do not accept chunked backfills.
 
+## Generate and verify a REST pack
+
+```sh
+archway-data generate-source --list
+archway-data generate-source --provider stripe --output-dir sources/stripe --verify
+```
+
+The list shows stream, entity and improvement counts for all 15 providers.
+Generation writes `source.rest.json`, `erd-audit.json`, `compat_views.sql` and
+`fixtures/`. Use `--force` to replace files. The optional offline verification
+reports row counts for the generated tables and compatibility views.
+
+To use the generated pack, set `spec_path` to the generated
+`sources/stripe/source.rest.json` and `dataset_name` to `stripe` in a
+`rest_source` connector. Review its environment variable names and replace
+any account placeholders before a live run.
+
+## Configure a SQL snapshot
+
 This v2 connector uses the [SQL spec](sql-sources.md) for PostgreSQL `COPY`
 or MySQL and MariaDB snapshots. Set `dsn_env` in that spec and keep
 `require_readonly` enabled. Both live probes and extraction check session
-settings and grants. For PostgreSQL CDC, the Rust library accepts `pgoutput`
-messages from a replication transport. Scheduled sync runs snapshots.
+settings and grants. Scheduled sync runs snapshots. Use the separate
+`cdc` command below to consume PostgreSQL changes.
 
 ```json
 {
@@ -63,18 +106,6 @@ messages from a replication transport. Scheduled sync runs snapshots.
   }]
 }
 ```
-
-## Generate and verify a REST pack
-
-```sh
-archway-data generate-source --list
-archway-data generate-source --provider stripe --output-dir sources/stripe --verify
-```
-
-The list shows stream, entity and improvement counts for all 15 providers.
-Generation writes `source.rest.json`, `erd-audit.json`, `compat_views.sql` and
-`fixtures/`. Use `--force` to replace files. The optional offline verification
-reports row counts for the generated tables and compatibility views.
 
 ## Run a PostgreSQL CDC cycle
 
@@ -130,40 +161,26 @@ Use a distinct merchant ID per fleet manifest. The command exits 0 when
 all tenants are healthy, 1 for degraded or unhealthy tenants and 2 for
 invalid input. Fractional lag limits round up to whole seconds.
 
-## Packaged sources
+## Custom Python & external packages
 
-Use the exact provider spelling below. Each adapter validates its own
-incremental fields and builds the worker arguments. The last column describes
-the live check, which can be narrower than the data a sync reads.
+Use `dlt_source` for a Python module or script you maintain. Set
+`venv_python` on the connector or `default_venv_python` on the manifest
+to an interpreter with the required dependencies. In `required_env`,
+list credential variable names only. Supply their values through the
+process environment.
 
-| Provider | Source | Live check |
-| --- | --- | --- |
-| `shopify` | Shopify Admin | Inspect granted access scopes for write access |
-| `klaviyo` | Klaviyo | Request account metrics |
-| `meta_ads` | Meta ad account | Read account ID, status, and currency |
-| `stripe` | Stripe | Request one balance transaction |
-| `google_ads` | Google Ads | Check OAuth refresh |
-| `postgres` | PostgreSQL replica | Connect over TLS, enforce read-only session settings, check recovery mode, role write grants, and per-table SELECT/write privileges |
-| `recharge` | Recharge | Request one customer |
-| `gorgias` | Gorgias | Request one ticket |
-| `okendo` | Okendo | Read store reviews, with public access only when enabled |
-| `search_console` | Google Search Console | List sites |
-| `bigquery_export` | BigQuery export dataset | List tables in the configured project and dataset |
-| `judgeme` | Judge.me | Request shop reviews |
-| `richpanel` | Richpanel | Request one ticket |
+The Python pool uses the schedule to set its idle lifetime. Use the top-level
+`worker_pool` settings `idle_ttl_seconds`, `prewarm_on_start` and
+`replenish_on_recycle` to override pool behavior. The daemon exposes reuse
+and cold spawn counts on `/metrics`.
 
-Check [provider bindings](../crates/archway-data-manifest/src/providers.rs)
-for allowed fields and [probe implementations](../crates/archway-data-ops/src/probes.rs)
-for credential requirements. Keep each account's pipeline, dataset, and
-database names distinct. Validate before scheduling a backfill.
-
-## Scaffold a generic source
+### Scaffold a custom Python source
 
 With the [CLI built](../CONTRIBUTING.md) and on your path, run these
 commands in a disposable directory.
 
 ```sh
-archway-data new-source orders_feed --output-dir "$PWD/sources"
+archway-data new-source orders_feed --template dlt --output-dir "$PWD/sources"
 cd sources/orders_feed
 python3 -I -B -m unittest discover -s . -p 'test_*.py'
 ```
@@ -190,6 +207,40 @@ Keep the argument template in sync with the parser, including the result
 path. Write diagnostics without credentials and reserve the result file
 for the structured outcome.
 
+### Use an external package
+
+The optional `archway_package` integration requires an external Python
+runtime package. Archway Data does not bundle it or publish it on PyPI.
+As the operator, you must supply and install that runtime in the configured
+Python environment. The two multi-connector manifests in `fixtures/` exercise
+these bindings in tests. They require local Python environments to validate
+outside those tests.
+
+Use the exact provider spelling below. Each adapter validates its own
+incremental fields and builds the worker arguments. The last column describes
+the live check, which can be narrower than the data a sync reads.
+
+| Provider | Source | Live check |
+| --- | --- | --- |
+| `shopify` | Shopify Admin | Inspect granted access scopes for write access |
+| `klaviyo` | Klaviyo | Request account metrics |
+| `meta_ads` | Meta ad account | Read account ID, status, and currency |
+| `stripe` | Stripe | Request one balance transaction |
+| `google_ads` | Google Ads | Check OAuth refresh |
+| `postgres` | PostgreSQL replica | Connect over TLS, enforce read-only session settings, check recovery mode, role write grants, and per-table SELECT/write privileges |
+| `recharge` | Recharge | Request one customer |
+| `gorgias` | Gorgias | Request one ticket |
+| `okendo` | Okendo | Read store reviews, with public access only when enabled |
+| `search_console` | Google Search Console | List sites |
+| `bigquery_export` | BigQuery export dataset | List tables in the configured project and dataset |
+| `judgeme` | Judge.me | Request shop reviews |
+| `richpanel` | Richpanel | Request one ticket |
+
+Check [provider bindings](../crates/archway-data-manifest/src/providers.rs)
+for allowed fields and [probe implementations](../crates/archway-data-ops/src/probes.rs)
+for credential requirements. Keep each account's pipeline, dataset, and
+database names distinct. Validate before scheduling a backfill.
+
 ## Verify access
 
 From the manifest directory, run the local checks first. Replace
@@ -209,15 +260,16 @@ archway-data connect --manifest store-manifest.json --connector orders_feed \
   --live-probe --require-readonly
 ```
 
-`--require-readonly` requires `--live-probe`. For Shopify, Postgres, and
-generic sources, a successful probe must also report
+`--require-readonly` requires `--live-probe`. For packaged Shopify and
+Postgres connectors and custom `dlt_source` jobs, a successful probe must report
 `readonly_verified: true`. A failed probe or missing proof on these paths
 returns exit 2. Missing credentials return exit 3. The other providers
 test access only. Review their grants separately even when the command
 exits zero.
 
 For REST, a GET probe and GET-only streams prove read-only use at the HTTP method level.
-Strict mode refuses a POST probe before sending it. Use HTTPS. Only enable
+Strict mode refuses POST probes, including the Shopify starter's GraphQL query,
+before sending them. Use HTTPS. Only enable
 `ARCHWAY_ALLOW_LOOPBACK_HTTP=1` for a local test server.
 
 The generated Python `--probe` checks credential presence and returns
@@ -248,11 +300,6 @@ changes and record them in `schema_drift`. With `freeze`, a change fails the
 run with `schema_drift_frozen` and leaves the accepted baseline unchanged.
 Transforms and automatic publishing stop before they can propagate the change.
 The raw load remains available for inspection.
-
-The Python pool uses the schedule to set its idle lifetime. Use the top-level
-`worker_pool` settings `idle_ttl_seconds`, `prewarm_on_start` and
-`replenish_on_recycle` to override pool behavior. The daemon exposes reuse
-and cold spawn counts on `/metrics`.
 
 ## Publish to a remote destination
 

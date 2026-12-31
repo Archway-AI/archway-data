@@ -242,7 +242,7 @@ fn stdio_lifecycle_initialize_through_every_tool() {
     assert_eq!(init["result"]["capabilities"], json!({"tools": {}}));
     assert_eq!(
         init["result"]["serverInfo"],
-        json!({"name": "archway-data", "version": "0.1.0"})
+        json!({"name": "archway-data", "version": env!("CARGO_PKG_VERSION")})
     );
     assert_eq!(
         init["result"]["_meta"]["archway/contract"],
@@ -554,6 +554,7 @@ async fn http_loopback_mcp_roundtrip() {
     assert_eq!(code, 200);
     let health: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(health["status"], "ok");
+    assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(health["contract"], "archway.agent-surface.v1");
 
     let init = request(1, "initialize", initialize_params()).to_string();

@@ -1,0 +1,20 @@
+{
+  "schema": "archway.sync-manifest/2",
+  "merchant_id": "example-store",
+  "work_root": "~/archway-shopify/work",
+  "state_root": "~/archway-shopify/state",
+  "receipt_dir": "~/archway-shopify/receipts",
+  "destination": {"kind": "duckdb"},
+  "connectors": [
+    {
+      "name": "shopify",
+      "kind": "rest_source",
+      "provider": "shopify",
+      "spec_path": "sources/shopify.rest.json",
+      "dataset_name": "shopify",
+      "database_filename": "shopify_raw.duckdb",
+      "required_env": ["SHOPIFY_ACCESS_TOKEN"],
+      "schedule": {"interval_seconds": 3600}
+    }
+  ]
+}

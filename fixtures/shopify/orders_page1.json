@@ -1,0 +1,10 @@
+{
+  "data": {
+    "orders": {
+      "nodes": [
+        {"id": "gid://shopify/Order/101", "name": "#101", "updatedAt": "2026-05-01T12:00:00Z"}
+      ],
+      "pageInfo": {"hasNextPage": false, "endCursor": "end"}
+    }
+  }
+}
