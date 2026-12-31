@@ -94,6 +94,8 @@ pub fn builtin_pack(name: &str) -> Option<RestSourceSpec> {
         schema: SOURCE_SCHEMA.into(),
         name: name.into(),
         base_url: pack.base_url.into(),
+        vars: BTreeMap::new(),
+        compat_views: None,
         default_headers,
         auth,
         probe: None,
@@ -124,6 +126,7 @@ fn incremental(field: &str, param: &str, location: CursorLocation) -> Incrementa
         cursor_field: field.into(),
         cursor_param: param.into(),
         cursor_location: location,
+        cursor_template: None,
         cursor_format: CursorFormat::Iso8601,
         lookback_seconds: 300,
         initial_value: (location == CursorLocation::JsonBodyPlaceholder)

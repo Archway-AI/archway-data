@@ -92,6 +92,44 @@ fn all_packs_replay_and_query_every_view() {
 }
 
 #[test]
+fn bulk_export_blueprint_replays_ndjson_into_its_compatibility_view() {
+    let mut blueprint = erd_blueprint("shopify").unwrap();
+    blueprint.provider = "shopify_bulk".into();
+    blueprint.auth = serde_json::from_value(json!({
+        "type":"oauth2_client_credentials","token_url":"https://shop.example.com/token",
+        "client_id_env":"SHOP_CLIENT_ID","client_secret_env":"SHOP_CLIENT_SECRET"
+    }))
+    .unwrap();
+    let mut customers = builder::stream(
+        "customers",
+        "",
+        "",
+        builder::entity("customer", "One row per customer", &["id"], &[("id", "id")]),
+        json!({"id":"bulk-job"}),
+    );
+    customers.spec.async_job = Some(
+        serde_json::from_value(json!({
+            "submit_method":"post", "submit_path":"jobs", "job_id_path":"id",
+            "poll_path":"jobs/{job_id}", "status_path":"status",
+            "done_values":["done"], "failed_values":["failed"],
+            "download_url_path":"result.url", "format":"ndjson",
+            "allowed_download_hosts":["exports.example.com"]
+        }))
+        .unwrap(),
+    );
+    customers.pages.extend([
+        json!({"status":"done","result":{"url":"{{mock_download_url}}"}}),
+        json!([{"id":"customer-1"},{"id":"customer-2"}]),
+    ]);
+    blueprint.streams = vec![customers];
+    let pack = generate_erd_pack_from_blueprint(&blueprint).unwrap();
+    let report = verify_erd_pack_offline(&pack).unwrap();
+    assert_eq!(report.table_rows["customers"], 2);
+    assert_eq!(report.view_rows["customer"], 2);
+    assert_eq!(report.offline.second_sync.compat_views_applied, 1);
+}
+
+#[test]
 fn exports_are_reproducible_private_and_refuse_symlinks() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -493,4 +531,92 @@ async fn report_pagination_binds_post_bodies_and_follows_job_downloads() {
         assert_eq!(report.requests_made, requests);
     }
     server.abort();
+}
+
+#[test]
+fn compatibility_views_quote_and_cast_for_each_dialect() {
+    let mut pack = generate_erd_pack("stripe").unwrap();
+    pack.spec.streams.truncate(1);
+    pack.erd_audit.entities.truncate(1);
+    pack.spec.streams[0]
+        .column_map
+        .insert("metadata".into(), "metadata".into());
+    pack.spec.streams[0].column_types.extend([
+        ("created_at".into(), ColumnType::Timestamptz),
+        ("balance".into(), ColumnType::Decimal),
+        ("delinquent".into(), ColumnType::Boolean),
+        ("email".into(), ColumnType::Varchar),
+        ("metadata".into(), ColumnType::Json),
+    ]);
+    for (dialect, view, source, decimal, timestamp, text, boolean, json_expr) in [
+        (
+            SqlDialect::DuckDb,
+            r#""adapter"."customer""#,
+            r#""src_store"."customers""#,
+            "DECIMAL(18,4)",
+            "TIMESTAMPTZ",
+            "VARCHAR",
+            "BOOLEAN",
+            r#"CAST("metadata" AS JSON)"#,
+        ),
+        (
+            SqlDialect::Postgres,
+            r#""adapter"."customer""#,
+            r#""src_store"."customers""#,
+            "DECIMAL(18,4)",
+            "TIMESTAMPTZ",
+            "VARCHAR",
+            "BOOLEAN",
+            r#"CAST("metadata" AS JSON)"#,
+        ),
+        (
+            SqlDialect::BigQuery,
+            "`adapter.customer`",
+            "`src_store.customers`",
+            "NUMERIC",
+            "TIMESTAMP",
+            "STRING",
+            "BOOL",
+            "PARSE_JSON(`metadata`)",
+        ),
+        (
+            SqlDialect::Snowflake,
+            r#""adapter"."customer""#,
+            r#""src_store"."customers""#,
+            "DECIMAL(18,4)",
+            "TIMESTAMP_TZ",
+            "VARCHAR",
+            "BOOLEAN",
+            r#"PARSE_JSON("metadata")"#,
+        ),
+    ] {
+        let options = CompatViewOptions {
+            dialect,
+            source_schema: "src_store".into(),
+            view_schema: "adapter".into(),
+            catalog: None,
+        };
+        let sql = render_compat_views_sql(&pack.spec, &pack.erd_audit, &options).unwrap();
+        let q = if dialect == SqlDialect::BigQuery {
+            '`'
+        } else {
+            '"'
+        };
+        let create = if dialect == SqlDialect::Postgres {
+            format!("DROP VIEW IF EXISTS {view};\nCREATE VIEW")
+        } else {
+            "CREATE OR REPLACE VIEW".to_owned()
+        };
+        assert_eq!(
+            sql,
+            format!(
+                "-- Archway Data is independent. Fivetran is a trademark of Fivetran Inc.\nCREATE SCHEMA IF NOT EXISTS {q}adapter{q};\n\
+            {create} {view} AS\n  SELECT {q}_archway_extracted_at{q} AS {q}_fivetran_synced{q}, \
+            CAST({q}balance{q} AS {decimal}) AS {q}balance{q}, \
+            CAST({q}created_at{q} AS {timestamp}) AS {q}created_at{q}, \
+            CAST({q}delinquent{q} AS {boolean}) AS {q}delinquent{q}, CAST({q}email{q} AS {text}) AS {q}email{q}, \
+            {q}id{q}, {json_expr} AS {q}metadata{q}, {q}name{q}, CAST({q}created_at{q} AS {timestamp}) AS {q}created{q}\n  FROM {source};\n"
+            )
+        );
+    }
 }

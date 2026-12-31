@@ -1,21 +1,23 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::ControlFlow,
     path::Path,
 };
 
 use archway_data_core::fs_safe::protect_duckdb_files;
-use chrono::Utc;
+use chrono::{DateTime, NaiveDate, Utc};
 use duckdb::{Config, Connection, OptionalExt, params, types::Value as SqlValue};
 use serde_json::Value;
 use tokio::sync::mpsc::Receiver;
 
 use crate::{
-    RestError, RestStreamSpec, Result, WriteDisposition, private_dir,
+    ChildTableSpec, ColumnType, RestError, RestStreamSpec, Result, WriteDisposition, private_dir,
     spec::{MAX_PROMOTED_COLUMNS, field, identifier, scalar},
 };
 
 pub(crate) enum Batch {
     Page(Vec<Value>),
+    Checkpoint,
     Commit(Option<String>),
 }
 
@@ -66,7 +68,90 @@ pub(crate) fn cursor(conn: &Connection, dataset: &str, stream: &str) -> Result<O
         .flatten())
 }
 
+impl ColumnType {
+    pub fn duckdb_ddl(self) -> &'static str {
+        match self {
+            Self::Varchar => "VARCHAR",
+            Self::Bigint => "BIGINT",
+            Self::Double => "DOUBLE",
+            Self::Decimal => "DECIMAL(18,4)",
+            Self::Boolean => "BOOLEAN",
+            Self::Date => "DATE",
+            Self::Timestamptz => "TIMESTAMPTZ",
+            Self::Json => "JSON",
+        }
+    }
+
+    pub fn matches_existing(self, data_type: &str) -> bool {
+        let data_type = data_type.trim();
+        data_type.eq_ignore_ascii_case(self.duckdb_ddl())
+            || (self == Self::Timestamptz
+                && data_type.eq_ignore_ascii_case("TIMESTAMP WITH TIME ZONE"))
+    }
+
+    fn encode(self, value: &Value) -> Result<Option<String>> {
+        if value.is_null()
+            || (self != Self::Varchar && value.as_str().is_some_and(|s| s.trim().is_empty()))
+        {
+            return Ok(None);
+        }
+        let invalid = || RestError::Response("invalid declared column value");
+        let text = match self {
+            Self::Json => value.to_string(),
+            Self::Timestamptz => return utc_timestamp(value),
+            Self::Varchar => scalar(value).ok_or_else(invalid)?,
+            Self::Bigint => value
+                .as_i64()
+                .or_else(|| value.as_str()?.trim().parse::<i64>().ok())
+                .ok_or_else(invalid)?
+                .to_string(),
+            Self::Double => value
+                .as_f64()
+                .or_else(|| value.as_str()?.trim().parse::<f64>().ok())
+                .filter(|n| n.is_finite())
+                .ok_or_else(invalid)?
+                .to_string(),
+            Self::Decimal if value.is_number() => value.to_string(),
+            Self::Decimal => {
+                let text = value.as_str().ok_or_else(invalid)?.trim();
+                let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+                let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+                if let Some((whole, fraction)) = unsigned.split_once('.') {
+                    if !digits(whole) || !digits(fraction) {
+                        return Err(invalid());
+                    }
+                } else if !digits(unsigned) {
+                    return Err(invalid());
+                }
+                text.to_owned()
+            }
+            Self::Boolean => match value {
+                Value::Bool(flag) => flag.to_string(),
+                Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" => "true".into(),
+                    "false" | "0" => "false".into(),
+                    _ => return Err(invalid()),
+                },
+                _ => return Err(invalid()),
+            },
+            Self::Date => {
+                let raw = scalar(value).ok_or_else(invalid)?;
+                let text = raw.trim();
+                let date = match text.len() {
+                    8 => NaiveDate::parse_from_str(text, "%Y%m%d"),
+                    10 => NaiveDate::parse_from_str(text, "%Y-%m-%d"),
+                    _ => DateTime::parse_from_rfc3339(text).map(|dt| dt.date_naive()),
+                }
+                .map_err(|_| invalid())?;
+                date.to_string()
+            }
+        };
+        Ok(Some(text))
+    }
+}
+
 struct Column {
+    declared_type: Option<ColumnType>,
     name: String,
     existing_type: Option<String>,
     batch_type: Option<&'static str>,
@@ -88,26 +173,50 @@ impl<'a> Table<'a> {
     fn new(
         conn: &Connection,
         dataset: &str,
-        name: &'a str,
-        keys: &'a [String],
-        aliases: &'a BTreeMap<String, String>,
-        injected: Option<&'a str>,
-        projected: bool,
+        stream: &'a RestStreamSpec,
+        child: Option<&'a ChildTableSpec>,
     ) -> Result<Self> {
+        let (name, keys, aliases, types, injected) = match child {
+            Some(c) => (
+                &c.name,
+                &c.primary_key,
+                &c.column_map,
+                &c.column_types,
+                Some(c.parent_fk_column.as_str()),
+            ),
+            None => (
+                &stream.name,
+                &stream.primary_key,
+                &stream.column_map,
+                &stream.column_types,
+                stream
+                    .parent_stream
+                    .as_ref()
+                    .and_then(|p| p.inject_field.as_deref()),
+            ),
+        };
         let mut columns = table_columns(conn, dataset, name)?;
         for name in aliases.values().map(String::as_str).chain(injected) {
             columns
                 .entry(name.to_ascii_lowercase())
                 .or_insert_with(|| Column::new(name));
         }
-        if columns.len() > MAX_PROMOTED_COLUMNS && (!aliases.is_empty() || injected.is_some()) {
+        for (name, ty) in types {
+            let column = columns
+                .entry(name.to_ascii_lowercase())
+                .or_insert_with(|| Column::new(name));
+            column.declared_type = Some(*ty);
+        }
+        if columns.len() > MAX_PROMOTED_COLUMNS
+            && (!types.is_empty() || !aliases.is_empty() || injected.is_some())
+        {
             return Err(RestError::Invalid("promoted column limit"));
         }
         Ok(Self {
             name,
             keys,
             aliases,
-            projected,
+            projected: stream.projection.is_some(),
             injected,
             targets: aliases
                 .values()
@@ -151,22 +260,14 @@ impl<'a> Table<'a> {
         let mut values = BTreeMap::new();
         for (source, target) in self.aliases {
             if let Some(value) = field(record, source, v2).filter(|v| !v.is_null()) {
-                if value.is_array() || value.is_object() {
-                    return Err(RestError::Response("non-scalar mapped field"));
-                }
-                if self.projected && target.ends_with("_at") {
-                    let Some(timestamp) = utc_timestamp(value)? else {
-                        continue;
-                    };
-                    promote(
-                        target,
-                        &Value::String(timestamp),
-                        &mut self.columns,
-                        &mut values,
-                    );
-                } else {
-                    promote(target, value, &mut self.columns, &mut values);
-                }
+                promote(
+                    target,
+                    value,
+                    &mut self.columns,
+                    &mut values,
+                    true,
+                    self.projected,
+                )?;
             }
         }
         for (name, value) in fields {
@@ -176,14 +277,24 @@ impl<'a> Table<'a> {
             if identifier(name).is_err() || self.aliases.contains_key(name) {
                 continue;
             }
-            if !self.targets.is_empty()
-                && !value.is_object()
-                && !value.is_array()
-                && self.targets.contains(&name.to_ascii_lowercase())
+            let key = name.to_ascii_lowercase();
+            if self.targets.contains(&key)
+                && ((!value.is_object() && !value.is_array())
+                    || self
+                        .columns
+                        .get(&key)
+                        .is_some_and(|c| c.declared_type == Some(ColumnType::Json)))
             {
                 return Err(RestError::Response("mapped column collision"));
             }
-            promote(name, value, &mut self.columns, &mut values);
+            promote(
+                name,
+                value,
+                &mut self.columns,
+                &mut values,
+                false,
+                self.projected,
+            )?;
         }
         if values.is_empty() {
             return Ok(SqlValue::Null);
@@ -199,6 +310,7 @@ impl<'a> Table<'a> {
 impl Column {
     fn new(name: &str) -> Self {
         Self {
+            declared_type: None,
             name: name.to_owned(),
             existing_type: None,
             batch_type: None,
@@ -211,17 +323,38 @@ fn promote(
     value: &Value,
     columns: &mut Columns,
     values: &mut BTreeMap<String, String>,
-) {
+    mapped: bool,
+    projected: bool,
+) -> Result<()> {
+    let key = name.to_ascii_lowercase();
+    if let Some(ty) = columns.get(&key).and_then(|c| c.declared_type) {
+        if let Some(text) = ty.encode(value)? {
+            values.entry(key).or_insert(text);
+        }
+        return Ok(());
+    }
+    if mapped && (value.is_array() || value.is_object()) {
+        return Err(RestError::Response("non-scalar mapped field"));
+    }
+    let timestamp;
+    let value = if mapped && projected && name.ends_with("_at") {
+        let Some(text) = utc_timestamp(value)? else {
+            return Ok(());
+        };
+        timestamp = Value::String(text);
+        &timestamp
+    } else {
+        value
+    };
     let sql_type = match value {
         Value::Bool(_) => "BOOLEAN",
         Value::Number(n) if n.is_i64() => "BIGINT",
         Value::Number(n) if n.is_f64() => "DOUBLE",
         Value::Number(_) | Value::String(_) => "VARCHAR",
-        _ => return,
+        _ => return Ok(()),
     };
-    let key = name.to_ascii_lowercase();
     if columns.len() >= MAX_PROMOTED_COLUMNS && !columns.contains_key(&key) {
-        return;
+        return Ok(());
     }
     let column = columns
         .entry(key.clone())
@@ -233,10 +366,11 @@ fn promote(
     values
         .entry(key)
         .or_insert_with(|| scalar(value).unwrap_or_default());
+    Ok(())
 }
 
 fn utc_timestamp(value: &Value) -> Result<Option<String>> {
-    use chrono::{DateTime, SecondsFormat};
+    use chrono::SecondsFormat;
     let invalid = || RestError::Response("invalid projected timestamp");
     let text = scalar(value).ok_or_else(invalid)?;
     if text.trim().is_empty() {
@@ -270,10 +404,10 @@ fn encode_key(parts: &[&Value]) -> Result<Option<String>> {
 fn stage(
     conn: &Connection,
     stream: &RestStreamSpec,
-    mut pages: Receiver<Batch>,
+    pages: &mut Receiver<Batch>,
     tables: &mut [Table<'_>],
     v2: bool,
-) -> Result<Option<String>> {
+) -> Result<ControlFlow<Option<String>>> {
     conn.execute_batch(
         "CREATE TEMP TABLE _archway_rest_stage (
            table_id BIGINT, seq BIGINT, parent_seq BIGINT, _archway_parent_pk VARCHAR,
@@ -286,9 +420,13 @@ fn stage(
     while let Some(batch) = pages.blocking_recv() {
         let records = match batch {
             Batch::Page(records) => records,
+            Batch::Checkpoint => {
+                appender.flush()?;
+                return Ok(ControlFlow::Continue(()));
+            }
             Batch::Commit(cursor) => {
                 appender.flush()?;
-                return Ok(cursor);
+                return Ok(ControlFlow::Break(cursor));
             }
         };
         let extracted = Utc::now().to_rfc3339();
@@ -304,10 +442,13 @@ fn stage(
                 match mapped
                     .and_then(|(source, target)| Some((field(&record, source, v2)?, target)))
                 {
-                    Some((value, target)) if target.ends_with("_at") && !value.is_null() => {
-                        utc_timestamp(value)?
-                    }
-                    Some((value, _)) => scalar(value),
+                    Some((value, target)) => match stream.column_types.get(target) {
+                        Some(ty) => ty.encode(value)?,
+                        None if target.ends_with("_at") && !value.is_null() => {
+                            utc_timestamp(value)?
+                        }
+                        None => scalar(value),
+                    },
                     None => None,
                 }
             } else {
@@ -419,6 +560,7 @@ fn table_columns(conn: &Connection, dataset: &str, stream: &str) -> Result<Colum
                 name.to_ascii_lowercase(),
                 Column {
                     name,
+                    declared_type: None,
                     existing_type: Some(r.get(1)?),
                     batch_type: None,
                 },
@@ -427,7 +569,7 @@ fn table_columns(conn: &Connection, dataset: &str, stream: &str) -> Result<Colum
         .collect::<duckdb::Result<_>>()?)
 }
 
-fn evolve(conn: &Connection, target: &str, columns: Columns, child: bool) -> Result<String> {
+fn evolve(conn: &Connection, target: &str, columns: &mut Columns, child: bool) -> Result<String> {
     let metadata = if child {
         ", _archway_parent_pk VARCHAR, _archway_array_index BIGINT"
     } else {
@@ -445,20 +587,39 @@ fn evolve(conn: &Connection, target: &str, columns: Columns, child: bool) -> Res
         select.push_str(", _archway_parent_pk, _archway_array_index");
     }
     for (key, column) in columns {
-        let Some(sql_type) = column.batch_type else {
+        let Some(sql_type) = column
+            .declared_type
+            .map(ColumnType::duckdb_ddl)
+            .or(column.batch_type.take())
+        else {
             continue;
         };
         let name = quote(&column.name);
         match column.existing_type.as_deref() {
-            None => conn.execute_batch(&format!(
-                "ALTER TABLE {target} ADD COLUMN {name} {sql_type}"
-            ))?,
-            Some(old) if old != sql_type && old != "VARCHAR" => conn.execute_batch(&format!(
-                "ALTER TABLE {target} ALTER COLUMN {name} TYPE VARCHAR"
-            ))?,
-            _ => {}
+            None => {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {target} ADD COLUMN {name} {sql_type}"
+                ))?;
+                column.existing_type = Some(sql_type.into());
+            }
+            Some(old) => {
+                let change = match column.declared_type {
+                    Some(ty) => (!ty.matches_existing(old)).then_some(sql_type),
+                    None => (old != sql_type && old != "VARCHAR").then_some("VARCHAR"),
+                };
+                if let Some(ddl) = change {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE {target} ALTER COLUMN {name} TYPE {ddl}"
+                    ))?;
+                    column.existing_type = Some(ddl.into());
+                }
+            }
         }
-        select.push_str(&format!(", fields['{key}'] AS {name}"));
+        if column.declared_type.is_some() {
+            select.push_str(&format!(", CAST(fields['{key}'] AS {sql_type}) AS {name}"));
+        } else {
+            select.push_str(&format!(", fields['{key}'] AS {name}"));
+        }
     }
     Ok(select)
 }
@@ -467,7 +628,7 @@ fn write_table(
     tx: &Connection,
     target: &str,
     table_id: usize,
-    columns: Columns,
+    columns: &mut Columns,
     disposition: WriteDisposition,
 ) -> Result<()> {
     let child = table_id != 0;
@@ -513,75 +674,113 @@ pub(crate) fn load(
     conn: &mut Connection,
     dataset: &str,
     stream: &RestStreamSpec,
-    pages: Receiver<Batch>,
+    mut pages: Receiver<Batch>,
     v2: bool,
 ) -> Result<(u64, u64)> {
-    let tx = conn.transaction()?;
-    let schema = schema(&tx, dataset)?;
+    let schema = schema(conn, dataset)?;
     let target = format!("{schema}.{}", quote(&stream.name));
-    let mut tables = vec![Table::new(
-        &tx,
-        dataset,
-        &stream.name,
-        &stream.primary_key,
-        &stream.column_map,
-        stream
-            .parent_stream
-            .as_ref()
-            .and_then(|p| p.inject_field.as_deref()),
-        stream.projection.is_some(),
-    )?];
-    for child in &stream.child_tables {
-        tables.push(Table::new(
-            &tx,
-            dataset,
-            &child.name,
-            &child.primary_key,
-            &child.column_map,
-            Some(&child.parent_fk_column),
-            stream.projection.is_some(),
-        )?);
-    }
-    let cursor = stage(&tx, stream, pages, &mut tables, v2)?;
-    // A first page with all-null values must still expose the declared columns.
-    for table in &mut tables {
-        if table.projected {
-            for column in table
-                .columns
-                .values_mut()
-                .filter(|c| c.existing_type.is_none())
-            {
-                column.batch_type.get_or_insert("VARCHAR");
+    let mut rows_loaded = 0;
+    let mut bytes_written = 0;
+    let mut tx = conn.transaction()?;
+    let mut tables = std::iter::once(None)
+        .chain(stream.child_tables.iter().map(Some))
+        .map(|child| Table::new(&tx, dataset, stream, child))
+        .collect::<Result<Vec<_>>>()?;
+    loop {
+        let end = stage(&tx, stream, &mut pages, &mut tables, v2)?;
+        for (id, table) in tables.iter_mut().enumerate() {
+            // Project every mapped column, including columns missing from the first batch.
+            if table.projected {
+                for c in table
+                    .columns
+                    .values_mut()
+                    .filter(|c| c.existing_type.is_none())
+                {
+                    c.batch_type.get_or_insert(
+                        c.declared_type
+                            .map(ColumnType::duckdb_ddl)
+                            .unwrap_or("VARCHAR"),
+                    );
+                }
             }
+            write_table(
+                &tx,
+                &format!("{schema}.{}", quote(table.name)),
+                id,
+                &mut table.columns,
+                stream.write_disposition,
+            )?;
+        }
+        let (rows, bytes): (u64, u64) = tx.query_row(
+            "SELECT count(*),coalesce(sum(strlen(_archway_raw_json)),0)::BIGINT
+             FROM _archway_rest_stage WHERE table_id = 0",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tx.execute_batch("DROP TABLE _archway_rest_stage")?;
+        let finished = end.is_break();
+        tx.execute(
+            &format!(
+                "INSERT INTO {schema}._archway_rest_state
+                 VALUES (?, ?, ?, (SELECT count(*) FROM {target}))
+                 ON CONFLICT (stream_name) DO UPDATE SET
+                   cursor_value=CASE WHEN ? THEN excluded.cursor_value ELSE _archway_rest_state.cursor_value END,
+                   updated_at_utc=excluded.updated_at_utc,
+                   rows_total=excluded.rows_total"
+            ),
+            params![stream.name, end.break_value().flatten(), Utc::now().to_rfc3339(), finished],
+        )?;
+        tx.commit()?;
+        rows_loaded += rows;
+        bytes_written += bytes;
+        if finished {
+            return Ok((rows_loaded, bytes_written));
+        }
+        tx = conn.transaction()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn typed_values_preserve_dates_and_decimal_text() {
+        for (ty, input, expected) in [
+            (ColumnType::Decimal, json!(" -4.25 "), "-4.25"),
+            (ColumnType::Decimal, json!("+19.00"), "+19.00"),
+            (ColumnType::Decimal, json!(0), "0"),
+            (
+                ColumnType::Decimal,
+                serde_json::from_str("1.25e-3").unwrap(),
+                "1.25e-3",
+            ),
+            (ColumnType::Date, json!("2024-02-29"), "2024-02-29"),
+            (
+                ColumnType::Date,
+                json!("2024-02-29T23:30:00-05:00"),
+                "2024-02-29",
+            ),
+            (ColumnType::Json, json!([1,{"n":2}]), r#"[1,{"n":2}]"#),
+            (ColumnType::Boolean, json!("0"), "false"),
+            (ColumnType::Boolean, json!("1"), "true"),
+        ] {
+            assert_eq!(ty.encode(&input).unwrap().as_deref(), Some(expected));
+        }
+        for (ty, bad) in [
+            (ColumnType::Bigint, json!("9223372036854775808")),
+            (ColumnType::Bigint, json!(2.5)),
+            (ColumnType::Double, json!("NaN")),
+            (ColumnType::Double, json!("Infinity")),
+            (ColumnType::Decimal, json!("1e30")),
+            (ColumnType::Decimal, json!("1.2.0")),
+            (ColumnType::Boolean, json!("sometimes")),
+            (ColumnType::Date, json!("20230229")),
+            (ColumnType::Timestamptz, json!("broken")),
+            (ColumnType::Varchar, json!({"unexpected":true})),
+        ] {
+            assert!(matches!(ty.encode(&bad), Err(RestError::Response(_))));
         }
     }
-    for (id, table) in tables.into_iter().enumerate() {
-        write_table(
-            &tx,
-            &format!("{schema}.{}", quote(table.name)),
-            id,
-            table.columns,
-            stream.write_disposition,
-        )?;
-    }
-    let counts = tx.query_row(
-        "SELECT count(*),coalesce(sum(strlen(_archway_raw_json)),0)::BIGINT
-         FROM _archway_rest_stage WHERE table_id = 0",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    tx.execute_batch("DROP TABLE _archway_rest_stage")?;
-    tx.execute(
-        &format!(
-            "INSERT INTO {schema}._archway_rest_state
-         VALUES (?, ?, ?, (SELECT count(*) FROM {target}))
-         ON CONFLICT (stream_name) DO UPDATE SET
-           cursor_value=excluded.cursor_value,
-           updated_at_utc=excluded.updated_at_utc,
-           rows_total=excluded.rows_total"
-        ),
-        params![stream.name, cursor, Utc::now().to_rfc3339()],
-    )?;
-    tx.commit()?;
-    Ok(counts)
 }

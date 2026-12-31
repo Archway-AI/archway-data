@@ -2,7 +2,7 @@
 
 Each pack compiles a published Fivetran entity relationship diagram (ERD) into a bounded set of Archway tables. The generator ships 15 blueprints for `archway.rest-source/2`. The existing `hubspot`, `github`, `linear`, `tiktok_ads`, and `posthog` packs stay in the v1 registry.
 
-Fivetran is a trademark of Fivetran Inc. Archway Data is an independent open-source project. Its canonical tables use normalized Archway schemas and `_archway_*` metadata. Each pack includes `compat_views.sql` as an optional SQL migration adapter for DuckDB and dbt users. You choose whether to apply it.
+Fivetran is a trademark of Fivetran Inc. Archway Data is an independent open-source project. Its canonical tables use normalized Archway schemas and `_archway_*` metadata. Each generated pack installs compatibility views after all streams sync successfully. Set `compat_views.enabled` to `false` in the source to disable installation.
 
 ## Generate and verify a pack
 
@@ -29,7 +29,7 @@ The writer rejects symlinks and non-empty directories. With `force = true`, it r
 | `source.rest.json` | Validated v2 source with authentication environment **names**, request templates, merge keys, and projections |
 | `fixtures/<stream>_page1.json` | Synthetic first response. Later responses follow in request order. Meta insights uses pages 1, 2, and 3 for submission, status, and download. |
 | `erd-audit.json` | Baseline URL, design choices, and one contract per physical table |
-| `compat_views.sql` | Optional DuckDB views in `<provider>_fivetran` over physical tables in `<provider>` |
+| `compat_views.sql` | View definitions for the selected dialect. Defaults to DuckDB views in `<provider>_fivetran` over tables in `src_<provider>`. |
 
 For in-memory use, call `generate_erd_pack("stripe")`. To adapt a source, start with `erd_blueprint("stripe")?`, edit the owned `ErdBlueprint`, and call `generate_erd_pack_from_blueprint(&blueprint)?`. A stream blueprint holds its REST request, ordered entity contracts (parent first), and fixture responses. The compiler sets merge mode and derives the projection watermark, fixture names, audit, and SQL. Keep the column map, keys, and contracts in sync when adding a field.
 
@@ -39,14 +39,15 @@ Start with the linked provider diagram. Compare its grain, keys, and update fiel
 
 Each entity records its grain, ordered primary key, local foreign keys mapped to `table.column`, cursor, promoted PII, child tables, delete semantics, view name, and aliases. These are merge and join contracts. The loader does not install database foreign key constraints. Permissions and partial provider histories can hide related records.
 
-- **Column growth.** Projected streams promote only mapped scalars and injected keys, up to 512 columns per table. The connector's manifest-level `schema_drift_policy` still controls how the runtime treats schema changes. See [connector settings](connectors.md). The source retains unmapped response data in `_archway_raw_json`. Fields excluded from an API request never reach the loader.
-- **Time.** Canonical timestamp columns ending in `_at` use UTC RFC 3339. Source dates remain reporting dates. A non-null `cursor_field` describes the row watermark. Only streams with `incremental` send a saved high-water mark to the API. Other streams replay snapshots or rolling windows. Inline child rows inherit the parent’s `_archway_cursor`. Separately paginated child streams use their own projection.
+- **Column growth.** Projected streams load mapped fields and injected keys, up to 512 columns per table. Declare a mapped field as `json` in `column_types` to retain objects and arrays in that column. The connector's manifest-level `schema_drift_policy` still controls how the runtime treats schema changes. See [connector settings](connectors.md). The source retains unmapped response data in `_archway_raw_json`. Fields excluded from an API request never reach the loader.
+- **Existing columns.** If you declare a new type for an existing `VARCHAR` column in `column_types`, the next sync alters the column in place. Clean any stored values that cannot convert to the new type before syncing.
+- **Time.** Declare a column as `timestamptz` for a typed UTC timestamp. Undeclared projected timestamp columns ending in `_at` use UTC RFC 3339 text. Source dates remain reporting dates. A non-null `cursor_field` describes the row watermark. Only streams with `incremental` send a saved high-water mark to the API. Other streams replay snapshots or rolling windows. Inline child rows inherit the parent’s `_archway_cursor`. Separately paginated child streams use their own projection.
 - **Privacy.** Restrict access to raw tables. The audit lists promoted PII. Raw JSON can also contain unlisted personal data, including custom fields and conversation text. Views omit raw JSON but still expose selected PII. Use synthetic fixtures only.
 - **Deletes.** Merge keeps unobserved parents. For inline child tables, a complete returned parent replaces its child set, including an empty array. Separately paginated child streams merge by key and retain previously loaded rows absent from a later response. Missing arrays and explicit signs of incomplete expansion fail the projected stream. Resolve the provider limit before retrying. Use provider tombstones or a separate erasure process for hard deletes.
 
 ## Provider catalog
 
-The links point to the Fivetran schema for each pack. Before a live sync, set the dataset name to the provider slug, replace tenant hosts ending in `.invalid`, and replace zero-filled account or property IDs in every request path, including job submission. Bind the environment names in `spec.secret_env_names()` through the connector's scoped credential configuration. Keep values out of the spec and fixtures.
+The links point to the Fivetran schema for each pack. Before a live sync, replace tenant hosts ending in `.invalid`, and replace zero-filled account or property IDs in every request path, including job submission. Bind the environment names in `spec.all_env_names()` through the connector's scoped credential configuration. Keep values out of the spec and fixtures.
 
 | Pack and baseline | Canonical tables | API choices and limits |
 | --- | --- | --- |
@@ -68,12 +69,13 @@ The links point to the Fivetran schema for each pack. Before a live sync, set th
 
 ## Use the views
 
-Sync with `RestSourceExecutor::sync` or the existing REST runtime. Use a DuckDB file whose catalog name differs from the dataset. To opt into the migration views, execute `compat_views.sql` in that database. For example, in the DuckDB shell run
+Sync with `RestSourceExecutor::sync` or the REST runtime. Both create the views over the dataset used for the sync. A successful receipt records the number of views applied. Query a generated Stripe view in DuckDB with
 
 ```sql
-.read stripe-pack/compat_views.sql
 SELECT id, customer_id, _fivetran_synced FROM stripe_fivetran.invoice;
 ```
+
+To export SQL for a different destination, pass `postgres`, `bigquery`, or `snowflake` to `generate-source --dialect`. Set `--source-schema` to the schema holding the destination tables. Set `--view-schema` to choose the schema for exported and runtime views. Offline verification always replays the fixtures in DuckDB.
 
 Point the dbt source schema or BI connection at `stripe_fivetran`. The views read canonical tables without another copy or sync. They expose `_archway_extracted_at AS _fivetran_synced` plus the audit's column aliases. The physical tables also carry `_archway_pk`, `_archway_cursor`, and `_archway_raw_json`. Publish the physical tables to Parquet or Iceberg separately.
 
@@ -85,4 +87,4 @@ Compatibility covers the listed fields and grains. A history-named view over a c
 cargo test --locked -p archway-data-rest --test erd_packs -- --nocapture
 ```
 
-The verifier validates the contracts and regenerates the expected SQL before running it. Studio probes a loopback HTTP server and replays the exported responses twice into one temporary DuckDB file. It checks stable counts and merge keys for streams and children. The verifier then checks natural keys and fixture joins, executes the view file in that same database, and counts rows with a non-null sync time in every view. The report contains counts and scrubbed receipts. No live account, downstream dbt model, or publishing destination participates in this test.
+The verifier validates the contracts and regenerates the expected SQL before running it. Studio probes a loopback HTTP server and replays the exported responses twice into one temporary DuckDB file. It checks stable counts and merge keys for streams and children. The verifier then checks natural keys and fixture joins, executes the exported SQL for the default DuckDB dialect, and counts rows with a non-null sync time in every view. The report contains counts and scrubbed receipts. No live account, downstream dbt model, or publishing destination participates in this test.

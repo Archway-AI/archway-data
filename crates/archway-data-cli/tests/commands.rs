@@ -173,12 +173,46 @@ fn generate_source_writes_and_verifies_stripe_and_requires_force_to_overwrite() 
         serde_json::from_slice(&read("erd-audit.json")).unwrap();
     assert_eq!(audit.provider, "stripe");
     assert_eq!(audit.entities.len(), 6);
-    assert!(!read("compat_views.sql").is_empty());
+    let sql = String::from_utf8(read("compat_views.sql")).unwrap();
+    assert!(sql.contains(r#"FROM "src_stripe"."customers""#));
     assert!(fs::read_dir(dir.join("fixtures")).unwrap().count() > 0);
     args.pop();
     cli(tmp.path(), &args, &[], 2);
     args.push("--force");
     cli(tmp.path(), &args, &[], 0);
+}
+
+#[test]
+fn generate_source_verifies_custom_schemas_and_exports_bigquery_views() {
+    let tmp = tempfile::tempdir().unwrap();
+    let report = cli(
+        tmp.path(),
+        &[
+            "generate-source",
+            "--provider",
+            "shopify",
+            "--output-dir",
+            "pack",
+            "--source-schema",
+            "orders_raw",
+            "--view-schema",
+            "migration",
+            "--dialect",
+            "bigquery",
+            "--verify",
+        ],
+        &[],
+        0,
+    );
+    assert_eq!(report["verification"]["offline"]["passed"], true);
+    let pack = tmp.path().join("pack");
+    let sql = fs::read_to_string(pack.join("compat_views.sql")).unwrap();
+    assert!(sql.contains("CREATE SCHEMA IF NOT EXISTS `migration`"));
+    assert!(sql.contains("FROM `orders_raw.orders`"));
+    let spec: serde_json::Value =
+        serde_json::from_slice(&fs::read(pack.join("source.rest.json")).unwrap()).unwrap();
+    assert_eq!(spec["compat_views"]["view_schema"], "migration");
+    assert_eq!(spec["compat_views"]["enabled"], true);
 }
 
 #[test]

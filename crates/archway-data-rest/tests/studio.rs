@@ -51,7 +51,7 @@ async fn every_generated_template_replays_with_no_external_credentials() {
 }
 
 #[tokio::test]
-async fn offline_overrides_oauth_and_serves_numbered_pages_with_duplicate_keys() {
+async fn offline_refresh_token_replays_numbered_pages_with_duplicate_keys() {
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let scaffold = scaffold_rest_source("offline", None, &root, false).unwrap();
@@ -84,6 +84,67 @@ async fn offline_overrides_oauth_and_serves_numbered_pages_with_duplicate_keys()
             .unwrap()
             .contains("test-offline")
     );
+}
+
+#[tokio::test]
+async fn offline_client_credentials_replays_bulk_json_arrays_and_raw_ndjson() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let spec_file = root.join("source.rest.json");
+    let mut streams = Vec::new();
+    for (name, url, ext) in [
+        ("orders", "{{mock_download_url}}", "json"),
+        ("customers", "/__archway_bulk_download", "jsonl"),
+        ("legacy", "/download", "json"),
+        (
+            "products",
+            "http://localhost:1/__archway_bulk_download",
+            "ndjson",
+        ),
+    ] {
+        streams.push(json!({
+            "name":name, "primary_key":["id"], "write_disposition":"merge",
+            "async_job":{
+                "submit_path":"/jobs", "submit_method":"post", "job_id_path":"job.id",
+                "poll_path":"/jobs/{job_id}", "status_path":"job.status",
+                "done_values":["done"], "failed_values":["failed"], "poll_interval_ms":1,
+                "download_url_path":"job.download.url", "format":"ndjson",
+                "allowed_download_hosts":["storage.example.com"]
+            }
+        }));
+        let fixtures = [
+            json!({"job":{"id":"batch"}}),
+            json!({"job":{"status":"running"}}),
+            json!({"job":{"status":"done","download":{"url":url}}}),
+        ];
+        for (index, fixture) in fixtures.iter().enumerate() {
+            let path = root.join(format!("{name}_page{}.json", index + 1));
+            fs::write(path, fixture.to_string()).unwrap();
+        }
+        let download = if name == "orders" {
+            r#"[{"id":1},{"id":2}]"#
+        } else {
+            "{\"id\":1}\n{\"id\":2}\n"
+        };
+        fs::write(root.join(format!("{name}_page4.{ext}")), download).unwrap();
+    }
+    let source = json!({
+        "name":"bulk_fixture", "schema":"archway.rest-source/2", "base_url":"https://api.invalid",
+        "auth":{"type":"oauth2_client_credentials","token_url":"https://auth.invalid/token",
+            "client_id_env":"CLIENT_ID","client_secret_env":"CLIENT_SECRET"},
+        "streams":streams
+    });
+    fs::write(&spec_file, source.to_string()).unwrap();
+    let report = test_rest_source_offline(&spec_file, &root).await.unwrap();
+    assert!(report.passed && report.secrets_scrubbed);
+    assert_eq!(report.probe.records_found, 2);
+    assert_eq!(report.probe.requests_made, 5);
+    assert_eq!(report.streams.len(), 4);
+    for stream in report.streams {
+        assert_eq!(stream.rows_after_first, 2);
+        assert_eq!(stream.rows_after_second, 2);
+        assert_eq!(stream.duplicate_merge_keys, 0);
+    }
 }
 
 #[test]
@@ -162,17 +223,15 @@ async fn reference_example_replays_as_written() {
 #[tokio::test]
 async fn v2_examples_replay_parent_requests_child_tables_and_csv_exports() {
     let doc = include_str!("../../../docs/declarative-rest-sources.md");
-    let mut examples = doc
-        .split_once("## Version 2")
-        .unwrap()
-        .1
-        .split("```json\n")
-        .skip(1)
-        .map(|s| s.split_once("```").unwrap().0);
+    let example = |section: &str| {
+        let (_, section) = doc.split_once(section).unwrap();
+        let (_, code) = section.split_once("```json\n").unwrap();
+        code.split_once("```").unwrap().0
+    };
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let path = root.join("source.rest.json");
-    fs::write(&path, examples.next().unwrap()).unwrap();
+    fs::write(&path, example("### Parent requests and nested tables")).unwrap();
     fs::write(root.join("shops_page1.json"), r#"[{"id":10},{"id":11}]"#).unwrap();
     for n in [1, 2] {
         let row = json!([{"id":n,"customer":{"id":42},"data":{"items":[{"product":{"code":"ABC"}},{"product":{"code":"XYZ"}}]}}]);
@@ -184,7 +243,7 @@ async fn v2_examples_replay_parent_requests_child_tables_and_csv_exports() {
     assert_eq!(report.streams[1].rows_after_second, 2);
     assert_eq!(report.streams[1].duplicate_merge_keys, 0);
 
-    fs::write(&path, examples.next().unwrap()).unwrap();
+    fs::write(&path, example("### Asynchronous reports")).unwrap();
     for (n, text) in [
         (1, r#"{"job":{"id":"42"}}"#),
         (
@@ -201,4 +260,29 @@ async fn v2_examples_replay_parent_requests_child_tables_and_csv_exports() {
     assert_eq!(report.probe.requests_made, 3);
     assert_eq!(report.second_sync.requests_made, 3);
     assert_eq!(report.streams[0].rows_after_second, 2);
+}
+
+#[tokio::test]
+async fn offline_replays_tenant_variables_with_examples_defaults_and_format_samples() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let scaffold = scaffold_rest_source("offline", None, &root, false).unwrap();
+    let file = scaffold.directory.join("source.rest.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    doc["schema"] = json!("archway.rest-source/2");
+    doc["base_url"] = json!("https://{{var.domain}}");
+    doc["vars"] = json!({
+        "domain":{"env":"SHOP_DOMAIN","format":"hostname","example":"example.com"},
+        "tenant":{"env":"TENANT_ID","format":"path_segment","default":"offline"},
+        "account":{"env":"ACCOUNT_ID","format":"prefixed_digits","normalizers":[{"ensure_prefix":"act_"}]}
+    });
+    doc["streams"][0]["path"] = json!("/{{var.tenant}}/{{var.account}}/items");
+    fs::write(&file, doc.to_string()).unwrap();
+    let report = test_rest_source_offline(&file, &scaffold.directory.join("fixtures"))
+        .await
+        .unwrap();
+    assert!(report.passed && report.secrets_scrubbed);
+    assert_eq!(report.probe.source_name, "offline");
+    assert_eq!(report.first_sync.source_name, "offline");
+    assert_eq!(report.second_sync.source_name, "offline");
 }

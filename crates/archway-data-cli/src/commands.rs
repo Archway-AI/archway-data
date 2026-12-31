@@ -6,7 +6,8 @@ use std::time::Duration;
 use archway_data_core::{OperationLock, read_regular_file_bounded, refuse_symlink_components};
 use archway_data_ops::{HealthOptions, aggregate_fleet_health, sync_pg_cdc_to_path};
 use archway_data_rest::{
-    GeneratedPack, generate_erd_pack, list_erd_packs, verify_erd_pack_offline, write_generated_pack,
+    CompatViewOptions, GeneratedPack, SqlDialect, erd_blueprint, generate_erd_pack,
+    generate_with_view_options, list_erd_packs, verify_erd_pack_offline, write_generated_pack,
 };
 use archway_data_sql_source::{CdcSnapshotMode, PgCdcSpec};
 use clap::Subcommand;
@@ -37,16 +38,25 @@ pub(super) enum Commands {
     },
     /// List built-in ERD packs or generate a REST source and its review files.
     GenerateSource {
-        #[arg(long, conflicts_with_all = ["provider", "output_dir", "force", "verify"])]
+        #[arg(long, conflicts_with_all = ["provider", "output_dir", "force", "verify", "dialect", "source_schema", "view_schema"])]
         list: bool,
         #[arg(long, required_unless_present = "list")]
         provider: Option<String>,
         #[arg(long, required_unless_present = "list")]
         output_dir: Option<PathBuf>,
+        /// SQL dialect for compat_views.sql.
+        #[arg(long, value_name = "duckdb|postgres|bigquery|snowflake")]
+        dialect: Option<SqlDialect>,
+        /// Schema containing the loaded tables (default src_<provider>).
+        #[arg(long, value_name = "SCHEMA")]
+        source_schema: Option<String>,
+        /// Schema for compatibility views (default <provider>_fivetran).
+        #[arg(long, value_name = "SCHEMA")]
+        view_schema: Option<String>,
         /// Replace existing pack files.
         #[arg(long)]
         force: bool,
-        /// Replay the fixtures and check compatibility views offline.
+        /// Replay the fixtures and check compatibility views offline with DuckDB.
         #[arg(long)]
         verify: bool,
     },
@@ -165,6 +175,9 @@ pub(super) fn run(command: Commands, env: &HashMap<String, String>) -> Result<i3
             list,
             provider,
             output_dir,
+            dialect,
+            source_schema,
+            view_schema,
             force,
             verify,
         } => {
@@ -180,7 +193,16 @@ pub(super) fn run(command: Commands, env: &HashMap<String, String>) -> Result<i3
                 let (Some(name), Some(dir)) = (provider, output_dir) else {
                     return Err(CliError::failure("provide --provider and --output-dir"));
                 };
-                let pack = generate_erd_pack(&name).map_err(cli_error)?;
+                let defaults = CompatViewOptions::for_provider(&name);
+                let options = CompatViewOptions {
+                    dialect: dialect.unwrap_or_default(),
+                    source_schema: source_schema.unwrap_or(defaults.source_schema),
+                    view_schema: view_schema.unwrap_or(defaults.view_schema),
+                    catalog: None,
+                };
+                let pack =
+                    generate_with_view_options(&erd_blueprint(&name).map_err(cli_error)?, options)
+                        .map_err(cli_error)?;
                 let mut report = summary(&pack);
                 if verify {
                     let result = verify_erd_pack_offline(&pack).map_err(cli_error)?;

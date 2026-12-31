@@ -309,7 +309,7 @@ pub fn run_doctor(manifest: &StoreManifest, env: &HashMap<String, String>) -> Do
     for c in manifest.enabled_connectors() {
         match NativeSpec::load(c) {
             Ok(Some(spec)) => {
-                required.extend(spec.env_names().into_iter().map(str::to_owned));
+                required.extend(spec.required_env_names().into_iter().map(str::to_owned));
                 checks.push(DoctorCheck::new(
                     "source_spec",
                     OK,

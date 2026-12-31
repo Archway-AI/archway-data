@@ -9,7 +9,8 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    ParentStreamSpec, RestError, RestSourceSpec, RestStreamSpec, Result, SOURCE_SCHEMA_V2,
+    CompatViewOptions, ParentStreamSpec, RestError, RestSourceSpec, RestStreamSpec, Result,
+    SOURCE_SCHEMA_V2, SqlDialect, WriteDisposition,
     auth::AuthResolver,
     http::{MAX_RESPONSE_BYTES, Transport},
     loader::{self, Batch},
@@ -25,6 +26,8 @@ pub struct ExecutionOptions {
     pub max_async_download_bytes: usize,
     pub max_retries: u32,
     pub max_retry_wait_ms: u64,
+    /// Persist replay-safe streams at this page interval, retaining the last completed cursor.
+    pub checkpoint_every_pages: Option<u32>,
 }
 
 impl Default for ExecutionOptions {
@@ -36,6 +39,7 @@ impl Default for ExecutionOptions {
             max_async_download_bytes: 256 * 1024 * 1024,
             max_retries: 4,
             max_retry_wait_ms: 60_000,
+            checkpoint_every_pages: None,
         }
     }
 }
@@ -51,6 +55,7 @@ pub struct RestSyncReceipt {
     pub pages_fetched: u64,
     pub wall_ms: u64,
     pub streams: Vec<StreamSyncReceipt>,
+    pub compat_views_applied: usize,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -118,6 +123,24 @@ fn inject(records: &mut [Value], name: &str, key: &Value) -> Result<()> {
     Ok(())
 }
 
+// Older sources use serialized numbers in primary keys and keyless insert-only
+// records. Preserve their spelling across upgrades, including fractional keys.
+fn legacy_numbers(value: &mut Value) -> Result<()> {
+    match value {
+        Value::Number(n) if n.as_str() == "-0" || (!n.is_i64() && !n.is_u64()) => {
+            let number = serde_json::from_str::<f64>(n.as_str())
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .ok_or(RestError::Response("invalid JSON number"))?;
+            *n = number;
+        }
+        Value::Object(fields) => fields.values_mut().try_for_each(legacy_numbers)?,
+        Value::Array(items) => items.iter_mut().try_for_each(legacy_numbers)?,
+        _ => (),
+    }
+    Ok(())
+}
+
 // All requests for one stream share a single record budget and high-water mark.
 struct Window<'a> {
     stream: &'a RestStreamSpec,
@@ -176,23 +199,42 @@ impl<'a> Window<'a> {
     }
 }
 
+// The HTTP session borrows credentials and stream definitions for its lifetime.
+struct ResolvedSource {
+    spec: RestSourceSpec,
+    secrets: BTreeMap<String, String>,
+}
+
+impl ResolvedSource {
+    fn new(
+        spec: &RestSourceSpec,
+        env: &BTreeMap<String, String>,
+        options: ExecutionOptions,
+    ) -> Result<Self> {
+        spec.validate_for(options.allow_loopback_http)?;
+        let resolved = crate::vars::resolve(spec, Some(env))?;
+        resolved.validate_resolved(options.allow_loopback_http)?;
+        Ok(Self {
+            spec: resolved,
+            secrets: crate::vars::secret_env(spec, env)?,
+        })
+    }
+}
+
 struct Session<'a> {
     spec: &'a RestSourceSpec,
     auth: AuthResolver<'a>,
     http: Transport,
     parents: BTreeMap<&'a str, Parents>,
+    checkpoint_every_pages: Option<u32>,
 }
 
 impl<'a> Session<'a> {
-    fn new(
-        spec: &'a RestSourceSpec,
-        env: &'a BTreeMap<String, String>,
-        options: ExecutionOptions,
-    ) -> Result<Self> {
-        spec.validate_for(options.allow_loopback_http)?;
+    fn new(source: &'a ResolvedSource, options: ExecutionOptions) -> Result<Self> {
         Ok(Self {
-            spec,
-            auth: AuthResolver::new(&spec.auth, env)?,
+            spec: &source.spec,
+            auth: AuthResolver::new(&source.spec.auth, &source.secrets)?,
+            checkpoint_every_pages: options.checkpoint_every_pages.filter(|n| *n > 0),
             http: Transport::new(options)?,
             parents: BTreeMap::new(),
         })
@@ -285,6 +327,11 @@ impl<'a> Session<'a> {
             .remove(stream.name.as_str())
             .unwrap_or_default();
         let mut truncated = inputs.truncated;
+        let legacy = stream.column_types.is_empty()
+            && stream
+                .child_tables
+                .iter()
+                .all(|c| c.column_types.is_empty());
         // A regular stream has one request sequence. An empty parent has none.
         let parents = inputs
             .keys
@@ -301,6 +348,9 @@ impl<'a> Session<'a> {
                 // One async download is one page, even if it emits many batches.
                 let v2 = self.spec.schema == SOURCE_SCHEMA_V2;
                 let mut accept = |rows: &mut Vec<Value>| -> Result<bool> {
+                    if legacy {
+                        rows.iter_mut().try_for_each(legacy_numbers)?;
+                    }
                     let sliced = window.accept(rows, parent, v2)?;
                     for (_, spec, output) in &mut outputs {
                         output.collect(spec, rows)?;
@@ -326,6 +376,17 @@ impl<'a> Session<'a> {
                 tx.send(Batch::Page(reply.records))
                     .await
                     .map_err(|_| RestError::Database)?;
+                if matches!(
+                    stream.write_disposition,
+                    WriteDisposition::Merge | WriteDisposition::InsertOnly
+                ) && self
+                    .checkpoint_every_pages
+                    .is_some_and(|n| window.pages.is_multiple_of(n))
+                {
+                    tx.send(Batch::Checkpoint)
+                        .await
+                        .map_err(|_| RestError::Database)?;
+                }
                 if sliced || (next.is_some() && window.exhausted()) {
                     truncated = true;
                     break 'parents;
@@ -356,7 +417,9 @@ impl RestSourceExecutor {
         env: &BTreeMap<String, String>,
         options: ExecutionOptions,
     ) -> Result<RestProbeReport> {
-        let mut session = Session::new(spec, env, options)?;
+        let source = ResolvedSource::new(spec, env, options)?;
+        let spec = &source.spec;
+        let mut session = Session::new(&source, options)?;
         let probe = spec.probe.as_ref().map(|p| RestStreamSpec {
             path: p.path.clone(),
             method: p.method,
@@ -395,7 +458,9 @@ impl RestSourceExecutor {
     ) -> Result<RestSyncReceipt> {
         let start = Instant::now();
         identifier(dataset_name)?;
-        let mut session = Session::new(spec, env, options)?;
+        let source = ResolvedSource::new(spec, env, options)?;
+        let spec = &source.spec;
+        let mut session = Session::new(&source, options)?;
         let path = db_path.to_owned();
         let dataset = dataset_name.to_owned();
         let mut db = tokio::task::spawn_blocking(move || loader::open(&path, &dataset))
@@ -436,22 +501,50 @@ impl RestSourceExecutor {
                 requests_made: session.http.requests_made - requests,
             });
         }
-        tokio::task::spawn_blocking(move || drop(db))
-            .await
-            .map_err(|_| RestError::Database)?;
         for stream in &mut streams {
             stream.stream_name = session.auth.scrub(&stream.stream_name)
         }
+        let source_name = session.auth.scrub(&spec.name);
+        let receipt_dataset = session.auth.scrub(dataset_name);
+        let requests_made = session.http.requests_made;
+        drop(session);
+        let dataset = dataset_name.to_owned();
+        let compat_views_applied =
+            tokio::task::spawn_blocking(move || apply_compat_views(db, &source.spec, dataset))
+                .await
+                .map_err(|_| RestError::Database)??;
         Ok(RestSyncReceipt {
             schema: "archway.rest-sync/1",
-            source_name: session.auth.scrub(&spec.name),
-            dataset_name: session.auth.scrub(dataset_name),
+            source_name,
+            dataset_name: receipt_dataset,
             rows_loaded: streams.iter().map(|s| s.rows_loaded).sum(),
             bytes_written: streams.iter().map(|s| s.bytes_written).sum(),
-            requests_made: session.http.requests_made,
+            requests_made,
             pages_fetched: streams.iter().map(|s| s.pages_fetched).sum(),
             wall_ms: start.elapsed().as_millis() as u64,
             streams,
+            compat_views_applied,
         })
     }
+}
+
+fn apply_compat_views(
+    mut db: duckdb::Connection,
+    spec: &RestSourceSpec,
+    dataset: String,
+) -> Result<usize> {
+    let Some(views) = spec.compat_views.as_ref().filter(|views| views.enabled) else {
+        return Ok(0);
+    };
+    let options = CompatViewOptions {
+        dialect: SqlDialect::DuckDb,
+        source_schema: dataset,
+        view_schema: views.view_schema(&spec.name),
+        catalog: Some(db.query_row("SELECT current_database()", [], |r| r.get(0))?),
+    };
+    let (sql, count) = crate::erd_generator::render_source_compat_views(spec, &options)?;
+    let tx = db.transaction()?;
+    tx.execute_batch(&sql)?;
+    tx.commit()?;
+    Ok(count)
 }

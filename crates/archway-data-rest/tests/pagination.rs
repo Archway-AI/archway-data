@@ -265,3 +265,50 @@ async fn independent_incremental_and_page_placeholders_preserve_opaque_values() 
     assert_eq!(report.pages_fetched, 2);
     assert!(!report.streams[0].truncated);
 }
+
+#[tokio::test]
+async fn incremental_filter_template_binds_the_saved_watermark_on_the_wire() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let requests = seen.clone();
+    let router = Router::new().route(
+        "/api/v1/events",
+        get(move |Query(q): Query<Params>| async move {
+            requests.lock().unwrap().push(q.get("filter").cloned());
+            Json(json!([{"datetime":"2026-01-01T00:00:00Z"}]))
+        }),
+    );
+    let mut spec = source(
+        router,
+        json!({
+            "name":"events","path":"events","incremental":{
+                "cursor_field":"datetime","cursor_param":"filter","cursor_format":"iso8601"
+            }
+        }),
+    )
+    .await;
+    spec.schema = archway_data_rest::SOURCE_SCHEMA_V2.into();
+    spec.streams[0]
+        .incremental
+        .as_mut()
+        .unwrap()
+        .cursor_template = Some("greater-or-equal(datetime,{{cursor}})".into());
+    let db = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        RestSourceExecutor::sync(
+            &spec,
+            &Params::new(),
+            &db.path().canonicalize().unwrap().join("db"),
+            "raw",
+            options(),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            None,
+            Some("greater-or-equal(datetime,2026-01-01T00:00:00Z)".into())
+        ]
+    );
+}

@@ -215,7 +215,7 @@ pub async fn connect_check(
             .cloned()
             .collect();
         if let Some(source) = &native {
-            for name in source.env_names() {
+            for name in source.required_env_names() {
                 if !present(env, name) && !conn_missing.iter().any(|key| key == name) {
                     conn_missing.push(name.to_owned());
                 }

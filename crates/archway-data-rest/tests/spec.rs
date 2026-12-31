@@ -425,3 +425,124 @@ fn replace_grandchild_requires_a_full_refresh_root() {
     spec.streams[0].incremental = None;
     spec.validate().unwrap();
 }
+
+#[test]
+fn declarative_types_vars_and_views_are_v2_only() {
+    for (key, empty) in [("vars", json!({})), ("compat_views", Value::Null)] {
+        let mut s = valid();
+        s[key] = empty;
+        assert!(
+            serde_json::from_value::<RestSourceSpec>(s).is_err(),
+            "{key}"
+        );
+    }
+    for (key, empty) in [
+        ("column_types", json!({})),
+        ("compat_view", Value::Null),
+        ("compat_column_aliases", json!({})),
+    ] {
+        let mut s = valid();
+        s["streams"][0][key] = empty;
+        assert!(
+            serde_json::from_value::<RestSourceSpec>(s).is_err(),
+            "{key}"
+        );
+    }
+    let source = v2(json!([{
+        "name":"orders", "path":"orders", "projection":{}, "primary_key":["id"],
+        "column_map":{"orderId":"id"}, "column_types":{"id":"bigint"}, "compat_view":"orders",
+        "child_tables":[{"name":"items", "array_path":"items", "parent_fk_column":"order_id",
+        "primary_key":["order_id"], "column_map":{"itemId":"id"}, "column_types":{"order_id":"bigint"},
+        "compat_view":"items", "compat_column_aliases":{"order_id":"parent_id"}}]
+    }]));
+    assert!(!rejected(source.clone()));
+    for (key, value) in [
+        ("column_types", json!({"unknown":"bigint"})),
+        ("column_types", json!({"id":"bigint","ID":"double"})),
+        ("column_types", json!({"invalid-key":"date"})),
+        ("compat_view", json!("bad name")),
+        ("compat_column_aliases", json!({"missing":"alias"})),
+        ("compat_column_aliases", json!({"id":"bad name"})),
+    ] {
+        for child in [true, false] {
+            let mut s = source.clone();
+            let table = if child {
+                &mut s["streams"][0]["child_tables"][0]
+            } else {
+                &mut s["streams"][0]
+            };
+            table[key] = value.clone();
+            assert!(rejected(s), "{key}, child {child}");
+        }
+    }
+    let mut s = source.clone();
+    s["streams"][0]["child_tables"][0]["compat_view"] = json!("ORDERS");
+    assert!(rejected(s));
+    let mut s = source;
+    s["compat_views"] = json!({"enabled":true,"view_schema":"bad schema"});
+    assert!(rejected(s));
+}
+
+#[test]
+fn compatibility_views_and_aliases_require_stream_projection() {
+    let mut source = v2(json!([{
+        "name":"orders", "path":"orders", "primary_key":["id"], "column_map":{"id":"id"},
+        "child_tables":[{"name":"items", "array_path":"items", "parent_fk_column":"order_id",
+            "primary_key":["order_id"], "column_map":{"id":"id"}}]
+    }]));
+    source["compat_views"] = json!({"enabled":true});
+    let spec: RestSourceSpec = serde_json::from_value(source.clone()).unwrap();
+    spec.validate().unwrap();
+    for (key, value) in [
+        ("compat_view", json!("orders_view")),
+        ("compat_column_aliases", json!({"id":"external_id"})),
+    ] {
+        for table in ["/streams/0", "/streams/0/child_tables/0"] {
+            let mut s = source.clone();
+            s.pointer_mut(table).unwrap()[key] = value.clone();
+            let mut spec: RestSourceSpec = serde_json::from_value(s).unwrap();
+            assert!(spec.validate().is_err(), "{table}/{key}");
+            spec.compat_views = None;
+            assert!(
+                spec.validate().is_err(),
+                "{table}/{key} without automatic views"
+            );
+        }
+    }
+}
+
+#[test]
+fn default_view_schema_accepts_the_longest_source_name() {
+    let mut source = v2(json!([{"name":"orders", "path":"orders"}]));
+    source["compat_views"] = json!({"enabled":true});
+    source["name"] = json!("a".repeat(49));
+    let mut spec: RestSourceSpec = serde_json::from_value(source).unwrap();
+    spec.validate().unwrap();
+    spec.name = "a".repeat(56);
+    assert!(spec.validate().is_err());
+}
+
+#[test]
+fn cursor_templates_require_v2_a_placeholder_and_no_control_characters() {
+    let mut spec = valid();
+    spec["streams"][0]["incremental"] = json!({
+        "cursor_field":"datetime","cursor_param":"filter","cursor_format":"iso8601",
+        "cursor_template":"greater-or-equal(datetime,{{cursor}})"
+    });
+    assert!(rejected(spec.clone()));
+    let mut null_template = spec.clone();
+    null_template["streams"][0]["incremental"]["cursor_template"] = Value::Null;
+    assert!(rejected(null_template));
+    spec["schema"] = json!("archway.rest-source/2");
+    assert!(!rejected(spec.clone()));
+    for template in [
+        "",
+        "{cursor}",
+        "{{cursor}}\r",
+        "\n{{cursor}}",
+        "{{cursor}}\0",
+    ] {
+        spec["streams"][0]["incremental"]["cursor_template"] = json!(template);
+        assert!(rejected(spec.clone()));
+    }
+}

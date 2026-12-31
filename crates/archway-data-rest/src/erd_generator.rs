@@ -8,16 +8,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    AsyncDownloadFormat, AsyncJobSpec, AuthSpec, ChildTableSpec, CursorFormat, CursorLocation,
-    HttpMethod, IncrementalSpec, OfflineTestReport, PaginationSpec, ParentStreamSpec,
-    ProjectionSpec,
+    AsyncDownloadFormat, AsyncJobSpec, AuthSpec, ChildTableSpec, ColumnType, CompatViewsSpec,
+    CursorFormat, CursorLocation, HttpMethod, IncrementalSpec, OfflineTestReport, PaginationSpec,
+    ParentStreamSpec, ProjectionSpec,
     RestError::{self, Invalid},
-    RestSourceSpec, RestStreamSpec, Result, SOURCE_SCHEMA_V2, WriteDisposition, loader,
+    RestSourceSpec, RestStreamSpec, Result, SOURCE_SCHEMA_V2, SourceVarSpec, WriteDisposition,
+    loader,
     spec::identifier,
     studio,
 };
 
-mod builder;
+pub mod builder;
 mod business;
 mod commerce;
 mod reporting;
@@ -28,6 +29,8 @@ use builder::*;
 pub struct ErdBlueprint {
     pub provider: String,
     pub base_url: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, SourceVarSpec>,
     pub auth: AuthSpec,
     pub default_headers: BTreeMap<String, String>,
     pub fivetran_erd_baseline: String,
@@ -78,6 +81,48 @@ pub struct ErdPackAudit {
     pub entities: Vec<ErdEntityContract>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SqlDialect {
+    #[default]
+    DuckDb,
+    Postgres,
+    BigQuery,
+    Snowflake,
+}
+
+impl std::str::FromStr for SqlDialect {
+    type Err = &'static str;
+    fn from_str(input: &str) -> std::result::Result<Self, Self::Err> {
+        match input {
+            "duckdb" => Ok(Self::DuckDb),
+            "postgres" => Ok(Self::Postgres),
+            "bigquery" => Ok(Self::BigQuery),
+            "snowflake" => Ok(Self::Snowflake),
+            _ => Err("expected duckdb, postgres, bigquery or snowflake"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CompatViewOptions {
+    pub dialect: SqlDialect,
+    pub source_schema: String,
+    pub view_schema: String,
+    pub catalog: Option<String>,
+}
+
+impl CompatViewOptions {
+    pub fn for_provider(provider: &str) -> Self {
+        Self {
+            dialect: SqlDialect::DuckDb,
+            source_schema: format!("src_{provider}"),
+            view_schema: format!("{provider}_fivetran"),
+            catalog: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GeneratedPack {
     pub spec: RestSourceSpec,
@@ -85,6 +130,7 @@ pub struct GeneratedPack {
     pub fixtures: BTreeMap<String, Value>,
     pub erd_audit: ErdPackAudit,
     pub compat_views_sql: String,
+    pub compat_view_options: CompatViewOptions,
 }
 
 #[derive(Debug, Serialize)]
@@ -133,12 +179,27 @@ pub fn generate_erd_pack(provider: &str) -> Result<GeneratedPack> {
 }
 
 pub fn generate_erd_pack_from_blueprint(blueprint: &ErdBlueprint) -> Result<GeneratedPack> {
+    generate_with_view_options(
+        blueprint,
+        CompatViewOptions::for_provider(&blueprint.provider),
+    )
+}
+
+pub fn generate_with_view_options(
+    blueprint: &ErdBlueprint,
+    options: CompatViewOptions,
+) -> Result<GeneratedPack> {
     let mut spec = RestSourceSpec {
         schema: SOURCE_SCHEMA_V2.into(),
         name: blueprint.provider.clone(),
         base_url: blueprint.base_url.clone(),
         default_headers: blueprint.default_headers.clone(),
         auth: blueprint.auth.clone(),
+        vars: blueprint.vars.clone(),
+        compat_views: Some(CompatViewsSpec {
+            enabled: true,
+            view_schema: Some(options.view_schema.clone()),
+        }),
         probe: None,
         streams: Vec::new(),
     };
@@ -155,6 +216,12 @@ pub fn generate_erd_pack_from_blueprint(blueprint: &ErdBlueprint) -> Result<Gene
             return Err(Invalid("missing or excess stream contracts"));
         }
         let entity = &input.entities[0];
+        stream.compat_view = Some(entity.compat_view.clone());
+        stream.compat_column_aliases = entity.column_aliases.clone();
+        for (child, entity) in stream.child_tables.iter_mut().zip(&input.entities[1..]) {
+            child.compat_view = Some(entity.compat_view.clone());
+            child.compat_column_aliases = entity.column_aliases.clone();
+        }
         stream.projection = Some(ProjectionSpec {
             cursor_field: entity.cursor_field.clone(),
         });
@@ -165,12 +232,13 @@ pub fn generate_erd_pack_from_blueprint(blueprint: &ErdBlueprint) -> Result<Gene
         spec.streams.push(stream);
         erd_audit.entities.extend(input.entities.iter().cloned());
     }
-    let compat_views_sql = compile_views(&spec, &erd_audit, &fixtures)?;
+    let compat_views_sql = compile_views(&spec, &erd_audit, &fixtures, &options)?;
     Ok(GeneratedPack {
         spec,
         fixtures,
         erd_audit,
         compat_views_sql,
+        compat_view_options: options,
     })
 }
 
@@ -178,6 +246,7 @@ fn compile_views(
     spec: &RestSourceSpec,
     audit: &ErdPackAudit,
     fixtures: &BTreeMap<String, Value>,
+    options: &CompatViewOptions,
 ) -> Result<String> {
     spec.validate()?;
     if spec.schema != SOURCE_SCHEMA_V2
@@ -200,37 +269,15 @@ fn compile_views(
     {
         return Err(Invalid("incomplete ERD improvements"));
     }
-    let columns = validate_contracts(spec, audit, fixtures)?;
-    let schema = format!("{}_fivetran", spec.name);
-    let mut sql = format!(
-        "-- Optional migration adapter. Apply these views to expose compatibility aliases.\n\
-         -- Archway Data is independent. Fivetran is a trademark of Fivetran Inc.\n\
-         CREATE SCHEMA IF NOT EXISTS \"{schema}\";\n"
-    );
-    let mut views = BTreeSet::new();
-    for entity in &audit.entities {
-        let fields = &columns[entity.table_name.as_str()];
-        identifier(&entity.compat_view)?;
-        if !views.insert(entity.compat_view.to_ascii_lowercase()) {
-            return Err(Invalid("duplicate compatibility view"));
-        }
-        let select = compatibility_columns(entity, fields)?;
-        sql.push_str(&format!(
-            "CREATE OR REPLACE VIEW \"{schema}\".\"{}\" AS\n  SELECT {}\n  FROM \"{}\".\"{}\";\n",
-            entity.compat_view,
-            select.join(", "),
-            spec.name,
-            entity.table_name
-        ));
-    }
-    Ok(sql)
+    validate_contracts(spec, audit, fixtures)?;
+    render_compat_views_sql(spec, audit, options)
 }
 
-fn validate_contracts<'a>(
-    spec: &'a RestSourceSpec,
+fn validate_contracts(
+    spec: &RestSourceSpec,
     audit: &ErdPackAudit,
     fixtures: &BTreeMap<String, Value>,
-) -> Result<BTreeMap<&'a str, BTreeSet<&'a str>>> {
+) -> Result<()> {
     let mut expected_files = 0;
     let mut columns = BTreeMap::new();
     let mut entities = audit.entities.iter();
@@ -246,7 +293,9 @@ fn validate_contracts<'a>(
             return Err(Invalid("missing fixture or non-merge stream"));
         }
         let parent = entities.next().ok_or(Invalid("missing stream contract"))?;
-        if parent.table_name != s.name
+        if s.compat_view.as_ref() != Some(&parent.compat_view)
+            || s.compat_column_aliases != parent.column_aliases
+            || parent.table_name != s.name
             || parent.primary_key != s.primary_key
             || parent.cursor_field != projection.cursor_field
             || parent
@@ -273,7 +322,9 @@ fn validate_contracts<'a>(
         columns.insert(s.name.as_str(), fields);
         for child in &s.child_tables {
             let contract = entities.next().ok_or(Invalid("missing child contract"))?;
-            if contract.table_name != child.name
+            if child.compat_view.as_ref() != Some(&contract.compat_view)
+                || child.compat_column_aliases != contract.column_aliases
+                || contract.table_name != child.name
                 || contract.primary_key != child.primary_key
                 || !contract.child_tables.is_empty()
                 || contract
@@ -319,36 +370,12 @@ fn validate_contracts<'a>(
             }
         }
     }
-    Ok(columns)
+    Ok(())
 }
 
-fn compatibility_columns(
-    entity: &ErdEntityContract,
-    fields: &BTreeSet<&str>,
-) -> Result<Vec<String>> {
-    let mut names = BTreeSet::from(["_fivetran_synced".to_owned()]);
-    let mut select = vec!["_archway_extracted_at AS _fivetran_synced".to_owned()];
-    for &column in fields.iter().filter(|k| !k.starts_with("_archway_")) {
-        if !names.insert(column.to_ascii_lowercase()) {
-            return Err(Invalid("duplicate compatibility column"));
-        }
-        select.push(format!("\"{column}\""));
-    }
-    for (column, alias) in &entity.column_aliases {
-        identifier(alias)?;
-        if (!fields.contains(column.as_str())
-            && !matches!(
-                column.as_str(),
-                "_archway_pk" | "_archway_extracted_at" | "_archway_cursor"
-            ))
-            || !names.insert(alias.to_ascii_lowercase())
-        {
-            return Err(Invalid("invalid compatibility alias"));
-        }
-        select.push(format!("\"{column}\" AS \"{alias}\""));
-    }
-    Ok(select)
-}
+mod compat_views;
+pub use compat_views::render_compat_views_sql;
+pub(crate) use compat_views::render_source_compat_views;
 
 pub fn write_generated_pack(pack: &GeneratedPack, out_dir: &Path, force: bool) -> Result<()> {
     crate::private_dir(out_dir)?;
@@ -380,13 +407,21 @@ pub fn write_erd_pack(provider: &str, out_dir: &Path, force: bool) -> Result<Gen
 /// when called by an application that already has a runtime on the caller thread.
 pub fn verify_erd_pack_offline(pack: &GeneratedPack) -> Result<ErdVerificationReport> {
     // GeneratedPack is mutable. Never execute arbitrary SQL or write unvalidated paths.
-    if pack.compat_views_sql != compile_views(&pack.spec, &pack.erd_audit, &pack.fixtures)? {
+    if pack.compat_views_sql
+        != compile_views(
+            &pack.spec,
+            &pack.erd_audit,
+            &pack.fixtures,
+            &pack.compat_view_options,
+        )?
+    {
         return Err(Invalid("compatibility SQL differs from contract"));
     }
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     write_generated_pack(pack, &root, false)?;
-    let path = root.join("offline.duckdb");
+    // Source and view schema names cannot use the reserved prefix.
+    let path = root.join("_archway_offline.duckdb");
     let offline = std::thread::scope(|scope| {
         scope
             .spawn(|| -> Result<_> {
@@ -397,7 +432,7 @@ pub fn verify_erd_pack_offline(pack: &GeneratedPack) -> Result<ErdVerificationRe
                         &root.join("source.rest.json"),
                         &root.join("fixtures"),
                         &path,
-                        &pack.spec.name,
+                        &pack.compat_view_options.source_schema,
                     ))
             })
             .join()
@@ -413,9 +448,14 @@ pub fn verify_erd_pack_offline(pack: &GeneratedPack) -> Result<ErdVerificationRe
     {
         return Err(RestError::Response("ERD replay failed"));
     }
-    let dataset = &pack.spec.name;
+    let dataset = &pack.compat_view_options.source_schema;
     let db = loader::open(&path, dataset)?;
-    db.execute_batch(&pack.compat_views_sql)?;
+    if pack.compat_view_options.dialect == SqlDialect::DuckDb
+        && pack.compat_view_options.catalog.is_none()
+    {
+        db.execute_batch(&pack.compat_views_sql)?;
+    }
+    let view_schema = &pack.compat_view_options.view_schema;
     let mut table_rows = BTreeMap::new();
     let mut view_rows = BTreeMap::new();
     for entity in &pack.erd_audit.entities {
@@ -446,7 +486,7 @@ pub fn verify_erd_pack_offline(pack: &GeneratedPack) -> Result<ErdVerificationRe
         }
         let view = &entity.compat_view;
         let visible: u64 = db.query_row(
-            &format!("SELECT count(*) FROM \"{}_fivetran\".\"{view}\" WHERE _fivetran_synced IS NOT NULL", pack.spec.name),
+            &format!("SELECT count(*) FROM \"{view_schema}\".\"{view}\" WHERE _fivetran_synced IS NOT NULL"),
             [], |r| r.get(0))?;
         if rows == 0 || rows != unique || rows != natural || rows != visible {
             return Err(RestError::Response(

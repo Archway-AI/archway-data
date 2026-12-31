@@ -147,13 +147,18 @@ impl Page {
             endpoint(base, path)?
         };
         if let Some(i) = &stream.incremental {
+            let formatted = i
+                .cursor_template
+                .as_ref()
+                .zip(resume)
+                .map(|(template, value)| template.replace("{{cursor}}", value));
             bind(
                 stream,
                 &mut query,
                 &mut vars,
                 i.cursor_location,
                 &i.cursor_param,
-                resume,
+                formatted.as_deref().or(resume),
             )?;
         }
         let mut numeric = |key: Option<&String>, token: &str, n: u64| {
