@@ -6,6 +6,7 @@ use std::{os::unix::fs::DirBuilderExt, path::Path};
 pub mod auth;
 pub mod executor;
 mod http;
+mod job;
 mod loader;
 pub mod packs;
 mod page;

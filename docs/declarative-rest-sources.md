@@ -1,6 +1,6 @@
 # Declarative REST sources
 
-`archway-data-rest` reads JSON over HTTP and writes directly to DuckDB. The Rust library needs no Python worker. Use [a native project](connectors.md#create-a-native-project) with the CLI.
+`archway-data-rest` reads REST responses over HTTP and writes directly to DuckDB. The Rust library needs no Python worker. Use [a native project](connectors.md#create-a-native-project) with the CLI.
 
 ## Source file
 
@@ -69,8 +69,8 @@ async fn ingest(spec: &RestSourceSpec, env: &BTreeMap<String, String>) -> Result
 - Paths extend the base URL path. Put query values in `query_params`. Stream `headers` override `default_headers`. The default method is `get`. Use `post` only with read-only search endpoints or GraphQL queries. Restrict the credential to read access. The library cannot verify a remote endpoint's side effects.
 - The probe reads one page of the first stream without opening DuckDB. An explicit `probe` accepts `path`, `method`, `query_params`, `body`, and `records_path`. The records path must select an array of objects. Use an empty path for a root array.
 - HTTPS is required. The client filters private addresses, refuses redirects, and follows only same-origin links. Tests can enable `allow_loopback_http` for `127.0.0.1`, `[::1]`, or `localhost`. Defaults limit each response to 32 MiB and allow four retries for 429, 500, 502, 503, and 504. The default wait cap is 60 seconds.
-- Each stream commits its rows and `_archway_rest_state` together. Earlier streams remain committed if a later stream fails. `merge` keeps the last row for each supported scalar key tuple. `append` adds every row on each replay. `replace` replaces the snapshot. Append is the default.
-- Tables retain `_archway_raw_json`, `_archway_pk`, `_archway_cursor`, and `_archway_extracted_at`. Each table can promote up to 512 scalar fields with valid column names across all syncs. The four metadata columns do not count toward this limit. Additional fields remain in `_archway_raw_json`. Type conflicts widen to `VARCHAR`. Receipt bytes count the UTF-8 record JSON after deduplication. Request counts include retries and token exchanges.
+- Each stream commits its rows, any child tables, and `_archway_rest_state` together. Earlier streams remain committed if a later stream fails. `merge` keeps the last row for each supported scalar key tuple. In v1, `append` adds every row on each replay. In v2, it skips rows already present. `replace` replaces the snapshot. Append is the default.
+- Tables retain `_archway_raw_json`, `_archway_pk`, `_archway_cursor`, and `_archway_extracted_at`. Each table can promote up to 512 scalar fields with valid column names across all syncs. Metadata columns do not count toward this limit. Additional fields remain in `_archway_raw_json`. Type conflicts widen to `VARCHAR`. Receipt bytes count the UTF-8 record JSON after deduplication. Request counts include retries and token exchanges.
 
 ## Authentication and pagination
 
@@ -106,6 +106,111 @@ A truncated sync commits the selected rows and updates `rows_total` and `updated
 
 Raise the limits to cover the full window and run the sync again. The next run starts from the same cursor and can read the same rows again. Use `merge` with a stable primary key to avoid duplicates. A complete sync can advance the cursor to the highest value it read.
 
+## Version 2
+
+Set `schema` to `archway.rest-source/2` to use `parent_stream`, `async_job`, `child_tables`, or `column_map`. Version 1 rejects these fields even when they are empty or null. Both versions reject unknown configuration fields.
+
+### Parent requests and nested tables
+
+This spec requests orders for each shop. It maps two source fields to SQL columns and writes each order's items to a sibling table.
+
+```json
+{
+  "schema": "archway.rest-source/2",
+  "name": "store",
+  "base_url": "https://api.example.com/v1",
+  "streams": [
+    {
+      "name": "shops",
+      "path": "/shops",
+      "primary_key": ["id"],
+      "write_disposition": "merge"
+    },
+    {
+      "name": "orders",
+      "path": "/shops/{shop_id}/orders",
+      "parent_stream": {
+        "stream": "shops",
+        "parent_key": "id",
+        "placeholder": "shop_id",
+        "inject_field": "shop_id"
+      },
+      "primary_key": ["id"],
+      "write_disposition": "merge",
+      "column_map": {"customer.id": "customer_id"},
+      "child_tables": [{
+        "name": "order_line_items",
+        "array_path": "data.items",
+        "parent_fk_column": "order_id",
+        "primary_key": ["order_id", "_archway_array_index"],
+        "column_map": {"product.code": "sku"}
+      }]
+    }
+  ]
+}
+```
+
+`parent_stream.stream` must name an earlier stream. The executor takes `parent_key` from each emitted record in this run, in response order. Use a dot path for nested keys. A key must be a nonempty string, number, or boolean. With no parents, the child sends no requests.
+
+Use `{shop_id}` in a path, a query value, or a POST body string. Double braces also work. The executor encodes path segments and query values. A whole JSON placeholder retains the key's type. Optional `inject_field` adds the key to every returned record before cursor and key lookup. A conflicting value fails the stream.
+
+Pagination starts over for each parent. The stream shares one incremental cursor, `max_pages`, and `max_records` across all parents. `max_parents` defaults to 1,000 and accepts 1 through 10,000. An incomplete parent list or an exceeded limit marks the child stream as truncated and preserves its cursor. Use a full parent listing when you need to revisit every parent. Each earlier stream commits independently.
+
+### Normalization and replay
+
+- `column_map` maps scalar source paths to SQL identifiers before promotion. A mapped field keeps its original name in `_archway_raw_json`. The map reserves space within the 512-column limit. Duplicate targets, injected column conflicts, and reserved targets fail validation. Conflicts with unmapped scalar fields in a response fail the transaction.
+- Each `child_tables` entry names an array of objects at `array_path`. Missing or null arrays count as empty. Names must be unique across streams and child tables, ignoring ASCII case.
+- The parent needs a primary key. The child receives that value in `parent_fk_column`. A composite parent key becomes a JSON array string matching the parent's `_archway_pk`. The child also stores `_archway_parent_pk` and the zero-based `_archway_array_index`. Prefer stable item IDs if the source can reorder arrays.
+- Each child inherits the stream's write disposition. With `merge`, supply a nonempty `primary_key` on every table. Keys can refer to source paths or mapped names. The last parent row for each key supplies the full child arrays. Replaying a shorter array removes stale items. The last child row wins for each child key.
+- Version 2 `append` keeps the first occurrence of each primary key. Without a key it compares serialized record JSON, including field order. `replace` reloads all tables in the stream. Receipt row and byte counts and the stream state describe the parent table. Connector Studio also checks child counts and duplicate merge keys across replays.
+
+### Asynchronous reports
+
+Use `async_job` for a read-only export. The stream can omit `path`. Job endpoints replace ordinary page requests. A job cannot share a stream with `parent_stream`, a stream-level `body`, or pagination.
+
+```json
+{
+  "schema": "archway.rest-source/2",
+  "name": "reports",
+  "base_url": "https://api.example.com/v1",
+  "streams": [{
+    "name": "sales",
+    "primary_key": ["id"],
+    "write_disposition": "merge",
+    "async_job": {
+      "submit_path": "/reports",
+      "submit_method": "POST",
+      "submit_body": {"report": "sales"},
+      "job_id_path": "job.id",
+      "poll_path": "/reports/{job_id}",
+      "status_path": "job.status",
+      "done_values": ["ready"],
+      "failed_values": ["failed", "cancelled"],
+      "download_url_path": "result.url",
+      "format": "csv"
+    }
+  }]
+}
+```
+
+Submission accepts GET or POST. Only POST accepts `submit_body`. Stream query parameters and incremental bindings apply to submission. The executor polls with GET immediately. A pending status starts a 500 ms wait that doubles up to 60 seconds. A failed status ends the stream. Status matches are case-sensitive.
+
+| Setting | Default | Allowed range |
+| --- | --- | --- |
+| `poll_interval_ms` | 500 | 1 to 60,000 |
+| `max_polls` | 60 | 1 to 600 |
+| `timeout_seconds` | 300 | 1 to 3,600 |
+
+The timeout covers submission, polling, retry waits, and download. Choose exactly one download location. `download_path` extends the base URL and accepts `{job_id}`. `download_url_path` selects a URL in the completed poll response. Relative URLs resolve against the poll URL. The scheme, host, and port must match the source. The same authentication, redirect refusal, and 32 MiB response limit apply throughout.
+
+| Format | Record selection |
+| --- | --- |
+| `json` | An array of objects, optionally selected by `records_path`. |
+| `ndjson` | One object per nonblank line. Omit `records_path`. |
+| `csv` | UTF-8 with a unique, nonempty header for each column. Fields stay strings. Quoted commas, line breaks, and doubled quotes are supported. Omit `records_path`. |
+
+CSV decoding rejects rows with the wrong field count. It limits the estimated space for repeated column names and JSON field slots to 512 MiB. The download counts as one page. Without an explicit `probe`, probing a first-stream job runs the export. Supply a lightweight `probe` to avoid submitting a job during a connection check.
+
 ## Built-in packs
 
 Use `list_builtin_packs()`, `builtin_pack(name)`, or `builtin_pack_with_base_url(name, base_url)`. Update the returned spec or generated file before live use.
@@ -122,6 +227,7 @@ Use `list_builtin_packs()`, `builtin_pack(name)`, or `builtin_pack_with_base_url
 
 - `scaffold_rest_source("my_store", None, dir, false)` creates a source, sample page, manifest snippet, and README. Pass `Some("linear")` to start with a pack.
 - `test_rest_source_offline` reads a spec up to 256 KiB, routes API and OAuth requests to loopback, probes once, and replays twice into temporary DuckDB. Supply `<stream>_page1.json`, `<stream>_page2.json`, or shared `page1.json` and `page2.json`. Use relative next URLs. Link headers come from the presence of another fixture. Missing requested pages fail the run.
+- For v2, number fixtures in request order within each stream. Continue numbering across parents. A job uses one file for submission, one per poll, and one for the download. Keep the `.json` filename suffix even for raw CSV or NDJSON downloads.
 - `scaffold_destination_plugin("warehouse", dir, false)` creates a config, checklist, and manifest snippet.
 - `init_project(dir, "shop-1", &["github", "linear"], false)` writes a project manifest, empty credential assignments, source files, and a README. The snippets target the `rest_source` manifest kind.
 - Generators create private directories and write files atomically with mode `0600`. Set `force` to replace existing generated files. Symlinks are refused even with `force`.

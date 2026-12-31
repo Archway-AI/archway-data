@@ -1,0 +1,219 @@
+use std::collections::BTreeMap;
+
+use archway_data_rest::{ExecutionOptions, RestError, RestSourceExecutor, RestSourceSpec};
+use axum::{
+    Json, Router,
+    extract::{Path, Query},
+    routing::{get, post},
+};
+use duckdb::Connection;
+use serde_json::{Value, json};
+
+type Params = BTreeMap<String, String>;
+
+fn options() -> ExecutionOptions {
+    ExecutionOptions {
+        allow_loopback_http: true,
+        ..Default::default()
+    }
+}
+
+async fn source(router: Router) -> RestSourceSpec {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    serde_json::from_value(json!({
+        "schema":"archway.rest-source/2", "name":"example", "base_url":base,
+        "streams":[
+            {"name":"projects","path":"projects","primary_key":["meta.id"],"write_disposition":"merge"},
+            {
+                "name":"tasks","path":"projects/{project_id}/tasks","method":"post",
+                "parent_stream":{"stream":"projects","parent_key":"meta.id","placeholder":"project_id","inject_field":"project_id"},
+                "query_params":{"scope":"in:{project_id}"},
+                "body":{"project":"{project_id}","description":"for {{project_id}}","after":"{{after}}"},
+                "records_path":"items","primary_key":["project_id","id"],"write_disposition":"merge",
+                "incremental":{"cursor_field":"ts","cursor_param":"since","cursor_format":"epoch_seconds"},
+                "pagination":{"type":"cursor","param":"after","location":"json_body_placeholder","next_path":"next"}
+            }
+        ]
+    })).unwrap()
+}
+
+async fn tasks(
+    Path(id): Path<String>,
+    Query(q): Query<Params>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    assert_eq!(q["scope"], format!("in:{id}"));
+    assert_eq!(body["description"], format!("for {id}"));
+    let key = if id == "7" {
+        json!(7)
+    } else {
+        json!("a/b?x=1&{{after}}")
+    };
+    assert_eq!(body["project"], key);
+    let ts = q.get("since").map_or(0, |raw| raw.parse::<i64>().unwrap());
+    Json(if body["after"].is_null() {
+        json!({"items":[{"id":1,"ts":ts+1}],"next":"{project_id}"})
+    } else {
+        assert_eq!(body["after"], "{project_id}");
+        json!({"items":[{"id":2,"ts":ts+2}]})
+    })
+}
+
+#[tokio::test]
+async fn paginates_each_parent_and_only_advances_after_a_complete_window() {
+    let router = Router::new()
+        .route(
+            "/api/projects",
+            get(|| async { Json(json!([{"meta":{"id":7}},{"meta":{"id":"a/b?x=1&{{after}}"}}])) }),
+        )
+        .route("/api/projects/{id}/tasks", post(tasks));
+    let mut spec = source(router).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("tasks.duckdb");
+    for (parents, pages, records, fetched, cursor, truncated) in [
+        (2, 4, None, 4, "2", false),
+        (1, 4, None, 2, "2", true),
+        (2, 3, None, 3, "2", true),
+        (2, 4, Some(2), 2, "2", true),
+        (2, 4, Some(4), 4, "4", false),
+    ] {
+        let stream = &mut spec.streams[1];
+        stream.parent_stream.as_mut().unwrap().max_parents = Some(parents);
+        stream.max_pages = pages;
+        stream.max_records = records;
+        let receipt = RestSourceExecutor::sync(&spec, &Params::new(), &path, "raw", options())
+            .await
+            .unwrap();
+        let child = &receipt.streams[1];
+        assert_eq!(child.truncated, truncated);
+        assert_eq!(
+            (child.rows_loaded, child.requests_made, child.pages_fetched),
+            (fetched, fetched, fetched)
+        );
+        let db = Connection::open(&path).unwrap();
+        let state: (String, i64) = db.query_row(
+            "SELECT cursor_value,rows_total FROM raw._archway_rest_state WHERE stream_name='tasks'",
+            [], |r| Ok((r.get(0)?,r.get(1)?))
+        ).unwrap();
+        assert_eq!(state, (cursor.into(), 4));
+        let keys: Vec<(String, i64)> = db.prepare(
+            "SELECT project_id,count(DISTINCT id) FROM raw.tasks GROUP BY project_id ORDER BY project_id"
+        ).unwrap().query_map([], |r| Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<duckdb::Result<_>>().unwrap();
+        assert_eq!(keys, [("7".into(), 2), ("a/b?x=1&{{after}}".into(), 2)]);
+    }
+}
+
+#[tokio::test]
+async fn empty_and_incomplete_parent_lists_do_not_advance_child_state() {
+    for (rows, truncated) in [
+        (json!([]), false),
+        (json!([{"meta":{"id":7}},{"meta":{"id":8}}]), true),
+    ] {
+        let router = Router::new()
+            .route("/api/projects", get(move || async move { Json(rows) }))
+            .route("/api/projects/{id}/tasks", post(tasks));
+        let mut spec = source(router).await;
+        spec.streams[0].max_records = Some(1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("db");
+        let receipt = RestSourceExecutor::sync(&spec, &Params::new(), &path, "raw", options())
+            .await
+            .unwrap();
+        assert_eq!(receipt.streams[1].truncated, truncated);
+        assert_eq!(
+            receipt.streams[1].requests_made,
+            if truncated { 2 } else { 0 }
+        );
+        let cursor: Option<String> = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT cursor_value FROM raw._archway_rest_state WHERE stream_name='tasks'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cursor, None);
+    }
+}
+
+#[tokio::test]
+async fn refuses_path_traversal_and_conflicting_injected_values() {
+    for (id, expected) in [
+        ("..", "invalid path segment"),
+        ("other", "parent field collision"),
+    ] {
+        let router = Router::new()
+            .route(
+                "/api/projects",
+                get(move || async move { Json(json!([{"meta":{"id":id}}])) }),
+            )
+            .route(
+                "/api/projects/{id}/tasks",
+                post(|| async { Json(json!({"items":[{"id":1,"project_id":"conflict","ts":1}]})) }),
+            );
+        let spec = source(router).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("db");
+        let err = RestSourceExecutor::sync(&spec, &Params::new(), &path, "raw", options())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RestError::Response(msg) if msg==expected));
+        let db = Connection::open(&path).unwrap();
+        let states: i64 = db
+            .query_row("SELECT count(*) FROM raw._archway_rest_state", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(states, 1);
+    }
+}
+
+#[tokio::test]
+async fn downstream_streams_share_parent_keys_but_have_independent_limits() {
+    let router = Router::new()
+        .route(
+            "/api/projects",
+            get(|| async { Json(json!([{"meta":{"id":7}},{"meta":{"id":8}}])) }),
+        )
+        .route("/api/projects/{id}/tasks", post(tasks))
+        .route(
+            "/api/audit",
+            get(|Query(q): Query<Params>| async move { Json(json!([{"id":q["project"]}])) }),
+        )
+        .route(
+            "/api/details",
+            post(|Json(body): Json<Value>| async move { Json(json!([{"id":body["task"]}])) }),
+        );
+    let mut spec = source(router).await;
+    spec.streams[1].parent_stream.as_mut().unwrap().max_parents = Some(1);
+    spec.streams.push(
+        serde_json::from_value(json!({
+            "name":"audit", "path":"audit", "query_params":{"project":"{key}"},
+            "parent_stream":{"stream":"projects","parent_key":"meta.id","placeholder":"key"}
+        }))
+        .unwrap(),
+    );
+    spec.streams.push(
+        serde_json::from_value(json!({
+            "name":"details","path":"details","method":"post","body":{"task":"{key}"},
+            "parent_stream":{"stream":"tasks","parent_key":"id","placeholder":"key"}
+        }))
+        .unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("db");
+    let receipt = RestSourceExecutor::sync(&spec, &Params::new(), &path, "raw", options())
+        .await
+        .unwrap();
+    assert!(receipt.streams[1].truncated);
+    assert!(!receipt.streams[2].truncated);
+    assert!(receipt.streams[3].truncated);
+    let db = Connection::open(&path).unwrap();
+    let ids: (String, i64) = db.query_row(
+        "SELECT (SELECT string_agg(id, ',' ORDER BY id) FROM raw.audit), (SELECT sum(id)::BIGINT FROM raw.details)",
+        [], |r| Ok((r.get(0)?,r.get(1)?))
+    ).unwrap();
+    assert_eq!(ids, ("7,8".to_owned(), 3));
+}

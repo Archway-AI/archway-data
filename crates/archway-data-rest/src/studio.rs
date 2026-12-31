@@ -335,11 +335,23 @@ struct Snapshot {
     distinct: u64,
     cursor: Option<String>,
     state_rows: u64,
+    child_counts: Vec<(u64, u64)>,
 }
 
 async fn snapshot(path: &Path, spec: &RestSourceSpec) -> Result<Vec<Snapshot>> {
     let path = path.to_owned();
-    let names: Vec<_> = spec.streams.iter().map(|s| s.name.clone()).collect();
+    let names: Vec<_> = spec
+        .streams
+        .iter()
+        .map(|s| {
+            let children: Vec<_> = s
+                .child_tables
+                .iter()
+                .map(|child| child.name.clone())
+                .collect();
+            (s.name.clone(), children)
+        })
+        .collect();
     tokio::task::spawn_blocking(move || {
         let config = duckdb::Config::default()
             .access_mode(duckdb::AccessMode::ReadOnly)?
@@ -347,14 +359,21 @@ async fn snapshot(path: &Path, spec: &RestSourceSpec) -> Result<Vec<Snapshot>> {
             .enable_external_access(false)?
             .enable_autoload_extension(false)?;
         let db = duckdb::Connection::open_with_flags(path, config)?;
+        let counts = |name: &str| {
+            db.query_row(
+                &format!("SELECT count(*), count(DISTINCT _archway_pk) FROM studio.\"{name}\""),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        };
         names
             .into_iter()
-            .map(|name| {
-                let (count, distinct) = db.query_row(
-                    &format!("SELECT count(*), count(DISTINCT _archway_pk) FROM studio.\"{name}\""),
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
+            .map(|(name, children)| {
+                let (count, distinct) = counts(&name)?;
+                let child_counts = children
+                    .iter()
+                    .map(|child| counts(child))
+                    .collect::<duckdb::Result<_>>()?;
                 let state_rows = db.query_row(
                     "SELECT rows_total FROM studio._archway_rest_state WHERE stream_name=?",
                     [&name],
@@ -365,6 +384,7 @@ async fn snapshot(path: &Path, spec: &RestSourceSpec) -> Result<Vec<Snapshot>> {
                     distinct,
                     cursor: loader::cursor(&db, "studio", &name)?,
                     state_rows,
+                    child_counts,
                 })
             })
             .collect()
@@ -452,15 +472,18 @@ pub async fn test_rest_source_offline(
             WriteDisposition::Replace => second_sync.streams[idx].rows_loaded,
             WriteDisposition::Merge => a.count,
         };
-        let cursor_persisted = stream
-            .incremental
-            .as_ref()
-            .map(|_| a.cursor.is_some() && a.cursor == b.cursor);
+        let cursor_persisted = stream.incremental.as_ref().map(|_| {
+            let complete = !first_sync.streams[idx].truncated && a.count > 0;
+            a.cursor.is_some() == complete && a.cursor == b.cursor
+        });
+        let children_passed = a.child_counts == b.child_counts
+            && (!merge || b.child_counts.iter().all(|(rows, keys)| rows == keys));
         let passed = a.count == first_sync.streams[idx].rows_loaded
             && a.state_rows == a.count
             && b.state_rows == b.count
             && b.count == expected
             && (!merge || a.count == a.distinct)
+            && children_passed
             && duplicate_merge_keys == 0
             && cursor_persisted != Some(false);
         streams.push(OfflineStreamReport {

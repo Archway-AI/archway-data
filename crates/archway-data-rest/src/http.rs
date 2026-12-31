@@ -12,6 +12,8 @@ use url::{Host, Url};
 use crate::auth::AuthResolver;
 use crate::{ExecutionOptions, HttpMethod, RestError, Result};
 
+pub(crate) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
 fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => !matches!(
@@ -122,6 +124,18 @@ impl Transport {
         headers: &BTreeMap<String, String>,
         body: Option<&Value>,
     ) -> Result<(HeaderMap, Value)> {
+        let (headers, bytes) = self.request_bytes(auth, method, url, headers, body).await?;
+        Ok((headers, decode_json(&bytes)?))
+    }
+
+    pub(crate) async fn request_bytes(
+        &mut self,
+        auth: &mut AuthResolver<'_>,
+        method: HttpMethod,
+        url: Url,
+        headers: &BTreeMap<String, String>,
+        body: Option<&Value>,
+    ) -> Result<(HeaderMap, Vec<u8>)> {
         validate_url(&url, self.options.allow_loopback_http)?;
         let mut map = HeaderMap::new();
         for (name, value) in headers {
@@ -144,16 +158,16 @@ impl Transport {
         if let Some(body) = body {
             request = request.json(body);
         }
-        self.send_json(request).await
+        self.send(request).await
     }
 
     pub(crate) async fn exchange(&mut self, url: &Url, form: &[(&str, &str)]) -> Result<Value> {
         validate_url(url, self.options.allow_loopback_http)?;
         let request = self.client.post(url.clone()).form(form);
-        Ok(self.send_json(request).await?.1)
+        decode_json(&self.send(request).await?.1)
     }
 
-    async fn send_json(&mut self, request: RequestBuilder) -> Result<(HeaderMap, Value)> {
+    async fn send(&mut self, request: RequestBuilder) -> Result<(HeaderMap, Vec<u8>)> {
         let mut retries = 0;
         let mut response = loop {
             let attempt = request.try_clone().ok_or(RestError::Transport)?;
@@ -184,7 +198,7 @@ impl Transport {
             retries += 1;
         };
 
-        let limit = self.options.max_response_bytes;
+        let limit = self.options.max_response_bytes.min(MAX_RESPONSE_BYTES);
         let oversized = RestError::Response("response exceeds byte limit");
         if response
             .content_length()
@@ -199,10 +213,12 @@ impl Transport {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let json = serde_json::from_slice(&bytes)
-            .map_err(|_| RestError::Response("invalid JSON response"))?;
-        Ok((std::mem::take(response.headers_mut()), json))
+        Ok((std::mem::take(response.headers_mut()), bytes))
     }
+}
+
+pub(crate) fn decode_json(bytes: &[u8]) -> Result<Value> {
+    serde_json::from_slice(bytes).map_err(|_| RestError::Response("invalid JSON response"))
 }
 
 fn retry_delay(value: &str, now: SystemTime) -> Option<Duration> {

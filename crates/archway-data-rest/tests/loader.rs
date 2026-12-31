@@ -75,7 +75,7 @@ async fn merge_is_atomic_and_keeps_last_composite_key_across_pages() {
     .await;
     let spec = source(&endpoint, "merge");
     let tmp = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let root = tmp.path().canonicalize().unwrap();
     let path = root.join("new/warehouse.duckdb");
     for _ in 0..2 {
         let receipt = sync(&spec, &path).await.unwrap();
@@ -137,7 +137,7 @@ async fn merge_is_atomic_and_keeps_last_composite_key_across_pages() {
 #[tokio::test]
 async fn append_accumulates_and_replace_removes_prior_rows() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let root = tmp.path().canonicalize().unwrap();
     let path = root.join("test.duckdb");
     let endpoint = serve(|_| json!({"results":[row("a","b",20)]})).await;
     for _ in 0..2 {
@@ -170,7 +170,7 @@ async fn append_accumulates_and_replace_removes_prior_rows() {
 #[tokio::test]
 async fn promoted_column_limit_applies_across_syncs() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let root = tmp.path().canonicalize().unwrap();
     let path = root.join("test.duckdb");
     let endpoint = serve(|query| {
         let mut record = json!({"shop":{"id":"a"},"meta":{"changed":20}});
@@ -214,7 +214,7 @@ async fn promoted_column_limit_applies_across_syncs() {
 #[tokio::test]
 async fn failure_on_later_page_rolls_back_data_and_cursor() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let root = tmp.path().canonicalize().unwrap();
     let path = root.join("test.duckdb");
     let endpoint = serve(|_| json!({"results":[row("a","b",20)]})).await;
     sync(&source(&endpoint, "merge"), &path).await.unwrap();
@@ -242,7 +242,7 @@ async fn failure_on_later_page_rolls_back_data_and_cursor() {
 #[tokio::test]
 async fn state_write_failure_rolls_back_replacement_and_schema_change() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let root = tmp.path().canonicalize().unwrap();
     let path = root.join("test.duckdb");
     let initial = serve(|_| json!({"results":[row("a","b",20)]})).await;
     sync(&source(&initial, "replace"), &path).await.unwrap();
@@ -280,7 +280,7 @@ async fn state_write_failure_rolls_back_replacement_and_schema_change() {
 #[tokio::test]
 async fn database_rejects_symlink_targets_and_sidecars() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let root = tmp.path().canonicalize().unwrap();
     let sentinel = root.join("sentinel");
     fs::write(&sentinel, "unchanged").unwrap();
     let endpoint = serve(|_| json!({"results":[]})).await;
@@ -290,4 +290,268 @@ async fn database_rejects_symlink_targets_and_sidecars() {
         assert!(sync(&spec, &root.join(db)).await.is_err());
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "unchanged");
     }
+}
+
+fn normalized(base_url: &str, disposition: &str) -> RestSourceSpec {
+    serde_json::from_value(json!({
+        "schema":"archway.rest-source/2","name":"example","base_url":base_url,
+        "streams":[{
+            "name":"orders","path":"/rows","primary_key":["orderId"],
+            "write_disposition":disposition,
+            "incremental":{"cursor_field":"changed","cursor_param":"since","cursor_format":"epoch_seconds"},
+            "column_map":{"orderId":"id","buyer.email":"buyer_email"},
+            "child_tables":[{
+                "name":"order_line_items","array_path":"data.items",
+                "parent_fk_column":"order_id","primary_key":["order_id","_archway_array_index"],
+                "column_map":{"product.code":"sku","qty":"quantity"}
+            },{
+                "name":"order_discounts","array_path":"discounts",
+                "parent_fk_column":"order_id","primary_key":["order_id","code"]
+            }]
+        }]
+    })).unwrap()
+}
+
+fn order(id: i64, changed: i64, quantities: &[i64]) -> Value {
+    let items: Vec<_> = quantities
+        .iter()
+        .map(|q| json!({"product":{"code":"A"},"qty":q}))
+        .collect();
+    json!({"orderId":id,"changed":changed,"buyer":{"email":"sample@example.org"},
+        "data":{"items":items},"discounts":[{"code":"SAVE","amount":changed}]})
+}
+
+#[tokio::test]
+async fn merge_normalizes_only_the_winning_parent_and_replaces_its_arrays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("test.duckdb");
+    let endpoint = serve(|_| {
+        let mut winner = order(7, 11, &[1, 3]);
+        winner["discounts"] = json!([{"code":"SAVE","amount":4},{"code":"SAVE","amount":5}]);
+        json!([order(7, 10, &[8, 9, 10]), winner, order(8, 12, &[4])])
+    })
+    .await;
+    let spec = normalized(&endpoint, "merge");
+    for _ in 0..2 {
+        let receipt = sync(&spec, &path).await.unwrap();
+        assert_eq!(receipt.rows_loaded, 2);
+        let db = Connection::open(&path).unwrap();
+        for (table, count) in [
+            ("orders", 2),
+            ("order_line_items", 3),
+            ("order_discounts", 2),
+        ] {
+            let counts: (i64, i64) = db
+                .query_row(
+                    &format!("SELECT count(*), count(DISTINCT _archway_pk) FROM warehouse.{table}"),
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(counts, (count, count));
+        }
+        let lines = db
+            .prepare(
+                "SELECT o.id, i._archway_array_index, i.quantity
+             FROM warehouse.orders o JOIN warehouse.order_line_items i ON o.id=i.order_id
+             WHERE o.buyer_email='sample@example.org' AND i.sku='A'
+             ORDER BY 1, 2",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<duckdb::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(lines, vec![(7, 0, 1), (7, 1, 3), (8, 0, 4)]);
+        let amount: i64 = db
+            .query_row(
+                "SELECT amount FROM warehouse.order_discounts WHERE order_id=7 AND code='SAVE'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(amount, 5);
+        let originals: i64 = db
+            .query_row(
+                "SELECT count(*) FROM information_schema.columns
+             WHERE table_schema='warehouse' AND column_name IN ('orderId', 'qty')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(originals, 0);
+        let raw: String = db
+            .query_row(
+                "SELECT _archway_raw_json FROM warehouse.orders WHERE id=8",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap(),
+            order(8, 12, &[4])
+        );
+    }
+    let cleared = serve(|_| json!([order(7, 13, &[])])).await;
+    sync(&normalized(&cleared, "merge"), &path).await.unwrap();
+    let db = Connection::open(&path).unwrap();
+    let remaining: (i64, i64) = db
+        .query_row(
+            "SELECT count(*), min(order_id) FROM warehouse.order_line_items",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(remaining, (1, 8));
+}
+
+#[tokio::test]
+async fn later_child_failure_rolls_back_parent_first_child_and_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("test.duckdb");
+    let endpoint = serve(|_| json!([order(1, 10, &[3])])).await;
+    sync(&normalized(&endpoint, "replace"), &path)
+        .await
+        .unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE OR REPLACE TABLE warehouse.order_discounts (
+           _archway_pk VARCHAR, _archway_cursor VARCHAR, _archway_extracted_at VARCHAR,
+           _archway_raw_json VARCHAR, _archway_parent_pk VARCHAR, _archway_array_index BIGINT,
+           order_id BIGINT, code VARCHAR, amount BIGINT CHECK (amount <= 10)
+         );
+         INSERT INTO warehouse.order_discounts (order_id, code, amount) VALUES (1, 'SAVE', 10)",
+    )
+    .unwrap();
+    drop(db);
+    let replacement = serve(|_| json!([order(2, 20, &[9])])).await;
+    assert!(matches!(
+        sync(&normalized(&replacement, "replace"), &path).await,
+        Err(archway_data_rest::RestError::Database)
+    ));
+    let db = Connection::open(&path).unwrap();
+    let old: (i64, i64, i64, String) = db
+        .query_row(
+            "SELECT o.id,i.quantity,d.amount,s.cursor_value FROM warehouse.orders o
+         JOIN warehouse.order_line_items i ON i.order_id=o.id
+         JOIN warehouse.order_discounts d ON d.order_id=o.id
+         CROSS JOIN warehouse._archway_rest_state s WHERE s.stream_name='orders'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(old, (1, 3, 10, "10".to_owned()));
+    drop(db);
+    let valid = serve(|_| json!([order(2, 10, &[9])])).await;
+    sync(&normalized(&valid, "replace"), &path).await.unwrap();
+}
+
+#[tokio::test]
+async fn append_skips_replayed_keys_and_replace_refreshes_every_table() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("test.duckdb");
+    let first = serve(|_| json!([order(1, 10, &[3])])).await;
+    let second = serve(|_| json!([order(2, 20, &[4])])).await;
+    for (endpoint, disposition, inserted, total) in [
+        (&first, "append", 1, 1),
+        (&first, "append", 0, 1),
+        (&second, "append", 1, 2),
+        (&second, "replace", 1, 1),
+        (&second, "replace", 1, 1),
+    ] {
+        let receipt = sync(&normalized(endpoint, disposition), &path)
+            .await
+            .unwrap();
+        assert_eq!(receipt.rows_loaded, inserted);
+        let db = Connection::open(&path).unwrap();
+        for table in ["orders", "order_line_items", "order_discounts"] {
+            let count: i64 = db
+                .query_row(
+                    &format!("SELECT count(*) FROM warehouse.{table}"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, total);
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_child_shapes_and_colliding_columns_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("test.duckdb");
+    for bad in [
+        json!({"data":{"items":[42]}}),
+        json!({"data":{"items":false}}),
+        json!({"data":{"items":[{"ORDER_ID":2}]}}),
+        json!({"data":{"items":[{"qty":3,"Quantity":7}]}}),
+        json!({"buyer_email":"collision"}),
+    ] {
+        let endpoint = serve(move |_| {
+            let mut record = order(7, 11, &[2]);
+            record
+                .as_object_mut()
+                .unwrap()
+                .extend(bad.as_object().unwrap().clone());
+            json!([record])
+        })
+        .await;
+        assert!(matches!(
+            sync(&normalized(&endpoint, "merge"), &path).await,
+            Err(archway_data_rest::RestError::Response(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn mapped_keys_preserve_composite_parent_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("test.duckdb");
+    let endpoint = serve(|_| json!([order(7, 10, &[3])])).await;
+    let mut spec = normalized(&endpoint, "merge");
+    let stream = &mut spec.streams[0];
+    stream
+        .column_map
+        .insert("buyer.email".into(), "buyer".into());
+    stream.primary_key = vec!["buyer".into(), "id".into()];
+    stream.child_tables[0].primary_key = vec!["order_id".into(), "sku".into()];
+    sync(&spec, &path).await.unwrap();
+    let db = Connection::open(&path).unwrap();
+    let fk: String = db
+        .query_row(
+            "SELECT i.order_id FROM warehouse.orders o
+         JOIN warehouse.order_line_items i ON o._archway_pk=i.order_id
+         WHERE o.buyer='sample@example.org' AND o.id=7",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fk, r#"["sample@example.org",7]"#);
+}
+
+#[tokio::test]
+async fn v2_append_without_a_key_skips_exact_replays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("test.duckdb");
+    let endpoint = serve(|_| json!([{"item":1},{"item":1},{"item":2}])).await;
+    let mut spec = normalized(&endpoint, "append");
+    let stream = &mut spec.streams[0];
+    stream.primary_key.clear();
+    stream.incremental = None;
+    stream.child_tables.clear();
+    for expected in [2, 0] {
+        assert_eq!(sync(&spec, &path).await.unwrap().rows_loaded, expected);
+    }
+    let db = Connection::open(&path).unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM warehouse.orders", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
 }

@@ -86,3 +86,184 @@ fn rejects_graphql_writes_and_invalid_auth_names() {
     s["auth"]["refresh_token_env"] = json!("not a valid env name");
     assert!(rejected(s));
 }
+
+fn v2(streams: Value) -> Value {
+    let mut s = valid();
+    s["schema"] = json!("archway.rest-source/2");
+    s["streams"] = streams;
+    s
+}
+
+#[test]
+fn v1_rejects_v2_fields_even_when_empty_or_null() {
+    for (key, value) in [
+        ("parent_stream", Value::Null),
+        ("async_job", Value::Null),
+        ("child_tables", json!([])),
+        ("column_map", json!({})),
+        ("column_map", json!({"id":"order_id"})),
+    ] {
+        let mut s = valid();
+        s["streams"][0][key] = value;
+        assert!(rejected(s.clone()), "{key}");
+        s["schema"] = json!("archway.rest-source/2");
+        assert!(!rejected(s), "{key}");
+    }
+    let mut spec: RestSourceSpec = serde_json::from_value(valid()).unwrap();
+    for key in ["parent_stream", "async_job", "child_tables", "column_map"] {
+        assert!(
+            serde_json::to_value(&spec).unwrap()["streams"][0]
+                .get(key)
+                .is_none()
+        );
+    }
+    spec.streams[0]
+        .column_map
+        .insert("id".into(), "order_id".into());
+    assert!(spec.validate().is_err());
+    let duplicate = r#"{"schema":"archway.rest-source/1","name":"store","base_url":"https://api.example.com","streams":[{"name":"items","path":"first","path":"second"}]}"#;
+    assert!(serde_json::from_str::<RestSourceSpec>(duplicate).is_err());
+}
+
+#[test]
+fn parent_must_be_an_earlier_stream_with_an_unambiguous_placeholder() {
+    let source = v2(json!([
+        {"name":"projects", "path":"/projects"},
+        {"name":"tasks", "path":"/projects/{project_id}/tasks",
+         "parent_stream":{"stream":"projects", "parent_key":"project.id", "placeholder":"project_id", "inject_field":"project_id", "max_parents":10000}}
+    ]));
+    assert!(!rejected(source.clone()));
+    for (key, value) in [
+        ("stream", json!("tasks")),
+        ("stream", json!("unknown")),
+        ("parent_key", json!("project..id")),
+        ("placeholder", json!("missing")),
+        ("placeholder", json!("bad-id")),
+        ("max_parents", json!(0)),
+        ("max_parents", json!(10001)),
+        ("inject_field", json!("_archway_id")),
+        ("unknown", json!(1)),
+    ] {
+        let mut s = source.clone();
+        s["streams"][1]["parent_stream"][key] = value;
+        assert!(rejected(s), "{key}");
+    }
+    let mut forward = source.clone();
+    forward["streams"].as_array_mut().unwrap().reverse();
+    assert!(rejected(forward));
+    let mut cycle = source.clone();
+    cycle["streams"][0]["path"] = json!("/{task_id}/projects");
+    cycle["streams"][0]["parent_stream"] =
+        json!({"stream":"tasks","parent_key":"id","placeholder":"task_id"});
+    assert!(rejected(cycle));
+    let mut ambiguous = source;
+    let child = &mut ambiguous["streams"][1];
+    child["method"] = json!("post");
+    child["body"] = json!({"project":"{{project_id}}"});
+    child["pagination"] = json!({"type":"cursor","param":"project_id","location":"json_body_placeholder","next_path":"next"});
+    assert!(rejected(ambiguous));
+}
+
+#[test]
+fn child_table_names_and_promoted_aliases_share_duckdb_case_rules() {
+    let source = v2(json!([
+        {"name":"orders", "path":"/orders","primary_key":["id"],"write_disposition":"merge",
+         "column_map":{"customer.id":"customer_id"},
+         "child_tables":[{"name":"items","array_path":"data.items","parent_fk_column":"order_id",
+         "primary_key":["order_id","_archway_array_index"],"column_map":{"item.id":"item_id"}}]},
+        {"name":"payments","path":"/payments"}
+    ]));
+    assert!(!rejected(source.clone()));
+    for (key, value) in [
+        ("name", json!("ORDERS")),
+        ("name", json!("Payments")),
+        ("name", json!("_Archway_reserved")),
+        ("array_path", json!(".items")),
+        ("parent_fk_column", json!("bad column")),
+        ("primary_key", json!([])),
+        ("primary_key", json!(["_archway_raw_json"])),
+        ("column_map", json!({"a":"ORDER_ID"})),
+        ("column_map", json!({"order_id":"other"})),
+        ("column_map", json!({"a":"b","c":"B"})),
+        ("unknown", json!({})),
+    ] {
+        let mut s = source.clone();
+        s["streams"][0]["child_tables"][0][key] = value;
+        assert!(rejected(s), "{key}");
+    }
+    let mut missing_parent_key = source.clone();
+    missing_parent_key["streams"][0]["primary_key"] = json!([]);
+    missing_parent_key["streams"][0]["write_disposition"] = json!("append");
+    assert!(rejected(missing_parent_key));
+    for map in [
+        json!({"id":"_ARCHWAY_pk"}),
+        json!({"a":"c","b":"C"}),
+        json!({"a..b":"id"}),
+    ] {
+        let mut s = source.clone();
+        s["streams"][0]["column_map"] = map;
+        assert!(rejected(s));
+    }
+    let mut s = source;
+    let map = &mut s["streams"][0]["column_map"];
+    for n in 0..511 {
+        map[format!("k{n}")] = json!(format!("v{n}"));
+    }
+    assert!(!rejected(s.clone()));
+    s["streams"][0]["column_map"]["extra"] = json!("extra");
+    assert!(rejected(s));
+}
+
+#[test]
+fn jobs_require_safe_paths_disjoint_statuses_and_bounded_polling() {
+    let source = v2(json!([{
+        "name":"reports","async_job":{
+            "submit_path":"reports","submit_method":"POST","submit_body":{"since":"{{since}}"},
+            "job_id_path":"job.id","poll_path":"jobs/{job_id}","status_path":"job.status",
+            "done_values":["ready"],"failed_values":["error"],"download_path":"download/{job_id}",
+            "format":"json","poll_interval_ms":60000,"timeout_seconds":3600,"max_polls":600
+        },
+        "incremental":{"cursor_location":"json_body_placeholder","cursor_param":"since","cursor_field":"updated","cursor_format":"iso8601"}
+    }]));
+    assert!(!rejected(source.clone()));
+    for (key, value) in [
+        ("submit_method", json!("GET")),
+        (
+            "submit_body",
+            json!({"query":"mutation Write { change }","since":"{{since}}"}),
+        ),
+        ("submit_path", json!("https://other.example.com")),
+        ("job_id_path", json!("")),
+        ("poll_path", json!("//other.example.com/jobs")),
+        ("status_path", json!("job..status")),
+        ("done_values", json!([])),
+        ("failed_values", json!(["ready"])),
+        ("download_path", Value::Null),
+        ("download_path", json!("/../file")),
+        ("download_url_path", json!("url")),
+        ("format", json!("xml")),
+        ("poll_interval_ms", json!(60001)),
+        ("max_polls", json!(0)),
+        ("max_polls", json!(601)),
+        ("timeout_seconds", json!(0)),
+        ("timeout_seconds", json!(3601)),
+        ("unknown", json!(1)),
+    ] {
+        let mut s = source.clone();
+        s["streams"][0]["async_job"][key] = value;
+        assert!(rejected(s), "{key}");
+    }
+    let mut combination = source.clone();
+    let stream = &mut combination["streams"][0];
+    stream["parent_stream"] =
+        json!({"stream":"accounts","parent_key":"id","placeholder":"account_id"});
+    stream["query_params"] = json!({"account":"{account_id}"});
+    combination["streams"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"name":"accounts", "path":"accounts"}));
+    assert!(rejected(combination));
+    let mut s = source;
+    s["streams"][0]["pagination"] = json!({"type":"next_link","link_path":"next"});
+    assert!(rejected(s));
+}

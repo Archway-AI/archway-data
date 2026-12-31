@@ -1,15 +1,16 @@
 use std::{collections::BTreeMap, path::Path, time::Instant};
 
 use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    RestError, RestSourceSpec, RestStreamSpec, Result,
+    ParentStreamSpec, RestError, RestSourceSpec, RestStreamSpec, Result, SOURCE_SCHEMA_V2,
     auth::AuthResolver,
-    http::Transport,
+    http::{MAX_RESPONSE_BYTES, Transport},
     loader::{self, Batch},
     page::{Page, Reply},
-    spec::{field, identifier, scalar},
+    spec::{Cursor, field, identifier, scalar},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -24,7 +25,7 @@ impl Default for ExecutionOptions {
     fn default() -> Self {
         Self {
             allow_loopback_http: false,
-            max_response_bytes: 32 * 1024 * 1024,
+            max_response_bytes: MAX_RESPONSE_BYTES,
             max_retries: 4,
             max_retry_wait_ms: 60_000,
         }
@@ -64,10 +65,110 @@ pub struct RestProbeReport {
 
 pub struct RestSourceExecutor;
 
+#[derive(Default)]
+struct Parents {
+    keys: Vec<Value>,
+    truncated: bool,
+}
+
+impl Parents {
+    fn collect(&mut self, spec: &ParentStreamSpec, rows: &[Value]) -> Result<()> {
+        for row in rows {
+            if self.keys.len() == spec.max_parents.unwrap_or(1_000) {
+                self.truncated = true;
+                break;
+            }
+            let key = field(row, &spec.parent_key)
+                .filter(|v| {
+                    v.is_number() || v.is_boolean() || v.as_str().is_some_and(|s| !s.is_empty())
+                })
+                .ok_or(RestError::Response("missing or invalid parent key"))?;
+            self.keys.push(key.clone());
+        }
+        Ok(())
+    }
+}
+
+fn inject(records: &mut [Value], name: &str, key: &Value) -> Result<()> {
+    for row in records {
+        let fields = row
+            .as_object_mut()
+            .ok_or(RestError::Response("expected record object"))?;
+        if let Some((column, value)) = fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            if column != name || value != key {
+                return Err(RestError::Response("parent field collision"));
+            }
+        } else {
+            fields.insert(name.to_owned(), key.clone());
+        }
+    }
+    Ok(())
+}
+
+// All requests for one stream share a single record budget and high-water mark.
+struct Window<'a> {
+    stream: &'a RestStreamSpec,
+    remaining: u64,
+    pages: u32,
+    maximum: Option<Cursor>,
+    high: Option<String>,
+}
+
+impl<'a> Window<'a> {
+    fn new(stream: &'a RestStreamSpec, saved: Option<&str>) -> Result<Self> {
+        let maximum = match (&stream.incremental, saved) {
+            (Some(inc), Some(raw)) => Some(inc.parse(raw)?),
+            _ => None,
+        };
+        Ok(Self {
+            stream,
+            remaining: stream.max_records.unwrap_or(u64::MAX),
+            pages: 0,
+            maximum,
+            high: None,
+        })
+    }
+
+    fn exhausted(&self) -> bool {
+        self.remaining == 0 || self.pages == self.stream.max_pages
+    }
+
+    fn accept(&mut self, rows: &mut Vec<Value>, parent: Option<&Value>) -> Result<bool> {
+        self.pages += 1;
+        let sliced = rows.len() as u64 > self.remaining;
+        if sliced {
+            rows.truncate(self.remaining as usize);
+        }
+        self.remaining -= rows.len() as u64;
+        let inject_field = self
+            .stream
+            .parent_stream
+            .as_ref()
+            .and_then(|p| p.inject_field.as_deref());
+        if let (Some(key), Some(name)) = (parent, inject_field) {
+            inject(rows, name, key)?;
+        }
+        if let Some(inc) = &self.stream.incremental {
+            for row in rows {
+                let raw = field(row, &inc.cursor_field)
+                    .and_then(scalar)
+                    .ok_or(RestError::Response("missing incremental cursor"))?;
+                let value = inc.parse(&raw)?;
+                if self.maximum.as_ref().is_none_or(|old| *old < value) {
+                    self.maximum = Some(value);
+                    self.high = Some(raw);
+                }
+            }
+        }
+        Ok(sliced)
+    }
+}
+
 struct Session<'a> {
     spec: &'a RestSourceSpec,
     auth: AuthResolver<'a>,
     http: Transport,
+    parents: BTreeMap<&'a str, Parents>,
 }
 
 impl<'a> Session<'a> {
@@ -81,6 +182,7 @@ impl<'a> Session<'a> {
             spec,
             auth: AuthResolver::new(&spec.auth, env)?,
             http: Transport::new(options)?,
+            parents: BTreeMap::new(),
         })
     }
 
@@ -92,6 +194,18 @@ impl<'a> Session<'a> {
             .chain(&stream.headers)
             .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
             .collect();
+        if let Some(job) = &stream.async_job {
+            return crate::job::run(
+                &mut self.http,
+                &mut self.auth,
+                stream,
+                job,
+                &headers,
+                page,
+                &self.spec.base_url,
+            )
+            .await;
+        }
         let (headers, json) = self
             .http
             .request(
@@ -111,59 +225,76 @@ impl<'a> Session<'a> {
         saved: Option<String>,
         tx: mpsc::Sender<Batch>,
     ) -> Result<(u64, bool)> {
-        let inc = stream.incremental.as_ref();
-        let mut high = None;
-        let mut maximum = match (inc, &saved) {
-            (Some(i), Some(raw)) => Some(i.parse(raw)?),
-            _ => None,
-        };
-        let start = inc
+        let mut window = Window::new(stream, saved.as_deref())?;
+        let start = stream
+            .incremental
+            .as_ref()
             .map(|i| i.resume(saved.as_deref()))
             .transpose()?
             .flatten();
         let base = &self.spec.base_url;
-        let mut page = Page::new(base, stream, start.as_deref(), 0, None)?;
-        let mut remaining = stream.max_records.unwrap_or(u64::MAX);
-        let mut count = 0;
-        let truncated = loop {
-            let mut reply = self.fetch(stream, &page).await?;
-            count += 1;
-            let sliced = reply.records.len() as u64 > remaining;
-            if sliced {
-                reply.records.truncate(remaining as usize);
+        let mut outputs: Vec<_> = self
+            .spec
+            .streams
+            .iter()
+            .filter_map(|child| {
+                let parent = child.parent_stream.as_ref()?;
+                (parent.stream == stream.name)
+                    .then(|| (child.name.as_str(), parent, Parents::default()))
+            })
+            .collect();
+        let inputs = self
+            .parents
+            .remove(stream.name.as_str())
+            .unwrap_or_default();
+        let mut truncated = inputs.truncated;
+        // A regular stream has one request sequence. An empty parent has none.
+        let parents = inputs
+            .keys
+            .iter()
+            .map(Some)
+            .chain(stream.parent_stream.is_none().then_some(None));
+        'parents: for parent in parents {
+            if window.exhausted() {
+                truncated = true;
+                break;
             }
-            remaining -= reply.records.len() as u64;
-            if let Some(i) = inc {
-                for row in &reply.records {
-                    let raw = field(row, &i.cursor_field)
-                        .and_then(scalar)
-                        .ok_or(RestError::Response("missing incremental cursor"))?;
-                    let value = i.parse(&raw)?;
-                    if maximum.as_ref().is_none_or(|old| *old < value) {
-                        maximum = Some(value);
-                        high = Some(raw);
-                    }
+            let mut page = Page::new(base, stream, start.as_deref(), 0, None, parent)?;
+            for index in 1..=stream.max_pages {
+                let mut reply = self.fetch(stream, &page).await?;
+                let sliced = window.accept(&mut reply.records, parent)?;
+                for (_, spec, output) in &mut outputs {
+                    output.collect(spec, &reply.records)?;
                 }
+                let next = if sliced {
+                    None
+                } else {
+                    page.next(base, stream, start.as_deref(), index, &reply, parent)?
+                };
+                tx.send(Batch::Page(reply.records))
+                    .await
+                    .map_err(|_| RestError::Database)?;
+                if sliced || (next.is_some() && window.exhausted()) {
+                    truncated = true;
+                    break 'parents;
+                }
+                let Some(next) = next else { break };
+                page = next;
             }
-            let next = if sliced {
-                None
-            } else {
-                page.next(base, stream, start.as_deref(), count, &reply)?
-            };
-            tx.send(Batch::Page(reply.records))
-                .await
-                .map_err(|_| RestError::Database)?;
-            let Some(next) = next else { break sliced };
-            if remaining == 0 || count == stream.max_pages {
-                break true;
-            }
-            page = next;
+        }
+        for (child, _, mut output) in outputs {
+            output.truncated |= truncated;
+            self.parents.insert(child, output);
+        }
+        let cursor = if truncated {
+            saved
+        } else {
+            window.high.or(saved)
         };
-        let cursor = if truncated { saved } else { high.or(saved) };
         tx.send(Batch::Commit(cursor))
             .await
             .map_err(|_| RestError::Database)?;
-        Ok((count.into(), truncated))
+        Ok((window.pages.into(), truncated))
     }
 }
 
@@ -187,7 +318,7 @@ impl RestSourceExecutor {
             .incremental
             .as_ref()
             .and_then(|i| i.initial_value.as_deref());
-        let page = Page::new(&spec.base_url, stream, initial, 0, None)?;
+        let page = Page::new(&spec.base_url, stream, initial, 0, None, None)?;
         let reply = session.fetch(stream, &page).await?;
         Ok(RestProbeReport {
             schema: "archway.rest-probe/1",
@@ -218,11 +349,12 @@ impl RestSourceExecutor {
             let (tx, rx) = mpsc::channel(1);
             let (resume, cursor) = oneshot::channel();
             let target = stream.clone();
+            let v2 = spec.schema == SOURCE_SCHEMA_V2;
             let dataset = dataset_name.to_owned();
             let writer = tokio::task::spawn_blocking(move || {
                 let saved = loader::cursor(&db, &dataset, &target.name)?;
                 resume.send(saved).map_err(|_| RestError::Database)?;
-                let stats = loader::load(&mut db, &dataset, &target, rx)?;
+                let stats = loader::load(&mut db, &dataset, &target, rx, v2)?;
                 Ok::<_, RestError>((db, stats))
             });
             let result = session

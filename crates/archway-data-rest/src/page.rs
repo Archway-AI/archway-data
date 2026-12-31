@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use reqwest::header::{HeaderMap, LINK};
 use serde_json::Value;
 use url::Url;
@@ -18,11 +19,47 @@ pub(crate) struct Page {
 
 type Variables = BTreeMap<String, Value>;
 
-fn render(value: &mut Value, vars: &Variables) {
+pub(crate) fn endpoint(base: &str, path: &str) -> Result<Url> {
+    Url::parse(&format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    ))
+    .map_err(|_| Invalid("endpoint"))
+}
+
+fn substitute(text: &str, token: &str, replacement: &str) -> String {
+    text.replace(&format!("{{{token}}}"), token)
+        .replace(token, replacement)
+}
+
+pub(crate) fn substitute_path(path: &str, token: &str, value: &str) -> Result<String> {
+    const ENCODE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    let path = substitute(path, token, &utf8_percent_encode(value, ENCODE).to_string());
+    if path.split('/').any(|segment| {
+        matches!(
+            percent_decode_str(segment).decode_utf8().as_deref(),
+            Ok("." | "..")
+        )
+    }) {
+        return Err(Response("invalid path segment"));
+    }
+    Ok(path)
+}
+
+fn render(value: &mut Value, vars: &Variables, parent_token: Option<&str>) {
     match value {
-        Value::Array(items) => items.iter_mut().for_each(|v| render(v, vars)),
-        Value::Object(obj) => obj.values_mut().for_each(|v| render(v, vars)),
+        Value::Array(items) => items.iter_mut().for_each(|v| render(v, vars, parent_token)),
+        Value::Object(obj) => obj.values_mut().for_each(|v| render(v, vars, parent_token)),
         Value::String(text) => {
+            // Normalize the parent template before binding any values. IDs and cursors are opaque.
+            if let Some(token) = parent_token {
+                *text = substitute(text, token, &format!("{{{token}}}"));
+            }
             if let Some(replacement) = vars.get(text) {
                 *value = replacement.clone();
                 return;
@@ -77,16 +114,28 @@ impl Page {
         resume: Option<&str>,
         index: u32,
         cursor: Option<&str>,
+        parent: Option<&Value>,
     ) -> Result<Self> {
-        let mut url = Url::parse(&format!(
-            "{}/{}",
-            base.trim_end_matches('/'),
-            stream.path.trim_start_matches('/')
-        ))
-        .map_err(|_| Invalid("endpoint"))?;
-        let mut body = stream.body.clone();
+        let (path, mut body) = match &stream.async_job {
+            Some(job) => (&job.submit_path, job.submit_body.clone()),
+            None => (&stream.path, stream.body.clone()),
+        };
         let mut query = stream.query_params.clone();
         let mut vars = Variables::new();
+        let mut parent_token = None;
+        let mut url = if let (Some(spec), Some(key)) = (&stream.parent_stream, parent) {
+            let raw = scalar(key).ok_or(Response("invalid parent key"))?;
+            let token = format!("{{{}}}", spec.placeholder);
+            for value in query.values_mut() {
+                *value = substitute(value, &token, &raw);
+            }
+            vars.insert(placeholder(&spec.placeholder), key.clone());
+            let rendered = substitute_path(path, &token, &raw)?;
+            parent_token = Some(token);
+            endpoint(base, &rendered)?
+        } else {
+            endpoint(base, path)?
+        };
         if let Some(i) = &stream.incremental {
             bind(
                 stream,
@@ -138,7 +187,10 @@ impl Page {
             url.query_pairs_mut().extend_pairs(query);
         }
         if let Some(value) = &mut body {
-            render(value, &vars)
+            render(value, &vars, parent_token.as_deref());
+            if parent.is_some() || stream.async_job.is_some() {
+                crate::spec::read_only_query(value)?;
+            }
         }
         Ok(Self { url, body })
     }
@@ -150,6 +202,7 @@ impl Page {
         resume: Option<&str>,
         index: u32,
         reply: &Reply,
+        parent: Option<&Value>,
     ) -> Result<Option<Self>> {
         let follow = |link: &str| {
             let url = self
@@ -180,7 +233,14 @@ impl Page {
                 if token.is_empty() {
                     return Ok(None);
                 }
-                Some(Self::new(base, stream, resume, index, Some(&token))?)
+                Some(Self::new(
+                    base,
+                    stream,
+                    resume,
+                    index,
+                    Some(&token),
+                    parent,
+                )?)
             }
             PaginationSpec::LinkHeader { rel } => {
                 link_header(&reply.headers, rel)?.map(follow).transpose()?
@@ -196,7 +256,7 @@ impl Page {
                 if reply.records.len() < *page_size as usize {
                     return Ok(None);
                 }
-                Some(Self::new(base, stream, resume, index, None)?)
+                Some(Self::new(base, stream, resume, index, None, parent)?)
             }
         };
         if next
