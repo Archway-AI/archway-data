@@ -350,9 +350,9 @@ fn compatibility_columns(
     Ok(select)
 }
 
-fn write_files(pack: &GeneratedPack, dir: &Path, force: bool) -> Result<()> {
-    crate::private_dir(dir)?;
-    if !force && std::fs::read_dir(dir)?.next().is_some() {
+pub fn write_generated_pack(pack: &GeneratedPack, out_dir: &Path, force: bool) -> Result<()> {
+    crate::private_dir(out_dir)?;
+    if !force && std::fs::read_dir(out_dir)?.next().is_some() {
         return Err(RestError::Exists);
     }
     let mut files = vec![
@@ -361,15 +361,18 @@ fn write_files(pack: &GeneratedPack, dir: &Path, force: bool) -> Result<()> {
         ("compat_views.sql".into(), pack.compat_views_sql.clone()),
     ];
     for (name, value) in &pack.fixtures {
+        if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) {
+            return Err(Invalid("invalid fixture file name"));
+        }
         files.push((format!("fixtures/{name}"), studio::pretty(value)?));
     }
-    studio::write_all(dir, files, force)?;
+    studio::write_all(out_dir, files, force)?;
     Ok(())
 }
 
 pub fn write_erd_pack(provider: &str, out_dir: &Path, force: bool) -> Result<GeneratedPack> {
     let pack = generate_erd_pack(provider)?;
-    write_files(&pack, out_dir, force)?;
+    write_generated_pack(&pack, out_dir, force)?;
     Ok(pack)
 }
 
@@ -382,7 +385,7 @@ pub fn verify_erd_pack_offline(pack: &GeneratedPack) -> Result<ErdVerificationRe
     }
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
-    write_files(pack, &root, false)?;
+    write_generated_pack(pack, &root, false)?;
     let path = root.join("offline.duckdb");
     let offline = std::thread::scope(|scope| {
         scope

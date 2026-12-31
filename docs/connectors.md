@@ -110,11 +110,21 @@ fails with exit 2 if the daemon cannot open the store. Use `sslrootcert`
 in the DSN query to select a trusted PEM bundle. The file must be a regular
 file without symlinks. TLS verifies the certificate chain and hostname.
 
-The PostgreSQL lease owner defaults to the hostname and process ID joined
-by a hyphen. Without `ledger_dsn_env`, passing `--lease-owner` enables SQLite
+Use a unique `--lease-owner` for each daemon instance. The PostgreSQL lease
+owner defaults to `<hostname>-<pid>`. If the daemon loses the reply to an
+acquire request, recovery requires both the same owner and the original
+request's nonce.
+
+Without `ledger_dsn_env`, passing `--lease-owner` enables SQLite
 leases. The lifetime must be positive and defaults to 300 seconds. The daemon
 renews every third of that interval and releases the lease after each job.
 It logs `lease_contended` and skips busy leases without counting a failure.
+
+The daemon checks the lease before it records a sync result or marks a
+backfill chunk complete. If the lease expires after the destination write,
+another worker can replay the chunk. For multi-worker backfills, use stable
+primary keys and the `merge` or `insert_only` write disposition where supported.
+With `append`, a replay can duplicate rows.
 
 Use a distinct merchant ID per fleet manifest. The command exits 0 when
 all tenants are healthy, 1 for degraded or unhealthy tenants and 2 for

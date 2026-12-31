@@ -65,7 +65,7 @@ On 2026-12-31, full Markdown and JSON runs of v0.2.0 both exited with
 code 0. All six sections passed their parity or workload checks. The shared
 Linux x86-64 host ran Debian 13.8 with kernel `6.12.117+deb13-amd64`,
 8 DO-Premium-Intel virtual CPUs and 31.3 GiB of RAM. The workspace release
-build used Rust 1.95.0, bundled DuckDB crate 1.20001.0 and Python 3.13.5.
+build used `rustc 1.95.0`, bundled DuckDB crate 1.20001.0 and Python 3.13.5.
 DuckDB used four threads for the optimized DAG.
 
 The table uses the Markdown run and five separate `load_manifest` trials.

@@ -600,6 +600,7 @@ impl RestSourceSpec {
                 if s.write_disposition != WriteDisposition::Replace {
                     break;
                 }
+                // Defensive cycle guard. `earlier` contains only validated streams.
                 if !visited.insert(parent.stream.as_str()) {
                     return Err(Invalid("parent stream cycle"));
                 }

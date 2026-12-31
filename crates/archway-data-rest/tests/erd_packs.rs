@@ -179,6 +179,13 @@ fn rejects_inconsistent_contracts_and_unsafe_artifacts() {
     let mut pack = generate_erd_pack("stripe").unwrap();
     pack.fixtures.insert("../outside".into(), json!({}));
     assert!(verify_erd_pack_offline(&pack).is_err());
+    let temp = tempfile::tempdir().unwrap();
+    let out = temp.path().canonicalize().unwrap();
+    assert!(matches!(
+        write_generated_pack(&pack, &out, true),
+        Err(RestError::Invalid(_))
+    ));
+    assert!(fs::read_dir(out).unwrap().next().is_none());
     let mut pack = generate_erd_pack("stripe").unwrap();
     pack.compat_views_sql.push_str("SELECT 1;");
     assert!(verify_erd_pack_offline(&pack).is_err());
@@ -227,6 +234,7 @@ async fn stripe_and_jira_fetch_child_pages_for_each_parent() {
         .route(
             "/v1/invoices/in_demo/lines",
             get(move |Query(q): Query<QueryParams>| async move {
+                assert_eq!(q.get("limit").map(String::as_str), Some("100"));
                 Json(match q.get("starting_after") {
                     None => first_lines,
                     Some(key) => {
@@ -243,6 +251,7 @@ async fn stripe_and_jira_fetch_child_pages_for_each_parent() {
         .route(
             "/v1/subscription_items",
             get(|Query(q): Query<QueryParams>| async move {
+                assert_eq!(q.get("limit").map(String::as_str), Some("100"));
                 assert_eq!(q["subscription"], "sub_demo");
                 Json(match q.get("starting_after") {
                     None => json!({"data":[{"id":"si_first"}],"has_more":true}),

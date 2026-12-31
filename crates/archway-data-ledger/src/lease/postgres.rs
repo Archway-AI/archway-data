@@ -4,10 +4,13 @@ use chrono::{DateTime, Utc};
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
 use std::error::Error;
+use std::hash::BuildHasher;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Mutex;
 use tokio_postgres::config::{Host, SslMode};
@@ -153,29 +156,32 @@ impl PostgresLeaseSql {
         SELECT pg_advisory_xact_lock(hashtext('archway_connector_leases'));
         CREATE TABLE IF NOT EXISTS archway_connector_leases (
             merchant_id text NOT NULL, connector_name text NOT NULL,
-            owner_id text, acquired_at_utc timestamptz,
+            owner_id text, acquire_nonce text, acquired_at_utc timestamptz,
             expires_at_utc timestamptz NOT NULL DEFAULT '-infinity',
             fencing_token bigint NOT NULL DEFAULT 0 CHECK (fencing_token >= 0),
             next_due_utc timestamptz, PRIMARY KEY (merchant_id, connector_name)
         );
+        ALTER TABLE archway_connector_leases ADD COLUMN IF NOT EXISTS acquire_nonce text;
         CREATE INDEX IF NOT EXISTS archway_connector_leases_due
             ON archway_connector_leases (merchant_id, next_due_utc, connector_name)
             WHERE next_due_utc IS NOT NULL;
         COMMIT";
 
     pub const ACQUIRE: &str = "INSERT INTO archway_connector_leases AS l
-        (merchant_id, connector_name, owner_id, acquired_at_utc, expires_at_utc, fencing_token)
-        VALUES ($1, $2, $3, now(), now() + $4::bigint * interval '1 millisecond', 1)
+        (merchant_id, connector_name, owner_id, acquired_at_utc, expires_at_utc, fencing_token, acquire_nonce)
+        VALUES ($1, $2, $3, now(), now() + $4::bigint * interval '1 millisecond', 1, $5)
         ON CONFLICT (merchant_id, connector_name) DO UPDATE SET
             owner_id = excluded.owner_id, acquired_at_utc = excluded.acquired_at_utc,
-            expires_at_utc = excluded.expires_at_utc, fencing_token = l.fencing_token + 1
+            expires_at_utc = excluded.expires_at_utc, fencing_token = l.fencing_token + 1,
+            acquire_nonce = $5
         WHERE l.expires_at_utc <= now()
         RETURNING fencing_token, merchant_id, connector_name, owner_id, acquired_at_utc, expires_at_utc";
 
+    // Type the TTL so PostgreSQL accepts the same five bindings as ACQUIRE.
     const ACQUIRED: &str = "SELECT fencing_token, merchant_id, connector_name, owner_id,
             acquired_at_utc, expires_at_utc FROM archway_connector_leases
         WHERE merchant_id = $1 AND connector_name = $2 AND owner_id = $3
-          AND expires_at_utc > now() AND now() - acquired_at_utc <= interval '15 seconds'";
+          AND $4::bigint > 0 AND acquire_nonce = $5 AND expires_at_utc > now()";
 
     pub const RENEW: &str = "UPDATE archway_connector_leases
         SET expires_at_utc = now() + $5::bigint * interval '1 millisecond'
@@ -203,7 +209,7 @@ impl PostgresLeaseSql {
         )
         UPDATE archway_connector_leases AS l SET
         owner_id = $2, acquired_at_utc = now(), expires_at_utc = now() + $3::bigint * interval '1 millisecond',
-        fencing_token = fencing_token + 1
+        fencing_token = fencing_token + 1, acquire_nonce = NULL
         FROM due WHERE l.merchant_id = due.due_merchant AND l.connector_name = due.due_connector
         RETURNING fencing_token, merchant_id, connector_name, owner_id, acquired_at_utc, expires_at_utc";
 }
@@ -211,6 +217,15 @@ impl PostgresLeaseSql {
 pub struct PostgresLeaseStore {
     spec: PostgresControlPlaneSpec,
     client: Mutex<Arc<Client>>,
+}
+
+fn acquire_nonce() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let request = (std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    let state = RandomState::new();
+    let high = state.hash_one((request, 0_u8));
+    let low = state.hash_one((request, 1_u8));
+    format!("{high:016x}{low:016x}")
 }
 
 // Pooler/driver errors can contain DSNs and server-controlled text.
@@ -324,12 +339,12 @@ impl PostgresLeaseStore {
         let row = replacement.query_opt(sql, params).await.map_err(pg_error)?;
         // Only a lost reply can hide a committed write. A pre-closed client never sent it.
         if attempted && row.is_none() {
-            let (check, keys) = match sql {
-                PostgresLeaseSql::ACQUIRE => (PostgresLeaseSql::ACQUIRED, &params[..3]),
-                PostgresLeaseSql::RELEASE => (PostgresLeaseSql::RELEASED, params),
+            let check = match sql {
+                PostgresLeaseSql::ACQUIRE => PostgresLeaseSql::ACQUIRED,
+                PostgresLeaseSql::RELEASE => PostgresLeaseSql::RELEASED,
                 _ => return Ok(None),
             };
-            return replacement.query_opt(check, keys).await.map_err(pg_error);
+            return replacement.query_opt(check, params).await.map_err(pg_error);
         }
         Ok(row)
     }
@@ -381,7 +396,13 @@ impl LeaseStore for PostgresLeaseStore {
             validate_ids(&[merchant_id, connector_name, owner_id])?;
             self.query(
                 PostgresLeaseSql::ACQUIRE,
-                &[&merchant_id, &connector_name, &owner_id, &duration_ms(ttl)?],
+                &[
+                    &merchant_id,
+                    &connector_name,
+                    &owner_id,
+                    &duration_ms(ttl)?,
+                    &acquire_nonce(),
+                ],
             )
             .await?
             .map(decode_row)
