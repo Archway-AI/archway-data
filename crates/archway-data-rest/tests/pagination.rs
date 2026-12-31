@@ -13,10 +13,15 @@ use serde_json::{Value, json};
 
 type Params = BTreeMap<String, String>;
 
-async fn source(app: Router, stream: Value) -> RestSourceSpec {
+async fn serve(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    base
+}
+
+async fn source(app: Router, stream: Value) -> RestSourceSpec {
+    let base = serve(app).await;
     serde_json::from_value(json!({"schema":"archway.rest-source/1","name":"example","base_url":base,"streams":[stream]})).unwrap()
 }
 
@@ -310,5 +315,55 @@ async fn incremental_filter_template_binds_the_saved_watermark_on_the_wire() {
             None,
             Some("greater-or-equal(datetime,2026-01-01T00:00:00Z)".into())
         ]
+    );
+}
+
+#[tokio::test]
+async fn recharge_sends_the_incremental_filter_only_on_the_first_page() {
+    let mut spec = archway_data_rest::generate_erd_pack("recharge")
+        .unwrap()
+        .spec;
+    spec.streams.retain(|s| s.name == "customers");
+    spec.streams[0].incremental.as_mut().unwrap().initial_value =
+        Some("2026-01-01T12:00:00Z".into());
+    let (send, queries) = std::sync::mpsc::channel();
+    let router = Router::new().route(
+        "/api/v1/customers",
+        get(move |Query(q): Query<Params>| async move {
+            let first = !q.contains_key("cursor");
+            send.send(q).unwrap();
+            Json(json!({
+                "customers":[{"id": if first {1} else {2}, "updated_at":"2026-01-02T12:00:00Z"}],
+                "next_cursor":first.then_some("second")
+            }))
+        }),
+    );
+    spec.base_url = serve(router).await;
+    spec.auth = archway_data_rest::AuthSpec::None;
+    let db = tempfile::tempdir().unwrap();
+    let receipt = RestSourceExecutor::sync(
+        &spec,
+        &Params::new(),
+        &db.path().join("db"),
+        "raw",
+        options(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt.rows_loaded, 2);
+    assert_eq!(receipt.pages_fetched, 2);
+    assert_eq!(
+        queries.try_recv().unwrap(),
+        Params::from([
+            ("limit".into(), "250".into()),
+            ("updated_at_min".into(), "2026-01-01T12:00:00Z".into()),
+        ])
+    );
+    assert_eq!(
+        queries.try_recv().unwrap(),
+        Params::from([
+            ("limit".into(), "250".into()),
+            ("cursor".into(), "second".into()),
+        ])
     );
 }

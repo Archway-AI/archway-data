@@ -456,10 +456,7 @@ fn commerce_lists_use_provider_limits_and_incremental_fields() {
             assert_eq!(stream.query_params["status"], "all");
         }
         match stream.name.as_str() {
-            "products" | "prices" | "subscription_items" | "invoice_line_items" => {
-                assert!(stream.incremental.is_none());
-            }
-            _ => {
+            "balance_transactions" | "refunds" | "credit_notes" => {
                 let inc = stream.incremental.as_ref().unwrap();
                 assert_eq!(inc.cursor_field, "created");
                 assert_eq!(inc.cursor_param, "created[gte]");
@@ -467,6 +464,7 @@ fn commerce_lists_use_provider_limits_and_incremental_fields() {
                 assert_eq!(inc.cursor_format, CursorFormat::EpochSeconds);
                 assert_eq!(inc.lookback_seconds, 300);
             }
+            _ => assert!(stream.incremental.is_none(), "{}", stream.name),
         }
     }
     let recharge = generate_erd_pack("recharge").unwrap();
@@ -478,7 +476,7 @@ fn commerce_lists_use_provider_limits_and_incremental_fields() {
         }
         assert!(matches!(
             &stream.pagination,
-            PaginationSpec::Cursor { next_path, param, location: CursorLocation::QueryParam }
+            PaginationSpec::Cursor { next_path, param, location: CursorLocation::QueryParam, .. }
                 if next_path == "next_cursor" && param == "cursor"
         ));
         let inc = stream.incremental.as_ref().unwrap();

@@ -749,6 +749,30 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn timestamps_assume_utc_only_when_the_offset_is_missing() {
+        for (input, expected) in [
+            ("2026-01-01T12:00:00", "2026-01-01T12:00:00Z"),
+            ("2026-01-01T12:00:00.123", "2026-01-01T12:00:00.123Z"),
+            ("2026-01-01T12:00:00+02:00", "2026-01-01T10:00:00Z"),
+        ] {
+            let value = ColumnType::Timestamptz.encode(&json!(input)).unwrap();
+            assert_eq!(value.as_deref(), Some(expected));
+        }
+        for bad in [
+            "2026-02-29T00:00:00",
+            "2026-01-15T25:00:00",
+            "2026-01-15T00:00:00junk",
+        ] {
+            for ty in [ColumnType::Date, ColumnType::Timestamptz] {
+                assert!(matches!(
+                    ty.encode(&json!(bad)),
+                    Err(RestError::Response(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn typed_values_preserve_dates_and_decimal_text() {
         for (ty, input, expected) in [
             (ColumnType::Decimal, json!(" -4.25 "), "-4.25"),
@@ -761,6 +785,7 @@ mod tests {
             ),
             (ColumnType::Date, json!("2024-02-29"), "2024-02-29"),
             (ColumnType::Date, json!("2024-02-29 23:59:59"), "2024-02-29"),
+            (ColumnType::Date, json!("2026-01-15T00:00:00"), "2026-01-15"),
             (
                 ColumnType::Date,
                 json!("2024-02-29T23:30:00-05:00"),
