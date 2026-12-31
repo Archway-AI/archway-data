@@ -69,7 +69,7 @@ async fn ingest(spec: &RestSourceSpec, env: &BTreeMap<String, String>) -> Result
 - Paths extend the base URL path. Put query values in `query_params`. Stream `headers` override `default_headers`. The default method is `get`. Use `post` only with read-only search endpoints or GraphQL queries. Restrict the credential to read access. The library cannot verify a remote endpoint's side effects.
 - The probe reads one page of the first stream without opening DuckDB. An explicit `probe` accepts `path`, `method`, `query_params`, `body`, and `records_path`. The records path must select an array of objects. Use an empty path for a root array.
 - HTTPS is required. The client filters private addresses, refuses redirects, and follows only same-origin links. Tests can enable `allow_loopback_http` for `127.0.0.1`, `[::1]`, or `localhost`. Defaults limit each response to 32 MiB and allow four retries for 429, 500, 502, 503, and 504. The default wait cap is 60 seconds.
-- Each stream commits its rows, any child tables, and `_archway_rest_state` together. Earlier streams remain committed if a later stream fails. `merge` keeps the last row for each supported scalar key tuple. In v1, `append` adds every row on each replay. In v2, it skips rows already present. `replace` replaces the snapshot. Append is the default.
+- Each stream commits its rows, any child tables, and `_archway_rest_state` together. Earlier streams remain committed if a later stream fails. `merge` keeps the last row for each supported scalar key tuple. In both versions, `append` is the default and adds every row, including repeated keys on later pages or runs. Version 2 also supports `insert_only` for immutable events. It keeps the first row for each key. Choose it explicitly when a replay should skip existing keys. `replace` reloads the snapshot.
 - Tables retain `_archway_raw_json`, `_archway_pk`, `_archway_cursor`, and `_archway_extracted_at`. Each table can promote up to 512 scalar fields with valid column names across all syncs. Metadata columns do not count toward this limit. Additional fields remain in `_archway_raw_json`. Type conflicts widen to `VARCHAR`. Receipt bytes count the UTF-8 record JSON after deduplication. Request counts include retries and token exchanges.
 
 ## Authentication and pagination
@@ -108,7 +108,7 @@ Raise the limits to cover the full window and run the sync again. The next run s
 
 ## Version 2
 
-Set `schema` to `archway.rest-source/2` to use `parent_stream`, `async_job`, `child_tables`, or `column_map`. Version 1 rejects these fields even when they are empty or null. Both versions reject unknown configuration fields.
+Set `schema` to `archway.rest-source/2` to use `parent_stream`, `async_job`, `child_tables`, or `column_map`. Version 1 rejects these fields even when they are empty or null. Both versions reject unknown configuration fields. Dotted paths in v1 traverse objects only. In v2, a numeric path segment also indexes an array, starting at zero. For example, `items.0.id` reads the first item’s ID in v2.
 
 ### Parent requests and nested tables
 
@@ -150,19 +150,19 @@ This spec requests orders for each shop. It maps two source fields to SQL column
 }
 ```
 
-`parent_stream.stream` must name an earlier stream. The executor takes `parent_key` from each emitted record in this run, in response order. Use a dot path for nested keys. A key must be a nonempty string, number, or boolean. With no parents, the child sends no requests.
+`parent_stream.stream` must name an earlier stream. The executor visits each distinct `parent_key` emitted in this run once, in first-seen order. Use a dot path for nested keys. A key must be a nonempty string, number, or boolean. With no parents, the child sends no requests.
 
 Use `{shop_id}` in a path, a query value, or a POST body string. Double braces also work. The executor encodes path segments and query values. A whole JSON placeholder retains the key's type. Optional `inject_field` adds the key to every returned record before cursor and key lookup. A conflicting value fails the stream.
 
-Pagination starts over for each parent. The stream shares one incremental cursor, `max_pages`, and `max_records` across all parents. `max_parents` defaults to 1,000 and accepts 1 through 10,000. An incomplete parent list or an exceeded limit marks the child stream as truncated and preserves its cursor. Use a full parent listing when you need to revisit every parent. Each earlier stream commits independently.
+Pagination starts over for each parent. The stream shares one incremental cursor, `max_pages`, and `max_records` across all parents. `max_parents` defaults to 1,000 and accepts 1 through 10,000. An incomplete parent list or an exceeded limit marks the child stream as truncated and preserves its cursor. Use a full parent listing when you need to revisit every parent. Each earlier stream commits independently. Validation rejects a `replace` child of an incremental parent because a partial parent listing would erase child rows for unvisited parents. Use `merge` with stable child keys, or list the full parent stream before replacing its children.
 
 ### Normalization and replay
 
-- `column_map` maps scalar source paths to SQL identifiers before promotion. A mapped field keeps its original name in `_archway_raw_json`. The map reserves space within the 512-column limit. Duplicate targets, injected column conflicts, and reserved targets fail validation. Conflicts with unmapped scalar fields in a response fail the transaction.
+- `column_map` maps scalar source paths to SQL identifiers before promotion. A mapped field keeps its original name in `_archway_raw_json`. The map reserves space within the 512-column limit. Duplicate targets, injected column conflicts, and reserved targets fail validation. Conflicts with unmapped scalar fields in a response fail the transaction. In a v2 stream with `projection`, mapped targets ending in `_at` use UTC timestamps. Empty and whitespace-only strings load as SQL `NULL`. A malformed nonempty timestamp fails the stream. An incremental request cursor still requires a value in its configured format. V1 retains its scalar field values.
 - Each `child_tables` entry names an array of objects at `array_path`. Missing or null arrays count as empty. Names must be unique across streams and child tables, ignoring ASCII case.
 - The parent needs a primary key. The child receives that value in `parent_fk_column`. A composite parent key becomes a JSON array string matching the parent's `_archway_pk`. The child also stores `_archway_parent_pk` and the zero-based `_archway_array_index`. Prefer stable item IDs if the source can reorder arrays.
 - Each child inherits the stream's write disposition. With `merge`, supply a nonempty `primary_key` on every table. Keys can refer to source paths or mapped names. The last parent row for each key supplies the full child arrays. Replaying a shorter array removes stale items. The last child row wins for each child key.
-- Version 2 `append` keeps the first occurrence of each primary key. Without a key it compares serialized record JSON, including field order. `replace` reloads all tables in the stream. Receipt row and byte counts and the stream state describe the parent table. Connector Studio also checks child counts and duplicate merge keys across replays.
+- Version 2 `insert_only` keeps the first occurrence of each primary key, including across pages and runs. Without a key it uses serialized record JSON, including field order. Use `append` to retain every occurrence. `replace` reloads all tables in the stream. Receipt row and byte counts and the stream state describe the parent table. Connector Studio also checks child counts and duplicate merge keys across replays.
 
 ### Asynchronous reports
 
@@ -209,7 +209,7 @@ The timeout covers submission, polling, retry waits, and download. Choose exactl
 | `ndjson` | One object per nonblank line. Omit `records_path`. |
 | `csv` | UTF-8 with a unique, nonempty header for each column. Fields stay strings. Quoted commas, line breaks, and doubled quotes are supported. Omit `records_path`. |
 
-CSV decoding rejects rows with the wrong field count. It limits the estimated space for repeated column names and JSON field slots to 512 MiB. The download counts as one page. Without an explicit `probe`, probing a first-stream job runs the export. Supply a lightweight `probe` to avoid submitting a job during a connection check.
+CSV decoding rejects rows with the wrong field count. Its 512 MiB expansion budget covers field buffers, repeated column names, each row’s JSON object and hash index, and spare capacity while building the result. The download counts as one page. Without an explicit `probe`, probing a first-stream job runs the export. Supply a lightweight `probe` to avoid submitting a job during a connection check.
 
 ## Built-in packs
 

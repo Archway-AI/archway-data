@@ -45,6 +45,16 @@ pub(super) fn bearer(env: &str) -> AuthSpec {
     AuthSpec::Bearer { env: env.into() }
 }
 
+pub(super) fn parent_id(stream: &str, field: &str) -> ParentStreamSpec {
+    ParentStreamSpec {
+        stream: stream.into(),
+        parent_key: "id".into(),
+        placeholder: field.into(),
+        inject_field: Some(field.into()),
+        max_parents: Some(10_000),
+    }
+}
+
 pub(super) fn cursor(path: &str, param: &str) -> PaginationSpec {
     PaginationSpec::Cursor {
         next_path: path.into(),

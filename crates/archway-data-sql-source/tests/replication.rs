@@ -117,20 +117,48 @@ impl Peer {
         self.complete(b"SELECT\0", status).await;
     }
 
-    async fn identify(listener: &TcpListener) -> Self {
+    async fn role_query(listener: &TcpListener) -> Self {
         let mut peer = Self::accept(listener, true).await;
         peer.query("IDENTIFY_SYSTEM").await;
         peer.rows(&[["123456789", "1", "0/40", "app"]], b"I").await;
-        peer.query("rolreplication").await;
+        let role = peer.query("rolreplication AND NOT EXISTS").await;
+        for predicate in [
+            "rolsuper",
+            "rolbypassrls",
+            "'pg_write_all_data'",
+            "'pg_read_server_files'",
+            "'pg_write_server_files'",
+            "'pg_execute_server_program'",
+            "pg_has_role(current_user, r.oid, 'MEMBER')",
+        ] {
+            assert!(role.contains(predicate), "{role}");
+        }
+        peer
+    }
+
+    async fn identify(listener: &TcpListener) -> Self {
+        let mut peer = Self::role_query(listener).await;
         peer.rows(&[["t"]], b"I").await;
         let grants = peer.query("has_table_privilege").await;
         assert!(grants.contains("has_any_column_privilege"));
+        assert!(grants.contains("OR has_schema_privilege(current_user, n.oid, 'CREATE')"));
         peer
+    }
+
+    async fn columns(&mut self, table: &str, names: &[[&str; 1]]) {
+        let sql = self.query("pg_catalog.pg_attribute").await;
+        assert!(sql.contains("a.attnum > 0 AND NOT a.attisdropped"));
+        assert!(
+            sql.contains("n.nspname = 'public'") && sql.contains(&format!("c.relname = '{table}'"))
+        );
+        self.rows(names, b"I").await;
     }
 
     async fn preflight(listener: &TcpListener) -> Self {
         let mut peer = Self::identify(listener).await;
         peer.rows(&[["t", "f"]], b"I").await;
+        peer.columns("orders", &[["id"], ["private_detail"], ["note"]])
+            .await;
         let sql = peer.query("pg_replication_slots").await;
         assert!(sql.contains("pg_wal_lsn_diff") && sql.contains("pg_current_wal_lsn()"));
         peer
@@ -503,6 +531,123 @@ async fn lag_guard_stops_at_preflight_and_on_both_replication_frame_types() {
                 limit_bytes: LIMIT
             }
         );
+    }
+}
+
+#[tokio::test]
+async fn never_snapshot_resume_checks_each_exclusion_before_streaming() {
+    let mut db = Connection::open_in_memory().unwrap();
+    target(&db);
+    db.execute_batch("CREATE TABLE raw.lines(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let mut source = spec();
+    source.max_transactions = Some(1);
+    run(&mut db, &source, |listener| async move {
+        let mut peer = Peer::existing(&listener, "0/10").await;
+        peer.begin(0x20).await;
+        peer.relation().await;
+        peer.change(b'I', "1", "first").await;
+        peer.commit(0x20).await;
+        peer.expect_status(0x20).await;
+    })
+    .await
+    .unwrap();
+
+    // Validate every table even when role auditing is disabled and the checkpoint exists.
+    source.require_readonly_role = false;
+    let mut more = source.tables[0].clone();
+    more.table = "lines".into();
+    source.tables.push(more);
+    for excluded in ["private_details", "PRIVATE_DETAIL", "private_detail"] {
+        source.tables[1].exclude_columns = vec!["note".into(), excluded.to_owned()];
+        let valid = excluded == "private_detail";
+        let result = run(&mut db, &source, |listener| async move {
+            let mut peer = Peer::accept(&listener, true).await;
+            peer.query("IDENTIFY_SYSTEM").await;
+            peer.rows(&[["123456789", "1", "0/40", "app"]], b"I").await;
+            peer.columns("orders", &[["id"], ["note"], ["private_detail"]])
+                .await;
+            peer.columns("lines", &[["id"], ["note"], ["private_detail"]])
+                .await;
+            if valid {
+                peer.query("pg_replication_slots").await;
+                peer.rows(&[["pgoutput", "t", "f", "0/20", "32"]], b"I")
+                    .await;
+                peer.start("0/20").await;
+                peer.begin(0x30).await;
+                peer.relation().await;
+                peer.change(b'U', "1", "updated").await;
+                peer.commit(0x30).await;
+                peer.expect_status(0x30).await;
+            }
+            peer.expect_disconnect().await;
+        })
+        .await;
+        if valid {
+            assert_eq!(result.unwrap().committed_lsn, PgLsn(0x30));
+            assert_eq!(contents(&db), "1:updated,3:existing");
+        } else {
+            assert_eq!(result.unwrap_err(), SqlSourceError::InvalidSpec);
+            assert_eq!(checkpoint(&db), 0x20);
+            assert_eq!(contents(&db), "1:first,3:existing");
+        }
+    }
+}
+
+#[tokio::test]
+async fn elevated_replication_role_is_refused_before_streaming() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let error = run(&mut db, &spec(), |listener| async move {
+        let mut peer = Peer::role_query(&listener).await;
+        peer.rows(&[["f"]], b"I").await;
+        peer.expect_disconnect().await;
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error, SqlSourceError::NotReadOnly);
+}
+
+#[tokio::test]
+async fn oversized_transaction_disconnects_without_advancing_feedback_or_checkpoint() {
+    enum OversizeAt {
+        Begin,
+        Keepalive,
+        Commit,
+    }
+    for at in [OversizeAt::Begin, OversizeAt::Keepalive, OversizeAt::Commit] {
+        let mut db = Connection::open_in_memory().unwrap();
+        target(&db);
+        let error = run(&mut db, &spec(), |listener| async move {
+            let mut peer = Peer::existing(&listener, "0/10").await;
+            let end = 0x10 + LIMIT + 1;
+            if matches!(at, OversizeAt::Begin) {
+                peer.begin(end + 1).await;
+            } else {
+                // BEGIN announces the final LSN, one byte below the commit end in this fixture.
+                peer.begin(end).await;
+                peer.relation().await;
+                peer.change(b'I', "1", "pending").await;
+                peer.keepalive(0x40).await;
+                peer.expect_status(0x10).await;
+                if matches!(at, OversizeAt::Commit) {
+                    peer.commit(end).await;
+                } else {
+                    peer.keepalive(end).await;
+                }
+            }
+            peer.expect_disconnect().await;
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            SqlSourceError::WalLagExceeded {
+                lag_bytes: LIMIT + 1,
+                limit_bytes: LIMIT
+            }
+        );
+        assert_eq!(contents(&db), "3:existing");
+        assert_eq!(checkpoint(&db), 0x10);
     }
 }
 

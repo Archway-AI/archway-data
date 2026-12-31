@@ -271,12 +271,13 @@ impl Page {
             }
             PaginationSpec::Cursor { next_path, .. } => {
                 if let Some((parent, "endCursor")) = next_path.rsplit_once('.')
-                    && field(&reply.json, parent).and_then(|v| v.get("hasNextPage"))
+                    && field(&reply.json, parent, reply.v2).and_then(|v| v.get("hasNextPage"))
                         == Some(&Value::Bool(false))
                 {
                     return Ok(None);
                 }
-                let Some(value) = field(&reply.json, next_path).filter(|v| !v.is_null()) else {
+                let Some(value) = field(&reply.json, next_path, reply.v2).filter(|v| !v.is_null())
+                else {
                     return Ok(None);
                 };
                 let token = scalar(value).ok_or(Response("invalid page cursor"))?;
@@ -295,7 +296,8 @@ impl Page {
             PaginationSpec::LinkHeader { rel } => {
                 link_header(&reply.headers, rel)?.map(follow).transpose()?
             }
-            PaginationSpec::NextLink { link_path } => match field(&reply.json, link_path) {
+            PaginationSpec::NextLink { link_path } => match field(&reply.json, link_path, reply.v2)
+            {
                 None | Some(Value::Null) => None,
                 Some(Value::String(link)) if link.is_empty() => None,
                 Some(Value::String(link)) => Some(follow(link)?),
@@ -322,11 +324,12 @@ impl Page {
 pub(crate) struct Reply {
     headers: HeaderMap,
     json: Value,
+    v2: bool,
     pub records: Vec<Value>,
 }
 
 impl Reply {
-    pub fn extract(headers: HeaderMap, mut json: Value, path: &str) -> Result<Self> {
+    pub fn extract(headers: HeaderMap, mut json: Value, path: &str, v2: bool) -> Result<Self> {
         if json
             .get("errors")
             .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
@@ -340,9 +343,15 @@ impl Reply {
         let mut records = &mut json;
         if !path.is_empty() {
             for part in path.split('.') {
-                records = records
-                    .get_mut(part)
-                    .ok_or(Response("missing records path"))?;
+                records = match records {
+                    Value::Array(items) if v2 => part
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|index| items.get_mut(index)),
+                    Value::Object(object) => object.get_mut(part),
+                    _ => None,
+                }
+                .ok_or(Response("missing records path"))?;
             }
         }
         let Value::Array(records) = records.take() else {
@@ -354,6 +363,7 @@ impl Reply {
         Ok(Self {
             headers,
             json,
+            v2,
             records,
         })
     }

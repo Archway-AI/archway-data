@@ -217,3 +217,42 @@ async fn downstream_streams_share_parent_keys_but_have_independent_limits() {
     ).unwrap();
     assert_eq!(ids, ("7,8".to_owned(), 3));
 }
+
+#[tokio::test]
+async fn repeated_parent_ids_request_each_child_once_in_first_seen_order() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests = seen.clone();
+    let router = Router::new()
+        .route(
+            "/api/projects",
+            get(|Query(q): Query<Params>| async move {
+                Json(if q.contains_key("after") {
+                    json!({"items":[{"meta":{"id":2}},{"meta":{"id":1}}]})
+                } else {
+                    json!({"items":[{"meta":{"id":2}},{"meta":{"id":1}}],"next":"p2"})
+                })
+            }),
+        )
+        .route(
+            "/api/projects/{id}/tasks",
+            post(move |Path(id): Path<String>| async move {
+                requests.lock().unwrap().push(id);
+                Json(json!({"items":[]}))
+            }),
+        );
+    let mut spec = source(router).await;
+    spec.streams[0].records_path = "items".into();
+    spec.streams[0].pagination =
+        serde_json::from_value(json!({"type":"cursor","param":"after","next_path":"next"}))
+            .unwrap();
+    spec.streams[1].parent_stream.as_mut().unwrap().max_parents = Some(2);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("db");
+    let receipt = RestSourceExecutor::sync(&spec, &Params::new(), &path, "raw", options())
+        .await
+        .unwrap();
+    assert_eq!(receipt.streams[0].pages_fetched, 2);
+    assert_eq!(receipt.streams[1].requests_made, 2);
+    assert!(!receipt.streams[1].truncated);
+    assert_eq!(*seen.lock().unwrap(), ["2", "1"]);
+}

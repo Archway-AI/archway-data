@@ -658,27 +658,6 @@ pub(super) fn jira() -> ErdBlueprint {
                                 "customfield_10101": {
                                     "value": "test"
                                 }
-                            },
-                            "changelog": {
-                                "startAt": 0,
-                                "maxResults": 100,
-                                "total": 1,
-                                "histories": [
-                                    {
-                                        "id": "10002",
-                                        "author": {
-                                            "accountId": "a1"
-                                        },
-                                        "created": "2025-01-02T00:00:00.000+0000",
-                                        "items": [
-                                            {
-                                                "field": "status",
-                                                "from": "1",
-                                                "to": "3"
-                                            }
-                                        ]
-                                    }
-                                ]
                             }
                         }
                     ]
@@ -691,12 +670,12 @@ pub(super) fn jira() -> ErdBlueprint {
                 ),
                 ("fields", "*all"),
                 ("maxResults", "25"),
-                ("expand", "changelog"),
             ])
-            .pagination(cursor("nextPageToken", "nextPageToken"))
-            .child(
-                "changelog.histories",
-                "issue_id",
+            .pagination(cursor("nextPageToken", "nextPageToken")),
+            stream(
+                "issue_changelogs",
+                "/rest/api/3/issue/{issue_id}/changelog",
+                "values",
                 entity(
                     "issue_changelog",
                     "One returned change event per issue and history id",
@@ -707,12 +686,17 @@ pub(super) fn jira() -> ErdBlueprint {
                         ("author.accountId", "author_id"),
                     ],
                 )
-                .table("issue_changelogs")
+                .fk("issue_id", "issues.id")
                 .alias("created_at", "time")
                 .fk("author_id", "users.id")
-                .pii(&["author_id"])
-                .deletes("Replace histories on complete expansions. Reject a partial changelog."),
-            ),
+                .pii(&["author_id"]),
+                json!({"startAt":0,"maxResults":50,"total":1,"isLast":true,"values":[{
+                    "id":"10002","author":{"accountId":"a1"},"created":"2025-01-02T00:00:00.000+0000",
+                    "items":[{"field":"status","from":"1","to":"3"}]
+                }]}),
+            )
+            .parent(parent_id("issues", "issue_id"))
+            .pagination(offset.clone()),
             stream(
                 "users",
                 "/rest/api/3/users/search",
@@ -747,7 +731,7 @@ pub(super) fn jira() -> ErdBlueprint {
             improvement(
                 "Field history loses event grouping",
                 "ISSUE_FIELD_HISTORY uses issue, field and time as its key.",
-                "Keep the stable history id and original items array together. Expand the changelog in JQL search to avoid polling each issue.",
+                "Keep the stable history id and original items array together. Page through the changelog endpoint for each issue.",
             ),
             improvement(
                 "Variable issue width",

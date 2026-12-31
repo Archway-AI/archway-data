@@ -41,7 +41,9 @@ Choose a row limit larger than the number of rows that share a watermark. If the
 
 Use a `postgresql://` or `postgres://` DSN. TLS verifies the certificate chain and hostname using WebPKI roots. The default and `sslmode=prefer|require|verify-ca|verify-full` all require TLS. Explicit `sslmode=disable` accepts loopback only.
 
-The source reads within a read-only repeatable-read transaction. With the default guard enabled, it first sets session transactions read-only and checks recovery status, session settings, elevated role membership, SELECT and table/column write grants. Read-only roles can run on a primary or standby. Each table's projected columns travel in a CSV COPY OUT stream. A private temporary file feeds DuckDB's typed CSV reader. The destination connection must allow local file reads. Quoting preserves the distinction between SQL NULL, an empty string and literal `\N`. COPY has no JSON row-serialization step. [PostgreSQL COPY](https://www.postgresql.org/docs/current/sql-copy.html)
+The source reads within a read-only repeatable-read transaction. The default guard sets session transactions read-only and checks the session settings and recovery status. On both primaries and standbys it rejects membership in a superuser or `BYPASSRLS` role, `pg_write_all_data`, `pg_read_server_files`, `pg_write_server_files`, or `pg_execute_server_program`. The role needs `SELECT` on each source table. Membership in the table's owning role, table or column write privileges, or effective `CREATE` on the source schema fails the audit. Schema privileges include grants to `PUBLIC`.
+
+Each table's projected columns travel in a CSV COPY OUT stream. A private temporary file feeds DuckDB's typed CSV reader. The destination connection must allow local file reads. Quoting preserves the distinction between SQL NULL, an empty string and literal `\N`. COPY has no JSON row-serialization step. [PostgreSQL COPY](https://www.postgresql.org/docs/current/sql-copy.html)
 
 Integer, floating-point, boolean, date, timestamp, timestamp with time zone, UUID, JSON and character columns map to DuckDB types. Fixed decimals use `DECIMAL(p,s)` when representable. Unconstrained or wider numerics retain their source text. Use a representable ordered type for a cursor.
 
@@ -72,7 +74,7 @@ Call `sync_pg_cdc(&spec, &scoped_env, &mut duckdb_connection, dataset).await` wi
 }
 ```
 
-Enable logical WAL and create a publication for the configured tables. Publish the same rows and columns that the snapshot reads. Row filters and partial publications can make a full snapshot disagree with subsequent changes. Use a primary key or a replica identity that identifies one row after projection. The source role needs `LOGIN`, `REPLICATION`, schema access, and `SELECT`. The default audit rejects elevated roles, table owners, and write grants, including column grants.
+Enable logical WAL and create a publication for the configured tables. Publish the same rows and columns that the snapshot reads. Row filters and partial publications can make a full snapshot disagree with subsequent changes. Use a primary key or a replica identity that identifies one row after projection. The source role needs `LOGIN`, `REPLICATION`, schema access, and `SELECT`. With `require_readonly_role` enabled, CDC requires the replication attribute and applies the same elevated-role, table ownership, table/column write, and schema `CREATE` checks as PostgreSQL snapshots.
 
 | Field | Default and limits |
 | --- | --- |
@@ -95,13 +97,27 @@ With `initial_if_no_lsn`, a missing local checkpoint starts a snapshot. The runt
 
 `always` refreshes every target on each tick. `never` requires an existing slot and prepared targets. Without a local checkpoint, use `never` only when the targets already match the slot's confirmed position. The runtime records that position in DuckDB before streaming. If the slot has advanced beyond a saved checkpoint, the tick fails with `CheckpointMismatch`. Restore a consistent snapshot before resuming.
 
-CDC always applies the published operations, including hard deletes and truncates. It ignores snapshot cursor watermarks and write dispositions. `exclude_columns` must name exact source columns. The applier projects insert, update, and identity tuples before binding them to DuckDB. It rejects excluded identity keys and ambiguous full-row matches. The publisher can still send excluded values over the wire unless the publication column list omits them.
+CDC always applies the published operations, including hard deletes and truncates. It ignores snapshot cursor watermarks and write dispositions. Every tick checks `exclude_columns` against the live, non-dropped user columns in `pg_attribute` for each configured table before streaming. Names are case-sensitive. A typo or case mismatch returns `InvalidSpec` in every snapshot mode, including `never` with an existing DuckDB checkpoint. This check also runs when the role audit is disabled. The applier projects insert, update, and identity tuples before binding them to DuckDB. It rejects excluded identity keys and ambiguous full-row matches. The publisher can still send excluded values over the wire unless the publication column list omits them.
 
 ### Feedback and lag
 
 Each transaction commits its changes and checkpoint together. Read `main._archway_cdc_state` for the current checkpoint. This view uses the same durable row as the low-level applier. Between transactions, the client commits any newer keepalive LSN before acknowledging it. The client reports the committed LSN for all three feedback positions after a commit, when a keepalive requests a reply, and at the status interval. An interrupted transaction times out without advancing its checkpoint. A retry skips transactions already present in DuckDB.
 
-The runtime checks slot lag before streaming, polls during long snapshots, and checks the WAL end on data and keepalive frames. `WalLagExceeded` includes the lag and limit in bytes. **Stopping the consumer leaves the slot retaining WAL.** Monitor disk space and `restart_lsn` on the publisher. Configure a server-side retention limit and a recovery plan for invalidated slots. Investigate lag before resuming. The runtime never drops or advances the permanent slot to bypass the guard.
+The runtime checks slot lag before streaming, polls during long snapshots, and checks WAL positions during replication. A single transaction can exceed `max_wal_lag_bytes` because the client can acknowledge its changes only after the complete transaction commits in DuckDB. On `WalLagExceeded`, the client disconnects, discards pending changes, and leaves feedback at the last durable checkpoint. The error reports lag and limit in bytes. Retrying with the same limit can repeatedly hit the same transaction.
+
+**A stopped consumer leaves the slot retaining WAL.** Inspect the slot on the publisher. The first byte count measures the gap the guard checks at startup. The second measures the WAL span back to the oldest position the slot still needs.
+
+```sql
+SELECT slot_name, database, active, restart_lsn, confirmed_flush_lsn,
+       pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) AS lag_bytes,
+       pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) AS retained_bytes
+FROM pg_catalog.pg_replication_slots
+WHERE slot_name = 'orders_sync';
+```
+
+To preserve the change history, check available publisher disk space and consumer memory, raise `max_wal_lag_bytes` above the observed lag within the supported range, and retry from the saved checkpoint. The applier buffers a whole transaction. Split future large writes into smaller commits where possible.
+
+If the required WAL is gone or the slot must be abandoned to free disk, stop all consumers and verify the slot name, database and inactive status. Dropping the slot gives up the ability to replay its unconsumed history. After accepting that loss, an operator can run `SELECT pg_drop_replication_slot('orders_sync');` on the publisher. Run one tick with `snapshot_mode: "always"` to create the slot again and replace the mapped targets and checkpoint from one consistent snapshot. After it succeeds, restore the normal snapshot mode. Monitor publisher disk space and configure a server-side slot retention limit.
 
 `PgCdcReceipt` serializes the slot and publication names, snapshot flag, start and committed LSNs in hexadecimal `X/Y` format, applied transaction count, insert, update, delete and truncate counts, lag in bytes, and status update count. Row counts cover newly applied WAL transactions. The receipt omits credentials and row data.
 

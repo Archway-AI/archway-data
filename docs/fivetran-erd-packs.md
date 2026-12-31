@@ -2,6 +2,8 @@
 
 Each pack compiles a published Fivetran entity relationship diagram (ERD) into a bounded set of Archway tables. The generator ships 15 blueprints for `archway.rest-source/2`. The existing `hubspot`, `github`, `linear`, `tiktok_ads`, and `posthog` packs stay in the v1 registry.
 
+Fivetran is a trademark of Fivetran Inc. Archway Data is an independent open-source project. Its canonical tables use normalized Archway schemas and `_archway_*` metadata. Each pack includes `compat_views.sql` as an optional SQL migration adapter for DuckDB and dbt users. You choose whether to apply it.
+
 ## Generate and verify a pack
 
 Use the public Rust API in [archway-data-rest](../crates/archway-data-rest/src/erd_generator.rs). The following example exports a pack to an empty directory and checks it without provider credentials.
@@ -14,8 +16,8 @@ fn main() -> Result<()> {
     assert!(list_erd_packs().contains(&"stripe"));
     let pack = write_erd_pack("stripe", Path::new("stripe-pack"), false)?;
     let report = verify_erd_pack_offline(&pack)?;
-    assert_eq!(report.table_rows["invoice_line_items"], 1);
-    assert_eq!(report.view_rows["invoice_line_item"], 1);
+    assert_eq!(report.table_rows["invoice_line_items"], 11);
+    assert_eq!(report.view_rows["invoice_line_item"], 11);
     Ok(())
 }
 ```
@@ -38,9 +40,9 @@ Start with the linked provider diagram. Compare its grain, keys, and update fiel
 Each entity records its grain, ordered primary key, local foreign keys mapped to `table.column`, cursor, promoted PII, child tables, delete semantics, view name, and aliases. These are merge and join contracts. The loader does not install database foreign key constraints. Permissions and partial provider histories can hide related records.
 
 - **Column growth.** Projected streams promote only mapped scalars and injected keys, up to 512 columns per table. The connector's manifest-level `schema_drift_policy` still controls how the runtime treats schema changes. See [connector settings](connectors.md). The source retains unmapped response data in `_archway_raw_json`. Fields excluded from an API request never reach the loader.
-- **Time.** Canonical timestamp columns ending in `_at` use UTC RFC 3339. Source dates remain reporting dates. A non-null `cursor_field` describes the row watermark. Only streams with `incremental` send a saved high-water mark to the API. Other streams replay snapshots or rolling windows. Child rows inherit the parent's `_archway_cursor`.
+- **Time.** Canonical timestamp columns ending in `_at` use UTC RFC 3339. Source dates remain reporting dates. A non-null `cursor_field` describes the row watermark. Only streams with `incremental` send a saved high-water mark to the API. Other streams replay snapshots or rolling windows. Inline child rows inherit the parent’s `_archway_cursor`. Separately paginated child streams use their own projection.
 - **Privacy.** Restrict access to raw tables. The audit lists promoted PII. Raw JSON can also contain unlisted personal data, including custom fields and conversation text. Views omit raw JSON but still expose selected PII. Use synthetic fixtures only.
-- **Deletes.** Merge keeps unobserved parents. A complete returned parent replaces its child set, including an empty array. Missing arrays and explicit signs of incomplete expansion fail the projected stream. Resolve the provider limit before retrying. Use provider tombstones or a separate erasure process for hard deletes.
+- **Deletes.** Merge keeps unobserved parents. For inline child tables, a complete returned parent replaces its child set, including an empty array. Separately paginated child streams merge by key and retain previously loaded rows absent from a later response. Missing arrays and explicit signs of incomplete expansion fail the projected stream. Resolve the provider limit before retrying. Use provider tombstones or a separate erasure process for hard deletes.
 
 ## Provider catalog
 
@@ -48,13 +50,13 @@ The links point to the Fivetran schema for each pack. Before a live sync, set th
 
 | Pack and baseline | Canonical tables | API choices and limits |
 | --- | --- | --- |
-| [stripe](https://fivetran.com/docs/connectors/applications/stripe/connector-schema.md) | customers, charges, invoices, invoice_line_items, subscriptions, subscription_items | Use the [last object ID](https://docs.stripe.com/api/pagination) for paging. Read lines and items inline. A nested `has_more` stops the load. The subscription view exposes current status. |
-| [shopify](https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md) | orders, order_line_items, customers, products, product_variants | Set the shop host. Admin GraphQL requests up to 40 lines per order and 100 variants per product. Check nested page flags. Legacy resource IDs are strings. Line items use GraphQL IDs. |
+| [stripe](https://fivetran.com/docs/connectors/applications/stripe/connector-schema.md) | customers, charges, invoices, invoice_line_items, subscriptions, subscription_items | Use the [last object ID](https://docs.stripe.com/api/pagination) for paging. Read every invoice’s lines and every subscription’s items through separate paginated list requests. The subscription view exposes current status. |
+| [shopify](https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md) | orders, order_line_items, customers, products, product_variants | Set the shop host. Admin GraphQL requests up to 250 line items per order and 250 variants per product inline. A nested `pageInfo.hasNextPage` fails the stream. Orders and products above this ceiling require separately paginated child queries. Legacy resource IDs are strings. Line items use GraphQL IDs. |
 | [klaviyo](https://fivetran.com/docs/connectors/applications/klaviyo/connector-schema.md) | profiles, campaigns, flows, events | Follow JSON API links. Keep profile and event properties in raw JSON. Avoid inferring a campaign from a message ID. |
 | [salesforce](https://fivetran.com/docs/connectors/applications/salesforce/connector-schema) | accounts, contacts, opportunities, leads | Set the instance host. SOQL `queryAll` follows `nextRecordsUrl`. It retains visible `IsDeleted` flags. Purged records can disappear. |
 | [zendesk](https://fivetran.com/docs/connectors/applications/zendesk/connector-schema) | tickets, ticket_tags, users, organizations | Set the subdomain. Read tags from each ticket as scalar values. The key is ticket ID and tag. |
 | [intercom](https://fivetran.com/docs/connectors/applications/intercom/connector-schema) | contacts, conversation_index, conversations, conversation_parts, companies | The list omits parts. The index supplies IDs for [detail requests](https://developers.intercom.com/docs/references/rest-api/api.intercom.io/conversations/retrieveconversation). Check the 500-part response limit. |
-| [jira](https://fivetran.com/docs/connectors/applications/jira/connector-schema) | projects, issues, issue_changelogs, users | Set the site host. JQL expands changelogs in search results. Each child represents one history event. A reported total larger than the returned array stops the load. |
+| [jira](https://fivetran.com/docs/connectors/applications/jira/connector-schema) | projects, issues, issue_changelogs, users | Set the site host. Page through search results, then read each issue’s changelog with `startAt` and `maxResults`. Each child represents one history event. |
 | [asana](https://fivetran.com/docs/connectors/applications/asana/connector-schema) | projects, tasks, users | Request `/projects/{project_gid}/tasks` per project. The project and task IDs preserve membership in multiple projects. |
 | [notion](https://fivetran.com/docs/connectors/applications/notion/connector-schema) | databases, pages, users | POST search with a body cursor. A database row represents one visible data source within a database. Visibility follows integration permissions. |
 | [meta_ads](https://fivetran.com/docs/connectors/applications/facebook-ads/connector-schema.md) | campaigns, ad_sets, ads, insights | Set the ad account. Submit, poll, and download seven days of daily ad totals. Follow same-origin result links. |
@@ -66,7 +68,7 @@ The links point to the Fivetran schema for each pack. Before a live sync, set th
 
 ## Use the views
 
-Sync with `RestSourceExecutor::sync` or the existing REST runtime. Use a DuckDB file whose catalog name differs from the dataset. Execute `compat_views.sql` in that database. For example, in the DuckDB shell run
+Sync with `RestSourceExecutor::sync` or the existing REST runtime. Use a DuckDB file whose catalog name differs from the dataset. To opt into the migration views, execute `compat_views.sql` in that database. For example, in the DuckDB shell run
 
 ```sql
 .read stripe-pack/compat_views.sql
