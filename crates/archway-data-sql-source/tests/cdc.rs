@@ -94,6 +94,34 @@ fn run(db: &mut Connection, apply: &mut CdcApplier, messages: Vec<Message>) -> C
 }
 
 #[test]
+fn publication_can_omit_an_excluded_column() {
+    let mut db = Connection::open_in_memory().unwrap();
+    setup(&db);
+    let mut apply = CdcApplier::new("orders_slot", DeleteMode::HardDelete).unwrap();
+    apply
+        .map_table_excluding(
+            "public",
+            "orders",
+            "main",
+            "copied_orders",
+            &["email".into()],
+        )
+        .unwrap();
+    run(
+        &mut db,
+        &mut apply,
+        vec![begin(10), relation(), insert("1", "published"), commit(10)],
+    );
+    let note: String = db
+        .query_row("SELECT note FROM copied_orders WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(note, "published");
+    assert_eq!(checkpoint(&db), PgLsn(11));
+}
+
+#[test]
 fn hard_delete_and_identity_changing_update_with_unchanged_toast() {
     let mut db = Connection::open_in_memory().unwrap();
     setup(&db);
@@ -351,6 +379,14 @@ fn temporary_shadow_tables_cannot_capture_wal_or_checkpoint() {
         &mut apply,
         vec![begin(10), relation(), insert("1", "durable"), commit(10)],
     );
+    let saved: i64 = db
+        .query_row(
+            "SELECT confirmed_lsn FROM main._archway_cdc_state WHERE slot_name='orders_slot'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved, 11);
     db.execute_batch(
         "DROP TABLE temp.main.copied_orders; DROP TABLE temp.main._archway_cdc_checkpoints",
     )

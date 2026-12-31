@@ -86,3 +86,55 @@ fn validates_names_bounds_and_exclusions() {
     raw["tables"][0]["exclude_columns"] = json!(["changed"]);
     assert!(parse(raw).validate().is_err());
 }
+
+#[test]
+fn cdc_defaults_and_bounds() {
+    use archway_data_sql_source::{CdcSnapshotMode, PgCdcSpec};
+    let config = json!({
+        "dsn_env":"EAST_DB",
+        "slot_name":"orders_1",
+        "publication_name":"_publication",
+        "tables":document()["tables"],
+    });
+    let parse = |v| serde_json::from_value::<PgCdcSpec>(v).unwrap();
+    let spec = parse(config.clone());
+    spec.validate().unwrap();
+    assert!(spec.require_readonly_role);
+    assert!(!spec.allow_loopback_plaintext);
+    assert_eq!(spec.max_wal_lag_bytes, 512 << 20);
+    assert_eq!(spec.status_interval_ms, 10_000);
+    assert_eq!(spec.idle_timeout_ms, 5_000);
+    assert_eq!(spec.snapshot_mode, CdcSnapshotMode::InitialIfNoLsn);
+    assert_eq!(spec.max_transactions, None);
+    for (field, min, max) in [
+        ("max_wal_lag_bytes", 1u64 << 20, 64u64 << 30),
+        ("status_interval_ms", 100, 60_000),
+        ("idle_timeout_ms", 50, 300_000),
+        ("max_transactions", 1, 1_000_000),
+    ] {
+        for n in [min - 1, min, max, max + 1] {
+            let mut raw = config.clone();
+            raw[field] = json!(n);
+            assert_eq!(parse(raw).validate().is_ok(), (min..=max).contains(&n));
+        }
+    }
+    for field in ["slot_name", "publication_name"] {
+        for name in ["", "UPPER", "2leading", "x'y", "a.b", &"a".repeat(64)] {
+            let mut raw = config.clone();
+            raw[field] = json!(name);
+            assert_eq!(parse(raw).validate(), Err(SqlSourceError::InvalidSpec));
+        }
+    }
+    for (field, value) in [
+        ("max_rows", json!(1)),
+        ("target_table", json!("_archway_cdc_state")),
+        ("exclude_columns", json!(["id"])),
+    ] {
+        let mut raw = config.clone();
+        raw["tables"][0][field] = value;
+        assert_eq!(parse(raw).validate(), Err(SqlSourceError::InvalidSpec));
+    }
+    let mut unknown = config;
+    unknown["dsn"] = json!(true);
+    assert!(serde_json::from_value::<PgCdcSpec>(unknown).is_err());
+}

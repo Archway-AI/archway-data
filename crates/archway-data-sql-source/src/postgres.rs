@@ -17,7 +17,7 @@ use crate::{
     TableReceipt, ident, quote, select_columns,
 };
 
-fn config(dsn: &str) -> Result<Config, Error> {
+pub(crate) fn config(dsn: &str) -> Result<Config, Error> {
     if dsn.len() > 16_384 || dsn.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(Error::InvalidDsn);
     }
@@ -83,8 +83,7 @@ impl Drop for Session {
     }
 }
 
-async fn connect(dsn: &str) -> Result<Session, Error> {
-    let cfg = config(dsn)?;
+pub(crate) fn tls_config() -> Result<rustls::ClientConfig, Error> {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -93,6 +92,12 @@ async fn connect(dsn: &str) -> Result<Session, Error> {
     .map_err(|_| Error::Source)?
     .with_root_certificates(roots)
     .with_no_client_auth();
+    Ok(tls)
+}
+
+async fn connect(dsn: &str) -> Result<Session, Error> {
+    let cfg = config(dsn)?;
+    let tls = tls_config()?;
     let (client, connection) = cfg
         .connect(MakeRustlsConnect::new(tls))
         .await
@@ -211,43 +216,56 @@ fn duck_type(udt: &str, precision: Option<&str>, scale: Option<&str>) -> Option<
     )
 }
 
-async fn discover(client: &Client, table: &SqlTableSpec) -> Result<Vec<Column>, Error> {
-    let sql = format!(
+pub(crate) fn discovery_sql(table: &SqlTableSpec) -> String {
+    format!(
         "SELECT column_name, udt_schema, udt_name, numeric_precision, numeric_scale \
          FROM information_schema.columns WHERE table_schema = '{}' AND table_name = '{}' \
          ORDER BY ordinal_position",
         table.schema, table.table
-    );
+    )
+}
+
+async fn discover(client: &Client, table: &SqlTableSpec) -> Result<Vec<Column>, Error> {
     let mut columns = Vec::new();
-    for row in rows(client, &sql).await? {
+    for row in rows(client, &discovery_sql(table)).await? {
         if row.len() != 5 {
             return Err(Error::Protocol);
         }
-        let field = |i: usize| row.try_get(i).map_err(|_| Error::Protocol);
-        let name = field(0)?.ok_or(Error::Protocol)?.to_owned();
-        ident(&name)?;
-        // Exclusion also works for types that the destination cannot represent.
-        let excluded = table.exclude_columns.contains(&name);
-        let udt = field(2)?.ok_or(Error::Protocol)?;
-        let ty = if excluded {
-            String::new()
-        } else {
-            if field(1)? != Some("pg_catalog") {
-                return Err(Error::InvalidSpec);
-            }
-            duck_type(udt, field(3)?, field(4)?).ok_or(Error::InvalidSpec)?
-        };
-        if table.cursor_column.as_ref() == Some(&name)
-            && (matches!(udt, "json" | "jsonb" | "bpchar") || (udt == "numeric" && ty == "VARCHAR"))
-        {
-            return Err(Error::InvalidSpec);
+        let mut fields = [None; 5];
+        for (i, field) in fields.iter_mut().enumerate() {
+            *field = row.try_get(i).map_err(|_| Error::Protocol)?;
         }
-        columns.push(Column { name, ty });
+        columns.push(discovered_column(table, fields)?);
     }
     select_columns(table, columns)
 }
 
-fn copy_sql(
+pub(crate) fn discovered_column(
+    table: &SqlTableSpec,
+    fields: [Option<&str>; 5],
+) -> Result<Column, Error> {
+    let name = fields[0].ok_or(Error::Protocol)?.to_owned();
+    ident(&name)?;
+    // Exclusion also works for types that the destination cannot represent.
+    let excluded = table.exclude_columns.contains(&name);
+    let udt = fields[2].ok_or(Error::Protocol)?;
+    let ty = if excluded {
+        String::new()
+    } else {
+        if fields[1] != Some("pg_catalog") {
+            return Err(Error::InvalidSpec);
+        }
+        duck_type(udt, fields[3], fields[4]).ok_or(Error::InvalidSpec)?
+    };
+    if table.cursor_column.as_ref() == Some(&name)
+        && (matches!(udt, "json" | "jsonb" | "bpchar") || (udt == "numeric" && ty == "VARCHAR"))
+    {
+        return Err(Error::InvalidSpec);
+    }
+    Ok(Column { name, ty })
+}
+
+pub(crate) fn copy_sql(
     table: &SqlTableSpec,
     columns: &[Column],
     cursor: Option<&str>,
@@ -332,24 +350,41 @@ async fn load_table(
     // source transaction survived the COPY before committing local data.
     client.batch_execute("SELECT 1").await.map_err(pg_error)?;
     out.flush().map_err(|_| Error::Io)?;
+    insert_csv(
+        load.tx(),
+        "temp.main.stage_sql_rows",
+        columns.as_slice(),
+        temp.path(),
+        bytes,
+        largest_frame,
+    )?;
+    load.finish(bytes, started)
+}
+
+pub(crate) fn insert_csv(
+    db: &Connection,
+    target: &str,
+    columns: &[Column],
+    path: &Path,
+    bytes: u64,
+    largest_frame: usize,
+) -> Result<usize, Error> {
     if bytes > 0 {
         let fields = columns
             .iter()
             .map(|c| format!("'{}': '{}'", c.name, c.ty))
             .collect::<Vec<_>>()
             .join(", ");
-        let path = temp.path().to_str().ok_or(Error::Io)?;
+        let path = path.to_str().ok_or(Error::Io)?;
         // A PostgreSQL backend emits one CSV record per CopyData frame. Size the
         // reader for wide records without reserving a large buffer for narrow ones.
         let buffer_size = largest_frame.saturating_add(2).max(1024 * 1024);
         let insert = format!(
-            "INSERT INTO temp.main.stage_sql_rows SELECT * FROM read_csv(?, columns={{{fields}}}, auto_detect=false, header=false, delim=',', quote='\"', escape='\"', nullstr='\\N', allow_quoted_nulls=false, parallel=false, max_line_size={buffer_size}, buffer_size={buffer_size})"
+            "INSERT INTO {target} SELECT * FROM read_csv(?, columns={{{fields}}}, auto_detect=false, header=false, delim=',', quote='\"', escape='\"', nullstr='\\N', allow_quoted_nulls=false, parallel=false, max_line_size={buffer_size}, buffer_size={buffer_size})"
         );
-        load.tx()
-            .execute(&insert, [path])
-            .map_err(|_| Error::Destination)?;
+        return Ok(db.execute(&insert, [path])?);
     }
-    load.finish(bytes, started)
+    Ok(0)
 }
 
 async fn open(spec: &SqlSourceSpec, dsn: &str) -> Result<Session, Error> {

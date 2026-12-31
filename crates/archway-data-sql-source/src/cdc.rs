@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use duckdb::{Connection, Transaction, params, params_from_iter, types::Value};
 
-use crate::pgoutput::{self, Message, PgLsn, Relation, TupleData, TupleValue};
+use crate::pgoutput::{self, Message, PgLsn, Relation, RelationColumn, TupleData, TupleValue};
 use crate::{ident, quote};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,9 +45,15 @@ impl From<duckdb::Error> for CdcError {
 type Result<T> = std::result::Result<T, CdcError>;
 type Relations = BTreeMap<u32, TargetRelation>;
 
+struct Mapping {
+    name: String,
+    exclude: BTreeSet<String>,
+}
+
 struct TargetRelation {
     name: String,
-    relation: Relation,
+    columns: Vec<RelationColumn>,
+    keep: Vec<bool>,
 }
 
 struct Pending {
@@ -55,10 +61,57 @@ struct Pending {
     messages: Vec<Message>,
 }
 
+// The live state and the original applier share a single durable row per slot.
+fn checkpoint_table(db: &Connection, catalog: &str) -> Result<String> {
+    let table = format!("{catalog}.main._archway_cdc_checkpoints");
+    // DuckDB strips the catalog from a direct reference in a persisted view.
+    // Pass the qualified name to query_table so a temporary table cannot shadow it.
+    let qualified = table.replace('\'', "''");
+    db.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {table} (
+            slot_name VARCHAR PRIMARY KEY, confirmed_lsn BIGINT NOT NULL, updated_at_utc VARCHAR NOT NULL
+         );
+         CREATE VIEW IF NOT EXISTS {catalog}.main._archway_cdc_state AS
+             SELECT slot_name, confirmed_lsn, updated_at_utc FROM query_table('{qualified}')"
+    ))?;
+    Ok(table)
+}
+
+fn read_checkpoint(db: &Connection, table: &str, slot: &str) -> Result<Option<PgLsn>> {
+    let stored: Option<i64> = db.query_row(
+        &format!("SELECT max(confirmed_lsn) FROM {table} WHERE slot_name = ?"),
+        [slot],
+        |row| row.get(0),
+    )?;
+    // BIGINT holds all 64 LSN bits. Compare unsigned values in Rust.
+    Ok(stored.map(|value| PgLsn(value as u64)))
+}
+
+fn write_checkpoint(tx: &Transaction<'_>, table: &str, slot: &str, lsn: PgLsn) -> Result<()> {
+    tx.execute(
+        &format!(
+            "INSERT INTO {table} VALUES (?, ?, ?) ON CONFLICT (slot_name) DO UPDATE SET
+             confirmed_lsn=excluded.confirmed_lsn, updated_at_utc=excluded.updated_at_utc"
+        ),
+        params![slot, lsn.0 as i64, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn checkpoint(db: &Connection, slot: &str) -> Result<Option<PgLsn>> {
+    let catalog = crate::current_catalog(db).map_err(|_| CdcError::Destination)?;
+    read_checkpoint(db, &checkpoint_table(db, &catalog)?, slot)
+}
+
+pub(crate) fn save_checkpoint(tx: &Transaction<'_>, slot: &str, lsn: PgLsn) -> Result<()> {
+    let catalog = crate::current_catalog(tx).map_err(|_| CdcError::Destination)?;
+    write_checkpoint(tx, &checkpoint_table(tx, &catalog)?, slot, lsn)
+}
+
 pub struct CdcApplier {
     slot: String,
     mode: DeleteMode,
-    mapping: BTreeMap<(String, String), String>,
+    mapping: BTreeMap<(String, String), Mapping>,
     relations: Relations,
     pending: Option<Pending>,
 }
@@ -83,11 +136,36 @@ impl CdcApplier {
         target_schema: &str,
         target_table: &str,
     ) -> Result<()> {
+        self.map_table_excluding(
+            source_schema,
+            source_table,
+            target_schema,
+            target_table,
+            &[],
+        )
+    }
+
+    /// Project every tuple, including old keys and full-row identities, before binding values.
+    pub fn map_table_excluding(
+        &mut self,
+        source_schema: &str,
+        source_table: &str,
+        target_schema: &str,
+        target_table: &str,
+        exclude_columns: &[String],
+    ) -> Result<()> {
         if self.pending.is_some() || !self.relations.is_empty() {
             return Err(CdcError::Sequence);
         }
         for value in [source_schema, source_table, target_schema, target_table] {
             ident(value).map_err(|_| CdcError::Relation)?;
+        }
+        let mut exclude = BTreeSet::new();
+        for column in exclude_columns {
+            ident(column).map_err(|_| CdcError::Relation)?;
+            if !exclude.insert(column.clone()) {
+                return Err(CdcError::Relation);
+            }
         }
         let target = format!("{}.{}", quote(target_schema), quote(target_table));
         let source = (source_schema.to_owned(), source_table.to_owned());
@@ -97,12 +175,22 @@ impl CdcApplier {
             || self
                 .mapping
                 .values()
-                .any(|other| other.eq_ignore_ascii_case(&target))
+                .any(|other| other.name.eq_ignore_ascii_case(&target))
         {
             return Err(CdcError::Relation);
         }
-        self.mapping.insert(source, target);
+        self.mapping.insert(
+            source,
+            Mapping {
+                name: target,
+                exclude,
+            },
+        );
         Ok(())
+    }
+
+    pub(crate) fn in_transaction(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// Drop all stream-local state. The next stream must resend relation metadata.
@@ -184,12 +272,11 @@ impl CdcApplier {
             &relation.namespace
         };
         let key = (schema.to_string(), relation.name.clone());
-        let name = self.mapping.get(&key).ok_or(CdcError::Relation)?.clone();
-        if relation.columns.is_empty() {
-            return Err(CdcError::Relation);
-        }
+        let mapping = self.mapping.get(&key).ok_or(CdcError::Relation)?;
         let mut seen = BTreeSet::new();
-        for col in &relation.columns {
+        let mut keep = Vec::with_capacity(relation.columns.len());
+        let mut columns = Vec::new();
+        for col in relation.columns {
             ident(&col.name).map_err(|_| CdcError::Relation)?;
             if col.flags > 1
                 || (self.mode == DeleteMode::SoftDelete
@@ -198,8 +285,22 @@ impl CdcApplier {
             {
                 return Err(CdcError::Relation);
             }
+            let excluded = mapping.exclude.contains(&col.name);
+            keep.push(!excluded);
+            if !excluded {
+                columns.push(col);
+            } else if col.flags == 1 && relation.replica_identity != b'f' {
+                return Err(CdcError::Identity);
+            }
         }
-        Ok(TargetRelation { name, relation })
+        if columns.is_empty() {
+            return Err(CdcError::Relation);
+        }
+        Ok(TargetRelation {
+            name: mapping.name.clone(),
+            columns,
+            keep,
+        })
     }
 
     fn commit(
@@ -211,15 +312,8 @@ impl CdcApplier {
     ) -> Result<CommitReceipt> {
         let tx = db.transaction()?;
         let catalog = crate::current_catalog(&tx).map_err(|_| CdcError::Destination)?;
-        let checkpoint = format!("{catalog}.main._archway_cdc_checkpoints");
-        tx.execute_batch(&format!("CREATE TABLE IF NOT EXISTS {checkpoint} (slot_name VARCHAR PRIMARY KEY, confirmed_lsn BIGINT NOT NULL, updated_at_utc VARCHAR NOT NULL)"))?;
-        let stored: Option<i64> = tx.query_row(
-            &format!("SELECT max(confirmed_lsn) FROM {checkpoint} WHERE slot_name = ?"),
-            [&self.slot],
-            |row| row.get(0),
-        )?;
-        // BIGINT holds all 64 LSN bits. Compare unsigned values in Rust.
-        let stored = stored.map(|value| PgLsn(value as u64));
+        let table = checkpoint_table(&tx, &catalog)?;
+        let stored = read_checkpoint(&tx, &table, &self.slot)?;
         let replayed = stored.is_some_and(|lsn| end <= lsn);
         let deleted_at = timestamp
             .checked_add(946_684_800_000_000)
@@ -242,7 +336,7 @@ impl CdcApplier {
             }
         }
         if !replayed {
-            tx.execute(&format!("INSERT INTO {checkpoint} VALUES (?, ?, ?) ON CONFLICT (slot_name) DO UPDATE SET confirmed_lsn=excluded.confirmed_lsn, updated_at_utc=excluded.updated_at_utc"), params![self.slot, end.0 as i64, Utc::now().to_rfc3339()])?;
+            write_checkpoint(&tx, &table, &self.slot, end)?;
         }
         tx.commit()?;
         self.relations = relations;
@@ -281,10 +375,9 @@ impl Mutations<'_, '_> {
         match message {
             Message::Insert { rel_id, tuple } => {
                 let (rel, table) = self.prepare(relations, rel_id)?;
-                rel.check_width(&tuple)?;
+                let tuple = rel.project(tuple)?;
                 self.remove_tombstone(&table, rel, &tuple)?;
                 let columns = rel
-                    .relation
                     .columns
                     .iter()
                     .map(|col| quote(&col.name))
@@ -292,7 +385,6 @@ impl Mutations<'_, '_> {
                     .join(",");
                 let placeholders = vec!["?"; tuple.len()].join(",");
                 let values = rel
-                    .relation
                     .columns
                     .iter()
                     .zip(tuple)
@@ -314,18 +406,19 @@ impl Mutations<'_, '_> {
                     return Err(CdcError::Tuple);
                 }
                 let full = old_tuple.is_some();
-                let identity = old_key
-                    .as_ref()
-                    .or(old_tuple.as_ref())
-                    .unwrap_or(&new_tuple);
+                let new_tuple = rel.project(new_tuple)?;
+                let old = old_key
+                    .or(old_tuple)
+                    .map(|tuple| rel.project(tuple))
+                    .transpose()?;
+                let identity = old.as_ref().unwrap_or(&new_tuple);
                 let (predicate, keys) = rel.predicate(identity, full)?;
-                rel.check_width(&new_tuple)?;
-                if old_key.is_some() || full {
+                if old.is_some() {
                     self.remove_tombstone(&table, rel, &new_tuple)?;
                 }
                 let mut assignments = Vec::new();
                 let mut values = Vec::new();
-                for (col, value) in rel.relation.columns.iter().zip(new_tuple) {
+                for (col, value) in rel.columns.iter().zip(new_tuple) {
                     if value != TupleValue::UnchangedToast {
                         assignments.push(format!("{} = ?", quote(&col.name)));
                         values.push(to_value(value, col.type_oid)?);
@@ -348,6 +441,7 @@ impl Mutations<'_, '_> {
                 is_full_old,
             } => {
                 let (rel, table) = self.prepare(relations, rel_id)?;
+                let key_or_old = rel.project(key_or_old)?;
                 let (predicate, keys) = rel.predicate(&key_or_old, is_full_old)?;
                 let (sql, values) = self.delete_sql(&table, &predicate, keys);
                 self.one(&sql, values)?;
@@ -368,9 +462,7 @@ impl Mutations<'_, '_> {
     }
 
     fn remove_tombstone(&self, table: &str, rel: &TargetRelation, tuple: &TupleData) -> Result<()> {
-        if self.mode == DeleteMode::SoftDelete
-            && rel.relation.columns.iter().any(|col| col.flags == 1)
-        {
+        if self.mode == DeleteMode::SoftDelete && rel.columns.iter().any(|col| col.flags == 1) {
             let (predicate, keys) = rel.predicate(tuple, false)?;
             self.tx.execute(
                 &format!(
@@ -419,17 +511,24 @@ impl Mutations<'_, '_> {
 }
 
 impl TargetRelation {
-    fn check_width(&self, tuple: &TupleData) -> Result<()> {
-        (tuple.len() == self.relation.columns.len())
-            .then_some(())
-            .ok_or(CdcError::Tuple)
+    fn project(&self, tuple: TupleData) -> Result<TupleData> {
+        if tuple.len() != self.keep.len() {
+            return Err(CdcError::Tuple);
+        }
+        if tuple.len() == self.columns.len() {
+            return Ok(tuple);
+        }
+        Ok(tuple
+            .into_iter()
+            .zip(&self.keep)
+            .filter_map(|(value, keep)| keep.then_some(value))
+            .collect())
     }
 
     fn predicate(&self, tuple: &TupleData, full: bool) -> Result<(String, Vec<Value>)> {
-        self.check_width(tuple)?;
         let mut conditions = Vec::new();
         let mut values = Vec::new();
-        for (col, value) in self.relation.columns.iter().zip(tuple) {
+        for (col, value) in self.columns.iter().zip(tuple) {
             if full || col.flags == 1 {
                 conditions.push(format!("{} IS NOT DISTINCT FROM ?", quote(&col.name)));
                 values.push(to_value(value.clone(), col.type_oid)?);
@@ -486,4 +585,81 @@ fn to_value(value: TupleValue, type_oid: u32) -> Result<Value> {
             _ => return Err(CdcError::Tuple),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_full_identity_rolls_back_ambiguous_changes() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE people (id INTEGER)")
+            .unwrap();
+        let mut apply = CdcApplier::new("people_slot", DeleteMode::HardDelete).unwrap();
+        apply
+            .map_table_excluding("public", "people", "main", "people", &["email".into()])
+            .unwrap();
+        let relation = Relation {
+            rel_id: 1,
+            namespace: "public".into(),
+            name: "people".into(),
+            replica_identity: b'f',
+            columns: ["email", "id"]
+                .into_iter()
+                .map(|name| RelationColumn {
+                    name: name.into(),
+                    flags: 1,
+                    type_oid: 25,
+                    type_modifier: -1,
+                })
+                .collect(),
+        };
+        let row = |email: &str| vec![TupleValue::Text(email.into()), TupleValue::Text("7".into())];
+        let begin = |lsn| Message::Begin {
+            final_lsn: PgLsn(lsn),
+            commit_timestamp_us: 0,
+            xid: 1,
+        };
+        let commit = |lsn| Message::Commit {
+            flags: 0,
+            commit_lsn: PgLsn(lsn),
+            end_lsn: PgLsn(lsn + 1),
+            commit_timestamp_us: 0,
+        };
+        for message in [
+            begin(10),
+            Message::Relation(relation),
+            Message::Insert {
+                rel_id: 1,
+                tuple: row("a"),
+            },
+            Message::Insert {
+                rel_id: 1,
+                tuple: row("b"),
+            },
+            commit(10),
+            begin(20),
+            Message::Delete {
+                rel_id: 1,
+                key_or_old: row("a"),
+                is_full_old: true,
+            },
+        ] {
+            apply.apply(&mut db, message).unwrap();
+        }
+        assert!(matches!(
+            apply.apply(&mut db, commit(20)),
+            Err(CdcError::Identity)
+        ));
+        let state: (i64, i64) = db
+            .query_row(
+                "SELECT confirmed_lsn, (SELECT count(*) FROM people WHERE id = 7)
+             FROM main._archway_cdc_state WHERE slot_name = 'people_slot'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (11, 2));
+    }
 }
