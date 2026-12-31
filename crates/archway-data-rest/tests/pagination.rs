@@ -15,13 +15,13 @@ type Params = BTreeMap<String, String>;
 
 async fn serve(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     base
 }
 
 async fn source(app: Router, stream: Value) -> RestSourceSpec {
-    let base = serve(app).await;
+    let base = format!("{}/api/v1", serve(app).await);
     serde_json::from_value(json!({"schema":"archway.rest-source/1","name":"example","base_url":base,"streams":[stream]})).unwrap()
 }
 
@@ -319,6 +319,50 @@ async fn incremental_filter_template_binds_the_saved_watermark_on_the_wire() {
 }
 
 #[tokio::test]
+async fn stripe_refreshes_a_subscription_and_its_items_after_creation() {
+    let mut spec = archway_data_rest::generate_erd_pack("stripe").unwrap().spec;
+    spec.streams
+        .retain(|s| matches!(s.name.as_str(), "subscriptions" | "subscription_items"));
+    spec.auth = archway_data_rest::AuthSpec::None;
+    let db = tempfile::tempdir().unwrap();
+    let path = db.path().join("db");
+    for (status, quantity) in [("active", 1_i64), ("canceled", 2)] {
+        let router = Router::new()
+            .route(
+                "/v1/subscriptions",
+                get(move |Query(q): Query<Params>| async move {
+                    assert!(!q.contains_key("created[gte]"));
+                    assert_eq!(q["status"], "all");
+                    Json(json!({"has_more":false,"data":[
+                        {"id":"sub_old","created":1735689600,"status":status}
+                    ]}))
+                }),
+            )
+            .route(
+                "/v1/subscription_items",
+                get(move |Query(q): Query<Params>| async move {
+                    assert_eq!(q["subscription"], "sub_old");
+                    Json(json!({"has_more":false,"data":[{"id":"si_old","quantity":quantity}]}))
+                }),
+            );
+        spec.base_url = serve(router).await;
+        RestSourceExecutor::sync(&spec, &Params::new(), &path, "raw", options())
+            .await
+            .unwrap();
+        let conn = duckdb::Connection::open(&path).unwrap();
+        let row: (String, i64) = conn
+            .query_row(
+                "SELECT s.status, i.quantity FROM stripe_fivetran.subscription_history s
+             JOIN raw.subscription_items i ON s.id = i.subscription_id WHERE s.id = 'sub_old'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (status.into(), quantity));
+    }
+}
+
+#[tokio::test]
 async fn recharge_sends_the_incremental_filter_only_on_the_first_page() {
     let mut spec = archway_data_rest::generate_erd_pack("recharge")
         .unwrap()
@@ -328,7 +372,7 @@ async fn recharge_sends_the_incremental_filter_only_on_the_first_page() {
         Some("2026-01-01T12:00:00Z".into());
     let (send, queries) = std::sync::mpsc::channel();
     let router = Router::new().route(
-        "/api/v1/customers",
+        "/customers",
         get(move |Query(q): Query<Params>| async move {
             let first = !q.contains_key("cursor");
             send.send(q).unwrap();

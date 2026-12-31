@@ -1,5 +1,5 @@
 use super::*;
-use ColumnType::{Bigint, Boolean, Decimal, Json, Timestamptz, Varchar};
+use ColumnType::{Bigint, Boolean, Date, Decimal, Json, Timestamptz, Varchar};
 
 // Keep each wire path, projected name and DuckDB type together.
 type Column<'a> = (&'a str, &'a str, ColumnType);
@@ -41,7 +41,11 @@ fn stripe_list(name: &str, table: EntityBlueprint, rows: Value) -> StreamBluepri
 }
 
 fn stripe_created(name: &str, table: EntityBlueprint, rows: Value) -> StreamBlueprint {
-    stripe_list(name, table.cursor("created_at"), rows).incremental(since(
+    stripe_list(name, table.cursor("created_at"), rows)
+}
+
+fn stripe_incremental(name: &str, table: EntityBlueprint, rows: Value) -> StreamBlueprint {
+    stripe_created(name, table, rows).incremental(since(
         "created",
         "created[gte]",
         CursorFormat::EpochSeconds,
@@ -122,7 +126,7 @@ pub(super) fn stripe() -> ErdBlueprint {
                "unit_amount":900,"type":"recurring","billing_scheme":"per_unit",
                "recurring":{"interval":"month","interval_count":1},"created":1735689600,"metadata":{}}]),
     );
-    let balance_transactions = stripe_created(
+    let balance_transactions = stripe_incremental(
         "balance_transactions",
         projected(
             "balance_transaction",
@@ -236,7 +240,7 @@ pub(super) fn stripe() -> ErdBlueprint {
                "paid":true,"captured":true,"refunded":false,"failure_code":null,"failure_message":null,
                "description":"Subscription","created":1735776000,"metadata":{}}]),
     );
-    let refunds = stripe_created(
+    let refunds = stripe_incremental(
         "refunds",
         projected(
             "refund",
@@ -455,7 +459,7 @@ pub(super) fn stripe() -> ErdBlueprint {
     .parent(parent_id("subscriptions", "subscription_id"))
     .query(&[("subscription", "{subscription_id}"), ("limit", "100")]);
     subscription_items.spec.max_pages = 10_000;
-    let credit_notes = stripe_created(
+    let credit_notes = stripe_incremental(
         "credit_notes",
         projected(
             "credit_note",
@@ -496,6 +500,11 @@ pub(super) fn stripe() -> ErdBlueprint {
         ],
         vec![
             improvement(
+                "Filtering mutable Stripe objects by creation time",
+                "Invoice and subscription records include status and line items that can change after creation.",
+                "Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions, refunds and credit_notes use created[gte] with a five-minute lookback.",
+            ),
+            improvement(
                 "Wide billing records",
                 "CHARGE flattens billing details and shipping fields alongside payment amounts.",
                 "Project payment amounts and accounting keys. Keep billing and shipping addresses in raw JSON.",
@@ -524,7 +533,12 @@ fn recharge_list(name: &str, table: EntityBlueprint, row: Value) -> StreamBluepr
         json!({(resource):[row],"next_cursor":null}),
     )
     .query(&[("limit", "250")])
-    .pagination(cursor("next_cursor", "cursor"))
+    .pagination(PaginationSpec::Cursor {
+        next_path: "next_cursor".into(),
+        param: "cursor".into(),
+        location: CursorLocation::QueryParam,
+        omit_incremental_on_next_page: true,
+    })
     .incremental(since("updated_at", "updated_at_min", CursorFormat::Iso8601))
 }
 
@@ -633,7 +647,7 @@ pub(super) fn recharge() -> ErdBlueprint {
                 col("order_interval_frequency", Bigint),
                 col("order_interval_unit", Varchar),
                 col("charge_interval_frequency", Bigint),
-                col("next_charge_scheduled_at", Timestamptz),
+                col("next_charge_scheduled_at", Date),
                 col("cancelled_at", Timestamptz),
                 col("cancellation_reason", Varchar),
                 col("properties", Json),
@@ -650,7 +664,7 @@ pub(super) fn recharge() -> ErdBlueprint {
                "product_title":"Monthly box","variant_title":"Blue","external_product_id":{"ecommerce":"502"},
                "external_variant_id":{"ecommerce":"503"},"price":"9.00","quantity":1,
                "order_interval_frequency":"1","order_interval_unit":"month","charge_interval_frequency":1,
-               "next_charge_scheduled_at":"2025-02-03T00:00:00Z","cancelled_at":null,"cancellation_reason":null,
+               "next_charge_scheduled_at":"2026-02-01","cancelled_at":null,"cancellation_reason":null,
                "properties":[{"name":"color","value":"blue"}],"created_at":"2025-01-02T00:00:00Z",
                "updated_at":"2025-01-03T00:00:00Z"}),
     );
@@ -676,7 +690,7 @@ pub(super) fn recharge() -> ErdBlueprint {
                 col("total_tax", Decimal),
                 col("total_refunds", Decimal),
                 col("total_price", Decimal),
-                col("scheduled_at", Timestamptz),
+                col("scheduled_at", Date),
                 col("processed_at", Timestamptz),
                 col("created_at", Timestamptz),
                 col("updated_at", Timestamptz),
@@ -689,8 +703,8 @@ pub(super) fn recharge() -> ErdBlueprint {
         json!({"id":403,"customer":{"id":401},"address_id":404,"external_order_id":{"ecommerce":"504"},
                "status":"success","type":"recurring","currency":"USD","subtotal_price":"9.00",
                "total_discounts":"0.00","total_tax":"0.00","total_refunds":"0.00","total_price":"9.00",
-               "scheduled_at":"2025-01-03T00:00:00Z","processed_at":"2025-01-03T01:00:00Z",
-               "created_at":"2025-01-03T00:00:00Z","updated_at":"2025-01-04T00:00:00Z","line_items":[line]}),
+               "scheduled_at":"2026-01-15","processed_at":"2026-01-15T01:00:00+00:00",
+               "created_at":"2026-01-15T00:00:00Z","updated_at":"2026-01-16T00:00:00+00:00","line_items":[line]}),
     )
     .child(
         "line_items",
@@ -716,7 +730,7 @@ pub(super) fn recharge() -> ErdBlueprint {
                 col("total_discounts", Decimal),
                 col("total_tax", Decimal),
                 col("total_price", Decimal),
-                col("scheduled_at", Timestamptz),
+                col("scheduled_at", Date),
                 col("processed_at", Timestamptz),
                 col("created_at", Timestamptz),
                 col("updated_at", Timestamptz),
@@ -729,8 +743,8 @@ pub(super) fn recharge() -> ErdBlueprint {
         json!({"id":405,"customer":{"id":401},"address_id":404,"charge":{"id":403},
                "external_order_id":{"ecommerce":"504"},"status":"success","type":"recurring","currency":"USD",
                "subtotal_price":"9.00","total_discounts":"0.00","total_tax":"0.00","total_price":"9.00",
-               "scheduled_at":"2025-01-03T00:00:00Z","processed_at":"2025-01-03T01:00:00Z",
-               "created_at":"2025-01-03T01:00:00Z","updated_at":"2025-01-04T00:00:00Z","line_items":[line]}),
+               "scheduled_at":"2026-01-15T00:00:00","processed_at":"2026-01-15T01:00:00",
+               "created_at":"2026-01-15T01:00:00+00:00","updated_at":"2026-01-16T00:00:00","line_items":[line]}),
     )
     .child("line_items", "order_id", recharge_lines("order", "order_id", &[]));
     let discounts = recharge_list(
@@ -778,7 +792,7 @@ pub(super) fn recharge() -> ErdBlueprint {
                 col("variant_title", Varchar),
                 col("price", Decimal),
                 col("quantity", Bigint),
-                col("next_charge_scheduled_at", Timestamptz),
+                col("next_charge_scheduled_at", Date),
                 col("properties", Json),
                 col("created_at", Timestamptz),
                 col("updated_at", Timestamptz),
@@ -787,7 +801,7 @@ pub(super) fn recharge() -> ErdBlueprint {
         .fk("customer_id", "customers.id")
         .fk("address_id", "addresses.id"),
         json!({"id":407,"customer_id":401,"address_id":404,"sku":"ADD","product_title":"Add-on",
-               "variant_title":"Small","price":"2.7500","quantity":2,"next_charge_scheduled_at":"2025-02-03T00:00:00Z",
+               "variant_title":"Small","price":"2.7500","quantity":2,"next_charge_scheduled_at":"2026-02-01T00:00:00",
                "properties":[],"created_at":"2025-01-03T00:00:00Z","updated_at":"2025-01-04T00:00:00Z"}),
     );
     blueprint(

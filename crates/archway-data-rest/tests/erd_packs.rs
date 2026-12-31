@@ -470,13 +470,27 @@ fn commerce_lists_use_provider_limits_and_incremental_fields() {
     let recharge = generate_erd_pack("recharge").unwrap();
     for stream in &recharge.spec.streams {
         assert_eq!(stream.query_params["limit"], "250");
+        match stream.name.as_str() {
+            "subscriptions" | "one_times" => {
+                assert_eq!(
+                    stream.column_types["next_charge_scheduled_at"],
+                    ColumnType::Date
+                );
+            }
+            "charges" | "orders" => {
+                assert_eq!(stream.column_types["scheduled_at"], ColumnType::Date)
+            }
+            _ => {}
+        }
         if stream.name == "one_times" {
             assert_eq!(stream.path, "/onetimes");
             assert_eq!(stream.records_path, "onetimes");
         }
         assert!(matches!(
             &stream.pagination,
-            PaginationSpec::Cursor { next_path, param, location: CursorLocation::QueryParam, .. }
+            PaginationSpec::Cursor {
+                next_path, param, location: CursorLocation::QueryParam, omit_incremental_on_next_page: true,
+            }
                 if next_path == "next_cursor" && param == "cursor"
         ));
         let inc = stream.incremental.as_ref().unwrap();
@@ -511,12 +525,14 @@ async fn commerce_replays_send_lookbacks_and_join_typed_child_views() {
             "orders",
             "/orders",
             "updated_at_min",
-            "2025-01-03T23:55:00Z",
+            "2026-01-15T23:55:00Z",
             r#"SELECT count(*) FROM raw.orders o
                JOIN raw.order_line_items i ON i.order_id=o.id
                JOIN recharge_fivetran."order" v ON o.id=v.id
                JOIN recharge_fivetran.order_line_item l ON o.id=l.order_id
                WHERE v."type"=o.order_type AND o.charge_id=403 AND o.customer_id=401
+                 AND typeof(o.scheduled_at)='DATE' AND o.scheduled_at=DATE '2026-01-15'
+                 AND o.processed_at=TIMESTAMPTZ '2026-01-15 01:00:00+00'
                  AND typeof(o.updated_at)='TIMESTAMP WITH TIME ZONE'
                  AND typeof(i.order_id)='BIGINT' AND typeof(i.properties)='JSON'
                  AND typeof(i.unit_price)='DECIMAL(18,4)' AND l.unit_price=9.00

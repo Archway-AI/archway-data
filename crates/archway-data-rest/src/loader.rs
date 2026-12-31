@@ -12,7 +12,7 @@ use tokio::sync::mpsc::Receiver;
 
 use crate::{
     ChildTableSpec, ColumnType, RestError, RestStreamSpec, Result, WriteDisposition, private_dir,
-    spec::{MAX_PROMOTED_COLUMNS, field, identifier, scalar},
+    spec::{MAX_PROMOTED_COLUMNS, field, identifier, parse_iso_timestamp, scalar},
 };
 
 pub(crate) enum Batch {
@@ -140,10 +140,10 @@ impl ColumnType {
                 let date = match text.len() {
                     8 => NaiveDate::parse_from_str(text, "%Y%m%d"),
                     10 => NaiveDate::parse_from_str(text, "%Y-%m-%d"),
-                    19 => {
+                    19 if text.as_bytes()[10] == b' ' => {
                         NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").map(|dt| dt.date())
                     }
-                    _ => DateTime::parse_from_rfc3339(text).map(|dt| dt.date_naive()),
+                    _ => parse_iso_timestamp(text).map(|dt| dt.date_naive()),
                 }
                 .map_err(|_| invalid())?;
                 date.to_string()
@@ -387,7 +387,7 @@ fn utc_timestamp(value: &Value) -> Result<Option<String>> {
         }
         .ok_or_else(invalid)?
     } else {
-        DateTime::parse_from_rfc3339(&text)
+        parse_iso_timestamp(&text)
             .or_else(|_| DateTime::parse_from_str(&text, "%Y-%m-%dT%H:%M:%S%.f%z"))
             .map_err(|_| invalid())?
             .to_utc()

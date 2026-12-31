@@ -147,6 +147,7 @@ fn search(stream: RestStreamSpec, next_path: String, body: serde_json::Value) ->
             next_path,
             param: "after".into(),
             location: CursorLocation::JsonBodyPlaceholder,
+            omit_incremental_on_next_page: false,
         },
         ..stream
     }

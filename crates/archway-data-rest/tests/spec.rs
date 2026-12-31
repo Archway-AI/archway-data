@@ -523,6 +523,38 @@ fn default_view_schema_accepts_the_longest_source_name() {
 }
 
 #[test]
+fn omitting_incremental_filters_on_cursor_pages_is_opt_in_and_v2_only() {
+    let mut source = valid();
+    let flag = "omit_incremental_on_next_page";
+    source["streams"][0]["pagination"] = json!({
+        "type":"cursor", "next_path":"next", "param":"cursor", "location":"query_param"
+    });
+    let original = source["streams"][0]["pagination"].clone();
+    for explicit_false in [false, true] {
+        if explicit_false {
+            source["streams"][0]["pagination"][flag] = json!(false);
+        }
+        let spec: RestSourceSpec = serde_json::from_value(source.clone()).unwrap();
+        spec.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&spec.streams[0].pagination).unwrap(),
+            original
+        );
+    }
+    source["streams"][0]["pagination"][flag] = json!(true);
+    assert!(serde_json::from_value::<RestSourceSpec>(source.clone()).is_err());
+    source["schema"] = json!("archway.rest-source/2");
+    let mut spec: RestSourceSpec = serde_json::from_value(source).unwrap();
+    spec.validate().unwrap();
+    assert_eq!(
+        serde_json::to_value(&spec.streams[0].pagination).unwrap()[flag],
+        true
+    );
+    spec.schema = "archway.rest-source/1".into();
+    assert!(spec.validate().is_err());
+}
+
+#[test]
 fn cursor_templates_require_v2_a_placeholder_and_no_control_characters() {
     let mut spec = valid();
     spec["streams"][0]["incremental"] = json!({
