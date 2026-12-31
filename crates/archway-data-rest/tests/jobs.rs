@@ -1,0 +1,268 @@
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use archway_data_rest::{
+    ExecutionOptions, HttpMethod, RestError, RestSourceExecutor, RestSourceSpec,
+};
+use axum::{
+    Json, Router,
+    extract::{Path, Query},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+};
+use duckdb::Connection;
+use serde_json::{Value, json};
+
+fn options() -> ExecutionOptions {
+    ExecutionOptions {
+        allow_loopback_http: true,
+        ..Default::default()
+    }
+}
+
+async fn source(router: Router, format: &str) -> RestSourceSpec {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = router.route(
+        "/api/jobs",
+        post(
+            |Query(query): Query<BTreeMap<String, String>>, Json(body): Json<Value>| async move {
+                if query.get("kind").map(String::as_str) != Some("orders")
+                    || body != json!({"range":"month"})
+                {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                Ok(Json(json!({"job":{"id":42}})))
+            },
+        ),
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    serde_json::from_value(json!({
+        "schema":"archway.rest-source/2", "name":"exports", "base_url":format!("http://{addr}/api"),
+        "streams":[{
+            "name":"report", "primary_key":["id"], "write_disposition":"merge",
+            "query_params":{"kind":"orders"}, "headers":{"X-Report":"monthly"},
+            "async_job":{
+                "submit_path":"/jobs", "submit_method":"POST", "submit_body":{"range":"month"},
+                "job_id_path":"job.id", "poll_path":"/jobs/{job_id}", "status_path":"job.state",
+                "done_values":["done"], "failed_values":["failed"], "download_url_path":"result.url",
+                "format":format, "poll_interval_ms":1, "max_polls":2
+            }
+        }]
+    })).unwrap()
+}
+
+#[tokio::test]
+async fn downloads_json_ndjson_and_csv_after_polling() {
+    for (format, payload, expected) in [
+        (
+            "json",
+            r#"{"data":[{"id":"01","note":"first"},{"id":"02","note":"second"}]}"#,
+            "first",
+        ),
+        (
+            "ndjson",
+            "{\"id\":\"01\",\"note\":\"first\"}\r\n\n{\"id\":\"02\",\"note\":\"second\"}",
+            "first",
+        ),
+        (
+            "csv",
+            "id,note\r\n01,\"quoted, \"\"text\"\"\r\nnext line\"\r\n02,second\r\n",
+            "quoted, \"text\"\r\nnext line",
+        ),
+    ] {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let count = polls.clone();
+        let poll = get(move |headers: HeaderMap| {
+            let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    return Json(json!({"job":{"state":"pending"}}));
+                }
+                let url = match format {
+                    "json" => format!(
+                        "http://{}/api/results/42",
+                        headers["host"].to_str().unwrap()
+                    ),
+                    "ndjson" => "/api/results/42".into(),
+                    _ => String::new(),
+                };
+                Json(json!({"job":{"state":"done"}, "result":{"url":url}}))
+            }
+        });
+        let router = Router::new().route("/api/jobs/42", poll).route(
+            "/api/results/42",
+            get(move |headers: HeaderMap| async move {
+                if headers.get("x-report").is_some_and(|h| h == "monthly") {
+                    Ok(payload)
+                } else {
+                    Err(StatusCode::BAD_REQUEST)
+                }
+            }),
+        );
+        let mut spec = source(router, format).await;
+        if format == "json" {
+            spec.streams[0].records_path = "data".into();
+        } else if format == "csv" {
+            let job = spec.streams[0].async_job.as_mut().unwrap();
+            job.download_url_path = None;
+            job.download_path = Some("/results/{job_id}".into());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("export.duckdb");
+        let receipt =
+            RestSourceExecutor::sync(&spec, &BTreeMap::new(), &path, "reports", options())
+                .await
+                .unwrap();
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            (
+                receipt.requests_made,
+                receipt.pages_fetched,
+                receipt.rows_loaded
+            ),
+            (4, 1, 2)
+        );
+        let db = Connection::open(path).unwrap();
+        let rows: (String, String) = db.query_row(
+            "SELECT min(note) FILTER (WHERE id='01'), min(note) FILTER (WHERE id='02') FROM reports.report",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(rows, (expected.into(), "second".into()));
+    }
+}
+
+#[tokio::test]
+async fn get_submission_uses_initial_cursor_and_escapes_job_id() {
+    let router = Router::new()
+        .route(
+            "/api/start",
+            get(|Query(query): Query<BTreeMap<String, String>>| async move {
+                if query.get("since").is_none_or(|value| value != "100") {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                Ok(Json(json!({"job":{"id":"a/b?x=1"}})))
+            }),
+        )
+        .route(
+            "/api/jobs/{id}",
+            get(|Path(id): Path<String>| async move {
+                if id != "a/b?x=1" {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                Ok(Json(
+                    json!({"job":{"state":"done"}, "result":{"url":"/download"}}),
+                ))
+            }),
+        )
+        .route(
+            "/download",
+            get(|| async { Json(json!([{"id":1,"modified":123}])) }),
+        );
+    let mut spec = source(router, "json").await;
+    let stream = &mut spec.streams[0];
+    stream.incremental = Some(serde_json::from_value(json!({
+        "cursor_field":"modified", "cursor_param":"since", "initial_value":"100", "cursor_format":"epoch_seconds"
+    })).unwrap());
+    let job = stream.async_job.as_mut().unwrap();
+    job.submit_method = HttpMethod::Get;
+    job.submit_path = "/start".into();
+    job.submit_body = None;
+    let receipt = RestSourceExecutor::probe(&spec, &BTreeMap::new(), options())
+        .await
+        .unwrap();
+    assert_eq!((receipt.records_found, receipt.requests_made), (1, 3));
+}
+
+#[tokio::test]
+async fn refuses_failed_jobs_exhausted_polls_and_cross_origin_downloads() {
+    for (state, expected_polls, expected_error) in [
+        ("failed", 1, "async job failed"),
+        ("pending", 2, "async job poll limit exceeded"),
+        ("done", 1, "cross-origin job download"),
+    ] {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let count = polls.clone();
+        let router = Router::new().route("/api/jobs/42", get(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Json(json!({"job":{"state":state}, "result":{"url":"http://127.0.0.1:1/data?example=private"}}))
+            }
+        }));
+        let spec = source(router, "json").await;
+        let err = RestSourceExecutor::probe(&spec, &BTreeMap::new(), options())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RestError::Response(message) if message == expected_error));
+        assert_eq!(polls.load(Ordering::SeqCst), expected_polls);
+    }
+}
+
+#[tokio::test]
+async fn deadline_interrupts_a_poll() {
+    let router = Router::new().route(
+        "/api/jobs/42",
+        get(|| async { std::future::pending::<String>().await }),
+    );
+    let mut spec = source(router, "json").await;
+    spec.streams[0].async_job.as_mut().unwrap().timeout_seconds = Some(1);
+    let result = tokio::time::timeout(
+        Duration::from_secs(4),
+        RestSourceExecutor::probe(&spec, &BTreeMap::new(), options()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        result,
+        Err(RestError::Response("async job timed out"))
+    ));
+}
+
+#[tokio::test]
+async fn refuses_malformed_rows_and_oversized_downloads() {
+    for (format, payload) in [
+        ("csv", "id,id\n1,2"),
+        ("csv", "id,note\n1,\"unterminated"),
+        ("csv", "id,note\n1,\"invalid\"suffix"),
+        ("csv", "id,note\n1"),
+        ("ndjson", "{\"id\":1}\nnot-json"),
+        ("ndjson", "{\"id\":1}\n42"),
+        (
+            "csv",
+            "id\n1234567890123456789012345678901234567890123456789012345678901234567890",
+        ),
+    ] {
+        let router = Router::new()
+            .route(
+                "/api/jobs/42",
+                get(|| async {
+                    Json(json!({"job":{"state":"done"}, "result":{"url":"/download"}}))
+                }),
+            )
+            .route("/download", get(move || async move { payload }));
+        let spec = source(router, format).await;
+        let opts = ExecutionOptions {
+            max_response_bytes: 64,
+            ..options()
+        };
+        let err = RestSourceExecutor::probe(&spec, &BTreeMap::new(), opts)
+            .await
+            .unwrap_err();
+        if payload.len() > 64 {
+            assert!(matches!(
+                err,
+                RestError::Response("response exceeds byte limit")
+            ));
+        } else {
+            assert!(
+                matches!(err, RestError::Response(reason) if reason != "response exceeds byte limit")
+            );
+        }
+    }
+}

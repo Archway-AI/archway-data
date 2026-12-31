@@ -158,3 +158,47 @@ async fn reference_example_replays_as_written() {
     assert!(report.passed);
     assert_eq!(report.streams[0].rows_after_second, 1);
 }
+
+#[tokio::test]
+async fn v2_examples_replay_parent_requests_child_tables_and_csv_exports() {
+    let doc = include_str!("../../../docs/declarative-rest-sources.md");
+    let mut examples = doc
+        .split_once("## Version 2")
+        .unwrap()
+        .1
+        .split("```json\n")
+        .skip(1)
+        .map(|s| s.split_once("```").unwrap().0);
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let path = root.join("source.rest.json");
+    fs::write(&path, examples.next().unwrap()).unwrap();
+    fs::write(root.join("shops_page1.json"), r#"[{"id":10},{"id":11}]"#).unwrap();
+    for n in [1, 2] {
+        let row = json!([{"id":n,"customer":{"id":42},"data":{"items":[{"product":{"code":"ABC"}},{"product":{"code":"XYZ"}}]}}]);
+        fs::write(root.join(format!("orders_page{n}.json")), row.to_string()).unwrap();
+    }
+    let report = test_rest_source_offline(&path, &root).await.unwrap();
+    assert!(report.passed && report.secrets_scrubbed);
+    assert_eq!(report.first_sync.requests_made, 3);
+    assert_eq!(report.streams[1].rows_after_second, 2);
+    assert_eq!(report.streams[1].duplicate_merge_keys, 0);
+
+    fs::write(&path, examples.next().unwrap()).unwrap();
+    for (n, text) in [
+        (1, r#"{"job":{"id":"42"}}"#),
+        (
+            2,
+            r#"{"job":{"status":"ready"},"result":{"url":"/download"}}"#,
+        ),
+        (3, "id,description\r\n01,\"blue, large\"\r\n02,small\r\n"),
+    ] {
+        fs::write(root.join(format!("sales_page{n}.json")), text).unwrap();
+    }
+    let report = test_rest_source_offline(&path, &root).await.unwrap();
+    assert!(report.passed && report.secrets_scrubbed);
+    assert_eq!(report.probe.records_found, 2);
+    assert_eq!(report.probe.requests_made, 3);
+    assert_eq!(report.second_sync.requests_made, 3);
+    assert_eq!(report.streams[0].rows_after_second, 2);
+}

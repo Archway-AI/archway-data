@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use archway_data_core::fs_safe::protect_duckdb_files;
 use chrono::Utc;
@@ -8,7 +11,7 @@ use tokio::sync::mpsc::Receiver;
 
 use crate::{
     RestError, RestStreamSpec, Result, WriteDisposition, private_dir,
-    spec::{field, identifier, scalar},
+    spec::{MAX_PROMOTED_COLUMNS, field, identifier, scalar},
 };
 
 pub(crate) enum Batch {
@@ -63,22 +66,6 @@ pub(crate) fn cursor(conn: &Connection, dataset: &str, stream: &str) -> Result<O
         .flatten())
 }
 
-fn primary_key(record: &Value, stream: &RestStreamSpec) -> Result<Option<String>> {
-    if stream.primary_key.is_empty() {
-        return Ok(None);
-    }
-    let mut parts = Vec::new();
-    for path in &stream.primary_key {
-        let part = field(record, path)
-            .filter(|v| v.is_boolean() || v.is_number() || v.is_string())
-            .ok_or(RestError::Response("missing or non-scalar primary key"))?;
-        parts.push(part);
-    }
-    Ok(Some(
-        serde_json::to_string(&parts).map_err(|_| RestError::Database)?,
-    ))
-}
-
 struct Column {
     name: String,
     existing_type: Option<String>,
@@ -87,89 +74,232 @@ struct Column {
 
 type Columns = BTreeMap<String, Column>;
 
-fn promoted(record: &Value, columns: &mut Columns) -> Result<SqlValue> {
-    let mut values = BTreeMap::new();
-    for (name, value) in record
-        .as_object()
-        .ok_or(RestError::Response("record must be an object"))?
-    {
-        if identifier(name).is_err() {
-            continue;
+struct Table<'a> {
+    name: &'a str,
+    keys: &'a [String],
+    aliases: &'a BTreeMap<String, String>,
+    targets: BTreeSet<String>,
+    columns: Columns,
+}
+
+impl<'a> Table<'a> {
+    fn new(
+        conn: &Connection,
+        dataset: &str,
+        name: &'a str,
+        keys: &'a [String],
+        aliases: &'a BTreeMap<String, String>,
+        injected: Option<&str>,
+    ) -> Result<Self> {
+        let mut columns = table_columns(conn, dataset, name)?;
+        for name in aliases.values().map(String::as_str).chain(injected) {
+            columns
+                .entry(name.to_ascii_lowercase())
+                .or_insert_with(|| Column::new(name));
         }
-        let sql_type = match value {
-            Value::Bool(_) => "BOOLEAN",
-            Value::Number(n) if n.is_i64() => "BIGINT",
-            Value::Number(n) if n.is_f64() => "DOUBLE",
-            Value::Number(_) | Value::String(_) => "VARCHAR",
-            _ => continue,
-        };
-        let key = name.to_ascii_lowercase();
-        if columns.len() >= 512 && !columns.contains_key(&key) {
-            continue;
+        if columns.len() > MAX_PROMOTED_COLUMNS && (!aliases.is_empty() || injected.is_some()) {
+            return Err(RestError::Invalid("promoted column limit"));
         }
-        let column = columns.entry(key.clone()).or_insert_with(|| Column {
-            name: name.clone(),
+        Ok(Self {
+            name,
+            keys,
+            aliases,
+            targets: aliases
+                .values()
+                .map(|target| target.to_ascii_lowercase())
+                .collect(),
+            columns,
+        })
+    }
+
+    fn key_parts<'r>(&self, record: &'r Value) -> Result<Vec<&'r Value>> {
+        self.keys
+            .iter()
+            .map(|path| {
+                field(record, path)
+                    .filter(|v| !v.is_object() && !v.is_array())
+                    .or_else(|| {
+                        let (source, _) =
+                            self.aliases.iter().find(|(_, target)| *target == path)?;
+                        field(record, source)
+                    })
+                    .filter(|v| v.is_boolean() || v.is_number() || v.is_string())
+                    .ok_or(RestError::Response("missing or non-scalar primary key"))
+            })
+            .collect()
+    }
+
+    fn promoted(&mut self, record: &Value) -> Result<SqlValue> {
+        let fields = record
+            .as_object()
+            .ok_or(RestError::Response("record must be an object"))?;
+        let mut values = BTreeMap::new();
+        for (source, target) in self.aliases {
+            if let Some(value) = field(record, source).filter(|v| !v.is_null()) {
+                if value.is_array() || value.is_object() {
+                    return Err(RestError::Response("non-scalar mapped field"));
+                }
+                promote(target, value, &mut self.columns, &mut values);
+            }
+        }
+        for (name, value) in fields {
+            if identifier(name).is_err() || self.aliases.contains_key(name) {
+                continue;
+            }
+            if !self.targets.is_empty()
+                && !value.is_object()
+                && !value.is_array()
+                && self.targets.contains(&name.to_ascii_lowercase())
+            {
+                return Err(RestError::Response("mapped column collision"));
+            }
+            promote(name, value, &mut self.columns, &mut values);
+        }
+        if values.is_empty() {
+            return Ok(SqlValue::Null);
+        }
+        let entries = values
+            .into_iter()
+            .map(|(key, value)| (SqlValue::Text(key), SqlValue::Text(value)))
+            .collect::<Vec<_>>();
+        Ok(SqlValue::Map(entries.into()))
+    }
+}
+
+impl Column {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
             existing_type: None,
             batch_type: None,
-        });
-        let batch_type = column.batch_type.get_or_insert(sql_type);
-        if *batch_type != sql_type {
-            *batch_type = "VARCHAR";
         }
-        values
-            .entry(key)
-            .or_insert_with(|| scalar(value).unwrap_or_default());
     }
-    if values.is_empty() {
-        return Ok(SqlValue::Null);
+}
+
+fn promote(
+    name: &str,
+    value: &Value,
+    columns: &mut Columns,
+    values: &mut BTreeMap<String, String>,
+) {
+    let sql_type = match value {
+        Value::Bool(_) => "BOOLEAN",
+        Value::Number(n) if n.is_i64() => "BIGINT",
+        Value::Number(n) if n.is_f64() => "DOUBLE",
+        Value::Number(_) | Value::String(_) => "VARCHAR",
+        _ => return,
+    };
+    let key = name.to_ascii_lowercase();
+    if columns.len() >= MAX_PROMOTED_COLUMNS && !columns.contains_key(&key) {
+        return;
     }
-    let entries = values
-        .into_iter()
-        .map(|(key, value)| (SqlValue::Text(key), SqlValue::Text(value)))
-        .collect::<Vec<_>>();
-    Ok(SqlValue::Map(entries.into()))
+    let column = columns
+        .entry(key.clone())
+        .or_insert_with(|| Column::new(name));
+    let batch_type = column.batch_type.get_or_insert(sql_type);
+    if *batch_type != sql_type {
+        *batch_type = "VARCHAR";
+    }
+    values
+        .entry(key)
+        .or_insert_with(|| scalar(value).unwrap_or_default());
+}
+
+fn encode_key(parts: &[&Value]) -> Result<Option<String>> {
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(parts)
+        .map(Some)
+        .map_err(|_| RestError::Database)
 }
 
 fn stage(
     conn: &Connection,
     stream: &RestStreamSpec,
     mut pages: Receiver<Batch>,
-    columns: &mut Columns,
+    tables: &mut [Table<'_>],
 ) -> Result<Option<String>> {
     conn.execute_batch(
         "CREATE TEMP TABLE _archway_rest_stage (
-           seq BIGINT, _archway_pk VARCHAR, _archway_cursor VARCHAR,
+           table_id BIGINT, seq BIGINT, parent_seq BIGINT, _archway_parent_pk VARCHAR,
+           _archway_array_index BIGINT, _archway_pk VARCHAR, _archway_cursor VARCHAR,
            _archway_extracted_at VARCHAR, _archway_raw_json VARCHAR, fields MAP(VARCHAR, VARCHAR)
          )",
     )?;
     let mut appender = conn.appender_to_catalog_and_db("_archway_rest_stage", "temp", "main")?;
     let mut seq = 0_i64;
     while let Some(batch) = pages.blocking_recv() {
-        match batch {
-            Batch::Page(records) => {
-                let extracted = Utc::now().to_rfc3339();
-                for record in records {
-                    let pk = primary_key(&record, stream)?;
-                    let cursor = stream
-                        .incremental
-                        .as_ref()
-                        .and_then(|inc| field(&record, &inc.cursor_field))
-                        .and_then(scalar);
-                    let fields = promoted(&record, columns)?;
-                    appender.append_row(params![
-                        seq,
-                        pk,
-                        cursor,
-                        extracted,
-                        record.to_string(),
-                        fields
-                    ])?;
-                    seq += 1;
-                }
-            }
+        let records = match batch {
+            Batch::Page(records) => records,
             Batch::Commit(cursor) => {
                 appender.flush()?;
                 return Ok(cursor);
+            }
+        };
+        let extracted = Utc::now().to_rfc3339();
+        for record in records {
+            let parts = tables[0].key_parts(&record)?;
+            let parent_pk = encode_key(&parts)?;
+            let parent_seq = seq;
+            let cursor = stream
+                .incremental
+                .as_ref()
+                .and_then(|inc| field(&record, &inc.cursor_field))
+                .and_then(scalar);
+            let mut append = |table_id: usize,
+                              row: &Value,
+                              pk: &Option<String>,
+                              index: Option<i64>,
+                              fields: SqlValue|
+             -> Result<()> {
+                appender.append_row(params![
+                    table_id as i64,
+                    seq,
+                    parent_seq,
+                    parent_pk,
+                    index,
+                    pk,
+                    cursor,
+                    extracted,
+                    row.to_string(),
+                    fields
+                ])?;
+                seq += 1;
+                Ok(())
+            };
+            append(0, &record, &parent_pk, None, tables[0].promoted(&record)?)?;
+            for (i, child) in stream.child_tables.iter().enumerate() {
+                let items = match field(&record, &child.array_path) {
+                    None | Some(Value::Null) => continue,
+                    Some(Value::Array(items)) => items,
+                    _ => return Err(RestError::Response("expected child array")),
+                };
+                let fk = match parts.as_slice() {
+                    [part] => (*part).clone(),
+                    _ => Value::String(
+                        parent_pk
+                            .clone()
+                            .ok_or(RestError::Invalid("missing parent key"))?,
+                    ),
+                };
+                let table = &mut tables[i + 1];
+                for (index, item) in items.iter().enumerate() {
+                    let mut row = item.clone();
+                    let obj = row
+                        .as_object_mut()
+                        .ok_or(RestError::Response("expected child object"))?;
+                    if obj.keys().any(|key| {
+                        key.eq_ignore_ascii_case(&child.parent_fk_column)
+                            || key.eq_ignore_ascii_case("_archway_array_index")
+                    }) {
+                        return Err(RestError::Response("child column collision"));
+                    }
+                    obj.insert(child.parent_fk_column.clone(), fk.clone());
+                    obj.insert("_archway_array_index".to_owned(), Value::from(index));
+                    let pk = encode_key(&table.key_parts(&row)?)?;
+                    append(i + 1, &row, &pk, Some(index as i64), table.promoted(&row)?)?;
+                }
             }
         }
     }
@@ -197,15 +327,23 @@ fn table_columns(conn: &Connection, dataset: &str, stream: &str) -> Result<Colum
         .collect::<duckdb::Result<_>>()?)
 }
 
-fn evolve(conn: &Connection, target: &str, columns: Columns) -> Result<String> {
+fn evolve(conn: &Connection, target: &str, columns: Columns, child: bool) -> Result<String> {
+    let metadata = if child {
+        ", _archway_parent_pk VARCHAR, _archway_array_index BIGINT"
+    } else {
+        ""
+    };
     conn.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS {target} (
           _archway_pk VARCHAR, _archway_cursor VARCHAR, _archway_extracted_at VARCHAR,
-          _archway_raw_json VARCHAR
+          _archway_raw_json VARCHAR{metadata}
          )"
     ))?;
     let mut select =
         String::from("_archway_pk, _archway_cursor, _archway_extracted_at, _archway_raw_json");
+    if child {
+        select.push_str(", _archway_parent_pk, _archway_array_index");
+    }
     for (key, column) in columns {
         let Some(sql_type) = column.batch_type else {
             continue;
@@ -225,36 +363,102 @@ fn evolve(conn: &Connection, target: &str, columns: Columns) -> Result<String> {
     Ok(select)
 }
 
+fn write_table(
+    tx: &Connection,
+    target: &str,
+    table_id: usize,
+    columns: Columns,
+    disposition: WriteDisposition,
+    v2: bool,
+) -> Result<()> {
+    let child = table_id != 0;
+    let select = evolve(tx, target, columns, child)?;
+    let rows = format!("FROM _archway_rest_stage WHERE table_id = {table_id}");
+    if child {
+        // A discarded parent version must never contribute children.
+        tx.execute_batch(&format!(
+            "DELETE {rows} AND parent_seq NOT IN
+             (SELECT seq FROM _archway_rest_stage WHERE table_id = 0)"
+        ))?;
+    }
+    match disposition {
+        WriteDisposition::Merge => {
+            if child {
+                tx.execute_batch(&format!(
+                    "DELETE FROM {target} WHERE _archway_parent_pk IN
+                     (SELECT _archway_pk FROM _archway_rest_stage WHERE table_id = 0)"
+                ))?;
+            }
+            tx.execute_batch(&format!(
+                "DELETE {rows} AND seq NOT IN (SELECT max(seq) {rows} GROUP BY _archway_pk);
+                 DELETE FROM {target} WHERE _archway_pk IN (SELECT _archway_pk {rows})"
+            ))?;
+        }
+        WriteDisposition::Replace => tx.execute_batch(&format!("DELETE FROM {target}"))?,
+        WriteDisposition::Append if v2 => {
+            let key = "coalesce(_archway_pk, _archway_raw_json)";
+            tx.execute_batch(&format!(
+                "DELETE {rows} AND seq NOT IN (SELECT min(seq) {rows} GROUP BY {key});
+                 DELETE {rows} AND {key} IN (SELECT {key} FROM {target})"
+            ))?;
+        }
+        WriteDisposition::Append => {}
+    }
+    tx.execute_batch(&format!(
+        "INSERT INTO {target} BY NAME SELECT {select} {rows}"
+    ))?;
+    Ok(())
+}
+
 pub(crate) fn load(
     conn: &mut Connection,
     dataset: &str,
     stream: &RestStreamSpec,
     pages: Receiver<Batch>,
+    v2: bool,
 ) -> Result<(u64, u64)> {
     let tx = conn.transaction()?;
     let schema = schema(&tx, dataset)?;
     let target = format!("{schema}.{}", quote(&stream.name));
-    let mut columns = table_columns(&tx, dataset, &stream.name)?;
-    let cursor = stage(&tx, stream, pages, &mut columns)?;
-    let select = evolve(&tx, &target, columns)?;
-    match stream.write_disposition {
-        WriteDisposition::Merge => tx.execute_batch(&format!(
-            "DELETE FROM _archway_rest_stage WHERE seq NOT IN
-               (SELECT max(seq) FROM _archway_rest_stage GROUP BY _archway_pk);
-             DELETE FROM {target} WHERE _archway_pk IN
-               (SELECT _archway_pk FROM _archway_rest_stage)"
-        ))?,
-        WriteDisposition::Replace => tx.execute_batch(&format!("DELETE FROM {target}"))?,
-        WriteDisposition::Append => {}
+    let mut tables = vec![Table::new(
+        &tx,
+        dataset,
+        &stream.name,
+        &stream.primary_key,
+        &stream.column_map,
+        stream
+            .parent_stream
+            .as_ref()
+            .and_then(|p| p.inject_field.as_deref()),
+    )?];
+    for child in &stream.child_tables {
+        tables.push(Table::new(
+            &tx,
+            dataset,
+            &child.name,
+            &child.primary_key,
+            &child.column_map,
+            Some(&child.parent_fk_column),
+        )?);
+    }
+    let cursor = stage(&tx, stream, pages, &mut tables)?;
+    for (id, table) in tables.into_iter().enumerate() {
+        write_table(
+            &tx,
+            &format!("{schema}.{}", quote(table.name)),
+            id,
+            table.columns,
+            stream.write_disposition,
+            v2,
+        )?;
     }
     let counts = tx.query_row(
-        "SELECT count(*),coalesce(sum(strlen(_archway_raw_json)),0)::BIGINT FROM _archway_rest_stage",
-        [], |r| Ok((r.get(0)?,r.get(1)?))
+        "SELECT count(*),coalesce(sum(strlen(_archway_raw_json)),0)::BIGINT
+         FROM _archway_rest_stage WHERE table_id = 0",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    tx.execute_batch(&format!(
-        "INSERT INTO {target} BY NAME SELECT {select} FROM _archway_rest_stage;
-         DROP TABLE _archway_rest_stage"
-    ))?;
+    tx.execute_batch("DROP TABLE _archway_rest_stage")?;
     tx.execute(
         &format!(
             "INSERT INTO {schema}._archway_rest_state

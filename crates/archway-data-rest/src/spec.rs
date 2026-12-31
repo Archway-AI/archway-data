@@ -8,10 +8,13 @@ use url::Url;
 use crate::{RestError::Invalid, Result, http::validate_url};
 
 pub const SOURCE_SCHEMA: &str = "archway.rest-source/1";
+pub const SOURCE_SCHEMA_V2: &str = "archway.rest-source/2";
+pub(crate) const MAX_POLL_INTERVAL_MS: u64 = 60_000;
+pub(crate) const MAX_PROMOTED_COLUMNS: usize = 512;
 type Params = BTreeMap<String, String>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, try_from = "SourceWire")]
 pub struct RestSourceSpec {
     pub schema: String,
     pub name: String,
@@ -23,6 +26,77 @@ pub struct RestSourceSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub probe: Option<ProbeSpec>,
     pub streams: Vec<RestStreamSpec>,
+}
+
+// Retain field presence until the schema is known. Empty collections and
+// explicit nulls must not let a v2 key through a v1 decoder.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceWire {
+    schema: String,
+    name: String,
+    base_url: String,
+    #[serde(default)]
+    default_headers: Params,
+    #[serde(default)]
+    auth: AuthSpec,
+    probe: Option<ProbeSpec>,
+    streams: Vec<StreamWire>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamWire {
+    #[serde(default, deserialize_with = "present")]
+    parent_stream: Option<Option<ParentStreamSpec>>,
+    #[serde(default, deserialize_with = "present")]
+    async_job: Option<Option<AsyncJobSpec>>,
+    #[serde(default, deserialize_with = "present")]
+    column_map: Option<Params>,
+    #[serde(default, deserialize_with = "present")]
+    child_tables: Option<Vec<ChildTableSpec>>,
+    #[serde(flatten)]
+    common: RestStreamSpec,
+}
+
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+impl TryFrom<SourceWire> for RestSourceSpec {
+    type Error = &'static str;
+
+    fn try_from(source: SourceWire) -> std::result::Result<Self, Self::Error> {
+        let mut streams = Vec::with_capacity(source.streams.len());
+        for wire in source.streams {
+            if source.schema == SOURCE_SCHEMA
+                && (wire.parent_stream.is_some()
+                    || wire.async_job.is_some()
+                    || wire.column_map.is_some()
+                    || wire.child_tables.is_some())
+            {
+                return Err("v2 stream field on v1 source");
+            }
+            streams.push(RestStreamSpec {
+                parent_stream: wire.parent_stream.flatten(),
+                async_job: wire.async_job.flatten(),
+                column_map: wire.column_map.unwrap_or_default(),
+                child_tables: wire.child_tables.unwrap_or_default(),
+                ..wire.common
+            });
+        }
+        Ok(Self {
+            schema: source.schema,
+            name: source.name,
+            base_url: source.base_url,
+            default_headers: source.default_headers,
+            auth: source.auth,
+            probe: source.probe,
+            streams,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -74,8 +148,65 @@ pub struct ProbeSpec {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ParentStreamSpec {
+    pub stream: String,
+    pub parent_key: String,
+    pub placeholder: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inject_field: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_parents: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AsyncJobSpec {
+    pub submit_path: String,
+    pub submit_method: HttpMethod,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submit_body: Option<Value>,
+    pub job_id_path: String,
+    pub poll_path: String,
+    pub status_path: String,
+    pub done_values: Vec<String>,
+    pub failed_values: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_url_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_path: Option<String>,
+    pub format: AsyncDownloadFormat,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poll_interval_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_polls: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsyncDownloadFormat {
+    Json,
+    Ndjson,
+    Csv,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChildTableSpec {
+    pub name: String,
+    pub array_path: String,
+    pub parent_fk_column: String,
+    pub primary_key: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub column_map: Params,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RestStreamSpec {
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
     #[serde(default)]
     pub method: HttpMethod,
@@ -99,6 +230,14 @@ pub struct RestStreamSpec {
     pub max_pages: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_records: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_stream: Option<ParentStreamSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub async_job: Option<AsyncJobSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub column_map: Params,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_tables: Vec<ChildTableSpec>,
 }
 
 fn default_max_pages() -> u32 {
@@ -121,6 +260,10 @@ impl Default for RestStreamSpec {
             pagination: PaginationSpec::None,
             max_pages: default_max_pages(),
             max_records: None,
+            parent_stream: None,
+            async_job: None,
+            column_map: Params::new(),
+            child_tables: Vec::new(),
         }
     }
 }
@@ -234,11 +377,15 @@ pub(crate) fn source_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn ascii_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
 pub(crate) fn identifier(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.len() > 64
-        || name.as_bytes()[0].is_ascii_digit()
-        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    if name.len() > 64
+        || !ascii_identifier(name)
         || name.to_ascii_lowercase().starts_with("_archway_")
     {
         return Err(Invalid("SQL identifier"));
@@ -278,6 +425,19 @@ fn header(name: &str, value: &str, credential: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn read_only_query(value: &Value) -> Result<()> {
+    if let Some(items) = value.as_array() {
+        return items.iter().try_for_each(read_only_query);
+    }
+    if let Some(query) = value.get("query").and_then(Value::as_str) {
+        let mut words = query.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        if words.any(|s| matches!(s, "mutation" | "subscription")) {
+            return Err(Invalid("expected a read-only GraphQL query"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_endpoint(
     path: &str,
     method: HttpMethod,
@@ -302,18 +462,6 @@ fn validate_endpoint(
     }
     if method == HttpMethod::Get && body.is_some() {
         return Err(Invalid("GET body"));
-    }
-    fn read_only_query(value: &Value) -> Result<()> {
-        if let Some(items) = value.as_array() {
-            return items.iter().try_for_each(read_only_query);
-        }
-        if let Some(query) = value.get("query").and_then(Value::as_str) {
-            let mut words = query.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-            if words.any(|s| matches!(s, "mutation" | "subscription")) {
-                return Err(Invalid("expected a read-only GraphQL query"));
-            }
-        }
-        Ok(())
     }
     if let Some(body) = body {
         read_only_query(body)?;
@@ -355,7 +503,9 @@ impl RestSourceSpec {
     }
 
     pub(crate) fn validate_for(&self, allow_local: bool) -> Result<()> {
-        if self.schema != SOURCE_SCHEMA || self.streams.is_empty() {
+        if !matches!(self.schema.as_str(), SOURCE_SCHEMA | SOURCE_SCHEMA_V2)
+            || self.streams.is_empty()
+        {
             return Err(Invalid("schema or empty streams"));
         }
         source_name(&self.name)?;
@@ -393,13 +543,159 @@ impl RestSourceSpec {
                 &p.records_path,
             )?
         }
-        let mut names = BTreeSet::new();
+        let mut tables = BTreeSet::new();
+        let mut earlier = BTreeSet::new();
         for s in &self.streams {
-            identifier(&s.name)?;
-            if !names.insert(s.name.to_ascii_lowercase()) {
-                return Err(Invalid("duplicate stream"));
+            if self.schema == SOURCE_SCHEMA
+                && (s.parent_stream.is_some()
+                    || s.async_job.is_some()
+                    || !s.child_tables.is_empty()
+                    || !s.column_map.is_empty())
+            {
+                return Err(Invalid("v2 stream field on v1 source"));
+            }
+            if let Some(parent) = &s.parent_stream
+                && !earlier.contains(parent.stream.as_str())
+            {
+                return Err(Invalid("parent must be an earlier stream"));
+            }
+            for name in std::iter::once(&s.name).chain(s.child_tables.iter().map(|c| &c.name)) {
+                identifier(name)?;
+                if !tables.insert(name.to_ascii_lowercase()) {
+                    return Err(Invalid("duplicate table name"));
+                }
             }
             s.validate()?;
+            earlier.insert(s.name.as_str());
+        }
+        Ok(())
+    }
+}
+
+fn contains_placeholder(body: &Value, token: &str) -> bool {
+    match body {
+        Value::String(s) => s.contains(token),
+        Value::Array(items) => items.iter().any(|v| contains_placeholder(v, token)),
+        Value::Object(obj) => obj.values().any(|v| contains_placeholder(v, token)),
+        _ => false,
+    }
+}
+
+fn validate_columns(map: &Params, injected: Option<&str>) -> Result<()> {
+    if map.len() + usize::from(injected.is_some()) > MAX_PROMOTED_COLUMNS {
+        return Err(Invalid("too many mapped columns"));
+    }
+    let mut names = BTreeSet::new();
+    if let Some(name) = injected {
+        identifier(name)?;
+        names.insert(name.to_ascii_lowercase());
+    }
+    for (source, target) in map {
+        dotted(source)?;
+        identifier(target)?;
+        if injected.is_some_and(|name| name.eq_ignore_ascii_case(source))
+            || !names.insert(target.to_ascii_lowercase())
+        {
+            return Err(Invalid("column collision"));
+        }
+    }
+    Ok(())
+}
+
+impl AsyncJobSpec {
+    fn validate(&self, stream: &RestStreamSpec) -> Result<()> {
+        if stream.body.is_some()
+            || stream.parent_stream.is_some()
+            || !matches!(stream.pagination, PaginationSpec::None)
+        {
+            return Err(Invalid("ambiguous async job configuration"));
+        }
+        if self.format != AsyncDownloadFormat::Json && !stream.records_path.is_empty() {
+            return Err(Invalid("records path requires JSON download"));
+        }
+        let endpoint =
+            |path: &str| validate_endpoint(path, HttpMethod::Get, None, &Params::new(), "");
+        if !stream.path.is_empty() {
+            endpoint(&stream.path)?;
+        }
+        validate_endpoint(
+            &self.submit_path,
+            self.submit_method,
+            self.submit_body.as_ref(),
+            &stream.query_params,
+            &stream.records_path,
+        )?;
+        dotted(&self.job_id_path)?;
+        endpoint(&self.poll_path)?;
+        dotted(&self.status_path)?;
+        match (&self.download_url_path, &self.download_path) {
+            (Some(field), None) => dotted(field)?,
+            (None, Some(path)) => endpoint(path)?,
+            _ => return Err(Invalid("expected exactly one download location")),
+        }
+        if self.done_values.is_empty() {
+            return Err(Invalid("missing completion status"));
+        }
+        let mut statuses = BTreeSet::new();
+        for value in self.done_values.iter().chain(&self.failed_values) {
+            nonempty(value)?;
+            if !statuses.insert(value) {
+                return Err(Invalid("duplicate job status"));
+            }
+        }
+        if self
+            .poll_interval_ms
+            .is_some_and(|n| !(1..=MAX_POLL_INTERVAL_MS).contains(&n))
+            || self.max_polls.is_some_and(|n| !(1..=600).contains(&n))
+            || self
+                .timeout_seconds
+                .is_some_and(|n| !(1..=3600).contains(&n))
+        {
+            return Err(Invalid("async job limits"));
+        }
+        Ok(())
+    }
+}
+
+impl ParentStreamSpec {
+    fn validate(&self, stream: &RestStreamSpec) -> Result<()> {
+        dotted(&self.parent_key)?;
+        if !ascii_identifier(&self.placeholder) {
+            return Err(Invalid("parent placeholder identifier"));
+        }
+        let token = format!("{{{}}}", self.placeholder);
+        if !stream.path.contains(&token)
+            && !stream.query_params.values().any(|v| v.contains(&token))
+            && !stream
+                .body
+                .as_ref()
+                .is_some_and(|body| contains_placeholder(body, &token))
+        {
+            return Err(Invalid("missing parent placeholder"));
+        }
+        if self.max_parents.is_some_and(|n| !(1..=10_000).contains(&n)) {
+            return Err(Invalid("parent limit"));
+        }
+        Ok(())
+    }
+}
+
+impl ChildTableSpec {
+    fn validate(&self, disposition: WriteDisposition) -> Result<()> {
+        dotted(&self.array_path)?;
+        validate_columns(&self.column_map, Some(&self.parent_fk_column))?;
+        if disposition == WriteDisposition::Merge && self.primary_key.is_empty() {
+            return Err(Invalid("child merge requires a primary key"));
+        }
+        let mut keys = BTreeSet::new();
+        for key in &self.primary_key {
+            dotted(key)?;
+            if !keys.insert(key)
+                || (key.to_ascii_lowercase().starts_with("_archway_")
+                    && key != "_archway_array_index")
+            {
+                return Err(Invalid("invalid child primary key"));
+            }
         }
         Ok(())
     }
@@ -407,29 +703,44 @@ impl RestSourceSpec {
 
 impl RestStreamSpec {
     pub(crate) fn body_key(&self, name: &str) -> Result<String> {
-        fn contains(body: &Value, token: &str) -> bool {
-            match body {
-                Value::String(s) => s.contains(token),
-                Value::Array(items) => items.iter().any(|v| contains(v, token)),
-                Value::Object(obj) => obj.values().any(|v| contains(v, token)),
-                _ => false,
-            }
-        }
-        let body = self.body.as_ref().ok_or(Invalid("missing JSON body"))?;
+        let body = self
+            .body
+            .as_ref()
+            .or_else(|| self.async_job.as_ref()?.submit_body.as_ref())
+            .ok_or(Invalid("missing JSON body"))?;
         [placeholder(name), placeholder("cursor")]
             .into_iter()
-            .find(|token| contains(body, token))
+            .find(|token| contains_placeholder(body, token))
             .ok_or(Invalid("missing cursor placeholder"))
     }
 
     fn validate(&self) -> Result<()> {
-        validate_endpoint(
-            &self.path,
-            self.method,
-            self.body.as_ref(),
-            &self.query_params,
-            &self.records_path,
+        if let Some(job) = &self.async_job {
+            job.validate(self)?;
+        } else {
+            validate_endpoint(
+                &self.path,
+                self.method,
+                self.body.as_ref(),
+                &self.query_params,
+                &self.records_path,
+            )?;
+        }
+        if let Some(parent) = &self.parent_stream {
+            parent.validate(self)?;
+        }
+        validate_columns(
+            &self.column_map,
+            self.parent_stream
+                .as_ref()
+                .and_then(|p| p.inject_field.as_deref()),
         )?;
+        if !self.child_tables.is_empty() && self.primary_key.is_empty() {
+            return Err(Invalid("child tables require a parent primary key"));
+        }
+        for child in &self.child_tables {
+            child.validate(self.write_disposition)?;
+        }
         for (k, v) in &self.headers {
             header(k, v, false)?
         }
@@ -453,6 +764,11 @@ impl RestStreamSpec {
                 params.insert((false, placeholder("limit")));
             }
             _ => (),
+        }
+        if let Some(parent) = &self.parent_stream
+            && !params.insert((false, placeholder(&parent.placeholder)))
+        {
+            return Err(Invalid("duplicate parent placeholder"));
         }
         let mut param = |name: &str, location: CursorLocation| {
             nonempty(name)?;
