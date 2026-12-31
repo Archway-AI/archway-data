@@ -4,7 +4,10 @@ use std::{fs, os::unix::fs::symlink, path::Path};
 
 use archway_data_ledger::SyncLedger;
 use archway_data_manifest::{StoreManifest, load_manifest};
-use archway_data_ops::{ConnectOptions, NativeSpec, connect_check, run_doctor};
+use archway_data_ops::{
+    ConnectOptions, NativeSpec, collect_secret_values, connect_check, run_doctor,
+    source_and_manifest_secrets,
+};
 use common::*;
 use serde_json::{Value, json};
 
@@ -69,6 +72,60 @@ async fn get_proves_readonly_and_only_uses_scoped_credentials() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].method, "GET");
     assert_eq!(requests[0].headers["authorization"], "Bearer fixture-value");
+}
+
+#[tokio::test]
+async fn optional_oauth_header_is_forwarded_when_present_and_scrubbed() {
+    let (_tmp, root) = temp_root();
+    let server = MockServer::start(|req| match req.path.as_str() {
+        "/token" => Reply::json(200, json!({"access_token":"fixture-access"})),
+        "/items" => Reply::json(200, json!([{"id":1}])),
+        _ => Reply::json(404, json!({})),
+    })
+    .await;
+    let mut doc = rest(&server.url(), "GET");
+    doc["schema"] = json!("archway.rest-source/2");
+    doc["auth"] = json!({
+        "type":"oauth2_client_credentials", "token_url":format!("{}/token", server.url()),
+        "client_id_env":"SALES_ID", "client_secret_env":"SALES_KEY",
+        "optional_extra_headers":{"login-customer-id":"GOOGLE_ADS_LOGIN_CUSTOMER_ID"}
+    });
+    let m = source(&root, "rest_source", &doc);
+    fs::create_dir(&m.work_root).unwrap();
+    fs::create_dir(&m.receipt_dir).unwrap();
+    SyncLedger::open(&m.state_root).unwrap();
+    let mut credentials = env(&[
+        ("ARCHWAY_ALLOW_LOOPBACK_HTTP", "1"),
+        ("SALES_ID", "fixture-id"),
+        ("SALES_KEY", "fixture-value"),
+    ]);
+    assert!(source_and_manifest_secrets(&m).contains("GOOGLE_ADS_LOGIN_CUSTOMER_ID"));
+    for (value, expected) in [
+        (None, None),
+        (Some(" "), None),
+        (Some("fixture-customer"), Some("fixture-customer")),
+    ] {
+        if let Some(value) = value {
+            credentials.insert("GOOGLE_ADS_LOGIN_CUSTOMER_ID".into(), value.into());
+        }
+        assert_eq!(run_doctor(&m, &credentials).summary.fail, 0);
+        let report = connect_check(&m, &credentials, &live(true)).await.unwrap();
+        assert_eq!(report.exit_code(), 0);
+        let requests = server.requests();
+        let [exchange, items] = requests.last_chunk().unwrap();
+        assert_eq!(exchange.path, "/token");
+        assert!(!exchange.headers.contains_key("login-customer-id"));
+        assert_eq!(items.path, "/items");
+        assert_eq!(
+            items.headers.get("login-customer-id").map(String::as_str),
+            expected
+        );
+    }
+    assert!(
+        collect_secret_values(&m, &credentials)
+            .iter()
+            .any(|v| v == "fixture-customer")
+    );
 }
 
 #[tokio::test]

@@ -123,20 +123,21 @@ pub(super) async fn read(
         tables: &stream.child_tables,
         stack: Vec::new(),
     };
-    let mut rows = Vec::new();
+    let mut reply = Reply::extract(Default::default(), Value::Array(vec![]), "", true)?;
     let mut line = Vec::new();
-    let mut emitted = false;
+    let mut emitted = 0u64;
     loop {
         // Replaying a download after handing rows to the loader would duplicate them.
         let chunk = match download.chunk().await {
-            Err(crate::RestError::Transport) if emitted => {
+            Err(crate::RestError::Transport) if emitted > 0 => {
                 return Err(Response("interrupted NDJSON download"));
             }
             chunk => chunk?,
         };
         // A final unterminated line follows the same limits and batching rules.
         let bytes = chunk.as_deref().unwrap_or(b"\n");
-        for part in bytes.split_inclusive(|b| *b == b'\n') {
+        let mut parts = bytes.split_inclusive(|b| *b == b'\n');
+        while let Some(part) = parts.next() {
             let bytes = part.strip_suffix(b"\n").unwrap_or(part);
             if bytes.len() > MAX_LINE_BYTES - line.len() {
                 return Err(Response("NDJSON line exceeds byte limit"));
@@ -146,10 +147,18 @@ pub(super) async fn read(
                 if !line.trim_ascii().is_empty()
                     && let Some(root) = roots.push(decode_json(&line)?)?
                 {
-                    rows.push(root);
-                    if rows.len() == BATCH_SIZE {
-                        emit(std::mem::take(&mut rows)).await?;
-                        emitted = true;
+                    reply.records.push(root);
+                    let count = emitted + reply.records.len() as u64;
+                    if stream.max_records == Some(count) {
+                        // A nested export needs the next root to close the previous one.
+                        reply.truncated = !roots.stack.is_empty()
+                            || parts.next().is_some()
+                            || (chunk.is_some() && !download.at_known_end());
+                        return Ok(reply);
+                    }
+                    if reply.records.len() == BATCH_SIZE {
+                        emit(std::mem::take(&mut reply.records)).await?;
+                        emitted = count;
                     }
                 }
                 line.clear();
@@ -160,7 +169,7 @@ pub(super) async fn read(
         }
     }
     if let Some(root) = roots.finish()? {
-        rows.push(root);
+        reply.records.push(root);
     }
-    Reply::extract(Default::default(), Value::Array(rows), "", true)
+    Ok(reply)
 }

@@ -338,6 +338,7 @@ pub(crate) struct Reply {
     json: Value,
     v2: bool,
     pub records: Vec<Value>,
+    pub truncated: bool,
 }
 
 impl Reply {
@@ -375,6 +376,7 @@ impl Reply {
             json,
             v2,
             records,
+            truncated: false,
         })
     }
 }

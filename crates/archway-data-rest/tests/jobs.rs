@@ -476,6 +476,115 @@ async fn ndjson_source(payload: String) -> RestSourceSpec {
     source(router, "ndjson").await
 }
 
+async fn accept_download(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut reader = BufReader::new(&mut socket);
+    let mut line = String::new();
+    while reader.read_line(&mut line).await.unwrap() > 2 {
+        line.clear();
+    }
+    socket
+}
+
+async fn slow_export(format: &str, gap_ms: u64) -> RestSourceSpec {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/export", listener.local_addr().unwrap());
+    let router = Router::new().route(
+        "/api/jobs/42",
+        get(move || async move { Json(json!({"job":{"state":"done"}, "result":{"url":url}})) }),
+    );
+    let mut spec = source(router, format).await;
+    let job = spec.streams[0].async_job.as_mut().unwrap();
+    job.allowed_download_hosts = vec!["127.0.0.1".into()];
+    job.timeout_seconds = Some(5);
+    let (first, chunk) = if format == "json" {
+        ("[{\"id\":1}]", "\n")
+    } else {
+        ("{\"id\":1}\n", "{\"id\":2}\n")
+    };
+    tokio::spawn(async move {
+        let mut socket = accept_download(&listener).await;
+        let response = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{first}");
+        socket.write_all(response.as_bytes()).await.unwrap();
+        for _ in 0..9 {
+            tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+            if socket.write_all(chunk.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    });
+    spec
+}
+
+#[tokio::test]
+async fn active_ndjson_download_can_outlive_the_request_timeout() {
+    let opts = ExecutionOptions {
+        request_timeout_ms: 200,
+        max_retries: 0,
+        ..options()
+    };
+    let spec = slow_export("ndjson", 50).await;
+    let report = RestSourceExecutor::probe(&spec, &BTreeMap::new(), opts)
+        .await
+        .unwrap();
+    assert_eq!((report.records_found, report.requests_made), (10, 3));
+
+    // Buffered responses still have a total timeout. A stalled stream has a read timeout.
+    for (format, gap_ms) in [("json", 50), ("json", 500), ("ndjson", 500)] {
+        let spec = slow_export(format, gap_ms).await;
+        let result = RestSourceExecutor::probe(&spec, &BTreeMap::new(), opts).await;
+        assert!(
+            matches!(result, Err(RestError::Transport)),
+            "{format} {gap_ms}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ndjson_limit_commits_before_the_next_chunk() {
+    let mut spec = slow_export("ndjson", 500).await;
+    spec.streams[0].max_records = Some(1);
+    let opts = ExecutionOptions {
+        request_timeout_ms: 200,
+        max_retries: 0,
+        ..options()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("limited.duckdb");
+    let receipt = RestSourceExecutor::sync(&spec, &BTreeMap::new(), &path, "reports", opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            receipt.pages_fetched,
+            receipt.rows_loaded,
+            receipt.requests_made
+        ),
+        (1, 1, 3)
+    );
+    assert!(receipt.streams[0].truncated);
+}
+
+#[tokio::test]
+async fn ndjson_limit_at_known_end_is_complete() {
+    for ending in ["", "\n"] {
+        let mut spec = ndjson_source(format!("{{\"id\":1}}{ending}")).await;
+        spec.streams[0].max_records = Some(1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("complete.duckdb");
+        let receipt =
+            RestSourceExecutor::sync(&spec, &BTreeMap::new(), &path, "reports", options())
+                .await
+                .unwrap();
+        assert_eq!(receipt.rows_loaded, 1);
+        assert!(!receipt.streams[0].truncated);
+    }
+}
+
 #[tokio::test]
 async fn ndjson_batches_share_one_page_and_one_record_budget() {
     let payload: String = (0..2003).map(|id| format!("{{\"id\":{id}}}\n")).collect();
@@ -523,7 +632,7 @@ async fn malformed_tail_rolls_back_already_streamed_rows() {
         .unwrap();
     let mut payload: String = (0..1000).map(|id| format!("{{\"id\":{id}}}\n")).collect();
     payload.push_str("invalid");
-    let second = ndjson_source(payload).await;
+    let mut second = ndjson_source(payload).await;
     let result =
         RestSourceExecutor::sync(&second, &BTreeMap::new(), &path, "reports", options()).await;
     assert!(matches!(
@@ -537,6 +646,12 @@ async fn malformed_tail_rolls_back_already_streamed_rows() {
         })
         .unwrap();
     assert_eq!(rows, (1, 42));
+
+    second.streams[0].max_records = Some(1000);
+    let report = RestSourceExecutor::probe(&second, &BTreeMap::new(), options())
+        .await
+        .unwrap();
+    assert_eq!(report.records_found, 1000);
 }
 
 #[tokio::test]
@@ -560,7 +675,7 @@ async fn ndjson_limits_lines_and_rejects_orphans() {
 
 #[tokio::test]
 async fn interrupted_bulk_download_only_retries_before_emitting_rows() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::AsyncWriteExt;
 
     for emitted in [false, true] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -571,12 +686,7 @@ async fn interrupted_bulk_download_only_retries_before_emitting_rows() {
         let server = tokio::spawn(async move {
             let payload: String = (0..1001).map(|id| format!("{{\"id\":{id}}}\n")).collect();
             loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(&mut socket);
-                let mut line = String::new();
-                while reader.read_line(&mut line).await.unwrap() > 2 {
-                    line.clear();
-                }
+                let mut socket = accept_download(&listener).await;
                 let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
                 let body = if first && !emitted { "{" } else { &payload };
                 let length = payload.len() + usize::from(first);

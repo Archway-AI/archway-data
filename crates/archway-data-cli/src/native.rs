@@ -24,19 +24,15 @@ pub(crate) fn sync(
     let source = NativeSpec::load(connector)
         .map_err(|e| e.to_string())?
         .ok_or("expected a native source")?;
-    let names = source.env_names();
-    if names
-        .iter()
-        .copied()
+    if source
+        .env_names()
+        .into_iter()
         .chain(connector.required_env.iter().map(String::as_str))
         .any(|key| env.get(key).is_none_or(|v| v.trim().is_empty()))
     {
         return Err("missing source credentials".into());
     }
-    let scoped = names
-        .into_iter()
-        .map(|key| (key.to_owned(), env[key].clone()))
-        .collect();
+    let scoped = source.scoped_env(env);
     let path = connector_db_path(manifest, connector).map_err(|e| e.to_string())?;
     refuse_symlink_components(&path).map_err(|_| "unsafe raw database path")?;
     std::fs::DirBuilder::new()

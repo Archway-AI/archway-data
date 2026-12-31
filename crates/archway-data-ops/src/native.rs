@@ -99,12 +99,36 @@ impl NativeSpec {
         Ok(Some(source))
     }
 
-    /// Credential names declared by the source, including those omitted from required_env.
+    /// Required credential names, including those omitted from required_env.
     pub fn env_names(&self) -> Vec<&str> {
         match self {
             Self::Rest(spec) => spec.secret_env_names(),
             Self::Sql(spec) => vec![&spec.dsn_env],
         }
+    }
+
+    pub fn optional_env_names(&self) -> Vec<&str> {
+        match self {
+            Self::Rest(spec) => spec.optional_env_names(),
+            Self::Sql(_) => vec![],
+        }
+    }
+
+    fn credential_names(&self) -> impl Iterator<Item = &str> {
+        self.env_names()
+            .into_iter()
+            .chain(self.optional_env_names())
+    }
+
+    /// Copy only nonblank credentials declared by this source for sync or probe.
+    pub fn scoped_env(&self, env: &HashMap<String, String>) -> BTreeMap<String, String> {
+        self.credential_names()
+            .filter_map(|key| {
+                env.get(key)
+                    .filter(|value| !value.trim().is_empty())
+                    .map(|value| (key.to_owned(), value.clone()))
+            })
+            .collect()
     }
 }
 
@@ -124,7 +148,7 @@ pub fn source_and_manifest_secrets(manifest: &StoreManifest) -> BTreeSet<String>
     let mut names: BTreeSet<_> = manifest.secret_env_names().into_iter().collect();
     for connector in &manifest.connectors {
         if let Ok(Some(source)) = NativeSpec::load(connector) {
-            names.extend(source.env_names().into_iter().map(str::to_owned));
+            names.extend(source.credential_names().map(str::to_owned));
         }
     }
     names

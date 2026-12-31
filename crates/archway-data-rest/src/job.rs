@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, iter::Peekable, str::Chars, time::Duration};
 
 use serde_json::Value;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout_at};
 use url::Url;
 
 use crate::{
@@ -32,8 +32,9 @@ impl Job<'_> {
         first: bool,
         mut emit: impl AsyncFnMut(Vec<Value>) -> Result<()>,
     ) -> Result<Reply> {
-        let deadline = Duration::from_secs(self.spec.timeout_seconds.unwrap_or(300));
-        timeout(deadline, async {
+        let deadline =
+            Instant::now() + Duration::from_secs(self.spec.timeout_seconds.unwrap_or(300));
+        timeout_at(deadline, async {
             if first {
                 let Some(url) = self.submit_and_poll(http, auth, page).await? else {
                     return Reply::extract(Default::default(), Value::Array(vec![]), "", true);
@@ -58,7 +59,7 @@ impl Job<'_> {
             };
             if self.spec.format == AsyncDownloadFormat::Ndjson {
                 return http
-                    .request_stream(request, async |download| {
+                    .request_stream(request, deadline, async |download| {
                         ndjson::read(
                             download,
                             self.stream,

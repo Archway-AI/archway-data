@@ -316,7 +316,7 @@ impl<'a> Session<'a> {
                             .map_err(|_| RestError::Database)
                     })
                     .await?;
-                sliced |= accept(&mut reply.records)?;
+                sliced |= accept(&mut reply.records)? || reply.truncated;
                 window.pages += 1;
                 let next = if sliced {
                     None

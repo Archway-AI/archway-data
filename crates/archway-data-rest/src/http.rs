@@ -94,12 +94,14 @@ pub(crate) struct Transport {
 
 impl Transport {
     pub(crate) fn new(options: ExecutionOptions) -> Result<Self> {
+        let timeout = Duration::from_millis(options.request_timeout_ms);
         let mut builder = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .dns_resolver(Arc::new(PublicDns))
-            .timeout(Duration::from_millis(options.request_timeout_ms))
+            .connect_timeout(timeout)
+            .read_timeout(timeout)
             .user_agent(concat!("archway-data/", env!("CARGO_PKG_VERSION")));
         if options.allow_loopback_http {
             builder = builder.resolve_to_addrs(
@@ -219,10 +221,17 @@ impl Transport {
     pub(crate) async fn request_stream<T>(
         &mut self,
         request: RequestBuilder,
+        deadline: Instant,
         read: impl AsyncFnMut(Download) -> Result<T>,
     ) -> Result<T> {
-        self.send(request, &mut 0, self.options.max_async_download_bytes, read)
-            .await
+        self.send(
+            request,
+            &mut 0,
+            self.options.max_async_download_bytes,
+            Some(deadline),
+            read,
+        )
+        .await
     }
 
     pub(crate) async fn request_bytes(
@@ -231,7 +240,7 @@ impl Transport {
         retries: &mut u32,
     ) -> Result<(HeaderMap, Vec<u8>)> {
         let limit = self.options.max_response_bytes.min(MAX_RESPONSE_BYTES);
-        self.send(request, retries, limit, async |mut download| {
+        self.send(request, retries, limit, None, async |mut download| {
             let mut bytes = Vec::new();
             while let Some(chunk) = download.chunk().await? {
                 bytes.extend_from_slice(&chunk);
@@ -253,12 +262,19 @@ impl Transport {
         request: RequestBuilder,
         retries: &mut u32,
         limit: usize,
+        job_deadline: Option<Instant>,
         mut read: impl AsyncFnMut(Download) -> Result<T>,
     ) -> Result<T> {
         loop {
             let attempt = request.try_clone().ok_or(RestError::Transport)?;
+            let timeout = match job_deadline {
+                Some(deadline) => deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_secs(1)),
+                None => Duration::from_millis(self.options.request_timeout_ms),
+            };
             self.requests_made += 1;
-            let response = match attempt.send().await {
+            let response = match attempt.timeout(timeout).send().await {
                 Ok(response) => response,
                 Err(err)
                     if *retries < self.options.max_retries
@@ -320,6 +336,10 @@ pub(crate) struct Download {
 }
 
 impl Download {
+    pub(crate) fn at_known_end(&self) -> bool {
+        self.response.content_length() == Some(0)
+    }
+
     pub(crate) async fn chunk(&mut self) -> Result<Option<axum::body::Bytes>> {
         let chunk = self
             .response
