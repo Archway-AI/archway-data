@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "archway-data-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archway-data-core",
  "archway-data-destinations",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "archway-data-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archway-data-core",
  "archway-data-destinations",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "archway-data-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "archway-data-destinations"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archway-data-core",
  "archway-data-manifest",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "archway-data-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archway-data-core",
  "archway-data-ledger",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "archway-data-lakehouse"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archway-data-core",
  "archway-data-destinations",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "archway-data-ledger"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archway-data-core",
  "archway-data-manifest",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "archway-data-manifest"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archway-data-core",
  "chrono",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "archway-data-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archway-data-core",
  "archway-data-engine",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "archway-data-ops"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archway-data-core",
  "archway-data-ledger",
@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "archway-data-rest"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archway-data-core",
  "axum",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "archway-data-sql-source"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archway-data-core",
  "chrono",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "archway-data-transports"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archway-data-destinations",
  "archway-data-manifest",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "archway-data-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archway-data-core",
  "archway-data-ledger",
@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "archway-data-worker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archway-data-core",
  "archway-data-manifest",

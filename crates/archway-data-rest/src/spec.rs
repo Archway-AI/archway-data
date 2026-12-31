@@ -578,7 +578,7 @@ impl RestSourceSpec {
             )?
         }
         let mut tables = BTreeSet::new();
-        let mut earlier = BTreeMap::new();
+        let mut earlier: BTreeMap<&str, &RestStreamSpec> = BTreeMap::new();
         for s in &self.streams {
             if self.schema == SOURCE_SCHEMA
                 && (s.projection.is_some()
@@ -591,15 +591,24 @@ impl RestSourceSpec {
             {
                 return Err(Invalid("v2 stream field on v1 source"));
             }
-            if let Some(parent) = &s.parent_stream {
-                let parent_incremental = earlier
+            let mut ancestor = s.parent_stream.as_ref();
+            let mut visited = BTreeSet::new();
+            while let Some(parent) = ancestor {
+                let stream = earlier
                     .get(parent.stream.as_str())
                     .ok_or(Invalid("parent must be an earlier stream"))?;
-                if *parent_incremental && s.write_disposition == WriteDisposition::Replace {
+                if s.write_disposition != WriteDisposition::Replace {
+                    break;
+                }
+                if !visited.insert(parent.stream.as_str()) {
+                    return Err(Invalid("parent stream cycle"));
+                }
+                if stream.incremental.is_some() {
                     return Err(Invalid(
                         "replace child stream cannot depend on incremental parent",
                     ));
                 }
+                ancestor = stream.parent_stream.as_ref();
             }
             for name in std::iter::once(&s.name).chain(s.child_tables.iter().map(|c| &c.name)) {
                 identifier(name)?;
@@ -608,7 +617,7 @@ impl RestSourceSpec {
                 }
             }
             s.validate()?;
-            earlier.insert(s.name.as_str(), s.incremental.is_some());
+            earlier.insert(s.name.as_str(), s);
         }
         Ok(())
     }

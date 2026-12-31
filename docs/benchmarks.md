@@ -20,6 +20,17 @@ five samples, the nearest-rank p95 is the maximum. Treat it as a small
 sample, not a production latency bound. A parity failure prints the report
 and sets the exit code to 3.
 
+The separate 500-connector measurement uses the release build of the
+[shard test](../crates/archway-data-manifest/tests/scale.rs). Run it five
+times and use the milliseconds printed by `load_manifest`.
+
+```sh
+for trial in 1 2 3 4 5; do
+  cargo test --release --locked -p archway-data-manifest --test scale \
+    load_500_sharded_connectors -- --exact --nocapture || exit 1
+done
+```
+
 ### What the new benchmarks measure
 
 - [`manifest_scale`](../crates/archway-data-bench/src/manifest_scale.rs)
@@ -27,7 +38,10 @@ and sets the exit code to 3.
   and calls the ledger planner for each one. January 2026 splits into five
   chunks of up to seven days per connector. The benchmark checks for 320
   chunks after every trial. Fixture generation and serialization are outside
-  the timer.
+  the timer. The separate shard test times reading and validating 500
+  SQL connectors across 50 local JSON files. It checks each connector's
+  name, database filename, and spec path after timing. It excludes fixture
+  generation and backfill planning.
 - [`native_rest_vs_worker`](../crates/archway-data-bench/src/worker/startup.rs)
   measures local startup overhead. The [benchmark crate](../crates/archway-data-bench/Cargo.toml)
   has no REST transport dependency, so this workload excludes HTTP and
@@ -40,56 +54,75 @@ and sets the exit code to 3.
   direct rebuild using row counts and `EXCEPT ALL` in both directions.
 
 Both worker benchmarks run before the large DuckDB fixtures. On Linux,
-a spawned process can report its parent's peak memory use. Running the
-worker trials first keeps earlier allocations from triggering the pool's
-512 MiB recycling limit.
+each pooled worker reads `VmHWM` from `/proc/self/status`. If unavailable,
+it falls back to `ru_maxrss`, which can include the supervisor's peak.
+The JSON report records the largest peak reported across each trial's jobs
+in `peak_rss_bytes_per_trial`. Cold subprocesses report no RSS.
 
 ### Measured results
 
-One full Markdown run on 2026-12-31 completed with exit code 0. All six
-sections passed their parity or workload checks. The shared Linux x86-64
-host had 8 virtual CPUs and 15.6 GiB of RAM. The build used Rust 1.101.0,
-the workspace release profile, bundled DuckDB crate 1.20001.0 and Python
-3.13.5. The table retains all five-trial ranges.
+On 2026-12-31, full Markdown and JSON runs of v0.2.0 both exited with
+code 0. All six sections passed their parity or workload checks. The shared
+Linux x86-64 host ran Debian 13.8 with kernel `6.12.117+deb13-amd64`,
+8 DO-Premium-Intel virtual CPUs and 31.3 GiB of RAM. The workspace release
+build used Rust 1.95.0, bundled DuckDB crate 1.20001.0 and Python 3.13.5.
+DuckDB used four threads for the optimized DAG.
+
+The table uses the Markdown run and five separate `load_manifest` trials.
+The 64-connector and 500-connector rows time different work. Their timings
+cannot show how planning scales with connector count.
 
 The direct and prewarmed rebuild ranges overlap. The cold subprocess
 took longer than both in every trial. Prewarming moves interpreter startup
 out of the timed job. Its separate row shows the cost of preparing one
-worker. The `worker_pool` rows time five jobs and likewise exclude any
-explicit prewarm. The simulated import adds a 250 ms sleep per import.
+worker. The `worker_pool` rows time five jobs and exclude explicit prewarm.
+The simulated import adds a 250 ms sleep per import.
 
 | Benchmark | Workload | p50 (ms) | p95 (ms) | Min (ms) | Max (ms) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `manifest_scale` | 64 connectors, 320 backfill chunks | 16.246 | 23.986 | 15.744 | 23.986 |
-| `native_rest_vs_worker` | Manifest + DuckDB rebuild | 68.156 | 70.513 | 60.195 | 70.513 |
-| `native_rest_vs_worker` | Same rebuild + prewarmed job | 73.237 | 77.065 | 67.508 | 77.065 |
-| `native_rest_vs_worker` | Same rebuild + cold subprocess | 112.799 | 115.178 | 105.370 | 115.178 |
-| `native_rest_vs_worker` | Worker prewarm alone | 50.182 | 53.650 | 45.393 | 53.650 |
-| `compiled_dag` | 3 models, 50000 orders, legacy profile | 126.538 | 147.709 | 118.110 | 147.709 |
-| `compiled_dag` | 3 models, 50000 orders, optimized | 119.595 | 161.903 | 101.614 | 161.903 |
-| `compiled_dag` | 3 models, 50000 orders, skip tick | 12.246 | 17.491 | 11.980 | 17.491 |
-| `compiled_dag` | 30 models, 50000 orders, legacy profile | 469.844 | 483.290 | 421.396 | 483.290 |
-| `compiled_dag` | 30 models, 50000 orders, optimized | 376.566 | 401.899 | 345.828 | 401.899 |
-| `compiled_dag` | 30 models, 50000 orders, skip tick | 47.085 | 51.011 | 46.172 | 51.011 |
-| `compiled_dag` | 30 models, 500000 orders, legacy profile | 1115.414 | 1289.456 | 1045.415 | 1289.456 |
-| `compiled_dag` | 30 models, 500000 orders, optimized | 578.663 | 664.491 | 514.519 | 664.491 |
-| `compiled_dag` | 30 models, 500000 orders, skip tick | 156.696 | 208.367 | 100.612 | 208.367 |
-| `worker_pool` | 5 jobs, `interpreter_only`, `cold_subprocess` | 203.154 | 211.465 | 194.039 | 211.465 |
-| `worker_pool` | 5 jobs, `interpreter_only`, `lazy_warm_pool` | 51.067 | 54.021 | 46.329 | 54.021 |
-| `worker_pool` | 5 jobs, `interpreter_only`, `prewarmed_pool` | 2.802 | 4.496 | 1.931 | 4.496 |
-| `worker_pool` | 5 jobs, `simulated_import_250ms`, `cold_subprocess` | 1460.494 | 1468.662 | 1455.172 | 1468.662 |
-| `worker_pool` | 5 jobs, `simulated_import_250ms`, `lazy_warm_pool` | 302.046 | 306.752 | 299.383 | 306.752 |
-| `worker_pool` | 5 jobs, `simulated_import_250ms`, `prewarmed_pool` | 3.026 | 3.951 | 2.452 | 3.951 |
-| `store_views` | 3 × 20000 orders, bootstrap SQL | 132.241 | 142.049 | 100.327 | 142.049 |
-| `store_views` | 3 × 20000 orders, snapshot copy | 280.022 | 318.532 | 245.709 | 318.532 |
-| `iceberg_export` | 10000 rows, local publish | 286.088 | 609.893 | 265.402 | 609.893 |
-| `iceberg_export` | 50000 rows, local publish | 299.871 | 354.757 | 271.320 | 354.757 |
+| `manifest_scale` | 64 connectors, 320 backfill chunks | 18.053 | 23.232 | 15.204 | 23.232 |
+| `load_manifest` | 500 connectors, 50 shards | 12.107 | 19.320 | 11.927 | 19.320 |
+| `native_rest_vs_worker` | Manifest + DuckDB rebuild | 56.927 | 74.457 | 46.791 | 74.457 |
+| `native_rest_vs_worker` | Same rebuild + prewarmed job | 55.247 | 70.822 | 52.067 | 70.822 |
+| `native_rest_vs_worker` | Same rebuild + cold subprocess | 96.758 | 111.244 | 86.228 | 111.244 |
+| `native_rest_vs_worker` | Worker prewarm alone | 42.940 | 57.686 | 37.379 | 57.686 |
+| `compiled_dag` | 3 models, 50000 orders, legacy profile | 126.992 | 130.344 | 112.611 | 130.344 |
+| `compiled_dag` | 3 models, 50000 orders, optimized | 114.071 | 125.743 | 100.755 | 125.743 |
+| `compiled_dag` | 3 models, 50000 orders, skip tick | 15.228 | 18.242 | 12.893 | 18.242 |
+| `compiled_dag` | 30 models, 50000 orders, legacy profile | 372.018 | 411.374 | 321.407 | 411.374 |
+| `compiled_dag` | 30 models, 50000 orders, optimized | 288.403 | 362.187 | 263.120 | 362.187 |
+| `compiled_dag` | 30 models, 50000 orders, skip tick | 41.851 | 53.754 | 39.007 | 53.754 |
+| `compiled_dag` | 30 models, 500000 orders, legacy profile | 933.572 | 962.300 | 772.413 | 962.300 |
+| `compiled_dag` | 30 models, 500000 orders, optimized | 397.077 | 459.030 | 370.539 | 459.030 |
+| `compiled_dag` | 30 models, 500000 orders, skip tick | 95.292 | 137.488 | 88.357 | 137.488 |
+| `worker_pool` | 5 jobs, `interpreter_only`, `cold_subprocess` | 156.997 | 183.015 | 151.355 | 183.015 |
+| `worker_pool` | 5 jobs, `interpreter_only`, `lazy_warm_pool` | 38.508 | 42.312 | 37.182 | 42.312 |
+| `worker_pool` | 5 jobs, `interpreter_only`, `prewarmed_pool` | 2.042 | 3.441 | 1.945 | 3.441 |
+| `worker_pool` | 5 jobs, `simulated_import_250ms`, `cold_subprocess` | 1573.214 | 1630.412 | 1423.940 | 1630.412 |
+| `worker_pool` | 5 jobs, `simulated_import_250ms`, `lazy_warm_pool` | 334.329 | 344.711 | 294.075 | 344.711 |
+| `worker_pool` | 5 jobs, `simulated_import_250ms`, `prewarmed_pool` | 4.681 | 6.477 | 3.700 | 6.477 |
+| `store_views` | 3 × 20000 orders, bootstrap SQL | 71.029 | 74.528 | 63.424 | 74.528 |
+| `store_views` | 3 × 20000 orders, snapshot copy | 140.923 | 163.991 | 137.088 | 163.991 |
+| `iceberg_export` | 10000 rows, local publish | 151.216 | 170.666 | 132.930 | 170.666 |
+| `iceberg_export` | 50000 rows, local publish | 161.554 | 171.916 | 150.137 | 171.916 |
+
+The JSON run measured each pooled worker's Linux `VmHWM` across five trials.
+Each trial used one worker for all five jobs. The figures include the
+interpreter and the synthetic connector. They exclude the supervisor and
+other processes.
+
+| Scenario | Pool | Median (KiB) | Min (KiB) | Max (KiB) |
+| --- | --- | ---: | ---: | ---: |
+| `interpreter_only` | `lazy_warm_pool` | 12,708 | 12,676 | 12,748 |
+| `interpreter_only` | `prewarmed_pool` | 12,640 | 12,628 | 12,708 |
+| `simulated_import_250ms` | `lazy_warm_pool` | 12,636 | 12,628 | 12,684 |
+| `simulated_import_250ms` | `prewarmed_pool` | 12,716 | 12,628 | 12,748 |
 
 ## Compare operating costs
 
 Use the same sources, sync frequency, concurrency, and retention period for
 each estimate. The table describes deployment models. The local suite
-does not measure another service, a monthly bill, or peak memory.
+does not measure another service, a monthly bill, or total process group memory.
 
 | Deployment | Resources to account for | Monthly cost inputs | How to verify |
 | --- | --- | --- | --- |

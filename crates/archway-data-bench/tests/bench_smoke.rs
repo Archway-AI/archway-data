@@ -121,6 +121,15 @@ fn quick_json_report_has_every_section() {
         stats_ok(&variants[2]["prewarm"]);
         stats_ok(&variants[2]["prewarm_plus_jobs_total"]);
         let trials = report["config"]["trials"].as_u64().unwrap() as usize;
+        for v in variants {
+            let peaks = v["peak_rss_bytes_per_trial"].as_array().unwrap();
+            assert_eq!(peaks.len(), trials);
+            if v["variant"] == "cold_subprocess" {
+                assert!(peaks.iter().all(Value::is_null));
+            } else {
+                assert!(peaks.iter().all(|p| p.as_u64().is_some_and(|n| n > 0)));
+            }
+        }
         // Prewarm moves the only cold spawn off the critical path, in every trial, and
         // the inclusive accounting still shows it.
         assert_eq!(

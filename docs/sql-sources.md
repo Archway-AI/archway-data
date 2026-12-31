@@ -43,6 +43,14 @@ Use a `postgresql://` or `postgres://` DSN. TLS verifies the certificate chain a
 
 The source reads within a read-only repeatable-read transaction. The default guard sets session transactions read-only and checks the session settings and recovery status. On both primaries and standbys it rejects membership in a superuser or `BYPASSRLS` role, `pg_write_all_data`, `pg_read_server_files`, `pg_write_server_files`, or `pg_execute_server_program`. The role needs `SELECT` on each source table. Membership in the table's owning role, table or column write privileges, or effective `CREATE` on the source schema fails the audit. Schema privileges include grants to `PUBLIC`.
 
+**PostgreSQL 14 and older.** If `PUBLIC` retains the default `CREATE` privilege on the `public` schema, even a role with only `SELECT` on the source tables fails the read-only audit. Revoking the privilege from the reader alone leaves the shared grant in effect. As the schema owner, review which roles need to create objects, then run this in the source database.
+
+```sql
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+```
+
+This affects every role that relies on the shared grant. Grant `CREATE` explicitly to the roles that need it. Keep the reader out of those roles.
+
 Each table's projected columns travel in a CSV COPY OUT stream. A private temporary file feeds DuckDB's typed CSV reader. The destination connection must allow local file reads. Quoting preserves the distinction between SQL NULL, an empty string and literal `\N`. COPY has no JSON row-serialization step. [PostgreSQL COPY](https://www.postgresql.org/docs/current/sql-copy.html)
 
 Integer, floating-point, boolean, date, timestamp, timestamp with time zone, UUID, JSON and character columns map to DuckDB types. Fixed decimals use `DECIMAL(p,s)` when representable. Unconstrained or wider numerics retain their source text. Use a representable ordered type for a cursor.

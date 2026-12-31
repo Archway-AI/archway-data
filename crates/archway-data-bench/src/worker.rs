@@ -55,6 +55,8 @@ pub struct WorkerVariant {
     pub prewarm_plus_jobs_total: Option<Stats>,
     /// Jobs that cold-spawned a worker, for every trial (prewarm spawns excluded).
     pub cold_spawns_per_trial: Vec<usize>,
+    /// Largest worker-reported peak across each trial's jobs. Subprocesses omit RSS.
+    pub peak_rss_bytes_per_trial: Vec<Option<u64>>,
     /// Worker processes spawned by `prewarm`, for every trial (prewarmed variant only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prewarm_spawns_per_trial: Option<Vec<usize>>,
@@ -175,6 +177,7 @@ async fn scenario(config: &Config, import_seconds: f64) -> Result<WorkerScenario
         prewarm: Vec<f64>,
         inclusive: Vec<f64>,
         colds: Vec<usize>,
+        peak_rss: Vec<Option<u64>>,
         prewarm_spawns: Vec<usize>,
     }
     let mut results: Vec<Samples> = [Kind::Subprocess, Kind::Lazy, Kind::Prewarmed]
@@ -186,6 +189,7 @@ async fn scenario(config: &Config, import_seconds: f64) -> Result<WorkerScenario
             prewarm: Vec::new(),
             inclusive: Vec::new(),
             colds: Vec::new(),
+            peak_rss: Vec::new(),
             prewarm_spawns: Vec::new(),
         })
         .collect();
@@ -206,6 +210,7 @@ async fn scenario(config: &Config, import_seconds: f64) -> Result<WorkerScenario
                 r.prewarm_spawns.push(run.prewarm_spawns);
             }
             r.colds.push(run.colds);
+            r.peak_rss.push(run.peak_rss);
             for (job, sig) in run.signatures.iter().enumerate() {
                 if expected.is_none() || sig != &expected {
                     mismatches.push(format!("{}#{trial}.{job}", kind_name(r.kind)));
@@ -223,6 +228,7 @@ async fn scenario(config: &Config, import_seconds: f64) -> Result<WorkerScenario
             prewarm_plus_jobs_total: (!r.inclusive.is_empty())
                 .then(|| Stats::from_samples(r.inclusive)),
             cold_spawns_per_trial: r.colds,
+            peak_rss_bytes_per_trial: r.peak_rss,
             prewarm_spawns_per_trial: (!r.prewarm_spawns.is_empty()).then_some(r.prewarm_spawns),
         })
         .collect();
@@ -302,6 +308,7 @@ struct VariantRun {
     prewarm: Option<f64>,
     prewarm_spawns: usize,
     colds: usize,
+    peak_rss: Option<u64>,
     /// One per job, in order (`None` when the job returned no parsed result).
     signatures: Vec<Option<ResultSignature>>,
 }
@@ -341,6 +348,7 @@ async fn run_variant(
         (None, 0)
     };
     let (mut job1, mut colds, mut results) = (0.0, 0, Vec::with_capacity(jobs));
+    let mut peak_rss = None;
     let t_all = Instant::now();
     for i in 0..jobs {
         let t0 = Instant::now();
@@ -355,6 +363,7 @@ async fn run_variant(
         if out.cold_spawn {
             colds += 1;
         }
+        peak_rss = peak_rss.max(out.rss_bytes);
         // Moved, not inspected: the comparison happens after the timed interval.
         results.push(out.result);
         if i == 0 {
@@ -379,6 +388,7 @@ async fn run_variant(
         prewarm,
         prewarm_spawns,
         colds,
+        peak_rss,
         signatures,
     })
 }

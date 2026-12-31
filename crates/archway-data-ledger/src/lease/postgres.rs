@@ -172,6 +172,11 @@ impl PostgresLeaseSql {
         WHERE l.expires_at_utc <= now()
         RETURNING fencing_token, merchant_id, connector_name, owner_id, acquired_at_utc, expires_at_utc";
 
+    const ACQUIRED: &str = "SELECT fencing_token, merchant_id, connector_name, owner_id,
+            acquired_at_utc, expires_at_utc FROM archway_connector_leases
+        WHERE merchant_id = $1 AND connector_name = $2 AND owner_id = $3
+          AND expires_at_utc > now() AND now() - acquired_at_utc <= interval '15 seconds'";
+
     pub const RENEW: &str = "UPDATE archway_connector_leases
         SET expires_at_utc = now() + $5::bigint * interval '1 millisecond'
         WHERE merchant_id = $1 AND connector_name = $2 AND owner_id = $3
@@ -184,7 +189,7 @@ impl PostgresLeaseSql {
 
     const RELEASED: &str = "SELECT 1 FROM archway_connector_leases
         WHERE merchant_id = $1 AND connector_name = $2 AND owner_id = $3
-          AND fencing_token = $4 AND expires_at_utc <= now()";
+          AND fencing_token = $4 AND expires_at_utc = '-infinity'::timestamptz";
 
     pub const SCHEDULE: &str = "INSERT INTO archway_connector_leases
         (merchant_id, connector_name, next_due_utc) VALUES ($1, $2, $3)
@@ -317,12 +322,14 @@ impl PostgresLeaseStore {
             current.clone()
         };
         let row = replacement.query_opt(sql, params).await.map_err(pg_error)?;
-        // A lost reply may hide a committed release. A pre-closed client never sent it.
-        if attempted && sql == PostgresLeaseSql::RELEASE && row.is_none() {
-            return replacement
-                .query_opt(PostgresLeaseSql::RELEASED, params)
-                .await
-                .map_err(pg_error);
+        // Only a lost reply can hide a committed write. A pre-closed client never sent it.
+        if attempted && row.is_none() {
+            let (check, keys) = match sql {
+                PostgresLeaseSql::ACQUIRE => (PostgresLeaseSql::ACQUIRED, &params[..3]),
+                PostgresLeaseSql::RELEASE => (PostgresLeaseSql::RELEASED, params),
+                _ => return Ok(None),
+            };
+            return replacement.query_opt(check, keys).await.map_err(pg_error);
         }
         Ok(row)
     }

@@ -120,7 +120,9 @@ pub(super) fn stripe() -> ErdBlueprint {
         json!({"object":"list","has_more":true,"data":(1..=10).map(|i| line(i, 80)).collect::<Vec<_>>() }),
     )
     .parent(parent_id("invoices", "invoice_id"))
+    .query(&[("limit", "100")])
     .pagination(PaginationSpec::Stripe);
+    invoice_lines.spec.max_pages = 10_000;
     invoice_lines
         .pages
         .push(json!({"object":"list","has_more":false,"data":[line(11, 100)]}));
@@ -147,7 +149,7 @@ pub(super) fn stripe() -> ErdBlueprint {
                "currency":"usd","cancel_at_period_end":false}),
     )
     .query(&[("status", "all")]);
-    let subscription_items = list(
+    let mut subscription_items = list(
         "subscription_items",
         entity(
             "subscription_item",
@@ -167,7 +169,8 @@ pub(super) fn stripe() -> ErdBlueprint {
                "quantity":1,"created":1735776000}),
     )
     .parent(parent_id("subscriptions", "subscription_id"))
-    .query(&[("subscription", "{subscription_id}")]);
+    .query(&[("subscription", "{subscription_id}"), ("limit", "100")]);
+    subscription_items.spec.max_pages = 10_000;
     blueprint(
         "stripe",
         "https://api.stripe.com",

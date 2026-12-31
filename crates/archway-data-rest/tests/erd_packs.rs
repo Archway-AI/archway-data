@@ -211,6 +211,11 @@ async fn stripe_and_jira_fetch_child_pages_for_each_parent() {
     use std::collections::BTreeMap;
     type QueryParams = BTreeMap<String, String>;
     let stripe = generate_erd_pack("stripe").unwrap();
+    for name in ["invoice_line_items", "subscription_items"] {
+        let stream = stripe.spec.streams.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(stream.max_pages, 10_000);
+        assert_eq!(stream.query_params["limit"], "100");
+    }
     let invoices = stripe.fixtures["invoices_page1.json"].clone();
     let first_lines = stripe.fixtures["invoice_line_items_page1.json"].clone();
     let last_line = stripe.fixtures["invoice_line_items_page2.json"].clone();

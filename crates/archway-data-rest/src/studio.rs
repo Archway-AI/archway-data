@@ -334,12 +334,21 @@ async fn serve_fixture(
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 }
 
+type ChildCounts = BTreeMap<String, (u64, u64)>;
+
+fn append_children_match(first: &ChildCounts, second: &ChildCounts) -> bool {
+    first.len() == second.len()
+        && first
+            .iter()
+            .all(|(name, &(rows, keys))| second.get(name) == Some(&(2 * rows, keys)))
+}
+
 struct Snapshot {
     count: u64,
     distinct: u64,
     cursor: Option<String>,
     state_rows: u64,
-    child_counts: Vec<(u64, u64)>,
+    child_counts: ChildCounts,
 }
 
 async fn snapshot(path: &Path, spec: &RestSourceSpec, dataset: &str) -> Result<Vec<Snapshot>> {
@@ -376,8 +385,8 @@ async fn snapshot(path: &Path, spec: &RestSourceSpec, dataset: &str) -> Result<V
             .map(|(name, children)| {
                 let (count, distinct) = counts(&name)?;
                 let child_counts = children
-                    .iter()
-                    .map(|child| counts(child))
+                    .into_iter()
+                    .map(|child| counts(&child).map(|pair| (child, pair)))
                     .collect::<duckdb::Result<_>>()?;
                 let state_rows = db.query_row(
                     &format!("SELECT rows_total FROM \"{dataset}\"._archway_rest_state WHERE stream_name=?"),
@@ -490,14 +499,10 @@ pub(crate) async fn test_rest_source_offline_at(
             a.cursor.is_some() == complete && a.cursor == b.cursor
         });
         let children_passed = match stream.write_disposition {
-            WriteDisposition::Append => a.child_counts.iter().zip(&b.child_counts).all(
-                |(&(first_rows, first_keys), &(second_rows, second_keys))| {
-                    second_rows == 2 * first_rows && second_keys == first_keys
-                },
-            ),
+            WriteDisposition::Append => append_children_match(&a.child_counts, &b.child_counts),
             _ => {
                 a.child_counts == b.child_counts
-                    && (!merge || b.child_counts.iter().all(|(rows, keys)| rows == keys))
+                    && (!merge || b.child_counts.values().all(|(rows, keys)| rows == keys))
             }
         };
         let passed = a.count == first_sync.streams[idx].rows_loaded
@@ -538,4 +543,22 @@ pub(crate) async fn test_rest_source_offline_at(
         ));
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_replay_requires_the_same_child_tables() {
+        let first = ChildCounts::from([("items".into(), (3, 2))]);
+        let mut second = ChildCounts::from([("items".into(), (6, 2))]);
+        assert!(append_children_match(&first, &second));
+        second.insert("extras".into(), (6, 2));
+        assert!(!append_children_match(&first, &second));
+        second.remove("items");
+        assert!(!append_children_match(&first, &second));
+        second.clear();
+        assert!(!append_children_match(&first, &second));
+    }
 }
