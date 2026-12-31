@@ -5,7 +5,7 @@ use std::{
 };
 
 use archway_data_core::fs_safe::protect_duckdb_files;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use duckdb::{Config, Connection, OptionalExt, params, types::Value as SqlValue};
 use serde_json::Value;
 use tokio::sync::mpsc::Receiver;
@@ -140,6 +140,9 @@ impl ColumnType {
                 let date = match text.len() {
                     8 => NaiveDate::parse_from_str(text, "%Y%m%d"),
                     10 => NaiveDate::parse_from_str(text, "%Y-%m-%d"),
+                    19 => {
+                        NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").map(|dt| dt.date())
+                    }
                     _ => DateTime::parse_from_rfc3339(text).map(|dt| dt.date_naive()),
                 }
                 .map_err(|_| invalid())?;
@@ -757,6 +760,7 @@ mod tests {
                 "1.25e-3",
             ),
             (ColumnType::Date, json!("2024-02-29"), "2024-02-29"),
+            (ColumnType::Date, json!("2024-02-29 23:59:59"), "2024-02-29"),
             (
                 ColumnType::Date,
                 json!("2024-02-29T23:30:00-05:00"),
@@ -777,6 +781,7 @@ mod tests {
             (ColumnType::Decimal, json!("1.2.0")),
             (ColumnType::Boolean, json!("sometimes")),
             (ColumnType::Date, json!("20230229")),
+            (ColumnType::Date, json!("2024-02-29 25:00:00")),
             (ColumnType::Timestamptz, json!("broken")),
             (ColumnType::Varchar, json!({"unexpected":true})),
         ] {

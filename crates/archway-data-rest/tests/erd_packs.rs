@@ -33,10 +33,13 @@ const PACKS: &[(&str, &str)] = &[
         "meta_ads",
         "accounts campaigns ad_sets creatives ads insights",
     ),
-    ("google_ads", "campaigns ad_groups ads campaign_stats"),
+    (
+        "google_ads",
+        "accounts campaigns ad_groups ads account_stats campaign_stats ad_group_stats ad_stats keyword_stats",
+    ),
     (
         "ga4",
-        "property_daily_metrics traffic_acquisition page_performance",
+        "property_daily_metrics traffic_acquisition page_performance ecommerce_items",
     ),
     (
         "recharge",
@@ -443,12 +446,33 @@ async fn report_pagination_binds_post_bodies_and_follows_job_downloads() {
     use std::collections::BTreeMap;
     let router = Router::new()
         .route(
-            "/ga4",
-            post(|uri: Uri, Json(body): Json<Value>| async move {
+            "/oauth/token",
+            post(|bytes: axum::body::Bytes| async move {
+                let form: BTreeMap<_, _> = url::form_urlencoded::parse(&bytes).collect();
+                assert_eq!(form["grant_type"], "refresh_token");
+                assert_eq!(form["refresh_token"], "offline-refresh");
+                assert_eq!(form["client_id"], "offline-client");
+                assert_eq!(form["client_secret"], "offline-secret");
+                Json(json!({"access_token":"offline-issued","expires_in":3600,"token_type":"Bearer"}))
+            }),
+        )
+        .route(
+            "/v1beta/properties/456:runReport",
+            post(|uri: Uri, headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["authorization"], "Bearer offline-issued");
                 assert!(uri.query().is_none());
                 assert_eq!(body["limit"], 1);
                 Json(if body["offset"] == 0 {
-                    json!({"rows":[{"dimensionValues":[{"value":"20260101"}]}]})
+                    let metrics: Vec<_> = body["metrics"].as_array().unwrap().iter().map(|m| {
+                        let value = match m["name"].as_str().unwrap() {
+                            "purchaseRevenue" => "12.3456",
+                            "keyEvents" => "1.5",
+                            "sessions" => "24",
+                            _ => "0",
+                        };
+                        json!({"value":value})
+                    }).collect();
+                    json!({"rows":[{"dimensionValues":[{"value":"20260203"}],"metricValues":metrics}]})
                 } else {
                     assert_eq!(body["offset"], 1);
                     json!({"dimensionHeaders":[{"name":"date"}]})
@@ -456,18 +480,32 @@ async fn report_pagination_binds_post_bodies_and_follows_job_downloads() {
             }),
         )
         .route(
-            "/ads",
+            "/v24/customers/1234567890/googleAds:search",
             post(|headers: HeaderMap, Json(body): Json<Value>| async move {
-                assert!(
-                    headers.contains_key("developer-token")
-                        && headers.contains_key("authorization")
-                );
-                Json(if body.get("pageToken").is_none() {
-                    json!({"results":[{"campaign":{"id":"abc"}}],"nextPageToken":"next"})
+                assert_eq!(headers["authorization"], "Bearer offline-issued");
+                assert_eq!(headers["developer-token"], "offline-developer");
+                let query = body["query"].as_str().unwrap();
+                if query.contains("FROM ad_group_ad") {
+                    assert_eq!(headers["login-customer-id"], "9876543210");
+                    return Json(json!({"results":[{
+                        "adGroup":{"id":"30"},
+                        "adGroupAd":{"ad":{"id":"40","type":"TEXT_AD","finalUrls":["https://example.com/catalog"]}}
+                    }]}));
+                }
+                assert!(query.contains("LAST_30_DAYS"));
+                assert!(!headers.contains_key("login-customer-id"));
+                let first = body.get("pageToken").is_none();
+                let mut page = json!({"results":[{
+                    "customer":{"id":"1234567890"}, "campaign":{"id":"20"},
+                    "segments":{"date":"2026-02-03","device":if first {"DESKTOP"} else {"MOBILE"},"adNetworkType":"SEARCH"},
+                    "metrics":{"costMicros":"9007199254740993","conversions":1.5}
+                }]});
+                if first {
+                    page["nextPageToken"] = json!("next");
                 } else {
                     assert_eq!(body["pageToken"], "next");
-                    json!({"results":[{"campaign":{"id":"def"}}]})
-                })
+                }
+                Json(page)
             }),
         )
         .route(
@@ -498,8 +536,9 @@ async fn report_pagination_binds_post_bodies_and_follows_job_downloads() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().canonicalize().unwrap().join("reports.duckdb");
     for (provider, name, expected, requests) in [
-        ("ga4", "property_daily_metrics", 1, 2),
-        ("google_ads", "campaigns", 2, 2),
+        ("ga4", "property_daily_metrics", 1, 3),
+        ("google_ads", "campaign_stats", 2, 3),
+        ("google_ads", "ads", 1, 2),
         ("meta_ads", "insights", 2, 4),
     ] {
         let mut spec = generate_erd_pack(provider).unwrap().spec;
@@ -508,21 +547,42 @@ async fn report_pagination_binds_post_bodies_and_follows_job_downloads() {
         let s = &mut spec.streams[0];
         if let PaginationSpec::Offset { page_size, .. } = &mut s.pagination {
             *page_size = 1;
-            s.path = "/ga4".into();
         } else if let Some(job) = &mut s.async_job {
             job.submit_path = "/submit".into();
             job.poll_path = "/poll/{job_id}".into();
             job.download_path = Some("/download/{job_id}".into());
-        } else {
-            s.path = "/ads".into();
         }
-        let mut env: BTreeMap<_, _> = spec
+        let mut env: BTreeMap<String, String> = spec
             .secret_env_names()
             .into_iter()
             .map(|name| (name.to_owned(), "offline-placeholder".into()))
             .collect();
         if provider == "meta_ads" {
             env.insert("META_ADS_ACCOUNT_ID".into(), "act_12".into());
+        } else if matches!(provider, "ga4" | "google_ads") {
+            let AuthSpec::OAuth2RefreshToken { token_url, .. } = &mut spec.auth else {
+                panic!("expected OAuth refresh for {provider}");
+            };
+            assert_eq!(token_url, "https://oauth2.googleapis.com/token");
+            *token_url = format!("{base}/oauth/token");
+            let prefix = provider.to_ascii_uppercase();
+            env = BTreeMap::from([
+                (format!("{prefix}_CLIENT_ID"), "offline-client".into()),
+                (format!("{prefix}_CLIENT_SECRET"), "offline-secret".into()),
+                (format!("{prefix}_REFRESH_TOKEN"), "offline-refresh".into()),
+            ]);
+            if provider == "ga4" {
+                env.insert("GA4_PROPERTY_ID".into(), " properties/456 ".into());
+            } else {
+                env.insert("GOOGLE_ADS_CUSTOMER_ID".into(), " 123-456-7890 ".into());
+                env.insert(
+                    "GOOGLE_ADS_DEVELOPER_TOKEN".into(),
+                    "offline-developer".into(),
+                );
+                if name == "ads" {
+                    env.insert("GOOGLE_ADS_LOGIN_CUSTOMER_ID".into(), "9876543210".into());
+                }
+            }
         }
         let report = RestSourceExecutor::sync(
             &spec,
@@ -540,6 +600,27 @@ async fn report_pagination_binds_post_bodies_and_follows_job_downloads() {
         assert_eq!(report.requests_made, requests);
     }
     server.abort();
+
+    let db = duckdb::Connection::open(path).unwrap();
+    for query in [
+        "SELECT count(*) FROM ga4.property_daily_metrics WHERE typeof(date) = 'DATE'
+          AND date = DATE '2026-02-03' AND typeof(sessions) = 'BIGINT' AND sessions = 24
+          AND typeof(purchase_revenue) = 'DECIMAL(18,4)' AND purchase_revenue = 12.3456
+          AND typeof(key_events) = 'DOUBLE' AND key_events = 1.5",
+        "SELECT count(*) FROM ga4_fivetran.property_daily_metrics WHERE date = DATE '2026-02-03'
+          AND purchase_revenue = 12.3456",
+        "SELECT count(*) FROM google_ads.campaign_stats WHERE typeof(cost_micros) = 'BIGINT'
+          AND cost_micros = 9007199254740993 AND typeof(conversions) = 'DOUBLE'
+          AND conversions = 1.5 AND device = 'MOBILE'",
+        "SELECT count(*) FROM google_ads_fivetran.campaign_stats WHERE id = 20
+          AND device = 'DESKTOP' AND date = DATE '2026-02-03'",
+        "SELECT count(*) FROM google_ads.ads WHERE typeof(final_urls) = 'JSON'
+          AND json_extract_string(final_urls, '$[0]') = 'https://example.com/catalog'",
+        "SELECT count(*) FROM google_ads_fivetran.ad_history WHERE id = 40 AND type = 'TEXT_AD'",
+    ] {
+        let count: i64 = db.query_row(query, [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "{query}");
+    }
 }
 
 #[test]

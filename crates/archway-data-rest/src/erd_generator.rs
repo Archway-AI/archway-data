@@ -21,6 +21,7 @@ use crate::{
 pub mod builder;
 mod business;
 mod commerce;
+mod google_ga4;
 mod klaviyo_meta;
 mod reporting;
 use builder::*;
@@ -168,8 +169,8 @@ registry!(
     business::asana,
     business::notion,
     klaviyo_meta::meta_ads,
-    reporting::google_ads,
-    reporting::ga4,
+    google_ga4::google_ads,
+    google_ga4::ga4,
     commerce::recharge,
     commerce::braze,
     reporting::gong,
