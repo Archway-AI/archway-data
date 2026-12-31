@@ -4,7 +4,7 @@ use std::{fs, path::Path};
 
 use archway_data_ledger::{SyncLedger, SyncResult};
 use archway_data_manifest::{StoreManifest, load_manifest};
-use archway_data_ops::{HealthOptions, aggregate_fleet_health};
+use archway_data_ops::{HealthOptions, OpsError, aggregate_fleet_health};
 use chrono::{Duration, Utc};
 use common::{dlt_source, temp_root, write_manifest};
 use serde_json::json;
@@ -26,6 +26,19 @@ fn tenant(root: &Path, id: &str, names: &[&str]) -> StoreManifest {
         json!({"merchant_id": id}),
     ))
     .unwrap()
+}
+
+#[test]
+fn rejects_duplicate_merchant_ids_across_manifests() {
+    let (_tmp, root) = temp_root();
+    let first = tenant(&root, "merchant", &["shop"]);
+    let other_dir = root.join("other");
+    fs::create_dir(&other_dir).unwrap();
+    let second = tenant(&other_dir, "merchant", &["pay"]);
+    let err = aggregate_fleet_health(&[first, second], &HealthOptions::default()).unwrap_err();
+    assert!(
+        matches!(err, OpsError::InvalidArgument(message) if message.contains("duplicate merchant_id"))
+    );
 }
 
 #[test]
@@ -67,7 +80,8 @@ fn summarizes_mixed_tenants_with_only_current_connector_gauges_and_no_private_fi
             now: Some(now),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     assert_eq!(
         serde_json::to_value(&report).unwrap(),
         json!({

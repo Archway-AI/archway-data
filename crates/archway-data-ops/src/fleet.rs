@@ -1,13 +1,13 @@
 //! Offline fleet health using the same tenant checks as `/healthz`.
 
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use archway_data_ledger::SyncLedger;
 use archway_data_manifest::StoreManifest;
 use chrono::Utc;
 use serde::Serialize;
 
-use crate::{HealthOptions, healthcheck_manifest};
+use crate::{HealthOptions, OpsError, healthcheck_manifest};
 
 /// One tenant or shard manifest, identified by its validated merchant ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -34,10 +34,20 @@ pub struct FleetHealthReport {
 }
 
 /// Read each tenant's ledger offline. A failed tenant still contributes its connector count.
+/// Reject repeated merchant IDs so each tenant contributes once.
 pub fn aggregate_fleet_health(
     manifests: &[StoreManifest],
     opts: &HealthOptions,
-) -> FleetHealthReport {
+) -> Result<FleetHealthReport, OpsError> {
+    let mut merchant_ids = HashSet::new();
+    for manifest in manifests {
+        if !merchant_ids.insert(&manifest.merchant_id) {
+            return Err(OpsError::InvalidArgument(format!(
+                "duplicate merchant_id in fleet: {}",
+                manifest.merchant_id
+            )));
+        }
+    }
     let options = HealthOptions {
         now: Some(opts.now.unwrap_or_else(Utc::now)),
         ..opts.clone()
@@ -79,5 +89,5 @@ pub fn aggregate_fleet_health(
             total_rows,
         });
     }
-    fleet
+    Ok(fleet)
 }

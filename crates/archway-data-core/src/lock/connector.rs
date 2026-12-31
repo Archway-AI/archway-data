@@ -14,15 +14,19 @@ use crate::{CoreError, refuse_symlink_components};
 
 /// Validate a lock key before constructing a path from it.
 pub fn validate_connector_lock_name(name: &str) -> Result<(), CoreError> {
-    let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
     if name.len() <= 64
-        && name.bytes().next().is_some_and(alnum)
-        && name.bytes().all(|b| alnum(b) || matches!(b, b'_' | b'-'))
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
         Ok(())
     } else {
         Err(CoreError::InvalidArgument(
-            "connector lock name must match [a-z0-9][a-z0-9_-]{0,63}".into(),
+            "connector lock name must match [A-Za-z0-9][A-Za-z0-9_-]{0,63}".into(),
         ))
     }
 }
@@ -140,16 +144,18 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
-    fn only_lowercase_ascii_lock_keys_are_accepted() {
-        for valid in ["a", "0", "1a_b-c", &"a".repeat(64)] {
+    fn only_manifest_connector_names_are_accepted() {
+        for valid in ["a", "0", "1a_b-C", &"A".repeat(64)] {
             validate_connector_lock_name(valid).unwrap();
         }
         for invalid in [
             "",
             "_a",
             "-b",
-            "Foo",
             "c/d",
+            "c\\d",
+            "c\0d",
+            "..",
             "a.b",
             "../escape",
             "é",
@@ -157,6 +163,14 @@ mod tests {
         ] {
             assert!(validate_connector_lock_name(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn locks_mixed_case_connector_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().canonicalize().unwrap();
+        let _guard = ConnectorLock::acquire(&state, "Orders_US").unwrap();
+        assert!(state.join("locks/Orders_US.lock").is_file());
     }
 
     #[test]

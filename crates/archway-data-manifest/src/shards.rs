@@ -14,7 +14,8 @@ use serde_json::Value;
 use crate::{ManifestError, parse_strict_json, util::err};
 
 const MAX_SHARD_BYTES: usize = 256 * 1024;
-const MAX_CONNECTORS: usize = 1024;
+const MAX_SHARD_FILES: usize = 1024;
+pub(super) const MAX_CONNECTORS: usize = 1024;
 
 /// Inspect shard file types, size, strict JSON and object/array structure. Returns the
 /// number of matching files. Connector semantics are validated by `load_manifest`.
@@ -39,6 +40,9 @@ pub(crate) fn read_connector_shards(
         let entry = entry.map_err(dir_error)?;
         let name = OsStr::from_bytes(entry.file_name().to_bytes());
         if name.as_bytes().ends_with(b".json") {
+            if names.len() == MAX_SHARD_FILES {
+                return Err(err("connectors_dir exceeds 1024 shard files"));
+            }
             names.push(name.to_os_string());
         }
     }

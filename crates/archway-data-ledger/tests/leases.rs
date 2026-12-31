@@ -4,6 +4,7 @@ use archway_data_ledger::{
 };
 use chrono::Utc;
 use rusqlite::Connection;
+use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -113,6 +114,27 @@ async fn sqlite_preserves_v2_until_first_write_and_fences_stale_holders() {
     assert!(table_exists());
 }
 
+#[tokio::test]
+async fn sqlite_lease_schema_omits_strict_for_older_readers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = SyncLedger::open(tmp.path()).unwrap();
+    let store = SqliteLeaseStore::new(&ledger);
+    store
+        .acquire_lease("store", "orders", "worker", TTL)
+        .await
+        .unwrap()
+        .unwrap();
+    let con = Connection::open(ledger.db_path()).unwrap();
+    let ddl: String = con
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'connector_leases'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!ddl.to_ascii_uppercase().contains("STRICT"));
+}
+
 #[test]
 fn requires_explicit_loopback_for_plaintext() {
     for dsn in [
@@ -131,8 +153,18 @@ fn requires_explicit_loopback_for_plaintext() {
     ] {
         assert!(PostgresControlPlaneSpec::from_dsn(dsn).is_ok());
     }
+}
+
+#[test]
+fn postgres_reads_only_valid_names_from_supplied_env() {
+    let dsn = "postgresql://localhost/test";
+    let env = BTreeMap::from([
+        ("LEASE_DSN".into(), dsn.into()),
+        ("bad name".into(), dsn.into()),
+    ]);
+    assert!(PostgresControlPlaneSpec::from_env("LEASE_DSN", &env).is_ok());
     assert!(matches!(
-        PostgresControlPlaneSpec::from_env("bad name"),
+        PostgresControlPlaneSpec::from_env("bad name", &env),
         Err(LeaseError::MissingDsn)
     ));
 }
@@ -265,7 +297,7 @@ async fn manifest_selects_local_or_requires_configured_postgres() {
         "schema": "archway.sync-manifest/2", "merchant_id": "store",
         "work_root": root.join("work"), "state_root": root.join("state"),
         "receipt_dir": root.join("receipts"),
-        "ledger_dsn_env": format!("ARCHWAY_MISSING_DSN_{}", Utc::now().timestamp_micros()),
+        "ledger_dsn_env": "LEASE_DSN",
         "connectors": [{
             "name": "orders", "kind": "sql_source", "spec_path": "source.json",
             "dataset_name": "src_orders", "database_filename": "orders_raw.duckdb",
@@ -274,13 +306,19 @@ async fn manifest_selects_local_or_requires_configured_postgres() {
     });
     std::fs::write(&path, doc.to_string()).unwrap();
     let mut manifest = archway_data_manifest::load_manifest(&path).unwrap();
+    let mut env = BTreeMap::new();
     assert!(matches!(
-        archway_data_ledger::open_lease_store(&manifest).await,
+        archway_data_ledger::open_lease_store(&manifest, &env).await,
         Err(LeaseError::MissingDsn)
+    ));
+    env.insert("LEASE_DSN".into(), "invalid".into());
+    assert!(matches!(
+        archway_data_ledger::open_lease_store(&manifest, &env).await,
+        Err(LeaseError::InvalidDsn)
     ));
     assert!(!manifest.state_root.exists());
     manifest.ledger_dsn_env = None;
-    let store = archway_data_ledger::open_lease_store(&manifest)
+    let store = archway_data_ledger::open_lease_store(&manifest, &env)
         .await
         .unwrap();
     assert!(

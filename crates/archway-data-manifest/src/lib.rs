@@ -3,7 +3,7 @@
 //! Byte-for-byte behavioural parity with Python `archway_sync.manifest.load_manifest` and
 //! the 14 provider adapters in `archway_sync/providers/`:
 //!
-//! * `O_NOFOLLOW` regular file, up to 1 MiB (256 KiB per connector shard), strict UTF-8 without BOM.
+//! * `O_NOFOLLOW` regular files, up to 256 KiB each, strict UTF-8 without BOM.
 //! * Duplicate JSON keys at any depth and `NaN` / `Infinity` are refused.
 //! * Closed key sets for every object; per-provider closed incremental key sets.
 //! * SSRF-guarded service URLs ([`validate_service_url`]), forbidden env names,
@@ -1197,14 +1197,32 @@ fn validate_document(doc: &Obj, base: &Path) -> Result<StoreManifest, ManifestEr
         None | Some(Value::Null) => None,
         Some(v) => Some(validate_executable_path("default_venv_python", Some(v))?),
     };
+    let connectors_dir = opt_str(doc, "connectors_dir", 4096, false)?
+        .map(|raw| {
+            let relative = Path::new(&raw);
+            if relative.is_absolute()
+                || raw.contains([':', '\\'])
+                || relative
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+            {
+                return Err(err(
+                    "connectors_dir must be a relative path without traversal",
+                ));
+            }
+            std::path::absolute(base.join(relative))
+                .map_err(|_| err("cannot resolve connectors_dir"))
+        })
+        .transpose()?;
+    let parallel_limit = if connectors_dir.is_some() { 128 } else { 16 };
     let max_par = match doc.get("max_parallel_connectors") {
         None => 5,
         Some(v) => match as_int(v) {
-            Some(m) if (1..=128).contains(&m) => m as u32,
+            Some(m) if (1..=parallel_limit).contains(&m) => m as u32,
             _ => {
-                return Err(err(
-                    "max_parallel_connectors must be an integer in [1, 128]",
-                ));
+                return Err(err(format!(
+                    "max_parallel_connectors must be an integer in [1, {parallel_limit}]"
+                )));
             }
         },
     };
@@ -1223,31 +1241,22 @@ fn validate_document(doc: &Obj, base: &Path) -> Result<StoreManifest, ManifestEr
                 .map_err(|_| err("ledger_dsn_env must be a safe environment variable name"))
         })
         .transpose()?;
-    let connectors_dir = opt_str(doc, "connectors_dir", 4096, false)?
-        .map(|raw| {
-            let relative = Path::new(&raw);
-            if relative.is_absolute()
-                || raw.contains([':', '\\'])
-                || relative
-                    .components()
-                    .any(|part| part == std::path::Component::ParentDir)
-            {
-                return Err(err(
-                    "connectors_dir must be a relative path without traversal",
-                ));
-            }
-            std::path::absolute(base.join(relative))
-                .map_err(|_| err("cannot resolve connectors_dir"))
-        })
-        .transpose()?;
-    let raw_connectors = match doc.get("connectors") {
-        Some(Value::Array(items)) if items.len() <= 256 => items,
-        _ => {
-            return Err(err(
-                "connectors must be a list of at most 256 inline connector specs",
-            ));
-        }
+    let (inline_counts, count_error) = if connectors_dir.is_some() {
+        (
+            0..=shards::MAX_CONNECTORS,
+            "connectors must be a list of at most 1024 inline connector specs",
+        )
+    } else {
+        (
+            1..=64,
+            "connectors must be a non-empty list of 1..64 connector specs",
+        )
     };
+    let raw_connectors = doc
+        .get("connectors")
+        .and_then(Value::as_array)
+        .filter(|items| inline_counts.contains(&items.len()))
+        .ok_or_else(|| err(count_error))?;
     let connector_keys = if v2 {
         keys_with(CONNECTOR_KEYS, CONNECTOR_KEYS_V2_EXTRA)
     } else {

@@ -16,8 +16,8 @@ pub use archway_data_core::BackfillOrder;
 pub const MANIFEST_SCHEMA_V1: &str = "archway.sync-manifest/1";
 /// `archway.sync-manifest/2`.
 pub const MANIFEST_SCHEMA_V2: &str = "archway.sync-manifest/2";
-/// Maximum root manifest size in bytes (1 MiB).
-pub const MAX_MANIFEST_BYTES: usize = 1_048_576;
+/// Maximum root manifest size in bytes (256 KiB).
+pub const MAX_MANIFEST_BYTES: usize = 262_144;
 
 /// Connector schedule: exactly one of `interval_seconds` / `cron`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
@@ -481,7 +481,7 @@ pub struct StoreManifest {
     pub dbt_python: Option<PathBuf>,
     /// Default connector interpreter.
     pub default_venv_python: Option<PathBuf>,
-    /// Max parallel connectors in `[1, 128]`.
+    /// Max parallel connectors in `[1, 16]`, or `[1, 128]` with connector shards.
     pub max_parallel_connectors: u32,
     #[serde(default, skip_serializing_if = "WorkerPoolSpec::is_default")]
     pub worker_pool: WorkerPoolSpec,
@@ -493,7 +493,7 @@ pub struct StoreManifest {
     /// Environment variable holding the optional PostgreSQL control-plane DSN.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger_dsn_env: Option<String>,
-    /// Inline connectors followed by connectors from sorted shard files (1..=1024).
+    /// One to 64 inline connectors, or up to 1024 total with connector shards.
     pub connectors: Vec<ConnectorSpec>,
     /// Default destination.
     pub destination: DestinationSpec,

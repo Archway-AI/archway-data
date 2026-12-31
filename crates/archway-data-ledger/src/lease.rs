@@ -7,6 +7,7 @@ pub use postgres::{PostgresControlPlaneSpec, PostgresLeaseSql, PostgresLeaseStor
 use crate::{LedgerError, SyncLedger};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -79,9 +80,10 @@ pub trait LeaseStore: Send + Sync {
 /// control plane must be reachable before the caller can claim work.
 pub async fn open_lease_store(
     manifest: &archway_data_manifest::StoreManifest,
+    env: &BTreeMap<String, String>,
 ) -> Result<Box<dyn LeaseStore>, LeaseError> {
     if let Some(name) = &manifest.ledger_dsn_env {
-        let spec = PostgresControlPlaneSpec::from_env(name)?;
+        let spec = PostgresControlPlaneSpec::from_env(name, env)?;
         return Ok(Box::new(PostgresLeaseStore::connect(&spec).await?));
     }
     let state_root = manifest.state_root.clone();
@@ -116,7 +118,7 @@ const SQLITE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS connector_leases (
     acquired_at_utc INTEGER NOT NULL, expires_at_utc INTEGER NOT NULL,
     fencing_token INTEGER NOT NULL CHECK (fencing_token > 0),
     PRIMARY KEY (merchant_id, connector_name)
-) STRICT";
+)";
 
 const SQLITE_ACQUIRE: &str = "INSERT INTO connector_leases
     (merchant_id, connector_name, owner_id, acquired_at_utc, expires_at_utc, fencing_token)

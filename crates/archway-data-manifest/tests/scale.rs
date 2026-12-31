@@ -7,9 +7,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use archway_data_manifest::{
-    MANIFEST_SCHEMA_V1, MAX_MANIFEST_BYTES, inspect_connector_shards, load_manifest,
+    MANIFEST_SCHEMA_V1, MANIFEST_SCHEMA_V2, inspect_connector_shards, load_manifest,
 };
-use common::{stage_doc, temp_root};
+use common::{crate_fixture, read_json, stage_doc, temp_root};
 use serde_json::{Value, json};
 
 fn connector(index: usize) -> Value {
@@ -124,7 +124,7 @@ fn merges_inline_objects_and_arrays_in_order_and_checks_global_uniqueness() {
 }
 
 #[test]
-fn enforces_distinct_root_shard_inline_and_combined_limits() {
+fn enforces_sharded_manifest_size_and_combined_connector_limits() {
     let (_dir, root) = temp_root();
     let dir = root.join("shards");
     fs::create_dir(&dir).unwrap();
@@ -132,24 +132,108 @@ fn enforces_distinct_root_shard_inline_and_combined_limits() {
     let empty = stage_doc(&doc, &root);
     assert!(load_manifest(&empty).is_err());
 
-    doc["connectors"] = connectors(0..256);
+    doc["connectors"] = connectors(0..300);
     let path = stage_doc(&doc, &root);
     let shard_path = dir.join("all.json");
-    write_json(&shard_path, &connectors(256..1024));
+    write_json(&shard_path, &connectors(300..1024));
     let mut bytes = fs::read(&shard_path).unwrap();
     bytes.resize(256 * 1024, b' ');
     fs::write(&shard_path, &bytes).unwrap();
     let mut root_bytes = fs::read(&path).unwrap();
-    root_bytes.resize(MAX_MANIFEST_BYTES, b' ');
-    fs::write(&path, root_bytes).unwrap();
+    root_bytes.resize(256 * 1024, b' ');
+    fs::write(&path, &root_bytes).unwrap();
     assert_eq!(load_manifest(&path).unwrap().connectors.len(), 1024);
+    root_bytes.push(b' ');
+    fs::write(&path, &root_bytes).unwrap();
+    expect_error(&path, "manifest exceeds max size (262144 bytes)");
+    fs::write(&path, &root_bytes[..256 * 1024]).unwrap();
     bytes.push(b' ');
     fs::write(&shard_path, bytes).unwrap();
     expect_error(&path, "256 KiB");
-    write_json(&shard_path, &connectors(256..1025));
+    write_json(&shard_path, &connectors(300..1025));
     expect_error(&path, "1024");
-    doc["connectors"] = connectors(0..257);
-    expect_error(&stage_doc(&doc, &root), "256 inline");
+    write_json(&shard_path, &json!([]));
+    let mut inline = read_json(&path);
+    inline["connectors"] = connectors(0..1025);
+    write_json(&path, &inline);
+    expect_error(&path, "1024");
+}
+
+#[test]
+fn bounds_shard_file_count_even_for_empty_arrays() {
+    let (_dir, root) = temp_root();
+    let dir = root.join("shards");
+    fs::create_dir(&dir).unwrap();
+    let mut doc = manifest();
+    doc["connectors"] = connectors(0..1);
+    let path = stage_doc(&doc, &root);
+    for index in 0..1024 {
+        fs::write(dir.join(format!("{index}.json")), "[]").unwrap();
+    }
+    assert_eq!(load_manifest(&path).unwrap().connectors.len(), 1);
+    fs::write(dir.join("extra.json"), "[]").unwrap();
+    expect_error(&path, "1024 shard files");
+}
+
+fn assert_inline_manifest_limits(schema: &str) {
+    let (_dir, root) = temp_root();
+    let mut doc = read_json(&crate_fixture("all-providers.example.json"));
+    doc["schema"] = json!(schema);
+    doc["max_parallel_connectors"] = json!(16);
+    let template = doc["connectors"][0].clone();
+    doc["connectors"] = Value::Array(
+        (0..64)
+            .map(|index| {
+                let mut spec = template.clone();
+                spec["name"] = json!(format!("source_{index}"));
+                spec["database_filename"] = json!(format!("raw_{index}.duckdb"));
+                spec
+            })
+            .collect(),
+    );
+    let path = stage_doc(&doc, &root);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.resize(256 * 1024, b' ');
+    fs::write(&path, &bytes).unwrap();
+    let parsed = load_manifest(&path).unwrap();
+    assert_eq!(parsed.connectors.len(), 64);
+    assert_eq!(parsed.max_parallel_connectors, 16);
+
+    bytes.push(b' ');
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(
+        load_manifest(&path).unwrap_err().to_string(),
+        "manifest exceeds max size (262144 bytes)"
+    );
+
+    doc["max_parallel_connectors"] = json!(17);
+    assert_eq!(
+        load_manifest(&stage_doc(&doc, &root))
+            .unwrap_err()
+            .to_string(),
+        "max_parallel_connectors must be an integer in [1, 16]"
+    );
+    doc["max_parallel_connectors"] = json!(16);
+    doc["connectors"].as_array_mut().unwrap().push(template);
+    for count in [65, 0] {
+        doc["connectors"].as_array_mut().unwrap().truncate(count);
+        assert_eq!(
+            load_manifest(&stage_doc(&doc, &root))
+                .unwrap_err()
+                .to_string(),
+            "connectors must be a non-empty list of 1..64 connector specs"
+        );
+    }
+}
+
+#[test]
+fn v1_retains_inline_manifest_limits() {
+    assert_inline_manifest_limits(MANIFEST_SCHEMA_V1);
+}
+
+#[test]
+fn v2_without_connectors_dir_retains_inline_manifest_limits() {
+    assert_inline_manifest_limits(MANIFEST_SCHEMA_V2);
 }
 
 #[test]
@@ -231,12 +315,10 @@ fn validates_v2_options_and_parallelism_independently_of_the_worker_pool() {
         assert!(!error.contains(invalid));
     }
     doc.as_object_mut().unwrap().remove("ledger_dsn_env");
-    doc.as_object_mut().unwrap().remove("connectors_dir");
     let parsed = load_manifest(&stage_doc(&doc, &root)).unwrap();
     assert_eq!(parsed.max_parallel_connectors, 128);
     let serialized = serde_json::to_value(parsed).unwrap();
     assert!(serialized.get("ledger_dsn_env").is_none());
-    assert!(serialized.get("connectors_dir").is_none());
     for invalid in [0, 129] {
         doc["max_parallel_connectors"] = json!(invalid);
         expect_error(&stage_doc(&doc, &root), "max_parallel_connectors");
@@ -244,6 +326,16 @@ fn validates_v2_options_and_parallelism_independently_of_the_worker_pool() {
     doc["max_parallel_connectors"] = json!(128);
     doc["worker_pool"] = json!({"max_workers_per_venv":17});
     expect_error(&stage_doc(&doc, &root), "max_workers_per_venv");
+    doc.as_object_mut().unwrap().remove("worker_pool");
+    doc.as_object_mut().unwrap().remove("connectors_dir");
+    doc["max_parallel_connectors"] = json!(16);
+    let parsed = load_manifest(&stage_doc(&doc, &root)).unwrap();
+    assert!(
+        serde_json::to_value(parsed)
+            .unwrap()
+            .get("connectors_dir")
+            .is_none()
+    );
     doc["schema"] = json!(MANIFEST_SCHEMA_V1);
     for key in ["connectors_dir", "ledger_dsn_env"] {
         doc[key] = Value::Null;

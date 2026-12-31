@@ -1,5 +1,6 @@
 use super::{ConnectorLease, LeaseError, LeaseFuture, LeaseStore, duration_ms, validate_ids};
 use chrono::{DateTime, Utc};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -24,10 +25,10 @@ impl std::fmt::Debug for PostgresControlPlaneSpec {
 }
 
 impl PostgresControlPlaneSpec {
-    pub fn from_env(name: &str) -> Result<Self, LeaseError> {
+    pub fn from_env(name: &str, env: &BTreeMap<String, String>) -> Result<Self, LeaseError> {
         archway_data_core::secrets::validate_env_var_name(name)
             .map_err(|_| LeaseError::MissingDsn)?;
-        Self::from_dsn(&std::env::var(name).map_err(|_| LeaseError::MissingDsn)?)
+        Self::from_dsn(env.get(name).ok_or(LeaseError::MissingDsn)?)
     }
 
     /// An explicit sslmode=disable opts in to plaintext on loopback TCP only.
