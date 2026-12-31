@@ -79,6 +79,8 @@ struct Table<'a> {
     keys: &'a [String],
     aliases: &'a BTreeMap<String, String>,
     targets: BTreeSet<String>,
+    projected: bool,
+    injected: Option<&'a str>,
     columns: Columns,
 }
 
@@ -89,7 +91,8 @@ impl<'a> Table<'a> {
         name: &'a str,
         keys: &'a [String],
         aliases: &'a BTreeMap<String, String>,
-        injected: Option<&str>,
+        injected: Option<&'a str>,
+        projected: bool,
     ) -> Result<Self> {
         let mut columns = table_columns(conn, dataset, name)?;
         for name in aliases.values().map(String::as_str).chain(injected) {
@@ -104,6 +107,8 @@ impl<'a> Table<'a> {
             name,
             keys,
             aliases,
+            projected,
+            injected,
             targets: aliases
                 .values()
                 .map(|target| target.to_ascii_lowercase())
@@ -116,6 +121,16 @@ impl<'a> Table<'a> {
         self.keys
             .iter()
             .map(|path| {
+                if self.projected {
+                    let source = self
+                        .aliases
+                        .iter()
+                        .find(|(_, target)| *target == path)
+                        .map_or(path.as_str(), |(key, _)| key.as_str());
+                    return field(record, source)
+                        .filter(|v| scalar(v).is_some())
+                        .ok_or(RestError::Response("missing projected primary key"));
+                }
                 field(record, path)
                     .filter(|v| !v.is_object() && !v.is_array())
                     .or_else(|| {
@@ -139,10 +154,22 @@ impl<'a> Table<'a> {
                 if value.is_array() || value.is_object() {
                     return Err(RestError::Response("non-scalar mapped field"));
                 }
-                promote(target, value, &mut self.columns, &mut values);
+                if self.projected && target.ends_with("_at") {
+                    promote(
+                        target,
+                        &Value::String(utc_timestamp(value)?),
+                        &mut self.columns,
+                        &mut values,
+                    );
+                } else {
+                    promote(target, value, &mut self.columns, &mut values);
+                }
             }
         }
         for (name, value) in fields {
+            if self.projected && self.injected != Some(name.as_str()) {
+                continue;
+            }
             if identifier(name).is_err() || self.aliases.contains_key(name) {
                 continue;
             }
@@ -205,6 +232,26 @@ fn promote(
         .or_insert_with(|| scalar(value).unwrap_or_default());
 }
 
+fn utc_timestamp(value: &Value) -> Result<String> {
+    use chrono::{DateTime, SecondsFormat};
+    let invalid = || RestError::Response("invalid projected timestamp");
+    let text = scalar(value).ok_or_else(invalid)?;
+    let time = if let Ok(n) = text.parse::<i64>() {
+        if text.trim_start_matches('-').len() > 10 {
+            DateTime::from_timestamp_millis(n)
+        } else {
+            DateTime::from_timestamp(n, 0)
+        }
+        .ok_or_else(invalid)?
+    } else {
+        DateTime::parse_from_rfc3339(&text)
+            .or_else(|_| DateTime::parse_from_str(&text, "%Y-%m-%dT%H:%M:%S%.f%z"))
+            .map_err(|_| invalid())?
+            .to_utc()
+    };
+    Ok(time.to_rfc3339_opts(SecondsFormat::AutoSi, true))
+}
+
 fn encode_key(parts: &[&Value]) -> Result<Option<String>> {
     if parts.is_empty() {
         return Ok(None);
@@ -242,11 +289,25 @@ fn stage(
             let parts = tables[0].key_parts(&record)?;
             let parent_pk = encode_key(&parts)?;
             let parent_seq = seq;
-            let cursor = stream
-                .incremental
-                .as_ref()
-                .and_then(|inc| field(&record, &inc.cursor_field))
-                .and_then(scalar);
+            let cursor = if let Some(projection) = &stream.projection {
+                let mapped = stream
+                    .column_map
+                    .iter()
+                    .find(|(_, target)| Some(*target) == projection.cursor_field.as_ref());
+                match mapped.and_then(|(source, target)| Some((field(&record, source)?, target))) {
+                    Some((value, target)) if target.ends_with("_at") && !value.is_null() => {
+                        Some(utc_timestamp(value)?)
+                    }
+                    Some((value, _)) => scalar(value),
+                    None => None,
+                }
+            } else {
+                stream
+                    .incremental
+                    .as_ref()
+                    .and_then(|inc| field(&record, &inc.cursor_field))
+                    .and_then(scalar)
+            };
             let mut append = |table_id: usize,
                               row: &Value,
                               pk: &Option<String>,
@@ -271,10 +332,24 @@ fn stage(
             append(0, &record, &parent_pk, None, tables[0].promoted(&record)?)?;
             for (i, child) in stream.child_tables.iter().enumerate() {
                 let items = match field(&record, &child.array_path) {
-                    None | Some(Value::Null) => continue,
+                    None | Some(Value::Null) if stream.projection.is_none() => continue,
                     Some(Value::Array(items)) => items,
                     _ => return Err(RestError::Response("expected child array")),
                 };
+                if stream.projection.is_some()
+                    && let Some((path, _)) = child.array_path.rsplit_once('.')
+                    && let Some(envelope) = field(&record, path)
+                    && (envelope.get("has_more") == Some(&Value::Bool(true))
+                        || envelope.pointer("/pageInfo/hasNextPage") == Some(&Value::Bool(true))
+                        || ["total", "total_count"].iter().any(|key| {
+                            envelope
+                                .get(key)
+                                .and_then(Value::as_u64)
+                                .is_some_and(|n| n > items.len() as u64)
+                        }))
+                {
+                    return Err(RestError::Response("partial child collection"));
+                }
                 let fk = match parts.as_slice() {
                     [part] => (*part).clone(),
                     _ => Value::String(
@@ -285,7 +360,11 @@ fn stage(
                 };
                 let table = &mut tables[i + 1];
                 for (index, item) in items.iter().enumerate() {
-                    let mut row = item.clone();
+                    let mut row = if stream.projection.is_some() && scalar(item).is_some() {
+                        serde_json::json!({"value": item})
+                    } else {
+                        item.clone()
+                    };
                     let obj = row
                         .as_object_mut()
                         .ok_or(RestError::Response("expected child object"))?;
@@ -430,6 +509,7 @@ pub(crate) fn load(
             .parent_stream
             .as_ref()
             .and_then(|p| p.inject_field.as_deref()),
+        stream.projection.is_some(),
     )?];
     for child in &stream.child_tables {
         tables.push(Table::new(
@@ -439,9 +519,22 @@ pub(crate) fn load(
             &child.primary_key,
             &child.column_map,
             Some(&child.parent_fk_column),
+            stream.projection.is_some(),
         )?);
     }
     let cursor = stage(&tx, stream, pages, &mut tables)?;
+    // A first page with all-null values must still expose the declared columns.
+    for table in &mut tables {
+        if table.projected {
+            for column in table
+                .columns
+                .values_mut()
+                .filter(|c| c.existing_type.is_none())
+            {
+                column.batch_type.get_or_insert("VARCHAR");
+            }
+        }
+    }
     for (id, table) in tables.into_iter().enumerate() {
         write_table(
             &tx,

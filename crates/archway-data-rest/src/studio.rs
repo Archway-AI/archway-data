@@ -40,7 +40,11 @@ pub struct InitReport {
     pub manifest_path: PathBuf,
 }
 
-fn write_all(dir: &Path, files: Vec<(String, String)>, force: bool) -> Result<Vec<PathBuf>> {
+pub(crate) fn write_all(
+    dir: &Path,
+    files: Vec<(String, String)>,
+    force: bool,
+) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for (name, _) in &files {
         let path = dir.join(name);
@@ -63,7 +67,7 @@ fn write_all(dir: &Path, files: Vec<(String, String)>, force: bool) -> Result<Ve
     Ok(paths)
 }
 
-fn pretty(value: &impl Serialize) -> Result<String> {
+pub(crate) fn pretty(value: &impl Serialize) -> Result<String> {
     serde_json::to_string_pretty(value)
         .map(|v| v + "\n")
         .map_err(|_| RestError::Invalid("cannot encode JSON"))
@@ -338,8 +342,9 @@ struct Snapshot {
     child_counts: Vec<(u64, u64)>,
 }
 
-async fn snapshot(path: &Path, spec: &RestSourceSpec) -> Result<Vec<Snapshot>> {
+async fn snapshot(path: &Path, spec: &RestSourceSpec, dataset: &str) -> Result<Vec<Snapshot>> {
     let path = path.to_owned();
+    let dataset = dataset.to_owned();
     let names: Vec<_> = spec
         .streams
         .iter()
@@ -361,7 +366,7 @@ async fn snapshot(path: &Path, spec: &RestSourceSpec) -> Result<Vec<Snapshot>> {
         let db = duckdb::Connection::open_with_flags(path, config)?;
         let counts = |name: &str| {
             db.query_row(
-                &format!("SELECT count(*), count(DISTINCT _archway_pk) FROM studio.\"{name}\""),
+                &format!("SELECT count(*), count(DISTINCT _archway_pk) FROM \"{dataset}\".\"{name}\""),
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -375,14 +380,14 @@ async fn snapshot(path: &Path, spec: &RestSourceSpec) -> Result<Vec<Snapshot>> {
                     .map(|child| counts(child))
                     .collect::<duckdb::Result<_>>()?;
                 let state_rows = db.query_row(
-                    "SELECT rows_total FROM studio._archway_rest_state WHERE stream_name=?",
+                    &format!("SELECT rows_total FROM \"{dataset}\"._archway_rest_state WHERE stream_name=?"),
                     [&name],
                     |r| r.get(0),
                 )?;
                 Ok(Snapshot {
                     count,
                     distinct,
-                    cursor: loader::cursor(&db, "studio", &name)?,
+                    cursor: loader::cursor(&db, &dataset, &name)?,
                     state_rows,
                     child_counts,
                 })
@@ -404,6 +409,17 @@ impl Drop for Server {
 pub async fn test_rest_source_offline(
     spec_path: &Path,
     fixtures_dir: &Path,
+) -> Result<OfflineTestReport> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().canonicalize()?.join("offline.duckdb");
+    test_rest_source_offline_at(spec_path, fixtures_dir, &path, "studio").await
+}
+
+pub(crate) async fn test_rest_source_offline_at(
+    spec_path: &Path,
+    fixtures_dir: &Path,
+    path: &Path,
+    dataset: &str,
 ) -> Result<OfflineTestReport> {
     refuse_symlink_components(spec_path).map_err(|_| RestError::Io)?;
     refuse_symlink_components(fixtures_dir).map_err(|_| RestError::Io)?;
@@ -450,14 +466,11 @@ pub async fn test_rest_source_offline(
         max_retries: 0,
         ..Default::default()
     };
-    let temp = tempfile::tempdir()?;
-    let temp_root = std::fs::canonicalize(temp.path())?;
-    let path = temp_root.join("offline.duckdb");
     let probe = RestSourceExecutor::probe(&spec, &env, options).await?;
     let replay = || async {
         fixtures.pages.lock().map_err(|_| RestError::Io)?.clear();
-        let receipt = RestSourceExecutor::sync(&spec, &env, &path, "studio", options).await?;
-        let state = snapshot(&path, &spec).await?;
+        let receipt = RestSourceExecutor::sync(&spec, &env, path, dataset, options).await?;
+        let state = snapshot(path, &spec, dataset).await?;
         Ok::<_, RestError>((receipt, state))
     };
     let (first_sync, first) = replay().await?;

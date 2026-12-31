@@ -153,6 +153,11 @@ impl Page {
             vars.insert(placeholder(token), Value::from(n));
         };
         match &stream.pagination {
+            PaginationSpec::Stripe => {
+                if let Some(id) = cursor {
+                    query.insert("starting_after".into(), id.into());
+                }
+            }
             PaginationSpec::Cursor {
                 param, location, ..
             } => bind(stream, &mut query, &mut vars, *location, param, cursor)?,
@@ -165,8 +170,17 @@ impl Page {
                 let offset = start_offset
                     .checked_add(u64::from(index) * u64::from(*page_size))
                     .ok_or(Invalid("offset overflow"))?;
-                numeric(Some(offset_param), "offset", offset);
-                numeric(Some(limit_param), "limit", (*page_size).into());
+                let in_body = stream.projection.is_some()
+                    && body.as_ref().is_some_and(|b| {
+                        b.get(offset_param) == Some(&Value::from("{{offset}}"))
+                            && b.get(limit_param) == Some(&Value::from("{{limit}}"))
+                    });
+                numeric((!in_body).then_some(offset_param), "offset", offset);
+                numeric(
+                    (!in_body).then_some(limit_param),
+                    "limit",
+                    (*page_size).into(),
+                );
             }
             PaginationSpec::PageNumber {
                 page_param,
@@ -187,6 +201,18 @@ impl Page {
             url.query_pairs_mut().extend_pairs(query);
         }
         if let Some(value) = &mut body {
+            if stream.projection.is_some()
+                && cursor.is_none()
+                && let PaginationSpec::Cursor {
+                    param,
+                    location: CursorLocation::JsonBodyPlaceholder,
+                    ..
+                } = &stream.pagination
+                && let Some(obj) = value.as_object_mut()
+                && obj.get(param) == Some(&Value::from(placeholder(param)))
+            {
+                obj.remove(param);
+            }
             render(value, &vars, parent_token.as_deref());
             if parent.is_some() || stream.async_job.is_some() {
                 crate::spec::read_only_query(value)?;
@@ -219,6 +245,30 @@ impl Page {
         };
         let next = match &stream.pagination {
             PaginationSpec::None => None,
+            PaginationSpec::Stripe => {
+                if reply
+                    .json
+                    .get("has_more")
+                    .and_then(Value::as_bool)
+                    .ok_or(Response("missing list pagination flag"))?
+                {
+                    let id = reply
+                        .records
+                        .last()
+                        .and_then(|row| row.get("id"))
+                        .and_then(Value::as_str)
+                        .ok_or(Response("missing last object ID"))?;
+                    Some(Self::new(base, stream, resume, index, Some(id), parent)?)
+                } else {
+                    None
+                }
+            }
+            PaginationSpec::NextLink { .. }
+                if stream.projection.is_some()
+                    && reply.json.pointer("/meta/has_more") == Some(&Value::Bool(false)) =>
+            {
+                None
+            }
             PaginationSpec::Cursor { next_path, .. } => {
                 if let Some((parent, "endCursor")) = next_path.rsplit_once('.')
                     && field(&reply.json, parent).and_then(|v| v.get("hasNextPage"))

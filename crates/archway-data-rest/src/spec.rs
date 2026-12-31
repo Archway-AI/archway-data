@@ -48,6 +48,8 @@ struct SourceWire {
 #[serde(deny_unknown_fields)]
 struct StreamWire {
     #[serde(default, deserialize_with = "present")]
+    projection: Option<ProjectionSpec>,
+    #[serde(default, deserialize_with = "present")]
     parent_stream: Option<Option<ParentStreamSpec>>,
     #[serde(default, deserialize_with = "present")]
     async_job: Option<Option<AsyncJobSpec>>,
@@ -72,7 +74,8 @@ impl TryFrom<SourceWire> for RestSourceSpec {
         let mut streams = Vec::with_capacity(source.streams.len());
         for wire in source.streams {
             if source.schema == SOURCE_SCHEMA
-                && (wire.parent_stream.is_some()
+                && (wire.projection.is_some()
+                    || wire.parent_stream.is_some()
                     || wire.async_job.is_some()
                     || wire.column_map.is_some()
                     || wire.child_tables.is_some())
@@ -80,6 +83,7 @@ impl TryFrom<SourceWire> for RestSourceSpec {
                 return Err("v2 stream field on v1 source");
             }
             streams.push(RestStreamSpec {
+                projection: wire.projection,
                 parent_stream: wire.parent_stream.flatten(),
                 async_job: wire.async_job.flatten(),
                 column_map: wire.column_map.unwrap_or_default(),
@@ -106,6 +110,11 @@ pub enum AuthSpec {
     None,
     Bearer {
         env: String,
+    },
+    BearerWithHeader {
+        env: String,
+        header: String,
+        header_env: String,
     },
     ApiKeyHeader {
         header: String,
@@ -204,7 +213,16 @@ pub struct ChildTableSpec {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ProjectionSpec {
+    /// Canonical watermark for _archway_cursor, independent of request filtering.
+    pub cursor_field: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RestStreamSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projection: Option<ProjectionSpec>,
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
@@ -247,6 +265,7 @@ fn default_max_pages() -> u32 {
 impl Default for RestStreamSpec {
     fn default() -> Self {
         Self {
+            projection: None,
             name: String::new(),
             path: String::new(),
             method: HttpMethod::Get,
@@ -329,6 +348,7 @@ pub enum PaginationSpec {
         #[serde(default)]
         location: CursorLocation,
     },
+    Stripe,
     NextLink {
         link_path: String,
     },
@@ -354,7 +374,10 @@ pub(crate) fn field<'a>(record: &'a Value, path: &str) -> Option<&'a Value> {
     if path.is_empty() {
         return Some(record);
     }
-    path.split('.').try_fold(record, |v, key| v.get(key))
+    path.split('.').try_fold(record, |v, key| match v {
+        Value::Array(items) => items.get(key.parse::<usize>().ok()?),
+        _ => v.get(key),
+    })
 }
 
 pub(crate) fn scalar(value: &Value) -> Option<String> {
@@ -479,6 +502,9 @@ impl RestSourceSpec {
     pub fn secret_env_names(&self) -> Vec<&str> {
         match &self.auth {
             AuthSpec::None => vec![],
+            AuthSpec::BearerWithHeader {
+                env, header_env, ..
+            } => vec![env, header_env],
             AuthSpec::Bearer { env } | AuthSpec::ApiKeyHeader { env, .. } => vec![env],
             AuthSpec::Basic {
                 username_env,
@@ -519,6 +545,12 @@ impl RestSourceSpec {
                 .map_err(|_| Invalid("credential name"))?
         }
         match &self.auth {
+            AuthSpec::BearerWithHeader { header: name, .. } => {
+                if self.schema != SOURCE_SCHEMA_V2 || name.eq_ignore_ascii_case("authorization") {
+                    return Err(Invalid("secondary auth header"));
+                }
+                header(name, "", true)?;
+            }
             AuthSpec::ApiKeyHeader {
                 header: name,
                 prefix,
@@ -547,7 +579,9 @@ impl RestSourceSpec {
         let mut earlier = BTreeSet::new();
         for s in &self.streams {
             if self.schema == SOURCE_SCHEMA
-                && (s.parent_stream.is_some()
+                && (s.projection.is_some()
+                    || matches!(s.pagination, PaginationSpec::Stripe)
+                    || s.parent_stream.is_some()
                     || s.async_job.is_some()
                     || !s.child_tables.is_empty()
                     || !s.column_map.is_empty())
@@ -606,7 +640,10 @@ impl AsyncJobSpec {
     fn validate(&self, stream: &RestStreamSpec) -> Result<()> {
         if stream.body.is_some()
             || stream.parent_stream.is_some()
-            || !matches!(stream.pagination, PaginationSpec::None)
+            || !(matches!(stream.pagination, PaginationSpec::None)
+                || (stream.projection.is_some()
+                    && self.format == AsyncDownloadFormat::Json
+                    && matches!(stream.pagination, PaginationSpec::NextLink { .. })))
         {
             return Err(Invalid("ambiguous async job configuration"));
         }
@@ -715,6 +752,15 @@ impl RestStreamSpec {
     }
 
     fn validate(&self) -> Result<()> {
+        if let Some(projection) = &self.projection
+            && (self.column_map.is_empty()
+                || projection
+                    .cursor_field
+                    .as_ref()
+                    .is_some_and(|c| !self.column_map.values().any(|field| field == c)))
+        {
+            return Err(Invalid("projected columns or cursor"));
+        }
         if let Some(job) = &self.async_job {
             job.validate(self)?;
         } else {
@@ -796,6 +842,7 @@ impl RestStreamSpec {
         let query = CursorLocation::QueryParam;
         match &self.pagination {
             PaginationSpec::None => (),
+            PaginationSpec::Stripe => param("starting_after", query)?,
             PaginationSpec::NextLink { link_path } => dotted(link_path)?,
             PaginationSpec::LinkHeader { rel } => nonempty(rel)?,
             PaginationSpec::Cursor {

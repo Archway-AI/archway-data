@@ -146,7 +146,12 @@ impl Transport {
             map.try_insert(name, value)
                 .map_err(|_| RestError::Invalid("too many headers"))?;
         }
-        if let Some((name, value)) = auth.resolve(self).await? {
+        for (name, value) in auth
+            .resolve(self)
+            .await?
+            .into_iter()
+            .chain(auth.secondary.clone())
+        {
             map.try_insert(name, value)
                 .map_err(|_| RestError::Invalid("too many headers"))?;
         }

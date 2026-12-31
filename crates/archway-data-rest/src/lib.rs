@@ -4,6 +4,7 @@
 use std::{os::unix::fs::DirBuilderExt, path::Path};
 
 pub mod auth;
+pub mod erd_generator;
 pub mod executor;
 mod http;
 mod job;
@@ -13,6 +14,7 @@ mod page;
 pub mod spec;
 pub mod studio;
 
+pub use erd_generator::*;
 pub use executor::*;
 pub use packs::*;
 pub use spec::*;

@@ -25,7 +25,7 @@ pub(crate) async fn run(
     stream: &RestStreamSpec,
     job: &AsyncJobSpec,
     headers: &BTreeMap<String, String>,
-    submit: &Page,
+    submit: &mut Page,
     base: &str,
 ) -> Result<Reply> {
     let deadline = Duration::from_secs(job.timeout_seconds.unwrap_or(300));
@@ -72,6 +72,9 @@ pub(crate) async fn run(
             if download.origin() != origin {
                 return Err(Response("cross-origin job download"));
             }
+            // Resolve relative result links against the download, never the submission.
+            submit.url = download.clone();
+            submit.body = None;
             let (headers, bytes) = http
                 .request_bytes(auth, HttpMethod::Get, download, headers, None)
                 .await?;

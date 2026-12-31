@@ -5,7 +5,8 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    ParentStreamSpec, RestError, RestSourceSpec, RestStreamSpec, Result, SOURCE_SCHEMA_V2,
+    HttpMethod, ParentStreamSpec, RestError, RestSourceSpec, RestStreamSpec, Result,
+    SOURCE_SCHEMA_V2,
     auth::AuthResolver,
     http::{MAX_RESPONSE_BYTES, Transport},
     loader::{self, Batch},
@@ -186,7 +187,12 @@ impl<'a> Session<'a> {
         })
     }
 
-    async fn fetch(&mut self, stream: &RestStreamSpec, page: &Page) -> Result<Reply> {
+    async fn fetch(
+        &mut self,
+        stream: &RestStreamSpec,
+        page: &mut Page,
+        first: bool,
+    ) -> Result<Reply> {
         let headers = self
             .spec
             .default_headers
@@ -194,7 +200,7 @@ impl<'a> Session<'a> {
             .chain(&stream.headers)
             .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
             .collect();
-        if let Some(job) = &stream.async_job {
+        if first && let Some(job) = &stream.async_job {
             return crate::job::run(
                 &mut self.http,
                 &mut self.auth,
@@ -206,16 +212,36 @@ impl<'a> Session<'a> {
             )
             .await;
         }
-        let (headers, json) = self
+        let (headers, mut json) = self
             .http
             .request(
                 &mut self.auth,
-                stream.method,
+                if stream.async_job.is_some() {
+                    HttpMethod::Get
+                } else {
+                    stream.method
+                },
                 page.url.clone(),
                 &headers,
                 page.body.as_ref(),
             )
             .await?;
+        if stream.projection.is_some()
+            && let Some(obj) = json.as_object_mut()
+        {
+            // Intercom returns one object per conversation detail request.
+            if stream.parent_stream.is_some() && stream.records_path.is_empty() {
+                json = Value::Array(vec![json]);
+            } else if (stream.records_path == "rows"
+                && obj.contains_key("dimensionHeaders")
+                && obj.get("rowCount").is_none_or(|n| n == 0))
+                || (stream.records_path == "results" && obj.contains_key("fieldMask"))
+            {
+                // Empty Google reports can omit a repeated field entirely.
+                obj.entry(&stream.records_path)
+                    .or_insert_with(|| Value::Array(vec![]));
+            }
+        }
         Reply::extract(headers, json, &stream.records_path)
     }
 
@@ -261,7 +287,7 @@ impl<'a> Session<'a> {
             }
             let mut page = Page::new(base, stream, start.as_deref(), 0, None, parent)?;
             for index in 1..=stream.max_pages {
-                let mut reply = self.fetch(stream, &page).await?;
+                let mut reply = self.fetch(stream, &mut page, index == 1).await?;
                 let sliced = window.accept(&mut reply.records, parent)?;
                 for (_, spec, output) in &mut outputs {
                     output.collect(spec, &reply.records)?;
@@ -318,8 +344,8 @@ impl RestSourceExecutor {
             .incremental
             .as_ref()
             .and_then(|i| i.initial_value.as_deref());
-        let page = Page::new(&spec.base_url, stream, initial, 0, None, None)?;
-        let reply = session.fetch(stream, &page).await?;
+        let mut page = Page::new(&spec.base_url, stream, initial, 0, None, None)?;
+        let reply = session.fetch(stream, &mut page, true).await?;
         Ok(RestProbeReport {
             schema: "archway.rest-probe/1",
             source_name: session.auth.scrub(&spec.name),

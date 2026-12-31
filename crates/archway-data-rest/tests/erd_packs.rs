@@ -1,0 +1,358 @@
+use std::{
+    collections::BTreeSet,
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+};
+
+use archway_data_rest::*;
+use serde_json::{Value, json};
+
+const PACKS: &[(&str, &str)] = &[
+    (
+        "stripe",
+        "customers charges invoices invoice_line_items subscriptions subscription_items",
+    ),
+    (
+        "shopify",
+        "orders order_line_items customers products product_variants",
+    ),
+    ("klaviyo", "profiles campaigns flows events"),
+    ("salesforce", "accounts contacts opportunities leads"),
+    ("zendesk", "tickets ticket_tags users organizations"),
+    (
+        "intercom",
+        "contacts conversations conversation_parts companies",
+    ),
+    ("jira", "projects issues issue_changelogs users"),
+    ("asana", "projects tasks users"),
+    ("notion", "databases pages users"),
+    ("meta_ads", "campaigns ad_sets ads insights"),
+    ("google_ads", "campaigns ad_groups ads campaign_stats"),
+    (
+        "ga4",
+        "property_daily_metrics traffic_acquisition page_performance",
+    ),
+    (
+        "recharge",
+        "customers subscriptions charges charge_line_items",
+    ),
+    ("braze", "campaigns canvases segments campaign_analytics"),
+    ("gong", "calls call_parties users workspaces"),
+];
+
+#[test]
+fn all_packs_replay_and_query_every_view() {
+    assert_eq!(
+        list_erd_packs(),
+        PACKS.iter().map(|p| p.0).collect::<Vec<_>>()
+    );
+    for &(provider, required) in PACKS {
+        let pack = generate_erd_pack(provider).unwrap_or_else(|err| panic!("{provider}: {err}"));
+        assert_eq!(pack.spec.schema, SOURCE_SCHEMA_V2);
+        pack.spec.validate().unwrap();
+        let audit = &pack.erd_audit;
+        assert_eq!(audit.provider, provider);
+        assert!(audit.improvements.len() >= 2);
+        assert!(audit.entities.iter().all(|e| !e.primary_key.is_empty()
+            && !e.grain.is_empty()
+            && !e.delete_semantics.is_empty()));
+        let report =
+            verify_erd_pack_offline(&pack).unwrap_or_else(|err| panic!("{provider}: {err}"));
+        assert!(report.offline.passed && report.offline.secrets_scrubbed);
+        for name in required.split_whitespace() {
+            assert!(report.table_rows.contains_key(name), "{provider}.{name}");
+        }
+        assert_eq!(report.table_rows.len(), audit.entities.len());
+        assert_eq!(report.view_rows.len(), audit.entities.len());
+        for entity in &audit.entities {
+            let rows = report.table_rows[&entity.table_name];
+            assert!(rows > 0);
+            assert_eq!(report.view_rows[&entity.compat_view], rows);
+        }
+        let children: usize = pack.spec.streams.iter().map(|s| s.child_tables.len()).sum();
+        println!(
+            "{provider}: {} streams, {children} children, {} views, {} rows, {} requests per replay",
+            pack.spec.streams.len(),
+            report.view_rows.len(),
+            report.table_rows.values().sum::<u64>(),
+            report.offline.second_sync.requests_made
+        );
+    }
+}
+
+#[test]
+fn exports_are_reproducible_private_and_refuse_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let out = root.join("project");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("unrelated"), "keep").unwrap();
+    assert!(matches!(
+        write_erd_pack("meta_ads", &out, false),
+        Err(RestError::Exists)
+    ));
+    let first = write_erd_pack("meta_ads", &out, true).unwrap();
+    assert_eq!(fs::read_to_string(out.join("unrelated")).unwrap(), "keep");
+    let read = || {
+        let mut names = vec![
+            "source.rest.json".to_string(),
+            "erd-audit.json".into(),
+            "compat_views.sql".into(),
+        ];
+        names.extend(first.fixtures.keys().map(|name| format!("fixtures/{name}")));
+        names
+            .iter()
+            .map(|name| {
+                let file = out.join(name);
+                assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+                fs::read_to_string(file).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let original = read();
+    serde_json::from_str::<RestSourceSpec>(&original[0])
+        .unwrap()
+        .validate()
+        .unwrap();
+    let audit: ErdPackAudit = serde_json::from_str(&original[1]).unwrap();
+    assert_eq!(audit.provider, "meta_ads");
+    assert_eq!(original[2], first.compat_views_sql);
+    write_erd_pack("meta_ads", &out, true).unwrap();
+    assert_eq!(original, read());
+    for name in [
+        "fixtures",
+        "source.rest.json",
+        "compat_views.sql",
+        "erd-audit.json",
+        "fixtures/ads_page1.json",
+    ] {
+        let link = out.join(name);
+        let original = root.join("original");
+        fs::rename(&link, &original).unwrap();
+        symlink(&original, &link).unwrap();
+        assert!(write_erd_pack("meta_ads", &out, true).is_err());
+        fs::remove_file(link.clone()).unwrap();
+        fs::rename(original, link).unwrap();
+    }
+    let link = root.join("link");
+    symlink(&out, &link).unwrap();
+    assert!(write_erd_pack("meta_ads", &link.join("nested"), true).is_err());
+}
+
+#[test]
+fn rejects_inconsistent_contracts_and_unsafe_artifacts() {
+    assert!(generate_erd_pack("unknown").is_err());
+    let original = erd_blueprint("stripe").unwrap();
+    let mut b = original.clone();
+    b.improvements.truncate(1);
+    assert!(generate_erd_pack_from_blueprint(&b).is_err());
+    let mut b = original.clone();
+    b.streams[0].entities[0]
+        .pii_columns
+        .push("not_a_column".into());
+    assert!(generate_erd_pack_from_blueprint(&b).is_err());
+    let mut b = original.clone();
+    b.streams[0].entities[0]
+        .foreign_keys
+        .insert("id".into(), "unknown.id".into());
+    assert!(generate_erd_pack_from_blueprint(&b).is_err());
+    let mut b = original.clone();
+    b.streams[0].entities[0].compat_view = "bad\"name".into();
+    assert!(generate_erd_pack_from_blueprint(&b).is_err());
+    let mut b = original;
+    for i in 0..513 {
+        let column = format!("custom_{i}");
+        b.streams[0].spec.column_map.insert(column.clone(), column);
+    }
+    assert!(generate_erd_pack_from_blueprint(&b).is_err());
+    let mut pack = generate_erd_pack("stripe").unwrap();
+    pack.fixtures.insert("../outside".into(), json!({}));
+    assert!(verify_erd_pack_offline(&pack).is_err());
+    let mut pack = generate_erd_pack("stripe").unwrap();
+    pack.compat_views_sql.push_str("SELECT 1;");
+    assert!(verify_erd_pack_offline(&pack).is_err());
+    let mut pack = generate_erd_pack("stripe").unwrap();
+    pack.erd_audit.improvements[0].archway_improvement.clear();
+    assert!(verify_erd_pack_offline(&pack).is_err());
+}
+
+#[test]
+fn missing_or_truncated_child_data_fails_verification() {
+    for has_more in [false, true] {
+        let mut pack = generate_erd_pack("stripe").unwrap();
+        let lines = &mut pack.fixtures.get_mut("invoices_page1.json").unwrap()["data"][0]["lines"];
+        if has_more {
+            lines["has_more"] = json!(true);
+        } else {
+            lines["data"] = json!([]);
+        }
+        assert!(verify_erd_pack_offline(&pack).is_err());
+    }
+}
+
+#[tokio::test]
+async fn multi_page_stripe_uses_last_id_and_normalizes_only_the_projection() {
+    use axum::{Json, Router, extract::Query, routing::get};
+    use std::collections::BTreeMap;
+    let router = Router::new().route(
+        "/v1/customers",
+        get(|Query(q): Query<BTreeMap<String, String>>| async move {
+            let first = q.is_empty();
+            if !first {
+                assert_eq!(q["starting_after"], "first");
+            }
+            let mut row = json!({"id":if first {"first"} else {"second"},"created":1735689600,
+            "metadata":{"nested":[1,2]}});
+            for n in 0..600 {
+                row[format!("custom_{n}")] = json!(n);
+            }
+            Json(json!({"data":[row],"has_more":first}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut spec = generate_erd_pack("stripe").unwrap().spec;
+    spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+    spec.auth = AuthSpec::None;
+    spec.streams.truncate(1);
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap().join("example.duckdb");
+    let receipt = RestSourceExecutor::sync(
+        &spec,
+        &BTreeMap::new(),
+        &path,
+        "raw",
+        ExecutionOptions {
+            allow_loopback_http: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    task.abort();
+    assert_eq!(receipt.rows_loaded, 2);
+    let db = duckdb::Connection::open(path).unwrap();
+    let (cursor, created, raw): (String,String,String) = db.query_row(
+        "SELECT _archway_cursor, created_at, _archway_raw_json FROM raw.customers WHERE id='second'", [],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(created, "2025-01-01T00:00:00Z");
+    assert_eq!(cursor, created);
+    let raw: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(raw["created"], 1735689600);
+    assert_eq!(raw["custom_599"], 599);
+    assert_eq!(raw["metadata"]["nested"], json!([1, 2]));
+    let mut stmt = db.prepare("SELECT column_name FROM information_schema.columns WHERE table_schema='raw' AND table_name='customers'").unwrap();
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<duckdb::Result<BTreeSet<_>>>()
+        .unwrap();
+    assert_eq!(names.len(), spec.streams[0].column_map.len() + 4);
+    assert!(names.contains("email") && !names.contains("custom_0"));
+}
+
+#[tokio::test]
+async fn report_pagination_binds_post_bodies_and_follows_job_downloads() {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, Uri},
+        routing::{get, post},
+    };
+    use std::collections::BTreeMap;
+    let router = Router::new()
+        .route(
+            "/ga4",
+            post(|uri: Uri, Json(body): Json<Value>| async move {
+                assert!(uri.query().is_none());
+                assert_eq!(body["limit"], 1);
+                Json(if body["offset"] == 0 {
+                    json!({"rows":[{"dimensionValues":[{"value":"20260101"}]}]})
+                } else {
+                    assert_eq!(body["offset"], 1);
+                    json!({"dimensionHeaders":[{"name":"date"}]})
+                })
+            }),
+        )
+        .route(
+            "/ads",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert!(
+                    headers.contains_key("developer-token")
+                        && headers.contains_key("authorization")
+                );
+                Json(if body.get("pageToken").is_none() {
+                    json!({"results":[{"campaign":{"id":"abc"}}],"nextPageToken":"next"})
+                } else {
+                    assert_eq!(body["pageToken"], "next");
+                    json!({"results":[{"campaign":{"id":"def"}}]})
+                })
+            }),
+        )
+        .route(
+            "/submit",
+            post(|| async { Json(json!({"report_run_id":"123"})) }),
+        )
+        .route(
+            "/poll/123",
+            get(|| async { Json(json!({"async_status":"Job Completed"})) }),
+        )
+        .route(
+            "/download/123",
+            get(|uri: Uri| async move {
+                let mut payload =
+                    json!({"data":[{"account_id":"12","ad_id":"34","date_start":"2026-01-01"}]});
+                if uri.query().is_none() {
+                    payload["paging"] = json!({"next":"?after=2"});
+                } else {
+                    assert_eq!(uri.query(), Some("after=2"));
+                    payload["data"][0]["date_start"] = json!("2026-01-02");
+                }
+                Json(payload)
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap().join("reports.duckdb");
+    for (provider, name, expected, requests) in [
+        ("ga4", "property_daily_metrics", 1, 2),
+        ("google_ads", "campaigns", 2, 2),
+        ("meta_ads", "insights", 2, 4),
+    ] {
+        let mut spec = generate_erd_pack(provider).unwrap().spec;
+        spec.base_url = base.clone();
+        spec.streams.retain(|s| s.name == name);
+        let s = &mut spec.streams[0];
+        if let PaginationSpec::Offset { page_size, .. } = &mut s.pagination {
+            *page_size = 1;
+            s.path = "/ga4".into();
+        } else if let Some(job) = &mut s.async_job {
+            job.submit_path = "/submit".into();
+            job.poll_path = "/poll/{job_id}".into();
+            job.download_path = Some("/download/{job_id}".into());
+        } else {
+            s.path = "/ads".into();
+        }
+        let env: BTreeMap<_, _> = spec
+            .secret_env_names()
+            .into_iter()
+            .map(|name| (name.to_owned(), "offline-placeholder".into()))
+            .collect();
+        let report = RestSourceExecutor::sync(
+            &spec,
+            &env,
+            &path,
+            provider,
+            ExecutionOptions {
+                allow_loopback_http: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.rows_loaded, expected);
+        assert_eq!(report.requests_made, requests);
+    }
+    server.abort();
+}

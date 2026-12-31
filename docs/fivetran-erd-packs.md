@@ -1,0 +1,86 @@
+# Fivetran-informed REST packs
+
+Each pack compiles a published Fivetran entity relationship diagram (ERD) into a bounded set of Archway tables. The generator ships 15 blueprints for `archway.rest-source/2`. The existing `hubspot`, `github`, `linear`, `tiktok_ads`, and `posthog` packs stay in the v1 registry.
+
+## Generate and verify a pack
+
+Use the public Rust API in [archway-data-rest](../crates/archway-data-rest/src/erd_generator.rs). The following example exports a pack to an empty directory and checks it without provider credentials.
+
+```rust
+use archway_data_rest::{Result, list_erd_packs, verify_erd_pack_offline, write_erd_pack};
+use std::path::Path;
+
+fn main() -> Result<()> {
+    assert!(list_erd_packs().contains(&"stripe"));
+    let pack = write_erd_pack("stripe", Path::new("stripe-pack"), false)?;
+    let report = verify_erd_pack_offline(&pack)?;
+    assert_eq!(report.table_rows["invoice_line_items"], 1);
+    assert_eq!(report.view_rows["invoice_line_item"], 1);
+    Ok(())
+}
+```
+
+The writer rejects symlinks and non-empty directories. With `force = true`, it replaces generated files and leaves unrelated files alone. It preflights paths and writes each file atomically with mode `0600`. Use a separate directory per pack.
+
+| File | Contents |
+| --- | --- |
+| `source.rest.json` | Validated v2 source with authentication environment **names**, request templates, merge keys, and projections |
+| `fixtures/<stream>_page1.json` | Synthetic first response. Later responses follow in request order. Meta insights uses pages 1, 2, and 3 for submission, status, and download. |
+| `erd-audit.json` | Baseline URL, design choices, and one contract per physical table |
+| `compat_views.sql` | Optional DuckDB views in `<provider>_fivetran` over physical tables in `<provider>` |
+
+For in-memory use, call `generate_erd_pack("stripe")`. To adapt a source, start with `erd_blueprint("stripe")?`, edit the owned `ErdBlueprint`, and call `generate_erd_pack_from_blueprint(&blueprint)?`. A stream blueprint holds its REST request, ordered entity contracts (parent first), and fixture responses. The compiler sets merge mode and derives the projection watermark, fixture names, audit, and SQL. Keep the column map, keys, and contracts in sync when adding a field.
+
+## Read the audit before connecting
+
+Start with the linked provider diagram. Compare its grain, keys, and update fields with the API response. Record each tradeoff in `improvements` using `anti_pattern`, `fivetran_behavior`, `archway_improvement`, and `compat_view_provided`. For example, a new Klaviyo event property can change a flattened schema. Archway keeps the full event payload and projects a fixed set of relationship keys. The compatibility view restores the familiar `person_id` alias. It does not flatten arbitrary properties.
+
+Each entity records its grain, ordered primary key, local foreign keys mapped to `table.column`, cursor, promoted PII, child tables, delete semantics, view name, and aliases. These are merge and join contracts. The loader does not install database foreign key constraints. Permissions and partial provider histories can hide related records.
+
+- **Column growth.** Projected streams promote only mapped scalars and injected keys, up to 512 columns per table. The connector's manifest-level `schema_drift_policy` still controls how the runtime treats schema changes. See [connector settings](connectors.md). The source retains unmapped response data in `_archway_raw_json`. Fields excluded from an API request never reach the loader.
+- **Time.** Canonical timestamp columns ending in `_at` use UTC RFC 3339. Source dates remain reporting dates. A non-null `cursor_field` describes the row watermark. Only streams with `incremental` send a saved high-water mark to the API. Other streams replay snapshots or rolling windows. Child rows inherit the parent's `_archway_cursor`.
+- **Privacy.** Restrict access to raw tables. The audit lists promoted PII. Raw JSON can also contain unlisted personal data, including custom fields and conversation text. Views omit raw JSON but still expose selected PII. Use synthetic fixtures only.
+- **Deletes.** Merge keeps unobserved parents. A complete returned parent replaces its child set, including an empty array. Missing arrays and explicit signs of incomplete expansion fail the projected stream. Resolve the provider limit before retrying. Use provider tombstones or a separate erasure process for hard deletes.
+
+## Provider catalog
+
+The links point to the Fivetran schema for each pack. Before a live sync, set the dataset name to the provider slug, replace tenant hosts ending in `.invalid`, and replace zero-filled account or property IDs in every request path, including job submission. Bind the environment names in `spec.secret_env_names()` through the connector's scoped credential configuration. Keep values out of the spec and fixtures.
+
+| Pack and baseline | Canonical tables | API choices and limits |
+| --- | --- | --- |
+| [stripe](https://fivetran.com/docs/connectors/applications/stripe/connector-schema.md) | customers, charges, invoices, invoice_line_items, subscriptions, subscription_items | Use the [last object ID](https://docs.stripe.com/api/pagination) for paging. Read lines and items inline. A nested `has_more` stops the load. The subscription view exposes current status. |
+| [shopify](https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md) | orders, order_line_items, customers, products, product_variants | Set the shop host. Admin GraphQL requests up to 40 lines per order and 100 variants per product. Check nested page flags. Legacy resource IDs are strings. Line items use GraphQL IDs. |
+| [klaviyo](https://fivetran.com/docs/connectors/applications/klaviyo/connector-schema.md) | profiles, campaigns, flows, events | Follow JSON API links. Keep profile and event properties in raw JSON. Avoid inferring a campaign from a message ID. |
+| [salesforce](https://fivetran.com/docs/connectors/applications/salesforce/connector-schema) | accounts, contacts, opportunities, leads | Set the instance host. SOQL `queryAll` follows `nextRecordsUrl`. It retains visible `IsDeleted` flags. Purged records can disappear. |
+| [zendesk](https://fivetran.com/docs/connectors/applications/zendesk/connector-schema) | tickets, ticket_tags, users, organizations | Set the subdomain. Read tags from each ticket as scalar values. The key is ticket ID and tag. |
+| [intercom](https://fivetran.com/docs/connectors/applications/intercom/connector-schema) | contacts, conversation_index, conversations, conversation_parts, companies | The list omits parts. The index supplies IDs for [detail requests](https://developers.intercom.com/docs/references/rest-api/api.intercom.io/conversations/retrieveconversation). Check the 500-part response limit. |
+| [jira](https://fivetran.com/docs/connectors/applications/jira/connector-schema) | projects, issues, issue_changelogs, users | Set the site host. JQL expands changelogs in search results. Each child represents one history event. A reported total larger than the returned array stops the load. |
+| [asana](https://fivetran.com/docs/connectors/applications/asana/connector-schema) | projects, tasks, users | Request `/projects/{project_gid}/tasks` per project. The project and task IDs preserve membership in multiple projects. |
+| [notion](https://fivetran.com/docs/connectors/applications/notion/connector-schema) | databases, pages, users | POST search with a body cursor. A database row represents one visible data source within a database. Visibility follows integration permissions. |
+| [meta_ads](https://fivetran.com/docs/connectors/applications/facebook-ads/connector-schema.md) | campaigns, ad_sets, ads, insights | Set the ad account. Submit, poll, and download seven days of daily ad totals. Follow same-origin result links. |
+| [google_ads](https://fivetran.com/docs/connectors/applications/google-ads/connector-schema.md) | campaigns, ad_groups, ads, campaign_stats | Set the customer ID. Bind both bearer and developer credentials. GAQL search uses page tokens. Campaign statistics include day, device, and network in the key. |
+| [ga4](https://fivetran.com/docs/connectors/applications/google-analytics-4/connector-schema.md) | property_daily_metrics, traffic_acquisition, page_performance | Use one property per dataset. POST [runReport](https://developers.google.com/analytics/devguides/reporting/data/v1/rest/v1beta/properties/runReport) with body offsets and ordered dimensions. Revisit 30 complete days. |
+| [recharge](https://fivetran.com/docs/connectors/applications/recharge/connector-schema.md) | customers, subscriptions, charges, charge_line_items | Keep purchase properties in JSON. Replace each returned charge's line positions together. |
+| [braze](https://fivetran.com/docs/connectors/applications/braze/connector-schema.md) | campaigns, canvases, segments, campaign_analytics | Select the workspace region. Refresh canvases incrementally. Each listed campaign supplies the ID for a seven-day analytics request. |
+| [gong](https://fivetran.com/docs/connectors/applications/gong/connector-schema.md) | calls, call_parties, users, workspaces | Use the tenant's API host. Request parties in the extensive calls response and revisit a day of calls. |
+
+## Use the views
+
+Sync with `RestSourceExecutor::sync` or the existing REST runtime. Use a DuckDB file whose catalog name differs from the dataset. Execute `compat_views.sql` in that database. For example, in the DuckDB shell run
+
+```sql
+.read stripe-pack/compat_views.sql
+SELECT id, customer_id, _fivetran_synced FROM stripe_fivetran.invoice;
+```
+
+Point the dbt source schema or BI connection at `stripe_fivetran`. The views read canonical tables without another copy or sync. They expose `_archway_extracted_at AS _fivetran_synced` plus the audit's column aliases. The physical tables also carry `_archway_pk`, `_archway_cursor`, and `_archway_raw_json`. Publish the physical tables to Parquet or Iceberg separately.
+
+Compatibility covers the listed fields and grains. A history-named view over a current-state table cannot recreate past versions. Some APIs return metrics as strings. Check casts, optional columns, and history requirements against the downstream package before switching it over. Encoded Archway keys exposed as `_fivetran_id` can differ from historical Fivetran IDs.
+
+## Reproduce the offline checks
+
+```sh
+cargo test --locked -p archway-data-rest --test erd_packs -- --nocapture
+```
+
+The verifier validates the contracts and regenerates the expected SQL before running it. Studio probes a loopback HTTP server and replays the exported responses twice into one temporary DuckDB file. It checks stable counts and merge keys for streams and children. The verifier then checks natural keys and fixture joins, executes the view file in that same database, and counts rows with a non-null sync time in every view. The report contains counts and scrubbed receipts. No live account, downstream dbt model, or publishing destination participates in this test.
