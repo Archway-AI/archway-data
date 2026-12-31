@@ -5,6 +5,54 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
+### Added
+
+- `cdc` runs a PostgreSQL `pgoutput` replication cycle with an initial snapshot,
+  transactional DuckDB updates, and a durable replication checkpoint. (#1, #6)
+- REST v2 supports requests per parent, asynchronous reports, column mapping,
+  nested child tables, and `insert_only` replay. (#2, #7)
+- Sharded v2 manifests use `connectors_dir` for fleets of 500 or more connectors.
+  Sync and backfill use per-connector locks. Daemons can coordinate through
+  fenced SQLite or PostgreSQL leases. The `fleet` command checks health across
+  manifests. (#3, #6)
+- `migrate` builds project templates from Airbyte and Fivetran inventories.
+  The read-only dashboard adds preflight checks and receipt inspection.
+  Benchmarks cover manifest planning, worker startup, and worker peak RSS.
+  (#4, #8)
+- `generate-source` writes 15 REST v2 packs based on entity relationship
+  diagrams, with offline fixtures, audit files, and optional DuckDB
+  compatibility views. (#5, #6)
+
+### Fixed
+
+- PostgreSQL snapshots and CDC check inherited privileges and schema access.
+  CDC validates excluded columns before streaming. On macOS, `cdc` accepts
+  DuckDB paths under `/tmp/` and `/var/` while refusing symlinks below them.
+  (#7, #8)
+- REST replay checks child table names and counts. Validation rejects
+  `replace` below any incremental ancestor. Stripe and Jira paginate child
+  requests. Stripe invoice lines and subscription items request 100 records
+  per page with a 10,000-page budget per stream. (#7, #8)
+- Linux workers read their own peak RSS from `VmHWM` to avoid recycling
+  workers based on the supervisor's memory use. (#6)
+- Daemons prefer `/bin/hostname` over a PATH lookup and release leases before
+  propagating job panics. After a lost reply, PostgreSQL retries recognize
+  explicit releases and recover a live lease acquired by the same owner
+  within 15 seconds. (#8)
+
+### Migration notes
+
+- REST `append` retains duplicates in both v1 and v2. For deduplicated
+  immutable events, use v2 `insert_only` with a stable primary key.
+  [REST migration guide](docs/declarative-rest-sources.md#migration-note-for-v2)
+- On PostgreSQL 14 and older, check whether `PUBLIC` still has `CREATE` on
+  schema `public`. If so, review affected roles and run
+  `REVOKE CREATE ON SCHEMA public FROM PUBLIC;` in the source database.
+  Grant creation rights only to roles that need them.
+  [PostgreSQL role setup](docs/sql-sources.md#postgresql)
+
 ## [0.1.0] - 2026-12-31
 
 Initial Apache-2.0 open-source release of Archway Data (`archway-data`).

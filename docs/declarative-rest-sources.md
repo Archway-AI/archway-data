@@ -110,6 +110,10 @@ Raise the limits to cover the full window and run the sync again. The next run s
 
 Set `schema` to `archway.rest-source/2` to use `parent_stream`, `async_job`, `child_tables`, or `column_map`. Version 1 rejects these fields even when they are empty or null. Both versions reject unknown configuration fields. Dotted paths in v1 traverse objects only. In v2, a numeric path segment also indexes an array, starting at zero. For example, `items.0.id` reads the first item’s ID in v2.
 
+### Migration note for v2
+
+In both v1 and v2, `"write_disposition": "append"` always appends every occurrence, including duplicates on replay. Upgrading the schema alone does not deduplicate rows. For immutable events, set `"write_disposition": "insert_only"` in v2 and declare a stable `primary_key`. The first row for each key wins, even across runs.
+
 ### Parent requests and nested tables
 
 This spec requests orders for each shop. It maps two source fields to SQL columns and writes each order's items to a sibling table.
@@ -154,7 +158,7 @@ This spec requests orders for each shop. It maps two source fields to SQL column
 
 Use `{shop_id}` in a path, a query value, or a POST body string. Double braces also work. The executor encodes path segments and query values. A whole JSON placeholder retains the key's type. Optional `inject_field` adds the key to every returned record before cursor and key lookup. A conflicting value fails the stream.
 
-Pagination starts over for each parent. The stream shares one incremental cursor, `max_pages`, and `max_records` across all parents. `max_parents` defaults to 1,000 and accepts 1 through 10,000. An incomplete parent list or an exceeded limit marks the child stream as truncated and preserves its cursor. Use a full parent listing when you need to revisit every parent. Each earlier stream commits independently. Validation rejects a `replace` child of an incremental parent because a partial parent listing would erase child rows for unvisited parents. Use `merge` with stable child keys, or list the full parent stream before replacing its children.
+Pagination starts over for each parent. The stream shares one incremental cursor, `max_pages`, and `max_records` across all parents. `max_parents` defaults to 1,000 and accepts 1 through 10,000. An incomplete parent list or an exceeded limit marks the child stream as truncated and preserves its cursor. Use a full parent listing when you need to revisit every parent. Each earlier stream commits independently. Validation rejects a `replace` stream with any incremental ancestor. A partial listing would erase rows for unvisited parents. Use `merge` with stable child keys, or refresh every ancestor in full.
 
 ### Normalization and replay
 

@@ -1,5 +1,6 @@
 //! The daemon's connector threads run blocking jobs. Tokio keeps their leases alive.
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,16 +22,18 @@ pub struct DaemonLeases {
 fn default_owner(env: &HashMap<String, String>) -> Result<String, CliError> {
     let nonempty = |s: &String| !s.trim().is_empty();
     let read_host = |path: &str| std::fs::read_to_string(path).ok().filter(nonempty);
+    let run_hostname = |path: &str| {
+        let output = std::process::Command::new(path).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8(output.stdout).ok().filter(nonempty)
+    };
     let host = read_host("/proc/sys/kernel/hostname")
         .or_else(|| env.get("HOSTNAME").cloned().filter(nonempty))
         .or_else(|| read_host("/etc/hostname"))
-        .or_else(|| {
-            let output = std::process::Command::new("hostname").output().ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            String::from_utf8(output.stdout).ok().filter(nonempty)
-        })
+        .or_else(|| run_hostname("/bin/hostname"))
+        .or_else(|| run_hostname("hostname"))
         .ok_or_else(|| CliError::failure("cannot determine hostname, set --lease-owner"))?;
     Ok(format!("{}-{}", host.trim(), std::process::id()))
 }
@@ -115,10 +118,11 @@ impl DaemonLeases {
                     .ok_or_else(|| CliError::failure("connector lease lost"))?;
             }
         });
-        // Dropping the sender stops the renewer even when the job returns an error.
-        let result = job(&LeaseWatch(Some(stop)));
+        // Drop the sender on return or unwind, then finish cleanup before propagating a panic.
+        let result = catch_unwind(AssertUnwindSafe(|| job(&LeaseWatch(Some(stop)))));
         let renewed = self.handle.block_on(renewer);
         let released = self.handle.block_on(self.store.release_lease(&lease));
+        let result = result.unwrap_or_else(|payload| resume_unwind(payload));
         renewed.map_err(|_| CliError::failure("lease renewal task stopped"))??;
         if !released.map_err(cli_error)? {
             return Err(CliError::failure("connector lease lost before release"));
@@ -136,4 +140,31 @@ fn default_owner_without_hostname_env() {
         .unwrap();
     assert!(!host.is_empty());
     assert_eq!(host, host.trim());
+}
+
+#[test]
+fn panicking_job_releases_lease_before_resuming_unwind() {
+    use archway_data_ledger::{SqliteLeaseStore, SyncLedger};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = SyncLedger::open(dir.path().canonicalize().unwrap()).unwrap();
+    let rt = crate::runtime().unwrap();
+    let leases = DaemonLeases {
+        handle: rt.handle().clone(),
+        store: Arc::new(SqliteLeaseStore::new(&ledger)),
+        owner: "first".into(),
+        ttl: Duration::from_secs(300),
+    };
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        leases.run::<()>("store", "orders", |_| panic!("job failed"))
+    }))
+    .unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"job failed"));
+
+    let peer = SqliteLeaseStore::new(&ledger);
+    let next = rt
+        .block_on(peer.acquire_lease("store", "orders", "second", leases.ttl))
+        .unwrap()
+        .expect("another owner should acquire immediately");
+    assert_eq!(next.fencing_token, 2);
 }
