@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 use crate::error::CoreError;
 use crate::fs_safe::{expand_user, resolve_lenient};
 
+mod connector;
+pub use connector::{ConnectorLock, validate_connector_lock_name};
+
 /// Sidecar suffix appended to the resolved target path.
 pub const LOCK_SIDECAR_SUFFIX: &str = ".archway-data-runtime.lock";
 const RETRY_SLEEP: Duration = Duration::from_millis(25);

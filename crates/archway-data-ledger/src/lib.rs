@@ -13,6 +13,7 @@
 //!   (live WAL, private WAL index).
 #![forbid(unsafe_code)]
 
+pub mod lease;
 mod planner;
 mod telemetry;
 
@@ -28,6 +29,10 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde::Serialize;
 
+pub use lease::{
+    ConnectorLease, LeaseError, LeaseStore, PostgresControlPlaneSpec, PostgresLeaseSql,
+    PostgresLeaseStore, SqliteLeaseStore, open_lease_store,
+};
 pub use planner::{detect_first_run, plan_backfill_chunks};
 pub use telemetry::{
     ColumnFingerprint, ColumnTypeChange, ConnectorTelemetry, DriftCounts, SchemaDiff,

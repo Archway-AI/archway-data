@@ -1,0 +1,299 @@
+use archway_data_ledger::{
+    LeaseError, LeaseStore, PostgresControlPlaneSpec, PostgresLeaseStore, SqliteLeaseStore,
+    SyncLedger,
+};
+use chrono::Utc;
+use rusqlite::Connection;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+const TTL: Duration = Duration::from_secs(30);
+
+async fn ownership_contract(store: &dyn LeaseStore, peer: &dyn LeaseStore) {
+    let merchant = format!("owner-{}", Utc::now().timestamp_micros());
+    let other = format!("other-{merchant}");
+    let (claim1, claim2) = tokio::join!(
+        store.acquire_lease(&merchant, "orders", "a", TTL),
+        peer.acquire_lease(&merchant, "orders", "b", TTL)
+    );
+    let (first, loser) = match (claim1.unwrap(), claim2.unwrap()) {
+        (Some(lease), None) => (lease, "b"),
+        (None, Some(lease)) => (lease, "a"),
+        _ => panic!("expected one lease holder"),
+    };
+    assert_eq!(first.fencing_token, 1);
+    let renewed = store.renew_lease(&first, 2 * TTL).await.unwrap().unwrap();
+    assert_eq!(renewed.fencing_token, first.fencing_token);
+    assert_eq!(renewed.acquired_at_utc, first.acquired_at_utc);
+    assert!(renewed.expires_at_utc > first.expires_at_utc);
+    let mut wrong_owner = first.clone();
+    wrong_owner.owner_id = loser.to_owned();
+    assert!(!store.release_lease(&wrong_owner).await.unwrap());
+    assert!(
+        store
+            .renew_lease(&wrong_owner, TTL)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .acquire_lease(&other, "orders", loser, TTL)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .acquire_lease(&merchant, "invoices", loser, TTL)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    assert!(store.release_lease(&renewed).await.unwrap());
+    assert!(!store.release_lease(&first).await.unwrap());
+    let second = store
+        .acquire_lease(&merchant, "orders", &first.owner_id, TTL)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.fencing_token, 2);
+    assert!(!store.release_lease(&first).await.unwrap());
+    assert!(store.renew_lease(&first, TTL).await.unwrap().is_none());
+    let second = store
+        .renew_lease(&second, Duration::from_millis(1))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(store.renew_lease(&second, TTL).await.unwrap().is_none());
+    let third = store
+        .acquire_lease(&merchant, "orders", loser, TTL)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(third.fencing_token, 3);
+    assert!(!store.release_lease(&second).await.unwrap());
+    assert!(store.renew_lease(&first, TTL).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn sqlite_preserves_v2_until_first_write_and_fences_stale_holders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let ledger = SyncLedger::open(&root).unwrap();
+    let store = SqliteLeaseStore::new(&ledger);
+    let table_exists = || {
+        let con = Connection::open(ledger.db_path()).unwrap();
+        assert_eq!(
+            con.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        con.table_exists(None, "connector_leases").unwrap()
+    };
+    assert!(!table_exists());
+    let readonly = SqliteLeaseStore::new(&SyncLedger::open_read_only(&root).unwrap());
+    assert!(
+        readonly
+            .acquire_lease("m", "orders", "a", TTL)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .acquire_lease("m", "orders", "a", Duration::ZERO)
+            .await
+            .is_err()
+    );
+    assert!(!table_exists());
+    ownership_contract(&store, &SqliteLeaseStore::new(&ledger)).await;
+    assert!(table_exists());
+}
+
+#[test]
+fn requires_explicit_loopback_for_plaintext() {
+    for dsn in [
+        "postgres://db.example.invalid/test?sslmode=disable",
+        "postgres://localhost,db.example.invalid/test?sslmode=disable",
+        "postgres://localhost/test?sslmode=disable&hostaddr=192.0.2.1",
+        "postgres:///test?sslmode=disable",
+        "postgres://%2Ftmp/test",
+    ] {
+        assert!(PostgresControlPlaneSpec::from_dsn(dsn).is_err());
+    }
+    for dsn in [
+        "postgresql://localhost/test?sslmode=disable",
+        "postgresql://[::1]/test?sslmode=disable",
+        "postgresql://db.example.invalid/test?sslmode=verify-full",
+    ] {
+        assert!(PostgresControlPlaneSpec::from_dsn(dsn).is_ok());
+    }
+    assert!(matches!(
+        PostgresControlPlaneSpec::from_env("bad name"),
+        Err(LeaseError::MissingDsn)
+    ));
+}
+
+#[tokio::test]
+async fn server_refusing_tls_receives_no_postgres_startup_or_credentials() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(stream.read_u32().await.unwrap(), 8);
+        assert_eq!(stream.read_u32().await.unwrap(), 80877103); // SSLRequest
+        stream.write_all(b"N").await.unwrap();
+        let mut data = [0; 1];
+        assert_eq!(stream.read(&mut data).await.unwrap(), 0);
+    });
+    let spec =
+        PostgresControlPlaneSpec::from_dsn(&format!("postgresql://test@127.0.0.1:{port}/test"))
+            .unwrap();
+    assert!(matches!(
+        PostgresLeaseStore::connect(&spec).await,
+        Err(LeaseError::Postgres)
+    ));
+    server.await.unwrap();
+}
+
+// Run against a disposable local PostgreSQL instance. The test uses
+// multiple independent sessions to exercise the actual prepared statements and row locks.
+#[tokio::test]
+#[ignore = "requires ARCHWAY_LEASE_TEST_PORT on a disposable local PostgreSQL instance"]
+async fn postgres_ownership_and_skip_locked_over_real_protocol() {
+    let port: u16 = std::env::var("ARCHWAY_LEASE_TEST_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let dsn = format!("postgresql://lease_test@127.0.0.1:{port}/postgres?sslmode=disable");
+    let spec = PostgresControlPlaneSpec::from_dsn(&dsn).unwrap();
+    let (a, b) = tokio::join!(
+        PostgresLeaseStore::connect(&spec),
+        PostgresLeaseStore::connect(&spec)
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    ownership_contract(&a, &b).await;
+    let (mut client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let now = Utc::now();
+    let queue = format!("queue-{}", now.timestamp_micros());
+    a.schedule(&queue, "first", now).await.unwrap();
+    a.schedule(&queue, "second", now).await.unwrap();
+    a.schedule(&queue, "later", now + Duration::from_secs(60))
+        .await
+        .unwrap();
+    let txn = client.transaction().await.unwrap();
+    txn.query_one("SELECT 1 FROM archway_connector_leases WHERE merchant_id = $1 AND connector_name = 'first' FOR UPDATE", &[&queue]).await.unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(5), b.claim_next_due(&queue, "b", TTL))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.connector_name, "second");
+    assert_eq!(next.fencing_token, 1);
+    assert!(a.claim_next_due(&queue, "a", TTL).await.unwrap().is_none());
+    txn.rollback().await.unwrap();
+    assert_eq!(
+        a.claim_next_due(&queue, "a", TTL)
+            .await
+            .unwrap()
+            .unwrap()
+            .connector_name,
+        "first"
+    );
+    a.schedule(&queue, "second", now + Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(b.release_lease(&next).await.unwrap());
+    assert!(a.claim_next_due(&queue, "a", TTL).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn plaintext_opt_in_sends_schema_and_scrubs_server_errors() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let n = stream.read_u32().await.unwrap();
+        assert_eq!(stream.read_u32().await.unwrap(), 196608); // protocol 3.0 startup
+        let mut params = vec![0; (n - 8) as usize];
+        stream.read_exact(&mut params).await.unwrap();
+        // AuthenticationOk and ReadyForQuery.
+        stream
+            .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+            .await
+            .unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'Q');
+        let n = stream.read_u32().await.unwrap();
+        let mut sql = vec![0; (n - 4) as usize];
+        stream.read_exact(&mut sql).await.unwrap();
+        assert_eq!(
+            sql.strip_suffix(&[0]),
+            Some(archway_data_ledger::PostgresLeaseSql::SCHEMA.as_bytes())
+        );
+        let message = b"SERROR\0C42501\0Mprivate server diagnostics\0\0";
+        stream.write_u8(b'E').await.unwrap();
+        stream.write_u32(4 + message.len() as u32).await.unwrap();
+        stream.write_all(message).await.unwrap();
+        stream.write_all(b"Z\0\0\0\x05I").await.unwrap();
+    });
+    let spec = PostgresControlPlaneSpec::from_dsn(&format!(
+        "postgres://test@localhost:{port}/test?sslmode=disable"
+    ))
+    .unwrap();
+    let err = match PostgresLeaseStore::connect(&spec).await {
+        Ok(_) => panic!("schema error should fail the connection"),
+        Err(err) => err,
+    };
+    assert_eq!(err.to_string(), "PostgreSQL lease operation failed");
+    assert!(!format!("{spec:?}").contains("localhost"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn manifest_selects_local_or_requires_configured_postgres() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let path = root.join("manifest.json");
+    std::fs::write(root.join("source.json"), b"{}").unwrap();
+    let doc = serde_json::json!({
+        "schema": "archway.sync-manifest/2", "merchant_id": "store",
+        "work_root": root.join("work"), "state_root": root.join("state"),
+        "receipt_dir": root.join("receipts"),
+        "ledger_dsn_env": format!("ARCHWAY_MISSING_DSN_{}", Utc::now().timestamp_micros()),
+        "connectors": [{
+            "name": "orders", "kind": "sql_source", "spec_path": "source.json",
+            "dataset_name": "src_orders", "database_filename": "orders_raw.duckdb",
+            "schedule": {"interval_seconds": 3600}
+        }]
+    });
+    std::fs::write(&path, doc.to_string()).unwrap();
+    let mut manifest = archway_data_manifest::load_manifest(&path).unwrap();
+    assert!(matches!(
+        archway_data_ledger::open_lease_store(&manifest).await,
+        Err(LeaseError::MissingDsn)
+    ));
+    assert!(!manifest.state_root.exists());
+    manifest.ledger_dsn_env = None;
+    let store = archway_data_ledger::open_lease_store(&manifest)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .acquire_lease("store", "orders", "a", TTL)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        manifest
+            .state_root
+            .join(archway_data_ledger::LEDGER_FILENAME)
+            .is_file()
+    );
+}

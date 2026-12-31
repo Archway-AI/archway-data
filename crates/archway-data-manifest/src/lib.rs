@@ -3,7 +3,7 @@
 //! Byte-for-byte behavioural parity with Python `archway_sync.manifest.load_manifest` and
 //! the 14 provider adapters in `archway_sync/providers/`:
 //!
-//! * `O_NOFOLLOW` regular file, `<= 262_144` bytes, strict UTF-8 without BOM.
+//! * `O_NOFOLLOW` regular file, up to 1 MiB (256 KiB per connector shard), strict UTF-8 without BOM.
 //! * Duplicate JSON keys at any depth and `NaN` / `Infinity` are refused.
 //! * Closed key sets for every object; per-provider closed incremental key sets.
 //! * SSRF-guarded service URLs ([`validate_service_url`]), forbidden env names,
@@ -18,6 +18,7 @@ mod destinations;
 mod json_strict;
 mod model;
 mod providers;
+mod shards;
 mod url_guard;
 mod util;
 
@@ -33,6 +34,7 @@ pub use providers::{
     ALL_PROVIDERS, CORE_PROVIDERS, DLT_SOURCE_LATE_PLACEHOLDERS, InvocationMode, InvocationParams,
     Provider, build_cli_args, canonical_connector_scope, render_dlt_args,
 };
+pub use shards::inspect_connector_shards;
 pub use url_guard::{
     SplitUrl, UrlParseError, inet_aton_accepts, urlsplit, validate_service_url,
     validate_webhook_url,
@@ -88,7 +90,13 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "alert_webhook_url_env",
     "connectors",
 ];
-const TOP_LEVEL_KEYS_V2_EXTRA: &[&str] = &["destination", "store_views", "reconcile"];
+const TOP_LEVEL_KEYS_V2_EXTRA: &[&str] = &[
+    "destination",
+    "store_views",
+    "reconcile",
+    "connectors_dir",
+    "ledger_dsn_env",
+];
 const CONNECTOR_KEYS: &[&str] = &[
     "name",
     "provider",
@@ -391,7 +399,7 @@ fn parse_publish_targets(
 
 fn parse_store_views(
     raw: Option<&Value>,
-    names: &[String],
+    names: &HashSet<String>,
     databases: &HashSet<String>,
 ) -> Result<StoreViewsSpec, ManifestError> {
     let obj = closed_object(
@@ -493,7 +501,10 @@ fn parse_store_views(
     })
 }
 
-fn parse_reconcile(raw: Option<&Value>, names: &[String]) -> Result<ReconcileSpec, ManifestError> {
+fn parse_reconcile(
+    raw: Option<&Value>,
+    names: &HashSet<String>,
+) -> Result<ReconcileSpec, ManifestError> {
     let obj = closed_object(
         raw,
         "reconcile",
@@ -1189,8 +1200,12 @@ fn validate_document(doc: &Obj, base: &Path) -> Result<StoreManifest, ManifestEr
     let max_par = match doc.get("max_parallel_connectors") {
         None => 5,
         Some(v) => match as_int(v) {
-            Some(m) if (1..=16).contains(&m) => m as u32,
-            _ => return Err(err("max_parallel_connectors must be an integer in [1, 16]")),
+            Some(m) if (1..=128).contains(&m) => m as u32,
+            _ => {
+                return Err(err(
+                    "max_parallel_connectors must be an integer in [1, 128]",
+                ));
+            }
         },
     };
     let webhook_env = match opt_str(doc, "alert_webhook_url_env", 128, false)? {
@@ -1200,11 +1215,36 @@ fn validate_document(doc: &Obj, base: &Path) -> Result<StoreManifest, ManifestEr
             "alert_webhook_url_env",
         )?),
     };
+    let ledger_dsn_env = doc
+        .get("ledger_dsn_env")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            validate_env_var_name(Some(v), "ledger_dsn_env")
+                .map_err(|_| err("ledger_dsn_env must be a safe environment variable name"))
+        })
+        .transpose()?;
+    let connectors_dir = opt_str(doc, "connectors_dir", 4096, false)?
+        .map(|raw| {
+            let relative = Path::new(&raw);
+            if relative.is_absolute()
+                || raw.contains([':', '\\'])
+                || relative
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+            {
+                return Err(err(
+                    "connectors_dir must be a relative path without traversal",
+                ));
+            }
+            std::path::absolute(base.join(relative))
+                .map_err(|_| err("cannot resolve connectors_dir"))
+        })
+        .transpose()?;
     let raw_connectors = match doc.get("connectors") {
-        Some(Value::Array(items)) if !items.is_empty() && items.len() <= 64 => items,
+        Some(Value::Array(items)) if items.len() <= 256 => items,
         _ => {
             return Err(err(
-                "connectors must be a non-empty list of 1..64 connector specs",
+                "connectors must be a list of at most 256 inline connector specs",
             ));
         }
     };
@@ -1214,23 +1254,22 @@ fn validate_document(doc: &Obj, base: &Path) -> Result<StoreManifest, ManifestEr
         CONNECTOR_KEYS.to_vec()
     };
 
-    let mut seen_names: Vec<String> = Vec::new();
+    let mut seen_names = HashSet::new();
     let mut seen_db: HashSet<String> = HashSet::new();
     let mut seen_analytics: HashSet<String> = HashSet::new();
     let mut connectors = Vec::with_capacity(raw_connectors.len());
-    for item in raw_connectors {
+    let mut parse_connector = |item: &Value| {
         let Value::Object(item) = item else {
             return Err(err("each connector entry must be a JSON object"));
         };
         let name = req_str(item, "name", 64, false)?;
-        if !NAME_RE.is_match(&name) || seen_names.contains(&name) {
+        if !NAME_RE.is_match(&name) || !seen_names.insert(name.clone()) {
             return Err(err(format!(
                 "connector name {} is invalid or duplicated",
                 q(&name)
             )));
         }
         reject_unknown_keys(item, &connector_keys, &format!("connector {}", q(&name)))?;
-        seen_names.push(name.clone());
 
         let kind = match item.get("kind") {
             None => ConnectorKind::ArchwayPackage,
@@ -1506,6 +1545,16 @@ fn validate_document(doc: &Obj, base: &Path) -> Result<StoreManifest, ManifestEr
             providers::validate_bindings(provider, &connector)?;
         }
         connectors.push(connector);
+        Ok(())
+    };
+    for item in raw_connectors {
+        parse_connector(item)?;
+    }
+    if let Some(path) = &connectors_dir {
+        shards::read_connector_shards(path, raw_connectors.len(), parse_connector)?;
+    }
+    if connectors.is_empty() {
+        return Err(err("at least one connector is required"));
     }
 
     let all_dbs: HashSet<String> = seen_db.union(&seen_analytics).cloned().collect();
@@ -1532,6 +1581,8 @@ fn validate_document(doc: &Obj, base: &Path) -> Result<StoreManifest, ManifestEr
         max_parallel_connectors: max_par,
         worker_pool,
         alert_webhook_url_env: webhook_env,
+        connectors_dir,
+        ledger_dsn_env,
         connectors,
         destination,
         store_views,
