@@ -1,0 +1,1658 @@
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::symlink;
+
+use archway_data_destinations::bigquery::{
+    BigQueryJobJournal, BigQueryJobOutcome, BigQueryJobPhase, BigQueryJobRecord, BigQueryJobTarget,
+    CredentialSource, MAX_CREDENTIAL_BYTES, is_valid_location, is_valid_project_id,
+};
+use archway_data_destinations::postgres::{
+    plan_columns, plan_staging_ddl, plan_swap, validate_postgres_dsn,
+};
+use archway_data_destinations::{
+    BigQueryDestination, DestinationBackend, DestinationCapability, DestinationError,
+    DestinationPublishRequest, DestinationRouter, InMemoryBigQueryTransport,
+    InMemoryPostgresTransport, PostgresDestination, PostgresTableNames, TransportErrorCode,
+    TransportFailure, WriteDisposition, WriteMode, inspect_source,
+};
+use archway_data_manifest::DestinationSpec;
+use common::{scratch, shop_db};
+
+const PG_ENV: &str = "WAREHOUSE_PG_DSN";
+const PG_PASSWORD: &str = "Synthetic-Pg-Pw-9f3k";
+const BQ_ENV: &str = "WAREHOUSE_BQ_CREDENTIALS";
+const FAKE_KEY_LINE: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCSyntheticFakeKeyLine7Qx2";
+const FAKE_KEY_LINE_2: &str = "SyntheticFakeKeyBodyLineTwoNotARealCredential0000000";
+const CUSTOMER: &str = "alice@example.com";
+
+const PEM_DASH: &str = "-----";
+
+fn synthetic_pem(label: &str, body: &str, footer: &str) -> String {
+    format!("{PEM_DASH}BEGIN {label}{PEM_DASH}\n{body}\n{footer}")
+}
+
+fn fake_key() -> String {
+    synthetic_pem(
+        "PRIVATE KEY",
+        &format!("{FAKE_KEY_LINE}\n{FAKE_KEY_LINE_2}"),
+        &format!("{PEM_DASH}END PRIVATE KEY{PEM_DASH}\n"),
+    )
+}
+
+fn pg_dsn() -> String {
+    format!("postgresql://loader:{PG_PASSWORD}@db.example.invalid:5432/analytics?sslmode=require")
+}
+
+fn pg_spec(prefix: &str) -> DestinationSpec {
+    DestinationSpec::Postgres {
+        dsn_env: PG_ENV.into(),
+        schema_prefix: prefix.into(),
+    }
+}
+
+fn bq_spec(project: &str, location: &str) -> DestinationSpec {
+    DestinationSpec::BigQuery {
+        project: project.into(),
+        location: location.into(),
+        credential_env: BQ_ENV.into(),
+    }
+}
+
+fn key_json() -> String {
+    serde_json::json!({
+        "type": "service_account",
+        "project_id": "synthetic-proj",
+        "client_email": "loader@synthetic-proj.iam.gserviceaccount.com",
+        "private_key": fake_key(),
+    })
+    .to_string()
+}
+
+fn env1(name: &str, value: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([(name.to_string(), value.to_string())])
+}
+
+fn assert_clean(text: &str, secrets: &[&str]) {
+    for s in secrets {
+        assert!(!text.contains(s), "secret {s:?} leaked into: {text}");
+    }
+}
+
+fn assert_error_clean(err: &DestinationError, secrets: &[&str]) {
+    assert_clean(&err.to_string(), secrets);
+    assert_clean(&format!("{err:?}"), secrets);
+}
+
+fn pg_count(pg: &InMemoryPostgresTransport, schema: &str, table: &str) -> Option<u64> {
+    pg.committed_tables()
+        .get(&(schema.to_string(), table.to_string()))
+        .map(|t| t.row_count())
+}
+
+// ---------------------------------------------------------------- Postgres
+
+#[test]
+fn postgres_preflight_refusals_never_echo_the_dsn() {
+    let empty =
+        PostgresDestination::from_spec(&pg_spec("analytics"), &BTreeMap::new(), None).unwrap();
+    assert_eq!(
+        empty.preflight().unwrap_err(),
+        DestinationError::MissingEnv(PG_ENV.into())
+    );
+    let blank =
+        PostgresDestination::from_spec(&pg_spec("analytics"), &env1(PG_ENV, "   "), None).unwrap();
+    assert_eq!(
+        blank.preflight().unwrap_err(),
+        DestinationError::MissingEnv(PG_ENV.into())
+    );
+
+    let bad_dsns = [
+        format!("mysql://loader:{PG_PASSWORD}@db.example.invalid/x"),
+        format!("postgresql://loader:{PG_PASSWORD}@db.example.invalid/x extra"),
+        format!("postgresql://loader:{PG_PASSWORD}@db.example.invalid/x\n"),
+        format!("postgresql://loader:{PG_PASSWORD}@/x"),
+        format!("postgresql://loader:{PG_PASSWORD}@/x?host="),
+        format!("postgresql://loader:{PG_PASSWORD}@db.example.invalid:notaport/x"),
+        format!("postgresql://loader:{PG_PASSWORD}@db.example.invalid/x?sslmode"),
+        "postgres://".to_string(),
+        "postgres:///x?host=&password=abc".to_string(),
+    ];
+    for dsn in &bad_dsns {
+        let mut router = DestinationRouter::new(env1(PG_ENV, dsn));
+        let dest = router.route(&pg_spec("analytics")).unwrap();
+        let err = dest.preflight().unwrap_err();
+        assert!(
+            matches!(err, DestinationError::InvalidConfig(_)),
+            "{dsn}: {err}"
+        );
+        assert_error_clean(&err, &[PG_PASSWORD, dsn.trim()]);
+    }
+    validate_postgres_dsn(PG_ENV, &pg_dsn()).unwrap();
+    validate_postgres_dsn(PG_ENV, "postgres:///analytics?host=/var/run/postgresql").unwrap();
+
+    let bad_prefix =
+        PostgresDestination::from_spec(&pg_spec("bad-prefix"), &env1(PG_ENV, &pg_dsn()), None)
+            .unwrap();
+    assert!(matches!(
+        bad_prefix.preflight(),
+        Err(DestinationError::InvalidConfig(_))
+    ));
+
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let mut router = DestinationRouter::new(env1(PG_ENV, &pg_dsn()));
+    let mut dest = router.route(&pg_spec("analytics")).unwrap();
+    assert_eq!(dest.capability(), DestinationCapability::PreflightOnly);
+    dest.preflight().unwrap();
+    assert_eq!(
+        dest.publish(&DestinationPublishRequest::new("shop", &source))
+            .unwrap_err(),
+        DestinationError::TransportUnavailable("postgres".into())
+    );
+}
+
+#[test]
+fn postgres_plan_is_deterministic_run_scoped_and_explicit() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    common::exec(&source, "CREATE TABLE big (h HUGEINT)");
+    let tables = inspect_source(
+        &source,
+        "main",
+        Some(&["orders".to_string(), "big".to_string()]),
+    )
+    .unwrap();
+    let orders = tables.iter().find(|t| t.name == "orders").unwrap();
+    let names = PostgresTableNames::new("orders", "publish-1").unwrap();
+    assert_eq!(
+        names,
+        PostgresTableNames::new("orders", "publish-1").unwrap()
+    );
+    assert_ne!(
+        names.stage,
+        PostgresTableNames::new("orders", "publish-2")
+            .unwrap()
+            .stage,
+        "distinct runs, distinct names"
+    );
+    assert!(names.stage.starts_with("orders__as_") && names.backup.starts_with("orders__ao_"));
+    let cols = plan_columns(orders).unwrap();
+    let ddl = plan_staging_ddl("analytics_shop", &names, &cols).unwrap();
+    assert_eq!(ddl.len(), 1, "no DROP of anything this run did not create");
+    assert_eq!(
+        ddl[0].sql,
+        format!(
+            r#"CREATE TABLE "analytics_shop"."{}" ("order_id" integer NOT NULL, "customer" text, "amount" numeric(12,2) NOT NULL, "ordered_at" timestamp)"#,
+            names.stage
+        )
+    );
+    let big = tables.iter().find(|t| t.name == "big").unwrap();
+    assert_eq!(plan_columns(big).unwrap()[0].pg_type, "numeric(39,0)");
+
+    let colnames: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
+    let swap: Vec<String> = plan_swap(
+        "analytics_shop",
+        &names,
+        &colnames,
+        WriteMode::Replace,
+        true,
+    )
+    .into_iter()
+    .map(|s| s.sql)
+    .collect();
+    assert_eq!(
+        swap,
+        vec![
+            format!(
+                r#"ALTER TABLE "analytics_shop"."orders" RENAME TO "{}""#,
+                names.backup
+            ),
+            format!(
+                r#"ALTER TABLE "analytics_shop"."{}" RENAME TO "orders""#,
+                names.stage
+            ),
+            format!(r#"DROP TABLE "analytics_shop"."{}""#, names.backup),
+        ]
+    );
+    let append: Vec<String> =
+        plan_swap("analytics_shop", &names, &colnames, WriteMode::Append, true)
+            .into_iter()
+            .map(|s| s.sql)
+            .collect();
+    assert_eq!(
+        append[0],
+        format!(
+            r#"INSERT INTO "analytics_shop"."orders" ("order_id", "customer", "amount", "ordered_at") SELECT "order_id", "customer", "amount", "ordered_at" FROM "analytics_shop"."{}""#,
+            names.stage
+        )
+    );
+    assert!(append.iter().all(|s| !s.contains("SELECT *")));
+    assert!(plan_staging_ddl("bad schema", &names, &cols).is_err());
+    // Debug never prints SQL (which carries row literals).
+    assert!(!format!("{:?}", ddl[0]).contains("CREATE TABLE"));
+}
+
+#[test]
+fn postgres_publish_rollback_and_retry_without_leaks() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let pg = InMemoryPostgresTransport::new();
+    let mut router = DestinationRouter::new(env1(PG_ENV, &pg_dsn()))
+        .with_postgres_transport(Box::new(pg.clone()));
+    let mut dest = router.route(&pg_spec("Analytics")).unwrap();
+    assert_eq!(
+        dest.capability(),
+        DestinationCapability::ActiveWithTransport
+    );
+
+    let r1 = dest
+        .publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap();
+    assert_eq!(r1.destination_kind, "postgres");
+    assert_eq!(r1.tables_published, vec!["line_items", "orders"]);
+    assert_eq!(r1.rows_exported, 10);
+    assert!(r1.bytes_written > 0);
+    assert_eq!(r1.checksums.len(), 2);
+    assert_eq!(pg_count(&pg, "analytics_shop", "orders"), Some(4));
+    assert_eq!(pg_count(&pg, "analytics_shop", "line_items"), Some(6));
+    assert_eq!(
+        pg.committed_tables().len(),
+        2,
+        "no staging or backup tables remain"
+    );
+    assert_eq!(pg.journal("analytics_shop"), vec![r1.publish_id.clone()]);
+    assert!(!pg.in_transaction());
+    assert_clean(
+        &serde_json::to_string(&r1).unwrap(),
+        &[PG_PASSWORD, "synthetic-a"],
+    );
+
+    let r2 = dest
+        .publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap();
+    assert_eq!(
+        r2.checksums, r1.checksums,
+        "same pinned source → same streamed checksum"
+    );
+    assert_eq!(pg_count(&pg, "analytics_shop", "orders"), Some(4));
+
+    // Mid-batch failure whose driver text echoes the DSN, the password and row data.
+    common::exec(
+        &source,
+        &format!("INSERT INTO orders VALUES (5, '{CUSTOMER}', 1.25, NULL)"),
+    );
+    let committed = pg.committed_tables();
+    pg.fail_on_insert(
+        2,
+        format!(
+            "connection to {} lost (password {PG_PASSWORD}) at row ({CUSTOMER})",
+            pg_dsn()
+        ),
+    );
+    let err = dest
+        .publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DestinationError::Transport(TransportFailure {
+            operation: "insert",
+            code: TransportErrorCode::ConnectionFailed
+        })
+    );
+    assert_error_clean(&err, &[PG_PASSWORD, &pg_dsn(), "loader", CUSTOMER]);
+    assert_eq!(
+        pg.committed_tables(),
+        committed,
+        "rollback left committed tables untouched"
+    );
+    assert!(!pg.in_transaction());
+    assert_eq!(
+        pg.executed_verbs().last().map(String::as_str),
+        Some("ROLLBACK")
+    );
+
+    pg.clear_failure();
+    let r3 = dest
+        .publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap();
+    assert_eq!(r3.rows_exported, 11);
+    assert_eq!(pg_count(&pg, "analytics_shop", "orders"), Some(5));
+    assert_eq!(pg.committed_tables().len(), 2);
+
+    dest.publish(
+        &DestinationPublishRequest::new("shop", &source)
+            .with_tables(["orders"])
+            .with_write_mode(WriteMode::Append),
+    )
+    .unwrap();
+    assert_eq!(pg_count(&pg, "analytics_shop", "orders"), Some(10));
+}
+
+#[test]
+fn postgres_never_touches_preexisting_user_tables_or_overlong_names() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let pg = InMemoryPostgresTransport::new();
+    let user_row = vec![vec![Some("user data".to_string())]];
+    pg.seed_table(
+        "analytics_shop",
+        "orders__archway_old",
+        &[("note", "text")],
+        user_row.clone(),
+    );
+    pg.seed_table(
+        "analytics_shop",
+        "orders__archway_stage",
+        &[("note", "text")],
+        user_row.clone(),
+    );
+    let mut dest = PostgresDestination::from_spec(
+        &pg_spec("analytics"),
+        &env1(PG_ENV, &pg_dsn()),
+        Some(Box::new(pg.clone())),
+    )
+    .unwrap();
+
+    dest.publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap();
+    dest.publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap();
+    dest.publish(
+        &DestinationPublishRequest::new("shop", &source).with_write_mode(WriteMode::Append),
+    )
+    .unwrap();
+    let tables = pg.committed_tables();
+    for t in ["orders__archway_old", "orders__archway_stage"] {
+        assert_eq!(
+            tables[&("analytics_shop".to_string(), t.to_string())].rows,
+            user_row,
+            "{t} survives untouched"
+        );
+    }
+    assert_eq!(pg_count(&pg, "analytics_shop", "orders"), Some(8));
+    assert_eq!(tables.len(), 4);
+
+    // Distinct runs used distinct run-scoped staging names.
+    let created = pg.created_tables();
+    let stages: Vec<&String> = created
+        .iter()
+        .filter(|t| t.starts_with("orders__as_"))
+        .collect();
+    assert_eq!(stages.len(), 3);
+    assert!(
+        stages[0] != stages[1] && stages[1] != stages[2] && stages[0] != stages[2],
+        "{stages:?}"
+    );
+
+    // A user table that happens to carry this run's generated name is never dropped/overwritten.
+    let req = DestinationPublishRequest::new("shop", &source).with_publish_id("fixed-publish-id");
+    let names = PostgresTableNames::new("orders", "fixed-publish-id").unwrap();
+    pg.seed_table(
+        "analytics_shop",
+        &names.backup,
+        &[("note", "text")],
+        user_row.clone(),
+    );
+    let before = pg.committed_tables();
+    let err = dest.publish(&req).unwrap_err();
+    assert!(
+        matches!(err, DestinationError::InvalidConfig(_)) && err.to_string().contains("collides"),
+        "{err}"
+    );
+    assert_eq!(pg.committed_tables(), before);
+    assert!(!pg.in_transaction());
+
+    // Identifiers whose generated names exceed 63 bytes are refused before any SQL runs.
+    let long = "t".repeat(55);
+    common::exec(&source, &format!("CREATE TABLE {long} (id INTEGER)"));
+    let fresh = InMemoryPostgresTransport::new();
+    let mut d2 = PostgresDestination::from_spec(
+        &pg_spec("analytics"),
+        &env1(PG_ENV, &pg_dsn()),
+        Some(Box::new(fresh.clone())),
+    )
+    .unwrap();
+    let err = d2
+        .publish(&DestinationPublishRequest::new("shop", &source).with_tables([long.as_str()]))
+        .unwrap_err();
+    assert!(
+        matches!(err, DestinationError::InvalidConfig(_)) && err.to_string().contains("63"),
+        "{err}"
+    );
+    assert!(
+        fresh.executed_verbs().is_empty(),
+        "no DDL ran: {:?}",
+        fresh.executed_verbs()
+    );
+}
+
+#[test]
+fn postgres_lost_commit_ack_is_uncertain_and_retry_is_idempotent() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let pg = InMemoryPostgresTransport::new();
+    let mut dest = PostgresDestination::from_spec(
+        &pg_spec("analytics"),
+        &env1(PG_ENV, &pg_dsn()),
+        Some(Box::new(pg.clone())),
+    )
+    .unwrap();
+    dest.publish(&DestinationPublishRequest::new("shop", &source).with_tables(["orders"]))
+        .unwrap();
+    assert_eq!(pg_count(&pg, "analytics_shop", "orders"), Some(4));
+
+    let req = DestinationPublishRequest::new("shop", &source)
+        .with_tables(["orders"])
+        .with_write_mode(WriteMode::Append);
+    pg.lose_next_commit_ack();
+    let err = dest.publish(&req).unwrap_err();
+    assert_eq!(
+        err,
+        DestinationError::CommitUncertain {
+            publish_id: req.publish_id.clone()
+        }
+    );
+    assert_eq!(err.diagnostic_code(), "destination_commit_uncertain");
+    assert_eq!(
+        pg_count(&pg, "analytics_shop", "orders"),
+        Some(8),
+        "the commit did land"
+    );
+
+    let replay = dest.publish(&req).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.table_outcomes["orders"], "already_committed");
+    assert_eq!(
+        pg_count(&pg, "analytics_shop", "orders"),
+        Some(8),
+        "retry with the same publish_id does not double-append"
+    );
+    assert!(pg.journal("analytics_shop").contains(&req.publish_id));
+    assert!(!pg.in_transaction());
+}
+
+#[test]
+fn postgres_append_uses_explicit_columns_and_verifies_types() {
+    let s = scratch();
+    let source = s.root.join("pairs.duckdb");
+    common::exec(
+        &source,
+        "CREATE TABLE pairs (a VARCHAR, b VARCHAR); INSERT INTO pairs VALUES ('A', 'B');",
+    );
+    let pg = InMemoryPostgresTransport::new();
+    // Destination has the same columns in reversed physical order.
+    pg.seed_table(
+        "analytics_shop",
+        "pairs",
+        &[("b", "text"), ("a", "text")],
+        vec![],
+    );
+    let mut dest = PostgresDestination::from_spec(
+        &pg_spec("analytics"),
+        &env1(PG_ENV, &pg_dsn()),
+        Some(Box::new(pg.clone())),
+    )
+    .unwrap();
+    dest.publish(
+        &DestinationPublishRequest::new("shop", &source).with_write_mode(WriteMode::Append),
+    )
+    .unwrap();
+    let t = &pg.committed_tables()[&("analytics_shop".to_string(), "pairs".to_string())];
+    assert_eq!(
+        t.rows,
+        vec![vec![Some("B".to_string()), Some("A".to_string())]],
+        "values land in their named columns"
+    );
+
+    // Type drift is refused before promotion.
+    let pg2 = InMemoryPostgresTransport::new();
+    pg2.seed_table(
+        "analytics_shop",
+        "pairs",
+        &[("a", "integer"), ("b", "text")],
+        vec![],
+    );
+    let mut d2 = PostgresDestination::from_spec(
+        &pg_spec("analytics"),
+        &env1(PG_ENV, &pg_dsn()),
+        Some(Box::new(pg2.clone())),
+    )
+    .unwrap();
+    let err = d2
+        .publish(
+            &DestinationPublishRequest::new("shop", &source).with_write_mode(WriteMode::Append),
+        )
+        .unwrap_err();
+    assert!(matches!(err, DestinationError::Unsupported(_)), "{err}");
+    assert!(
+        pg2.committed_tables()[&("analytics_shop".to_string(), "pairs".to_string())]
+            .rows
+            .is_empty()
+    );
+    assert!(!pg2.in_transaction());
+}
+
+#[test]
+fn transport_errors_never_leak_credentials_or_rows_direct_or_routed() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    common::exec(
+        &source,
+        &format!("INSERT INTO orders VALUES (5, '{CUSTOMER}', 1.25, NULL)"),
+    );
+    let raw = format!(
+        "ERROR at row ({CUSTOMER}): connect failed postgres://db.example.invalid/x?password=abc&sslmode=require \
+         private_key={FAKE_KEY_LINE} password abc"
+    );
+    let secrets = [
+        "abc",
+        CUSTOMER,
+        FAKE_KEY_LINE,
+        "password=",
+        "db.example.invalid",
+    ];
+
+    // Postgres: query-parameter password and a 3-char password.
+    let dsn = "postgres://loader@db.example.invalid/x?password=abc&sslmode=require";
+    let pg = InMemoryPostgresTransport::new();
+    pg.fail_on_insert(1, raw.clone());
+    let mut direct = PostgresDestination::from_spec(
+        &pg_spec("analytics"),
+        &env1(PG_ENV, dsn),
+        Some(Box::new(pg.clone())),
+    )
+    .unwrap();
+    let err = direct
+        .publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap_err();
+    assert!(matches!(err, DestinationError::Transport(_)), "{err}");
+    assert_error_clean(&err, &secrets);
+    pg.fail_on_insert(1, raw.clone());
+    let mut routed = DestinationRouter::new(env1(PG_ENV, dsn))
+        .with_postgres_transport(Box::new(pg.clone()))
+        .route(&pg_spec("analytics"))
+        .unwrap();
+    let err = routed
+        .publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap_err();
+    assert_error_clean(&err, &secrets);
+    // "abc" is below the scrubber's 4-char floor: it stays out of errors only because
+    // transport failures carry no driver text at all.
+    assert!(
+        !DestinationRouter::new(env1(PG_ENV, dsn))
+            .secrets_for(&pg_spec("analytics"))
+            .contains(&"abc".to_string())
+    );
+
+    // BigQuery: inline and file-backed service-account keys.
+    let key_file = s.root.join("key.json");
+    fs::write(&key_file, key_json()).unwrap();
+    for cred in [key_json(), key_file.to_str().unwrap().to_string()] {
+        let bq = InMemoryBigQueryTransport::new();
+        bq.fail_on_load(1, raw.clone());
+        let mut direct = BigQueryDestination::from_spec(
+            &bq_spec("synthetic-proj", "US"),
+            &env1(BQ_ENV, &cred),
+            Some(Box::new(bq.clone())),
+        )
+        .unwrap();
+        assert!(
+            direct.secrets().iter().any(|x| x.contains(FAKE_KEY_LINE)),
+            "key material is scrub-listed"
+        );
+        let err = direct
+            .publish(&DestinationPublishRequest::new("shop", &source))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DestinationError::Transport(TransportFailure {
+                    operation: "load_job",
+                    ..
+                })
+            ),
+            "{err}"
+        );
+        assert_error_clean(&err, &secrets);
+        assert_error_clean(&err, &[&fake_key(), "private_key"]);
+
+        bq.fail_on_load(1, raw.clone());
+        let mut routed = DestinationRouter::new(env1(BQ_ENV, &cred))
+            .with_bigquery_transport(Box::new(bq.clone()))
+            .with_bigquery_staging_root(&s.root)
+            .route(&bq_spec("synthetic-proj", "US"))
+            .unwrap();
+        let err = routed
+            .publish(&DestinationPublishRequest::new("shop", &source))
+            .unwrap_err();
+        assert_error_clean(&err, &secrets);
+        assert_clean(
+            &format!("{routed:?} {direct:?}"),
+            &[FAKE_KEY_LINE, CUSTOMER],
+        );
+    }
+}
+
+// ---------------------------------------------------------------- BigQuery
+
+#[test]
+fn bigquery_preflight_refusals() {
+    let s = scratch();
+    assert!(is_valid_project_id("synthetic-proj-01"));
+    for bad in [
+        "Bad_Project",
+        "short",
+        "1abcdef",
+        "trailing-",
+        &"a".repeat(31),
+    ] {
+        assert!(!is_valid_project_id(bad), "{bad}");
+    }
+    assert!(
+        is_valid_location("US")
+            && is_valid_location("us-central1")
+            && is_valid_location("EU")
+            && is_valid_location("europe-west4")
+    );
+    for bad in [
+        "us central",
+        "-us",
+        "u",
+        "moon-central1",
+        "us-central",
+        "us-up1",
+    ] {
+        assert!(!is_valid_location(bad), "{bad}");
+    }
+
+    let route = |spec: &DestinationSpec, env: BTreeMap<String, String>| {
+        DestinationRouter::new(env).route(spec).unwrap()
+    };
+
+    let err = route(&bq_spec("synthetic-proj", "US"), BTreeMap::new())
+        .preflight()
+        .unwrap_err();
+    assert_eq!(err, DestinationError::MissingEnv(BQ_ENV.into()));
+    let err = route(&bq_spec("Bad_Project", "US"), env1(BQ_ENV, &key_json()))
+        .preflight()
+        .unwrap_err();
+    assert!(matches!(err, DestinationError::InvalidConfig(_)));
+    let err = route(
+        &bq_spec("synthetic-proj", "mars-north1"),
+        env1(BQ_ENV, &key_json()),
+    )
+    .preflight()
+    .unwrap_err();
+    assert!(matches!(err, DestinationError::InvalidConfig(_)));
+    route(&bq_spec("synthetic-proj", "US"), env1(BQ_ENV, &key_json()))
+        .preflight()
+        .unwrap();
+
+    // Per-type required fields, without echoing contents.
+    let cases = [
+        serde_json::json!({"type": "not_a_credential", "private_key": fake_key()}),
+        serde_json::json!({"type": "service_account", "project_id": "p", "private_key": fake_key()}),
+        serde_json::json!({"type": "authorized_user", "client_id": "c", "client_secret": FAKE_KEY_LINE}),
+        serde_json::json!({"type": "external_account", "audience": "a", "token_url": "https://sts.example.invalid"}),
+    ];
+    for case in cases {
+        let err = route(
+            &bq_spec("synthetic-proj", "US"),
+            env1(BQ_ENV, &case.to_string()),
+        )
+        .preflight()
+        .unwrap_err();
+        assert!(
+            matches!(err, DestinationError::InvalidConfig(_)),
+            "{case}: {err}"
+        );
+        assert_error_clean(&err, &[FAKE_KEY_LINE]);
+    }
+    let au = serde_json::json!({"type": "authorized_user", "client_id": "c", "client_secret": "s", "refresh_token": "r"});
+    route(
+        &bq_spec("synthetic-proj", "US"),
+        env1(BQ_ENV, &au.to_string()),
+    )
+    .preflight()
+    .unwrap();
+
+    // 256 KiB cap on inline and file-backed credentials.
+    let huge = serde_json::json!({"type": "service_account", "project_id": "p", "client_email": "e", "private_key": "k".repeat(MAX_CREDENTIAL_BYTES)}).to_string();
+    assert!(
+        route(&bq_spec("synthetic-proj", "US"), env1(BQ_ENV, &huge))
+            .preflight()
+            .is_err()
+    );
+    let huge_file = s.root.join("huge.json");
+    fs::write(&huge_file, &huge).unwrap();
+    assert!(
+        route(
+            &bq_spec("synthetic-proj", "US"),
+            env1(BQ_ENV, huge_file.to_str().unwrap())
+        )
+        .preflight()
+        .is_err()
+    );
+
+    let key = s.root.join("key.json");
+    fs::write(&key, key_json()).unwrap();
+    let dest = BigQueryDestination::from_spec(
+        &bq_spec("synthetic-proj", "US"),
+        &env1(BQ_ENV, key.to_str().unwrap()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(dest.check_credential().unwrap(), CredentialSource::KeyFile);
+    symlink(&key, s.root.join("key_link.json")).unwrap();
+    let err = route(
+        &bq_spec("synthetic-proj", "US"),
+        env1(BQ_ENV, s.root.join("key_link.json").to_str().unwrap()),
+    )
+    .preflight()
+    .unwrap_err();
+    assert!(err.to_string().contains("symlink"), "{err}");
+    assert_error_clean(&err, &[FAKE_KEY_LINE]);
+    fs::create_dir(s.root.join("real_keys")).unwrap();
+    fs::write(s.root.join("real_keys/key.json"), key_json()).unwrap();
+    symlink(s.root.join("real_keys"), s.root.join("keys_link")).unwrap();
+    let err = route(
+        &bq_spec("synthetic-proj", "US"),
+        env1(BQ_ENV, s.root.join("keys_link/key.json").to_str().unwrap()),
+    )
+    .preflight()
+    .unwrap_err();
+    assert!(err.to_string().contains("symlink"), "{err}");
+    let err = route(
+        &bq_spec("synthetic-proj", "US"),
+        env1(BQ_ENV, "relative/key.json"),
+    )
+    .preflight()
+    .unwrap_err();
+    assert!(matches!(err, DestinationError::InvalidConfig(_)));
+    let garbage = s.root.join("garbage.json");
+    fs::write(&garbage, format!("not json {FAKE_KEY_LINE}")).unwrap();
+    let err = route(
+        &bq_spec("synthetic-proj", "US"),
+        env1(BQ_ENV, garbage.to_str().unwrap()),
+    )
+    .preflight()
+    .unwrap_err();
+    assert_error_clean(&err, &[FAKE_KEY_LINE]);
+    let err = route(
+        &bq_spec("synthetic-proj", "US"),
+        env1(BQ_ENV, s.root.to_str().unwrap()),
+    )
+    .preflight()
+    .unwrap_err();
+    assert!(
+        matches!(err, DestinationError::InvalidConfig(_)),
+        "directories are not key files"
+    );
+
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let mut dest = route(&bq_spec("synthetic-proj", "US"), env1(BQ_ENV, &key_json()));
+    assert_eq!(dest.capability(), DestinationCapability::PreflightOnly);
+    assert_eq!(
+        dest.publish(&DestinationPublishRequest::new("shop", &source))
+            .unwrap_err(),
+        DestinationError::TransportUnavailable("bigquery".into())
+    );
+}
+
+fn bq_dest(
+    s: &common::Scratch,
+    bq: &InMemoryBigQueryTransport,
+) -> archway_data_destinations::RoutedDestination {
+    let staging = s.root.join("staging");
+    fs::create_dir_all(&staging).unwrap();
+    DestinationRouter::new(env1(BQ_ENV, &key_json()))
+        .with_bigquery_transport(Box::new(bq.clone()))
+        .with_bigquery_staging_root(&staging)
+        .route(&bq_spec("synthetic-proj", "us-central1"))
+        .unwrap()
+}
+
+fn bq_rows(bq: &InMemoryBigQueryTransport, table: &str) -> u64 {
+    bq.tables()[&("shop".to_string(), table.to_string())]
+}
+
+#[test]
+fn bigquery_publish_with_staged_loads_and_rollback() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let bq = InMemoryBigQueryTransport::new();
+    let mut dest = bq_dest(&s, &bq);
+    assert_eq!(
+        dest.capability(),
+        DestinationCapability::ActiveWithTransport
+    );
+
+    let req = DestinationPublishRequest::new("shop", &source);
+    let r1 = dest.publish(&req).unwrap();
+    assert_eq!(r1.tables_published, vec!["line_items", "orders"]);
+    assert_eq!(r1.rows_exported, 10);
+    let tables = bq.tables();
+    assert_eq!((bq_rows(&bq, "orders"), bq_rows(&bq, "line_items")), (4, 6));
+    assert_eq!(tables.len(), 2, "staging tables are dropped: {tables:?}");
+    assert_eq!(
+        bq.datasets().get("shop").map(String::as_str),
+        Some("us-central1")
+    );
+    let token = &BigQueryDestination::staging_table("orders", &req.publish_id).unwrap()
+        ["orders__archway_stage_".len()..];
+    for job in bq.jobs() {
+        assert_eq!(
+            (
+                job.source_format,
+                job.write_disposition,
+                job.create_disposition
+            ),
+            ("PARQUET", WriteDisposition::WriteTruncate, "CREATE_NEVER")
+        );
+        let table = job.table.split("__archway_stage_").next().unwrap();
+        assert_eq!(job.table, format!("{table}__archway_stage_{token}"));
+        assert_eq!(
+            job.job_id,
+            BigQueryDestination::job_id(
+                "synthetic-proj",
+                "us-central1",
+                "shop",
+                table,
+                &req.publish_id,
+                BigQueryJobPhase::Load,
+                0
+            )
+        );
+    }
+    for job in bq.copy_jobs() {
+        assert_eq!(
+            job.job_id,
+            BigQueryDestination::job_id(
+                "synthetic-proj",
+                "us-central1",
+                "shop",
+                &job.destination_table,
+                &req.publish_id,
+                BigQueryJobPhase::Copy,
+                0
+            )
+        );
+    }
+    // Receipt checksums are the export-time hashes (no re-read after the final write).
+    for job in bq.jobs() {
+        let table = job.table.split("__archway_stage_").next().unwrap();
+        assert_eq!(r1.checksums[&format!("shop.{table}")], job.source_sha256);
+    }
+    assert_eq!(
+        fs::read_dir(s.root.join("staging")).unwrap().count(),
+        0,
+        "staging directory removed"
+    );
+    assert_clean(&serde_json::to_string(&r1).unwrap(), &[FAKE_KEY_LINE]);
+
+    // Load failure: final tables untouched, this run's staging tables deleted.
+    common::exec(
+        &source,
+        "INSERT INTO line_items VALUES (16, 4, 'SKU-6', 1, 1.00)",
+    );
+    bq.fail_on_load(2, format!("auth failed for credential {}", key_json()));
+    let err = dest
+        .publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DestinationError::Transport(TransportFailure {
+                code: TransportErrorCode::AuthFailed,
+                ..
+            })
+        ),
+        "{err}"
+    );
+    assert_error_clean(&err, &[FAKE_KEY_LINE, &key_json()]);
+    assert_eq!(bq.tables(), tables);
+
+    bq.clear_failure();
+    let r3 = dest
+        .publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap();
+    assert_eq!(r3.rows_exported, 11);
+    assert_eq!(bq_rows(&bq, "line_items"), 7);
+    dest.publish(
+        &DestinationPublishRequest::new("shop", &source)
+            .with_tables(["orders"])
+            .with_write_mode(WriteMode::Append),
+    )
+    .unwrap();
+    assert_eq!(bq_rows(&bq, "orders"), 8);
+    assert_eq!(bq.tables().len(), 2);
+}
+
+#[test]
+fn bigquery_mid_copy_failure_retry_with_same_publish_id_never_duplicates_appends() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let bq = InMemoryBigQueryTransport::new();
+    let mut dest = bq_dest(&s, &bq);
+    dest.publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap();
+
+    let req = DestinationPublishRequest::new("shop", &source).with_write_mode(WriteMode::Append);
+    bq.fail_on_copy(2, "backendError: internal");
+    let err = dest.publish(&req).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DestinationError::Transport(TransportFailure {
+                operation: "copy_job",
+                ..
+            })
+        ),
+        "{err}"
+    );
+    // line_items (first) committed; orders not.
+    assert_eq!(
+        (bq_rows(&bq, "line_items"), bq_rows(&bq, "orders")),
+        (12, 4)
+    );
+
+    bq.clear_failure();
+    let retry = dest.publish(&req).unwrap();
+    assert_eq!(retry.table_outcomes["line_items"], "already_committed");
+    assert_eq!(retry.table_outcomes["orders"], "committed");
+    assert_eq!(
+        (bq_rows(&bq, "line_items"), bq_rows(&bq, "orders")),
+        (12, 8),
+        "zero duplicate rows"
+    );
+    assert_eq!(bq.tables().len(), 2, "staging cleaned");
+
+    // A third run with the same publish_id is a pure no-op.
+    let again = dest.publish(&req).unwrap();
+    assert!(
+        again
+            .table_outcomes
+            .values()
+            .all(|o| o == "already_committed")
+    );
+    assert_eq!(
+        (bq_rows(&bq, "line_items"), bq_rows(&bq, "orders")),
+        (12, 8)
+    );
+}
+
+#[test]
+fn bigquery_lost_copy_ack_is_reconciled_and_cleanup_failures_are_warnings() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let bq = InMemoryBigQueryTransport::new();
+    let mut dest = bq_dest(&s, &bq);
+    dest.publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap();
+
+    // Lost acknowledgement on the first copy: reconciled via the job history.
+    let req = DestinationPublishRequest::new("shop", &source).with_write_mode(WriteMode::Append);
+    bq.lose_copy_ack(1);
+    let r = dest.publish(&req).unwrap();
+    assert!(
+        r.warnings.iter().any(|w| w.contains("acknowledgement")),
+        "{:?}",
+        r.warnings
+    );
+    assert_eq!(
+        (bq_rows(&bq, "line_items"), bq_rows(&bq, "orders")),
+        (12, 8)
+    );
+    bq.clear_failure();
+    dest.publish(&req).unwrap();
+    assert_eq!(
+        (bq_rows(&bq, "line_items"), bq_rows(&bq, "orders")),
+        (12, 8),
+        "retry after lost ACK is idempotent"
+    );
+
+    // Staging cleanup failure after the commit is a warning, not a failed publish.
+    bq.fail_deletes(true);
+    let r = dest
+        .publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap();
+    assert_eq!(r.table_outcomes["orders"], "committed");
+    assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
+    assert!(
+        r.warnings
+            .iter()
+            .all(|w| w.contains("cleanup failed") && w.contains("permission_denied"))
+    );
+    assert_eq!((bq_rows(&bq, "line_items"), bq_rows(&bq, "orders")), (6, 4));
+    assert_eq!(
+        bq.tables().len(),
+        4,
+        "only this run's staging tables linger"
+    );
+}
+
+#[test]
+fn bigquery_refuses_to_touch_foreign_tables_with_generated_names() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let bq = InMemoryBigQueryTransport::new();
+    bq.seed_table("shop", "orders__archway_stage", 99);
+    let mut dest = bq_dest(&s, &bq);
+    dest.publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap();
+    assert_eq!(
+        bq_rows(&bq, "orders__archway_stage"),
+        99,
+        "legacy-named user table untouched"
+    );
+
+    let req = DestinationPublishRequest::new("shop", &source).with_publish_id("fixed-id");
+    let stage = BigQueryDestination::staging_table("orders", "fixed-id").unwrap();
+    bq.seed_table("shop", &stage, 7);
+    let jobs_before = bq.jobs().len();
+    let err = dest.publish(&req).unwrap_err();
+    assert!(
+        matches!(err, DestinationError::InvalidConfig(_))
+            && err.to_string().contains("not created by this publish"),
+        "{err}"
+    );
+    assert_eq!(bq.jobs().len(), jobs_before, "no job ran");
+    assert_eq!(bq_rows(&bq, &stage), 7);
+}
+
+#[test]
+fn router_dispatches_every_kind_without_fallback() {
+    use serde_json::{from_value, json};
+
+    let temp = scratch();
+    let mut router = DestinationRouter::new(BTreeMap::new());
+    let specs = [
+        (
+            DestinationSpec::ClickHouse(from_value(json!({
+                "endpoint_url":"https://warehouse.invalid", "database":"shop", "password_env":"CH_PASS"
+            })).unwrap()),
+            "clickhouse",
+            DestinationCapability::PreflightOnly,
+        ),
+        (
+            DestinationSpec::Snowflake(from_value(json!({
+                "account":"org-shop", "warehouse":"WH", "database":"shop", "schema":"public",
+                "user_env":"SF_USER", "oauth_token_env":"SF_OAUTH"
+            })).unwrap()),
+            "snowflake",
+            DestinationCapability::PreflightOnly,
+        ),
+        (
+            DestinationSpec::ParquetLake(from_value(json!({
+                "base_uri":format!("file://{}/lake", temp.root.display())
+            })).unwrap()),
+            "parquet_lake",
+            DestinationCapability::ActiveLocal,
+        ),
+        (
+            DestinationSpec::ParquetLake(from_value(json!({
+                "base_uri":"s3://shop/lake", "access_key_env":"S3_ACCESS", "secret_key_env":"S3_SECRET"
+            })).unwrap()),
+            "parquet_lake",
+            DestinationCapability::PreflightOnly,
+        ),
+        (
+            DestinationSpec::default(),
+            "duckdb",
+            DestinationCapability::ActiveLocal,
+        ),
+        (
+            DestinationSpec::Iceberg {
+                catalog_uri: String::new(),
+                warehouse: "/tmp/wh".into(),
+                credential_env: "X".into(),
+            },
+            "iceberg",
+            DestinationCapability::ActiveLocal,
+        ),
+        (
+            DestinationSpec::Iceberg {
+                catalog_uri: "https://c.example.invalid".into(),
+                warehouse: "/tmp/wh".into(),
+                credential_env: "X".into(),
+            },
+            "iceberg",
+            DestinationCapability::PreflightOnly,
+        ),
+        (
+            DestinationSpec::DuckLake {
+                catalog_dsn_env: "LAKE".into(),
+                data_path: "/tmp/lake".into(),
+            },
+            "ducklake",
+            DestinationCapability::PreflightOnly,
+        ),
+        (
+            pg_spec("analytics"),
+            "postgres",
+            DestinationCapability::PreflightOnly,
+        ),
+        (
+            bq_spec("synthetic-proj", "US"),
+            "bigquery",
+            DestinationCapability::PreflightOnly,
+        ),
+    ];
+    for (spec, kind, cap) in specs {
+        let d = router.route(&spec).unwrap();
+        assert_eq!(d.kind(), kind);
+        assert_eq!(d.capability(), cap, "{kind}");
+    }
+    let r = DestinationRouter::new(env1(PG_ENV, &pg_dsn()));
+    let secrets = r.secrets_for(&pg_spec("analytics"));
+    assert!(secrets.contains(&pg_dsn()));
+    assert!(secrets.contains(&PG_PASSWORD.to_string()));
+}
+
+// ---------------------------------------------------------------- BigQuery: review regressions
+
+fn bq_stage(table: &str, publish_id: &str) -> String {
+    BigQueryDestination::staging_table(table, publish_id).unwrap()
+}
+
+/// A copy failure deletes this run's staging tables; another writer then recreates the
+/// `orders` staging name. Retrying the same publish_id must leave that table untouched.
+fn assert_recreated_stage_untouched(foreign_rows: u64) {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let bq = InMemoryBigQueryTransport::new();
+    let mut dest = bq_dest(&s, &bq);
+    dest.publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap();
+
+    let req = DestinationPublishRequest::new("shop", &source).with_publish_id("stage-gen");
+    bq.fail_on_copy(2, "backendError: internal");
+    dest.publish(&req).unwrap_err();
+    let stage = bq_stage("orders", "stage-gen");
+    assert_eq!(bq.generation_of("shop", &stage), None, "stage cleaned up");
+    bq.clear_failure();
+
+    bq.seed_table("shop", &stage, foreign_rows);
+    let generation = bq.generation_of("shop", &stage);
+    let (loads, copies) = (bq.jobs().len(), bq.copy_jobs().len());
+    let err = dest.publish(&req).unwrap_err();
+    assert!(
+        matches!(err, DestinationError::InvalidConfig(_))
+            && err.to_string().contains("not created by this publish"),
+        "{err}"
+    );
+    assert_eq!(
+        bq.generation_of("shop", &stage),
+        generation,
+        "not recreated"
+    );
+    assert_eq!(bq_rows(&bq, &stage), foreign_rows, "replacement untouched");
+    assert_eq!(bq_rows(&bq, "orders"), 4, "final table untouched");
+    assert_eq!((bq.jobs().len(), bq.copy_jobs().len()), (loads, copies));
+}
+
+#[test]
+fn bigquery_recreated_stage_with_equal_row_count_is_left_untouched() {
+    assert_recreated_stage_untouched(4);
+}
+
+#[test]
+fn bigquery_recreated_stage_with_unequal_row_count_is_left_untouched() {
+    assert_recreated_stage_untouched(99);
+}
+
+#[test]
+fn bigquery_failed_stage_create_leaves_replacement_untouched() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let bq = InMemoryBigQueryTransport::new();
+    let mut dest = bq_dest(&s, &bq);
+    let stage = bq_stage("orders", "race-id");
+    bq.foreign_table_on_next_create("shop", &stage, 4);
+    let req = DestinationPublishRequest::new("shop", &source).with_publish_id("race-id");
+    let err = dest.publish(&req).unwrap_err();
+    assert!(
+        matches!(err, DestinationError::InvalidConfig(_))
+            && err.to_string().contains("not created by this publish"),
+        "{err}"
+    );
+    let generation = bq.generation_of("shop", &stage);
+    assert!(generation.is_some());
+    assert_eq!(
+        bq.tables(),
+        BTreeMap::from([(("shop".to_string(), stage.clone()), 4)]),
+        "our line_items stage is cleaned, the replacement survives, no final table exists"
+    );
+    assert!(bq.copy_jobs().is_empty());
+
+    // Retrying the same publish_id still refuses to touch the replacement.
+    bq.clear_failure();
+    let err = dest.publish(&req).unwrap_err();
+    assert!(
+        err.to_string().contains("not created by this publish"),
+        "{err}"
+    );
+    assert_eq!(bq.generation_of("shop", &stage), generation);
+    assert_eq!(bq_rows(&bq, &stage), 4);
+    assert!(bq.copy_jobs().is_empty());
+}
+
+#[test]
+fn bigquery_job_ids_and_targets_disambiguate_dataset_table_boundaries() {
+    let s = scratch();
+    let shop = s.root.join("shop.duckdb");
+    shop_db(&shop);
+    let other = s.root.join("other.duckdb");
+    common::exec(
+        &other,
+        "CREATE TABLE b_orders (id INTEGER NOT NULL); INSERT INTO b_orders VALUES (1), (2), (3);",
+    );
+    let bq = InMemoryBigQueryTransport::new();
+    let mut dest = bq_dest(&s, &bq);
+
+    // `a_b.orders` then `a.b_orders` with the same publish_id: both really commit.
+    let r1 = dest
+        .publish(
+            &DestinationPublishRequest::new("a_b", &shop)
+                .with_tables(["orders"])
+                .with_publish_id("same-id"),
+        )
+        .unwrap();
+    assert_eq!(r1.table_outcomes["orders"], "committed");
+    let r2 = dest
+        .publish(&DestinationPublishRequest::new("a", &other).with_publish_id("same-id"))
+        .unwrap();
+    assert!(!r2.replayed);
+    assert_eq!(r2.table_outcomes["b_orders"], "committed");
+    assert_eq!(bq.tables()[&("a".to_string(), "b_orders".to_string())], 3);
+    assert_eq!(bq.tables()[&("a_b".to_string(), "orders".to_string())], 4);
+
+    // A historical job under the requested id that names another target is never
+    // accepted as already_committed.
+    let id = BigQueryDestination::job_id(
+        "synthetic-proj",
+        "us-central1",
+        "c",
+        "orders",
+        "forged-id",
+        BigQueryJobPhase::Copy,
+        0,
+    );
+    bq.seed_job(
+        &id,
+        BigQueryJobRecord {
+            outcome: BigQueryJobOutcome::Succeeded,
+            target: BigQueryJobTarget {
+                project: "synthetic-proj".into(),
+                location: "us-central1".into(),
+                dataset: "c_x".into(),
+                table: "orders".into(),
+            },
+            journal: BigQueryJobJournal {
+                publish_id: "forged-id".into(),
+                fingerprint: "0".repeat(64),
+                stage_generation: 1,
+                committed_rows: 4,
+                content_sha256: "0".repeat(64),
+                source_bytes: 1,
+            },
+        },
+    );
+    let err = dest
+        .publish(
+            &DestinationPublishRequest::new("c", &shop)
+                .with_tables(["orders"])
+                .with_publish_id("forged-id"),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, DestinationError::InvalidConfig(_))
+            && err.to_string().contains("different destination"),
+        "{err}"
+    );
+    assert!(!bq.datasets().contains_key("c"), "nothing written");
+}
+
+#[test]
+fn bigquery_replay_is_fingerprinted_and_reports_original_metrics() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let bq = InMemoryBigQueryTransport::new();
+    let mut dest = bq_dest(&s, &bq);
+
+    let req = DestinationPublishRequest::new("shop", &source)
+        .with_tables(["orders"])
+        .with_publish_id("fp-id");
+    let r1 = dest.publish(&req).unwrap();
+    assert!(!r1.replayed);
+    assert_eq!((r1.rows_exported, bq_rows(&bq, "orders")), (4, 4));
+    let jobs = (bq.jobs().len(), bq.copy_jobs().len());
+
+    // Identical replay: nothing written, original metrics.
+    let r2 = dest.publish(&req).unwrap();
+    assert!(r2.replayed);
+    assert_eq!(r2.table_outcomes["orders"], "already_committed");
+    assert_eq!(
+        (
+            &r2.tables_published,
+            r2.rows_exported,
+            r2.bytes_written,
+            &r2.checksums
+        ),
+        (
+            &r1.tables_published,
+            r1.rows_exported,
+            r1.bytes_written,
+            &r1.checksums
+        )
+    );
+    assert_eq!((bq.jobs().len(), bq.copy_jobs().len()), jobs);
+
+    // The source grows to 5 rows: the same publish_id must not certify 5 rows.
+    common::exec(
+        &source,
+        "INSERT INTO orders VALUES (5, 'synthetic-e', 1.25, NULL)",
+    );
+    let err = dest.publish(&req).unwrap_err();
+    assert!(
+        matches!(err, DestinationError::InvalidConfig(_))
+            && err.to_string().contains("different request"),
+        "{err}"
+    );
+    assert_error_clean(&err, &[FAKE_KEY_LINE, "synthetic-e"]);
+    // A changed write mode or table selection is a different request too.
+    for changed in [
+        req.clone().with_write_mode(WriteMode::Append),
+        req.clone().with_tables(["orders", "line_items"]),
+    ] {
+        let err = dest.publish(&changed).unwrap_err();
+        assert!(err.to_string().contains("different request"), "{err}");
+    }
+    assert_eq!(bq_rows(&bq, "orders"), 4, "destination unchanged");
+    assert_eq!((bq.jobs().len(), bq.copy_jobs().len()), jobs, "no new jobs");
+    assert_eq!(bq.tables().len(), 1);
+
+    // Partial retry with a matching fingerprint resumes and reports every committed table.
+    let both = DestinationPublishRequest::new("shop", &source).with_publish_id("fp-partial");
+    bq.fail_on_copy(2, "backendError: internal");
+    dest.publish(&both).unwrap_err();
+    bq.clear_failure();
+    let r3 = dest.publish(&both).unwrap();
+    assert!(!r3.replayed);
+    assert_eq!(r3.table_outcomes["line_items"], "already_committed");
+    assert_eq!(r3.table_outcomes["orders"], "committed");
+    assert_eq!(r3.rows_exported, 11);
+    assert_eq!((bq_rows(&bq, "line_items"), bq_rows(&bq, "orders")), (6, 5));
+    let r4 = dest.publish(&both).unwrap();
+    assert!(r4.replayed);
+    assert_eq!(
+        (r4.rows_exported, &r4.checksums),
+        (r3.rows_exported, &r3.checksums)
+    );
+}
+
+#[test]
+fn bigquery_malformed_config_is_invalid_config_before_transport_checks() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let sa_bad_key = serde_json::json!({
+        "type": "service_account",
+        "project_id": "synthetic-proj",
+        "client_email": "loader@synthetic-proj.iam.gserviceaccount.com",
+        "private_key": "x",
+    });
+    let impersonated = |source_credentials: serde_json::Value, url: &str| {
+        serde_json::json!({
+            "type": "impersonated_service_account",
+            "service_account_impersonation_url": url,
+            "source_credentials": source_credentials,
+        })
+    };
+    let good_url = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/x@synthetic-proj.iam.gserviceaccount.com:generateAccessToken";
+    let key: serde_json::Value = serde_json::from_str(&key_json()).unwrap();
+    let au = serde_json::json!({"type": "authorized_user", "client_id": "c", "client_secret": "s", "refresh_token": "r"});
+    let external = |url: &str| serde_json::json!({"type": "external_account", "audience": "a", "subject_token_type": "b", "token_url": url});
+    let sa_key = |private_key: &str| {
+        let mut v = key.clone();
+        v["private_key"] = private_key.into();
+        v
+    };
+    // Controls: the same shapes with well-formed values pass.
+    for good in [
+        impersonated(au.clone(), good_url),
+        external("https://sts.example.invalid:443/v1/token"),
+        external("https://[2001:db8::1]:8443/token"),
+    ] {
+        DestinationRouter::new(env1(BQ_ENV, &good.to_string()))
+            .route(&bq_spec("synthetic-proj", "US"))
+            .unwrap()
+            .preflight()
+            .unwrap();
+    }
+    let bad_creds = [
+        sa_bad_key.clone(),
+        impersonated(sa_bad_key, good_url),
+        impersonated(serde_json::json!({}), good_url),
+        impersonated(key.clone(), "http://iamcredentials.example.invalid/x"),
+        serde_json::json!({"type": "external_account", "audience": "a", "subject_token_type": "b", "token_url": "c"}),
+        // Malformed authorities: empty host, non-numeric / empty / out-of-range port, bad IPv6.
+        impersonated(au.clone(), "https://:badport/token"),
+        external("https://:badport/token"),
+        external("https:///token"),
+        external("https://host:/token"),
+        external("https://host:99999/token"),
+        external("https://host:abc/token"),
+        external("https://[bad]/token"),
+        // Incomplete or malformed PEM envelopes and bodies.
+        sa_key(&synthetic_pem(
+            "PRIVATE KEY",
+            &"=".repeat(256),
+            &format!("{PEM_DASH}END"),
+        )),
+        sa_key(&synthetic_pem(
+            "RSA PRIVATE KEY",
+            &format!("{FAKE_KEY_LINE}\n{FAKE_KEY_LINE_2}"),
+            &format!("{PEM_DASH}END PRIVATE KEY{PEM_DASH}\n"),
+        )),
+        sa_key(&synthetic_pem(
+            "PRIVATE KEY",
+            &format!("{FAKE_KEY_LINE}!!!!\n{FAKE_KEY_LINE_2}"),
+            &format!("{PEM_DASH}END PRIVATE KEY{PEM_DASH}\n"),
+        )),
+        impersonated(
+            sa_key(&synthetic_pem(
+                "PRIVATE KEY",
+                &"=".repeat(256),
+                &format!("{PEM_DASH}END"),
+            )),
+            good_url,
+        ),
+    ];
+    for (i, cred) in bad_creds.iter().enumerate() {
+        let file = s.root.join(format!("bad-{i}.json"));
+        fs::write(&file, cred.to_string()).unwrap();
+        for value in [cred.to_string(), file.to_str().unwrap().to_string()] {
+            let mut dest = DestinationRouter::new(env1(BQ_ENV, &value))
+                .route(&bq_spec("synthetic-proj", "US"))
+                .unwrap();
+            let err = dest.preflight().unwrap_err();
+            assert!(
+                matches!(err, DestinationError::InvalidConfig(_)),
+                "{cred}: {err}"
+            );
+            assert_error_clean(&err, &[FAKE_KEY_LINE]);
+            let err = dest
+                .publish(&DestinationPublishRequest::new("shop", &source))
+                .unwrap_err();
+            assert!(
+                matches!(err, DestinationError::InvalidConfig(_)),
+                "publish without a transport must report the config error first: {err}"
+            );
+        }
+    }
+    let good = impersonated(key, good_url).to_string();
+    DestinationRouter::new(env1(BQ_ENV, &good))
+        .route(&bq_spec("synthetic-proj", "US"))
+        .unwrap()
+        .preflight()
+        .unwrap();
+
+    let mut dest = DestinationRouter::new(env1(BQ_ENV, &key_json()))
+        .route(&bq_spec("synthetic-proj", "us-central99"))
+        .unwrap();
+    assert!(matches!(
+        dest.preflight().unwrap_err(),
+        DestinationError::InvalidConfig(_)
+    ));
+    assert!(matches!(
+        dest.publish(&DestinationPublishRequest::new("shop", &source))
+            .unwrap_err(),
+        DestinationError::InvalidConfig(_)
+    ));
+    let mut dest = DestinationRouter::new(env1(BQ_ENV, &key_json()))
+        .route(&bq_spec("synthetic-proj", "US"))
+        .unwrap();
+    assert!(matches!(
+        dest.publish(&DestinationPublishRequest::new("shop", &source).with_publish_id("bad id!"))
+            .unwrap_err(),
+        DestinationError::InvalidConfig(_)
+    ));
+}
+
+// ---------------------------------------------------------------- BigQuery: publish-level replay lock
+
+#[test]
+fn bigquery_disjoint_table_set_under_a_committed_publish_id_fails_closed() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let bq = InMemoryBigQueryTransport::new();
+    let mut dest = bq_dest(&s, &bq);
+
+    let orders = DestinationPublishRequest::new("shop", &source)
+        .with_tables(["orders"])
+        .with_publish_id("one-id");
+    let r1 = dest.publish(&orders).unwrap();
+    assert_eq!(r1.table_outcomes["orders"], "committed");
+    let jobs = (bq.jobs().len(), bq.copy_jobs().len());
+    let tables = bq.tables();
+
+    let line_items = DestinationPublishRequest::new("shop", &source)
+        .with_tables(["line_items"])
+        .with_publish_id("one-id");
+    let err = dest.publish(&line_items).unwrap_err();
+    assert!(
+        matches!(err, DestinationError::InvalidConfig(_))
+            && err.to_string().contains("different request"),
+        "{err}"
+    );
+    assert_error_clean(&err, &[FAKE_KEY_LINE]);
+    assert_eq!(
+        (bq.jobs().len(), bq.copy_jobs().len()),
+        jobs,
+        "zero additional load/copy jobs"
+    );
+    assert_eq!(bq.tables(), tables, "no stage or final table created");
+
+    // The original request still replays with its original metrics.
+    let again = dest.publish(&orders).unwrap();
+    assert!(again.replayed);
+    assert_eq!(again.rows_exported, r1.rows_exported);
+}
+
+#[test]
+fn bigquery_disjoint_retry_after_partial_publish_fails_closed() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    common::exec(
+        &source,
+        "CREATE TABLE customers (id INTEGER NOT NULL); INSERT INTO customers VALUES (1), (2);",
+    );
+    let bq = InMemoryBigQueryTransport::new();
+    let mut dest = bq_dest(&s, &bq);
+
+    // First table commits, the second table's copy fails.
+    let both = DestinationPublishRequest::new("shop", &source)
+        .with_tables(["line_items", "orders"])
+        .with_publish_id("partial-id");
+    bq.fail_on_copy(2, "backendError: internal");
+    dest.publish(&both).unwrap_err();
+    bq.clear_failure();
+    assert_eq!(bq_rows(&bq, "line_items"), 6);
+    assert!(!bq.tables().contains_key(&("shop".into(), "orders".into())));
+    let jobs = (bq.jobs().len(), bq.copy_jobs().len());
+    let tables = bq.tables();
+
+    // A retry with a table set sharing no job with the first attempt must not commit.
+    let customers = DestinationPublishRequest::new("shop", &source)
+        .with_tables(["customers"])
+        .with_publish_id("partial-id");
+    let err = dest.publish(&customers).unwrap_err();
+    assert!(
+        matches!(err, DestinationError::InvalidConfig(_))
+            && err.to_string().contains("different request"),
+        "{err}"
+    );
+    assert_eq!(
+        (bq.jobs().len(), bq.copy_jobs().len()),
+        jobs,
+        "zero additional load/copy jobs"
+    );
+    assert_eq!(bq.tables(), tables);
+
+    // The original request still resumes.
+    let resumed = dest.publish(&both).unwrap();
+    assert_eq!(resumed.table_outcomes["line_items"], "already_committed");
+    assert_eq!(resumed.table_outcomes["orders"], "committed");
+}
+
+#[test]
+fn bigquery_lost_ack_with_mismatched_journal_fingerprint_fails_closed() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let bq = InMemoryBigQueryTransport::new();
+    let mut dest = bq_dest(&s, &bq);
+
+    let req = DestinationPublishRequest::new("shop", &source)
+        .with_tables(["orders"])
+        .with_publish_id("lost-ack-fp");
+    bq.lose_copy_ack_with_fingerprint(1, "f".repeat(64));
+    let err = dest.publish(&req).unwrap_err();
+    assert_eq!(
+        err,
+        DestinationError::CommitUncertain {
+            publish_id: "lost-ack-fp".into()
+        },
+        "a succeeded job with another request's journal is never reconciled as ours"
+    );
+    bq.clear_failure();
+
+    // The retry reads that journal entry and refuses it rather than certifying the commit.
+    let copies = bq.copy_jobs().len();
+    let err = dest.publish(&req).unwrap_err();
+    assert!(
+        matches!(err, DestinationError::InvalidConfig(_))
+            && err.to_string().contains("different request"),
+        "{err}"
+    );
+    assert_eq!(bq.copy_jobs().len(), copies);
+}

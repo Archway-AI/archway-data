@@ -1,0 +1,293 @@
+use std::collections::BTreeMap;
+
+use reqwest::header::{HeaderMap, LINK};
+use serde_json::Value;
+use url::Url;
+
+use crate::{
+    CursorLocation, PaginationSpec,
+    RestError::{Invalid, Response},
+    RestStreamSpec, Result,
+    spec::{field, placeholder, scalar},
+};
+
+pub(crate) struct Page {
+    pub url: Url,
+    pub body: Option<Value>,
+}
+
+type Variables = BTreeMap<String, Value>;
+
+fn render(value: &mut Value, vars: &Variables) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(|v| render(v, vars)),
+        Value::Object(obj) => obj.values_mut().for_each(|v| render(v, vars)),
+        Value::String(text) => {
+            if let Some(replacement) = vars.get(text) {
+                *value = replacement.clone();
+                return;
+            }
+            let mut rest = text.as_str();
+            let mut out = String::new();
+            while let Some((prefix, tail)) = rest.split_once("{{") {
+                let Some((key, suffix)) = tail.split_once("}}") else {
+                    break;
+                };
+                out.push_str(prefix);
+                let key = placeholder(key);
+                match vars.get(&key) {
+                    Some(Value::Null) => (),
+                    Some(v) => out.push_str(&scalar(v).unwrap_or_default()),
+                    None => out.push_str(&key),
+                }
+                rest = suffix;
+            }
+            out.push_str(rest);
+            *text = out;
+        }
+        _ => (),
+    }
+}
+
+fn bind(
+    stream: &RestStreamSpec,
+    query: &mut BTreeMap<String, String>,
+    vars: &mut Variables,
+    location: CursorLocation,
+    name: &str,
+    value: Option<&str>,
+) -> Result<()> {
+    match location {
+        CursorLocation::QueryParam => {
+            if let Some(v) = value {
+                query.insert(name.to_owned(), v.to_owned());
+            }
+        }
+        CursorLocation::JsonBodyPlaceholder => {
+            vars.insert(stream.body_key(name)?, Value::from(value));
+        }
+    }
+    Ok(())
+}
+
+impl Page {
+    pub fn new(
+        base: &str,
+        stream: &RestStreamSpec,
+        resume: Option<&str>,
+        index: u32,
+        cursor: Option<&str>,
+    ) -> Result<Self> {
+        let mut url = Url::parse(&format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            stream.path.trim_start_matches('/')
+        ))
+        .map_err(|_| Invalid("endpoint"))?;
+        let mut body = stream.body.clone();
+        let mut query = stream.query_params.clone();
+        let mut vars = Variables::new();
+        if let Some(i) = &stream.incremental {
+            bind(
+                stream,
+                &mut query,
+                &mut vars,
+                i.cursor_location,
+                &i.cursor_param,
+                resume,
+            )?;
+        }
+        let mut numeric = |key: Option<&String>, token: &str, n: u64| {
+            if let Some(key) = key {
+                query.insert(key.clone(), n.to_string());
+            }
+            vars.insert(placeholder(token), Value::from(n));
+        };
+        match &stream.pagination {
+            PaginationSpec::Cursor {
+                param, location, ..
+            } => bind(stream, &mut query, &mut vars, *location, param, cursor)?,
+            PaginationSpec::Offset {
+                offset_param,
+                limit_param,
+                page_size,
+                start_offset,
+            } => {
+                let offset = start_offset
+                    .checked_add(u64::from(index) * u64::from(*page_size))
+                    .ok_or(Invalid("offset overflow"))?;
+                numeric(Some(offset_param), "offset", offset);
+                numeric(Some(limit_param), "limit", (*page_size).into());
+            }
+            PaginationSpec::PageNumber {
+                page_param,
+                page_size_param,
+                page_size,
+                start_page,
+            } => {
+                numeric(
+                    Some(page_param),
+                    "page",
+                    u64::from(*start_page) + u64::from(index),
+                );
+                numeric(page_size_param.as_ref(), "limit", (*page_size).into());
+            }
+            _ => (),
+        }
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        if let Some(value) = &mut body {
+            render(value, &vars)
+        }
+        Ok(Self { url, body })
+    }
+
+    pub fn next(
+        &self,
+        base: &str,
+        stream: &RestStreamSpec,
+        resume: Option<&str>,
+        index: u32,
+        reply: &Reply,
+    ) -> Result<Option<Self>> {
+        let follow = |link: &str| {
+            let url = self
+                .url
+                .join(link)
+                .map_err(|_| Response("invalid next link"))?;
+            if url.origin() != self.url.origin() {
+                return Err(Response("cross-origin pagination"));
+            }
+            Ok(Self {
+                url,
+                body: self.body.clone(),
+            })
+        };
+        let next = match &stream.pagination {
+            PaginationSpec::None => None,
+            PaginationSpec::Cursor { next_path, .. } => {
+                if let Some((parent, "endCursor")) = next_path.rsplit_once('.')
+                    && field(&reply.json, parent).and_then(|v| v.get("hasNextPage"))
+                        == Some(&Value::Bool(false))
+                {
+                    return Ok(None);
+                }
+                let Some(value) = field(&reply.json, next_path).filter(|v| !v.is_null()) else {
+                    return Ok(None);
+                };
+                let token = scalar(value).ok_or(Response("invalid page cursor"))?;
+                if token.is_empty() {
+                    return Ok(None);
+                }
+                Some(Self::new(base, stream, resume, index, Some(&token))?)
+            }
+            PaginationSpec::LinkHeader { rel } => {
+                link_header(&reply.headers, rel)?.map(follow).transpose()?
+            }
+            PaginationSpec::NextLink { link_path } => match field(&reply.json, link_path) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(link)) if link.is_empty() => None,
+                Some(Value::String(link)) => Some(follow(link)?),
+                _ => return Err(Response("invalid next link")),
+            },
+            PaginationSpec::Offset { page_size, .. }
+            | PaginationSpec::PageNumber { page_size, .. } => {
+                if reply.records.len() < *page_size as usize {
+                    return Ok(None);
+                }
+                Some(Self::new(base, stream, resume, index, None)?)
+            }
+        };
+        if next
+            .as_ref()
+            .is_some_and(|p| p.url == self.url && p.body == self.body)
+        {
+            return Err(Response("pagination did not advance"));
+        }
+        Ok(next)
+    }
+}
+
+pub(crate) struct Reply {
+    headers: HeaderMap,
+    json: Value,
+    pub records: Vec<Value>,
+}
+
+impl Reply {
+    pub fn extract(headers: HeaderMap, mut json: Value, path: &str) -> Result<Self> {
+        if json
+            .get("errors")
+            .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+            || json
+                .get("code")
+                .and_then(Value::as_i64)
+                .is_some_and(|n| n != 0 && path == "data.list")
+        {
+            return Err(Response("API returned errors"));
+        }
+        let mut records = &mut json;
+        if !path.is_empty() {
+            for part in path.split('.') {
+                records = records
+                    .get_mut(part)
+                    .ok_or(Response("missing records path"))?;
+            }
+        }
+        let Value::Array(records) = records.take() else {
+            return Err(Response("expected array"));
+        };
+        if !records.iter().all(Value::is_object) {
+            return Err(Response("expected record objects"));
+        }
+        Ok(Self {
+            headers,
+            json,
+            records,
+        })
+    }
+}
+
+fn link_header<'a>(headers: &'a HeaderMap, rel: &str) -> Result<Option<&'a str>> {
+    for value in headers.get_all(LINK) {
+        let mut remaining = value
+            .to_str()
+            .map_err(|_| Response("invalid Link header"))?;
+        while let Some(link) = remaining.trim_start().strip_prefix('<') {
+            let (url, params) = link
+                .split_once('>')
+                .ok_or(Response("invalid Link target"))?;
+            let mut quoted = false;
+            let mut escaped = false;
+            let end = params
+                .find(|c| {
+                    if escaped {
+                        escaped = false
+                    } else if quoted && c == '\\' {
+                        escaped = true
+                    } else if c == '"' {
+                        quoted = !quoted
+                    } else if !quoted && c == ',' {
+                        return true;
+                    }
+                    false
+                })
+                .unwrap_or(params.len());
+            for param in params[..end].split(';') {
+                if let Some((key, value)) = param.split_once('=')
+                    && key.trim().eq_ignore_ascii_case("rel")
+                    && value
+                        .trim()
+                        .trim_matches('"')
+                        .split_ascii_whitespace()
+                        .any(|s| s.eq_ignore_ascii_case(rel))
+                {
+                    return Ok(Some(url));
+                }
+            }
+            remaining = params[end..].trim_start_matches(',');
+        }
+    }
+    Ok(None)
+}

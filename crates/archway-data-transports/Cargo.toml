@@ -1,0 +1,38 @@
+[package]
+name = "archway-data-transports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+archway-data-destinations = { path = "../archway-data-destinations" }
+base64 = "0.22"
+bytes = "1"
+chrono = "0.4"
+data-encoding = "2"
+futures-util = { version = "0.3", features = ["sink"] }
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = "0.7"
+tokio-postgres-rustls = "0.13"
+tokio-util = { version = "0.7", features = ["io"] }
+url = "2"
+webpki-roots = "1"
+
+[dev-dependencies]
+sha2 = { version = "0.10", features = ["oid"] }
+archway-data-manifest = { path = "../archway-data-manifest" }
+axum = "0.8"
+duckdb = { version = "1", features = ["bundled", "parquet"] }
+rand = "0.10"
+rsa = "0.10"
+tempfile = "3"
+
+[lints]
+workspace = true

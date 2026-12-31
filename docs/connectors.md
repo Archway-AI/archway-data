@@ -1,0 +1,238 @@
+# Configure and test a connector
+
+Choose a packaged provider when its account binding and incremental options
+fit the source. Use `dlt_source` for a Python module or script you maintain.
+Both paths require an interpreter with the source dependencies installed.
+The manifest names credential variables in `required_env`. Supply their
+values through the process environment.
+
+## Create a native project
+
+```sh
+archway-data init --dir shop --merchant-id shop --pack hubspot
+cd shop
+archway-data validate --manifest store-manifest.json
+archway-data doctor --manifest store-manifest.json
+```
+
+The default merchant is `demo` and the default pack is `hubspot`. Repeat `--pack`
+to add `github`, `linear`, `tiktok_ads` or `posthog`. Edit the placeholders in
+[the REST specs](declarative-rest-sources.md). Provide the variables listed in
+`.env.example` through your process environment. The CLI does not load that file.
+Run `doctor` again. It exits 0 for success or warnings, 1 for failed checks
+and 2 for an invalid manifest.
+
+Use Connector Studio to exercise a template without contacting the provider.
+
+```sh
+archway-data new-source sales --template hubspot --output-dir connectors
+archway-data test-connector --spec connectors/sales/source.rest.json --fixtures connectors/sales/fixtures
+archway-data new-destination warehouse --output-dir plugins
+```
+
+Use `--template rest` for a generic source. The default is `dlt`.
+The destination scaffold gives you a checklist, a config and a manifest snippet.
+Register the backend before using the snippet.
+
+For native sources, `spec_path` resolves relative to the manifest. Use regular
+JSON files up to 256 KiB without symlinks or parent traversal. Both `rest_source`
+(alias `rest_api`) and `sql_source` run without `venv_python`. Use source cursors
+for incremental reads. Native sources do not accept chunked backfills.
+
+This v2 connector uses the [SQL spec](sql-sources.md) for PostgreSQL `COPY`
+or MySQL and MariaDB snapshots. Set `dsn_env` in that spec and keep
+`require_readonly` enabled. Both live probes and extraction check session
+settings and grants. For PostgreSQL CDC, the Rust library accepts `pgoutput`
+messages from a replication transport. Scheduled sync runs snapshots.
+
+```json
+{
+  "name": "sales",
+  "kind": "sql_source",
+  "spec_path": "sources/sales.sql.json",
+  "dataset_name": "src_sales",
+  "database_filename": "sales_raw.duckdb",
+  "schedule": {"interval_seconds": 900},
+  "schema_drift_policy": "freeze",
+  "publish_targets": [{
+    "name": "archive",
+    "destination": {"kind": "parquet_lake", "base_uri": "file:///srv/warehouse"},
+    "write_mode": "replace",
+    "tables": ["orders"],
+    "required": true
+  }]
+}
+```
+
+## Packaged sources
+
+Use the exact provider spelling below. Each adapter validates its own
+incremental fields and builds the worker arguments. The last column describes
+the live check, which can be narrower than the data a sync reads.
+
+| Provider | Source | Live check |
+| --- | --- | --- |
+| `shopify` | Shopify Admin | Inspect granted access scopes for write access |
+| `klaviyo` | Klaviyo | Request account metrics |
+| `meta_ads` | Meta ad account | Read account ID, status, and currency |
+| `stripe` | Stripe | Request one balance transaction |
+| `google_ads` | Google Ads | Check OAuth refresh |
+| `postgres` | PostgreSQL replica | Connect over TLS, enforce read-only session settings, check recovery mode, role write grants, and per-table SELECT/write privileges |
+| `recharge` | Recharge | Request one customer |
+| `gorgias` | Gorgias | Request one ticket |
+| `okendo` | Okendo | Read store reviews, with public access only when enabled |
+| `search_console` | Google Search Console | List sites |
+| `bigquery_export` | BigQuery export dataset | List tables in the configured project and dataset |
+| `judgeme` | Judge.me | Request shop reviews |
+| `richpanel` | Richpanel | Request one ticket |
+
+Check [provider bindings](../crates/archway-data-manifest/src/providers.rs)
+for allowed fields and [probe implementations](../crates/archway-data-ops/src/probes.rs)
+for credential requirements. Keep each account's pipeline, dataset, and
+database names distinct. Validate before scheduling a backfill.
+
+## Scaffold a generic source
+
+With the [CLI built](../CONTRIBUTING.md) and on your path, run these
+commands in a disposable directory.
+
+```sh
+archway-data new-source orders_feed --output-dir "$PWD/sources"
+cd sources/orders_feed
+python3 -I -B -m unittest discover -s . -p 'test_*.py'
+```
+
+The scaffold refuses an existing directory unless you pass `--force`.
+It creates three files.
+
+1. Replace the synthetic row in `source.py` with a bounded read in
+   `fetch_records`. Preserve a stable primary key for merge loads. Keep
+   `dlt` imports lazy so the probe and offline tests can run independently.
+2. Extend `test_source.py`. Mock the HTTP client, fix the dates, and supply
+   two pages with a repeated ID. Check page boundaries, an empty response,
+   and repeat execution. Test missing credentials and a failed probe.
+   Confirm the worker result is atomic, has mode `0600`, and conforms to
+   `archway.worker-result/1`. Never use real rows or credentials.
+3. Add the object in `manifest-snippet.json` to the `connectors` array of
+   an `archway.sync-manifest/2` document. Set the account and consumer IDs,
+   review the schedule and lookback, and check the absolute entrypoint
+   path after moving the script. The snippet alone is incomplete.
+
+For a packaged Python module, use entrypoint mode `module` with its installed
+module name. Script mode requires an absolute, non-symlink Python file.
+Keep the argument template in sync with the parser, including the result
+path. Write diagnostics without credentials and reserve the result file
+for the structured outcome.
+
+## Verify access
+
+From the manifest directory, run the local checks first. Replace
+`orders_feed` with the connector's name, which can differ from its provider.
+
+```sh
+archway-data validate --manifest store-manifest.json
+archway-data plan --manifest store-manifest.json --connector orders_feed
+archway-data connect --manifest store-manifest.json --connector orders_feed
+```
+
+Only run a live check against an authorized account. It can contact the
+provider or execute the configured probe script.
+
+```sh
+archway-data connect --manifest store-manifest.json --connector orders_feed \
+  --live-probe --require-readonly
+```
+
+`--require-readonly` requires `--live-probe`. For Shopify, Postgres, and
+generic sources, a successful probe must also report
+`readonly_verified: true`. A failed probe or missing proof on these paths
+returns exit 2. Missing credentials return exit 3. The other providers
+test access only. Review their grants separately even when the command
+exits zero.
+
+For REST, a GET probe and GET-only streams prove read-only use at the HTTP method level.
+Strict mode refuses a POST probe before sending it. Use HTTPS. Only enable
+`ARCHWAY_ALLOW_LOOPBACK_HTTP=1` for a local test server.
+
+The generated Python `--probe` checks credential presence and returns
+`readonly_verified: false`. Replace it with a metadata check that can
+establish the absence of write grants. Print a JSON object with boolean
+`ok` and `readonly_verified` fields and exit zero on success. With empty
+`probe_args`, the runtime uses the manifest's `readonly_asserted` value.
+That is an operator assertion. Keep it false when access is unknown.
+
+## Publish after sync
+
+Keep the primary destination as DuckDB. Add one or more uniquely named
+`publish_targets` as shown above. Each target needs a destination and
+`write_mode` of `replace` or `append`. Omit `tables` for all user tables.
+Auto-publish reads raw tables from `dataset_name` or transformed tables
+from `main`. If a configured transform cannot run, it skips publishing.
+
+Set `live: true` on each remote target you want to enable.
+Set `required: true` to fail the connector if that target fails.
+Both flags default to false. Each target commits independently. Check
+`auto_publish.results` in the receipt before retrying an append.
+The raw DuckDB survives a publish failure.
+
+The ledger records net row growth and file size separately from the source's
+reported row count. The first observed schema becomes the baseline.
+`schema_drift_policy` defaults to `evolve`. Both `evolve` and `warn` accept
+changes and record them in `schema_drift`. With `freeze`, a change fails the
+run with `schema_drift_frozen` and leaves the accepted baseline unchanged.
+Transforms and automatic publishing stop before they can propagate the change.
+The raw load remains available for inspection.
+
+The Python pool uses the schedule to set its idle lifetime. Use the top-level
+`worker_pool` settings `idle_ttl_seconds`, `prewarm_on_start` and
+`replenish_on_recycle` to override pool behavior. The daemon exposes reuse
+and cold spawn counts on `/metrics`.
+
+## Publish to a remote destination
+
+For a separate, manual publish, select the destination in a publish manifest. `sync`,
+`backfill` and `daemon` load only into local DuckDB, so the ingesting
+connector sets `destination.kind: "duckdb"`. A manifest whose connector names
+a Postgres, BigQuery or REST Iceberg destination is rejected by `sync` with
+exit 3 (`destination_not_yet_enabled`).
+
+To publish, write a publish manifest whose connector targets the remote
+destination and run `archway-data publish --live`, with `--source-db` pointing
+at the DuckDB file the ingesting connector already produced. Without `--live`,
+remote destinations stop at preflight and exit 3.
+
+| Destination | Credential variable holds | Notes |
+| --- | --- | --- |
+| `clickhouse` | `password_env` and optional `username_env` | Set `endpoint_url` and `database`. |
+| `snowflake` | `user_env` and exactly one of `private_key_pem_env` or `oauth_token_env` | Set `account`, `warehouse`, `database` and `schema`. |
+| `parquet_lake` | S3 or R2 key pair, or GCS service account | Use `file://`, `s3://`, `r2://` or `gs://` in `base_uri`. Local files need no credentials. |
+| `ducklake` | PostgreSQL DSN in `catalog_dsn_env` | Keep `data_path` on shared local storage. |
+| `postgres` | A `postgres://` DSN in `dsn_env` | TLS with certificate and hostname checks. Plaintext (`sslmode=disable`) only to loopback. Tables land in `{schema_prefix}_{connector}`. |
+| `bigquery` | A Google credential JSON document in `credential_env` | Service account, authorized user, workload identity federation, or impersonated service account. The dataset is the connector name. |
+| `iceberg` (`https://` catalog, `s3://` or `gs://` warehouse) | A JSON document in `credential_env` | Keys: `catalog_token`, `catalog_warehouse`, `s3_access_key_id`, `s3_secret_access_key`, `s3_session_token`, `s3_region`, `s3_endpoint`, `s3_addressing` (`path` or `virtual`), `gcs_token`, `gcs_endpoint`. Unknown keys are refused. |
+
+A remote Iceberg document for Cloudflare R2 looks like this (placeholders
+only):
+
+```json
+{"catalog_token": "<catalog bearer token>",
+ "s3_access_key_id": "<access key id>", "s3_secret_access_key": "<secret>",
+ "s3_region": "auto", "s3_endpoint": "https://<account>.r2.cloudflarestorage.com",
+ "s3_addressing": "path"}
+```
+
+Publish with an idempotency key so a retry never appends twice:
+
+```sh
+archway-data publish --manifest store-manifest.json --connector orders_feed \
+  --live --publish-id orders-2026-12-29
+```
+
+Exit 0 prints an `archway.destination-publish/1` receipt. Exit 1 with
+`destination_commit_uncertain` means the commit may have landed: rerun with
+the same `--publish-id`, which the destination's journal (Postgres journal
+table, BigQuery job history, or the remote Iceberg journal in
+`state_root/publish-journals/`) turns into a replay. Exit 2 is a malformed
+credential document, an insecure endpoint or unsupported input. Exit 3 is a
+missing credential or a destination with no transport, such as a
+REST catalog over a local warehouse. See [destination settings](destinations.md).

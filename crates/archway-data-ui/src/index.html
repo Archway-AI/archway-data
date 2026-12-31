@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sync overview · Archway Data</title>
+<style>
+:root {
+  --paper:#FAF8F5; --ink:#1C1917; --surface:#F3EFE9; --amber:#D97706;
+  --line:#DED8CF; --muted:#675F58; --good:#276345; --bad:#A4371D;
+  font: 15px/1.5 system-ui,sans-serif; font-variant-numeric:tabular-nums;
+  background:var(--paper); color:var(--ink);
+}
+* { box-sizing:border-box }
+body,h1,h2,p,pre { margin:0 }
+main,nav { width:min(1160px,92%); margin:auto }
+header { border-bottom:1px solid var(--line) }
+nav,.controls,.brand,.headline,label { display:flex; align-items:center; gap:12px }
+nav,.headline { justify-content:space-between; flex-wrap:wrap }
+nav { padding:18px 0 }
+.brand { font-weight:650; letter-spacing:-.03em; font-size:18px }
+svg { color:var(--amber) }
+button,select { font:inherit; color:inherit; border:1px solid #BEB5A8; background:var(--paper); border-radius:7px; padding:7px 12px }
+button,select,label,input { cursor:pointer }
+button:hover { background:var(--surface) }
+button:disabled { opacity:.65; cursor:wait }
+:focus-visible { outline:3px solid #995000; outline-offset:3px }
+label,.controls,p,table { font-size:14px }
+label { gap:7px }
+input { margin:0; width:16px; height:16px; accent-color:var(--ink) }
+main { padding:36px 0; display:grid; gap:22px; grid-template-columns:minmax(0,3fr) minmax(0,2fr) }
+.full { grid-column:1/-1 }
+h1 { font:normal clamp(32px,5vw,48px)/1.16 Georgia,serif; letter-spacing:-.04em; overflow-wrap:anywhere }
+h2 { font-size:17px; font-weight:630; letter-spacing:-.02em; padding:18px 20px }
+p,th { color:var(--muted) }
+#checked { margin-top:6px }
+.badge { display:inline-flex; align-items:center; gap:8px; padding:6px 14px; background:var(--surface); border-radius:32px; font-weight:600; text-transform:capitalize }
+.badge::before { content:""; width:8px; height:8px; border-radius:50%; background:currentColor }
+.good { color:var(--good) }
+.badge.good { background:#E2EEE2 }
+.bad,.error { color:var(--bad) }
+.badge.bad { background:#F8E6DC }
+ul { margin:12px 0 0; padding-left:22px; overflow-wrap:anywhere }
+ul:empty { display:none }
+section { background:var(--surface); border:1px solid var(--line); border-radius:13px; min-width:0 }
+.scroll { overflow:auto; border-radius:0 0 13px 13px }
+table { width:100%; border-collapse:collapse; white-space:nowrap; text-align:left }
+td,th { padding:12px 15px; border-top:1px solid var(--line) }
+th { font-weight:500; font-size:13px }
+td { background:var(--paper) }
+td:first-child,th:first-child { padding-left:20px }
+td:last-child,th:last-child { padding-right:20px }
+.numeric { text-align:right }
+#connectors td:first-child { font-weight:600 }
+progress { accent-color:var(--amber); width:88px; vertical-align:middle; margin-right:10px }
+.empty { color:var(--muted); padding:22px 20px; text-align:center; font-weight:400 !important; white-space:normal }
+.viewer { padding:0 20px 20px }
+select { width:100%; font-size:14px; text-overflow:ellipsis }
+pre { font:13px/1.6 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:anywhere; max-height:320px; overflow:auto; margin-top:14px }
+@media (max-width:940px) { main { grid-template-columns:minmax(0,1fr); padding-top:22px } }
+</style>
+</head>
+<body>
+<header>
+<nav aria-label="Dashboard controls">
+  <div class="brand">
+    <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true">
+      <path fill="none" stroke="currentColor" stroke-width="4" d="M3 28V15a12 12 0 0 1 24 0v13M10 28V15a5 5 0 0 1 10 0v13"/>
+    </svg>
+    Archway Data
+  </div>
+  <div class="controls">
+    <label><input type="checkbox" id="live" checked> Auto-refresh every 30s</label>
+    <button id="refresh">Refresh</button>
+  </div>
+</nav>
+</header>
+<main>
+  <div class="full">
+    <div class="headline">
+      <h1>Sync overview</h1>
+      <span class="badge" id="health" role="status">Checking</span>
+    </div>
+    <p id="checked">Reading local ledger…</p>
+    <ul id="reasons" class="bad"></ul>
+  </div>
+  <section class="full">
+    <h2 id="connector-title">Connectors</h2>
+    <div class="scroll" tabindex="0" role="region" aria-labelledby="connector-title">
+      <table aria-labelledby="connector-title">
+        <thead><tr><th>Connector</th><th>Last sync</th><th>Last success (UTC)</th><th class="numeric">Lag</th><th class="numeric">Failures</th><th>Parity</th><th>Backfill</th></tr></thead>
+        <tbody id="connectors"></tbody>
+      </table>
+    </div>
+  </section>
+  <section>
+    <h2 id="run-title">Recent runs</h2>
+    <div class="scroll" tabindex="0" role="region" aria-labelledby="run-title">
+      <table aria-labelledby="run-title">
+        <thead><tr><th>Started (UTC)</th><th>Mode</th><th class="numeric">OK</th><th class="numeric">Failed</th><th class="numeric">Duration</th></tr></thead>
+        <tbody id="runs"></tbody>
+      </table>
+    </div>
+  </section>
+  <section>
+    <h2>Sanitized receipts</h2>
+    <div class="viewer">
+      <select id="choice" aria-label="Choose receipt" hidden></select>
+      <pre id="receipt" tabindex="0">Reading local receipts…</pre>
+    </div>
+  </section>
+</main>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+function utc(stamp) {
+  const time = Date.parse(stamp);
+  return Number.isFinite(time) ? new Date(time).toISOString().slice(0,19).replace('T',' ') : '—';
+}
+function lag(seconds) {
+  if (seconds == null) return '—';
+  if (seconds < 60) return Math.floor(seconds) + 's';
+  if (seconds < 3600) return Math.floor(seconds/60) + 'm';
+  return Math.floor(seconds/3600) + 'h ' + Math.floor(seconds%3600/60) + 'm';
+}
+function tone(status) {
+  if (['healthy','ok','match','matched','pass'].includes(status)) return 'good';
+  if (['unhealthy','degraded','misconfigured','failed','mismatch','error'].includes(status)) return 'bad';
+  return '';
+}
+function cell(row, text, style = '') {
+  const td = row.insertCell();
+  td.textContent = text ?? '—';
+  td.className = style;
+  return td;
+}
+function table(id, items, render, placeholder) {
+  const body = byId(id);
+  body.replaceChildren();
+  if (!items?.length) {
+    cell(body.insertRow(), placeholder, 'empty').colSpan = body.parentElement.tHead.rows[0].cells.length;
+    return;
+  }
+  for (const item of items) render(body.insertRow(), item);
+}
+function connector(row, c) {
+  cell(row, c.name);
+  cell(row, c.enabled ? c.last_sync_status ?? 'Never' : 'Disabled', c.enabled ? tone(c.last_sync_status) : '');
+  cell(row, utc(c.last_sync_ok_utc));
+  cell(row, lag(c.lag_seconds), 'numeric');
+  cell(row, c.consecutive_failures, c.consecutive_failures ? 'numeric bad' : 'numeric');
+  cell(row, c.last_parity_status, tone(c.last_parity_status));
+  const b = c.backfill;
+  if (!b?.total) return cell(row, '—');
+  const bar = document.createElement('progress');
+  bar.max = b.total;
+  bar.value = b.completed;
+  bar.setAttribute('aria-label', c.name + ' completed chunks');
+  const count = b.completed + ' / ' + b.total;
+  cell(row, b.failed ? count + ' · ' + b.failed + ' failed' : count, b.failed ? 'bad' : '').prepend(bar);
+}
+function run(row, r) {
+  cell(row, utc(r.started_at_utc));
+  cell(row, r.mode);
+  cell(row, r.connectors_ok, 'numeric');
+  cell(row, r.connectors_failed, r.connectors_failed ? 'numeric bad' : 'numeric');
+  cell(row, r.total_wall_seconds == null ? null : r.total_wall_seconds.toFixed(1) + 's', 'numeric');
+}
+function overview(data) {
+  const health = byId('health');
+  health.className = data ? 'badge ' + tone(data.status) : 'badge bad';
+  health.textContent = data?.status ?? 'Unavailable';
+  byId('checked').textContent = data
+    ? [data.merchant_id, 'Checked ' + utc(data.checked_at_utc) + ' UTC'].filter(Boolean).join(' · ')
+    : 'Could not read the overview. Check the manifest and ledger.';
+  byId('reasons').replaceChildren();
+  for (const reason of data?.reasons ?? []) {
+    const li = document.createElement('li');
+    li.textContent = reason;
+    byId('reasons').append(li);
+  }
+  table('connectors', data?.connectors, connector, data ? 'No connectors' : 'Connector status unavailable');
+  table('runs', data?.recent_runs, run, data ? 'No runs yet' : 'Run history unavailable');
+}
+function receipts(items) {
+  const choice = byId('choice');
+  const previous = choice.value;
+  choice.hidden = !items?.length;
+  choice.replaceChildren();
+  const output = byId('receipt');
+  choice.onchange = null;
+  if (choice.hidden) {
+    output.textContent = items ? 'No receipts yet' : 'Receipts unavailable';
+    return;
+  }
+  for (const [i, item] of items.entries()) {
+    const id = item.run_id || 'Receipt ' + (i + 1);
+    choice.add(new Option([id,item.mode,item.status].filter(Boolean).join(' · '), id));
+  }
+  if (items.some(item => item.run_id === previous)) choice.value = previous;
+  choice.onchange = () => {
+    output.textContent = JSON.stringify(items[choice.selectedIndex], null, 2);
+  };
+  choice.onchange();
+}
+async function load(path, render, extract = data => data) {
+  try {
+    const response = await fetch(path, {cache:'no-store', signal:AbortSignal.timeout(15000)});
+    if (!response.ok) throw new Error();
+    render(extract(await response.json()));
+  } catch {
+    render(null);
+  }
+}
+async function refresh() {
+  const button = byId('refresh');
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    await Promise.all([load('/api/overview', overview), load('/api/receipts', receipts, data => data.receipts)]);
+  } finally {
+    button.disabled = false;
+  }
+}
+byId('refresh').onclick = refresh;
+const live = () => byId('live').checked && !document.hidden && refresh();
+byId('live').onchange = live;
+document.addEventListener('visibilitychange', live);
+setInterval(live, 30000);
+refresh();
+</script>
+</body>
+</html>

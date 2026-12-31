@@ -1,0 +1,48 @@
+[package]
+name = "archway-data-cli"
+description = "Single-binary archway-data CLI: manifest validation, scheduling, warm-worker sync/backfill, native compiled-DAG transforms, reconciliation, healthchecks, the observability daemon, the read-only UI, the MCP agent surface and destination publishing."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "archway-data"
+path = "src/main.rs"
+
+[dependencies]
+archway-data-core = { path = "../archway-data-core" }
+archway-data-rest = { path = "../archway-data-rest" }
+archway-data-sql-source = { path = "../archway-data-sql-source" }
+archway-data-destinations = { path = "../archway-data-destinations" }
+archway-data-engine = { path = "../archway-data-engine" }
+archway-data-lakehouse = { path = "../archway-data-lakehouse" }
+archway-data-ledger = { path = "../archway-data-ledger" }
+archway-data-manifest = { path = "../archway-data-manifest" }
+archway-data-mcp = { path = "../archway-data-mcp" }
+archway-data-ops = { path = "../archway-data-ops" }
+archway-data-transports = { path = "../archway-data-transports" }
+archway-data-ui = { path = "../archway-data-ui" }
+archway-data-worker = { path = "../archway-data-worker" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+clap = { version = "4", features = ["derive"] }
+fs2 = "0.4"
+libc = "0.2"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "signal", "sync", "time"] }
+
+[dev-dependencies]
+archway-data-ledger = { path = "../archway-data-ledger" }
+duckdb = { version = "1", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+tokio = { version = "1", features = ["net"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,28 @@
+[package]
+name = "archway-data-rest"
+description = "Declarative REST sources, native DuckDB ingestion and offline Connector Studio."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+archway-data-core = { path = "../archway-data-core" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+duckdb = { version = "1", features = ["bundled", "parquet"] }
+httpdate = "1"
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+url = "2"
+
+[lints]
+workspace = true

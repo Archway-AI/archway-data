@@ -1,0 +1,12 @@
+# docker compose -f docker-compose.quickstart.yml run --rm archway-data --help
+services:
+  archway-data:
+    build: .
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:noexec,nosuid,nodev"]
+    restart: "no"
+    # Compose run publishes no ports unless --service-ports is requested.
+    # The UI must explicitly permit a non-loopback listener inside the container.
+    ports: ["127.0.0.1:4120:4120"]

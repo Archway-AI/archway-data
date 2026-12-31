@@ -1,0 +1,1808 @@
+//! Transport-qualified Postgres destination.
+//!
+//! The destination validates the DSN held in `dsn_env` (never echoing it), derives the
+//! target schema `{schema_prefix}_{connector_name}`, and runs one transaction per publish:
+//!
+//! 0. Before any transport call, a read-only pre-pass over the pinned source snapshot
+//!    computes each table's row count and content digest (the same digest the stream
+//!    produces) and from them the request fingerprint ([`crate::request_fingerprint`]).
+//! 1. `BEGIN`; create the schema and the idempotency journal
+//!    `_archway_publish_journal(publish_id PRIMARY KEY, connector, table_count,
+//!    committed_at, request_fingerprint, outcome)`. A journal from the earlier
+//!    four-column layout is migrated explicitly (`ALTER TABLE .. ADD COLUMN`) inside the
+//!    same transaction; any other layout is refused. If the journal already holds this
+//!    `publish_id`, `ROLLBACK` and either fail closed (fingerprint differs, or the row
+//!    predates fingerprints) or report a replayed receipt carrying the originally
+//!    committed metrics (nothing is re-applied).
+//! 2. Generate **run-scoped** staging / backup names `<table>__as_<token>` /
+//!    `<table>__ao_<token>` (`token` derived from the `publish_id`), validated against the
+//!    63-byte identifier limit and checked against every existing table and every other
+//!    name in the batch before any DDL runs. Only objects created by this run are dropped.
+//! 3. Stream each table's rows from the pinned source snapshot into its staging table in
+//!    bounded `INSERT` batches; verify the staged row count and that the streamed digest
+//!    equals the pre-pass digest.
+//! 4. Swap in (replace: rename old → backup, stage → table, drop backup) or append with
+//!    explicit quoted column lists on both sides after verifying the destination's column
+//!    types.
+//! 5. Record the publish (fingerprint and committed outcome) in the journal and `COMMIT`.
+//!    A transport error on `COMMIT` is [`DestinationError::CommitUncertain`]: retry with
+//!    the same `publish_id`.
+//!
+//! Any other failure issues `ROLLBACK`. All network I/O goes through
+//! [`PostgresTransport`]; [`InMemoryPostgresTransport`] simulates it for offline tests.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv6Addr};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use archway_data_core::secret_variants;
+use archway_data_manifest::DestinationSpec;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::{
+    DestinationError, Result, TransportError, TransportErrorCode, transport as tx_err,
+};
+use crate::export::{SourceColumn, SourceTable, TextRow, for_each_text_batch, inspect_source};
+use crate::fingerprint::{FingerprintTable, request_fingerprint};
+use crate::util::{
+    hex, publish_token, quote_ident, quote_literal, require_env, require_identifier,
+};
+use crate::{
+    DestinationBackend, DestinationCapability, DestinationPublishReceipt,
+    DestinationPublishRequest, WriteMode,
+};
+
+/// Rows per `INSERT` statement (also the streaming batch size).
+pub const INSERT_BATCH_ROWS: usize = 500;
+/// Postgres identifier limit (`NAMEDATALEN - 1`).
+pub const MAX_IDENTIFIER_BYTES: usize = 63;
+/// Idempotency journal table (in the target schema).
+pub const JOURNAL_TABLE: &str = "_archway_publish_journal";
+/// Journal columns of the earlier layout (no fingerprint): migrated explicitly on contact.
+const JOURNAL_COLUMNS_LEGACY: [&str; 4] =
+    ["publish_id", "connector", "table_count", "committed_at"];
+/// Journal columns of the current layout, in ordinal order.
+const JOURNAL_COLUMNS: [&str; 6] = [
+    "publish_id",
+    "connector",
+    "table_count",
+    "committed_at",
+    "request_fingerprint",
+    "outcome",
+];
+const MAX_DSN_BYTES: usize = 4096;
+
+/// Transport error (closed code only; see [`TransportError`]).
+pub type PostgresTransportError = TransportError;
+type TResult<T> = std::result::Result<T, TransportError>;
+
+/// Rows carried by an `INSERT` op. `Debug` prints the count only (cells are customer data).
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct RowBatch(pub Vec<Vec<Option<String>>>);
+
+impl std::fmt::Debug for RowBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RowBatch(<{} rows>)", self.0.len())
+    }
+}
+
+/// One destination column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostgresColumn {
+    /// Column name.
+    pub name: String,
+    /// Postgres type (`text`, `numeric(12,2)`, ...).
+    pub pg_type: String,
+    /// Whether NULL is allowed.
+    pub nullable: bool,
+}
+
+/// Structured effect of a statement (lets transports and audits reason about the plan
+/// without parsing SQL). Real transports send `sql`; the op is informational.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostgresOp {
+    /// `BEGIN`.
+    Begin,
+    /// `COMMIT`.
+    Commit,
+    /// `ROLLBACK`.
+    Rollback,
+    /// `CREATE SCHEMA IF NOT EXISTS`.
+    CreateSchema {
+        /// Schema.
+        schema: String,
+    },
+    /// `CREATE TABLE IF NOT EXISTS` of the publish journal.
+    CreateJournal {
+        /// Schema.
+        schema: String,
+    },
+    /// `ALTER TABLE` adding `request_fingerprint` / `outcome` to a legacy journal.
+    MigrateJournal {
+        /// Schema.
+        schema: String,
+    },
+    /// `CREATE TABLE` (fails if the table exists).
+    CreateTable {
+        /// Schema.
+        schema: String,
+        /// Table.
+        table: String,
+        /// Columns.
+        columns: Vec<PostgresColumn>,
+    },
+    /// `CREATE TABLE .. (LIKE .. INCLUDING ALL)`.
+    CreateTableLike {
+        /// Schema.
+        schema: String,
+        /// New table.
+        table: String,
+        /// Template table.
+        like: String,
+    },
+    /// `DROP TABLE` (no `IF EXISTS`: only tables this run created are dropped).
+    DropTable {
+        /// Schema.
+        schema: String,
+        /// Table.
+        table: String,
+    },
+    /// `INSERT INTO .. (cols) VALUES ..`.
+    Insert {
+        /// Schema.
+        schema: String,
+        /// Table.
+        table: String,
+        /// Target columns.
+        columns: Vec<String>,
+        /// Rows.
+        rows: RowBatch,
+    },
+    /// `INSERT INTO t (cols) SELECT cols FROM stage`.
+    InsertSelect {
+        /// Schema.
+        schema: String,
+        /// Target table.
+        table: String,
+        /// Source table.
+        from: String,
+        /// Column list, used on both sides.
+        columns: Vec<String>,
+    },
+    /// `ALTER TABLE .. RENAME TO ..`.
+    RenameTable {
+        /// Schema.
+        schema: String,
+        /// Current name.
+        from: String,
+        /// New name.
+        to: String,
+    },
+    /// `INSERT INTO _archway_publish_journal ..`.
+    JournalInsert {
+        /// Schema.
+        schema: String,
+        /// Publish id.
+        publish_id: String,
+        /// Connector.
+        connector: String,
+        /// Tables in the publish.
+        table_count: u64,
+        /// Request fingerprint ([`crate::request_fingerprint`]).
+        request_fingerprint: String,
+        /// Committed outcome JSON (tables, rows, bytes, checksums, table outcomes).
+        outcome: String,
+    },
+}
+
+/// One planned SQL statement.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PostgresStatement {
+    /// SQL text (may contain row literals: never log it).
+    pub sql: String,
+    /// Structured effect.
+    pub op: PostgresOp,
+}
+
+impl std::fmt::Debug for PostgresStatement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresStatement")
+            .field("op", &self.op)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PostgresStatement {
+    fn new(sql: impl Into<String>, op: PostgresOp) -> Self {
+        PostgresStatement {
+            sql: sql.into(),
+            op,
+        }
+    }
+}
+
+/// Minimal Postgres client surface used by [`PostgresDestination`]. Implementations must
+/// map driver errors through [`TransportError::from_driver`] / [`TransportError::with_code`]
+/// (never carrying driver text), and report a lost `COMMIT` acknowledgement as an error.
+pub trait PostgresTransport: Send {
+    /// Execute statements in order on one session; stop at the first failure.
+    fn execute_batch(&mut self, statements: &[PostgresStatement]) -> TResult<()>;
+    /// `SELECT count(*)` of `schema.table` within the current session.
+    fn table_row_count(&mut self, schema: &str, table: &str) -> TResult<u64>;
+    /// Names of the tables currently in `schema`.
+    fn list_tables(&mut self, schema: &str) -> TResult<BTreeSet<String>>;
+    /// `(column, type)` of `schema.table` in ordinal order (`format_type` spelling).
+    fn table_columns(&mut self, schema: &str, table: &str) -> TResult<Vec<(String, String)>>;
+    /// The publish journal row for `publish_id` in `schema`, if any
+    /// (`SELECT request_fingerprint, outcome::text .. WHERE publish_id = $1`).
+    fn journal_entry(&mut self, schema: &str, publish_id: &str) -> TResult<Option<JournalEntry>>;
+}
+
+/// A publish journal row as read back by [`PostgresTransport::journal_entry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalEntry {
+    /// Request fingerprint; `None` for rows written by the legacy journal layout.
+    pub request_fingerprint: Option<String>,
+    /// Committed outcome JSON; `None` for rows written by the legacy journal layout.
+    pub outcome: Option<String>,
+}
+
+/// What a publish committed, persisted in the journal and returned verbatim on replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommittedOutcome {
+    tables_published: Vec<String>,
+    rows_exported: u64,
+    bytes_written: u64,
+    checksums: BTreeMap<String, String>,
+    table_outcomes: BTreeMap<String, String>,
+}
+
+impl CommittedOutcome {
+    fn of(receipt: &DestinationPublishReceipt) -> Self {
+        CommittedOutcome {
+            tables_published: receipt.tables_published.clone(),
+            rows_exported: receipt.rows_exported,
+            bytes_written: receipt.bytes_written,
+            checksums: receipt.checksums.clone(),
+            table_outcomes: receipt.table_outcomes.clone(),
+        }
+    }
+
+    /// Report the original metrics; each originally committed table is `already_committed`
+    /// (the receipt-wide replay outcome shared with the other journaled backends).
+    fn apply_to(self, receipt: &mut DestinationPublishReceipt) {
+        receipt.tables_published = self.tables_published;
+        receipt.rows_exported = self.rows_exported;
+        receipt.bytes_written = self.bytes_written;
+        receipt.checksums = self.checksums;
+        receipt.table_outcomes = self
+            .table_outcomes
+            .into_keys()
+            .map(|t| (t, "already_committed".to_string()))
+            .collect();
+    }
+}
+
+/// Decide a replay of an already-journaled `publish_id`: only an identical request
+/// (same fingerprint) replays, returning what was originally committed.
+fn verify_replay(
+    publish_id: &str,
+    fingerprint: &str,
+    entry: JournalEntry,
+) -> Result<CommittedOutcome> {
+    let (Some(recorded), Some(outcome)) = (entry.request_fingerprint, entry.outcome) else {
+        return Err(DestinationError::InvalidConfig(format!(
+            "publish_id {publish_id} was committed before request fingerprints were journaled; \
+             refusing to replay it unverified (use a new publish_id)"
+        )));
+    };
+    if recorded != fingerprint {
+        return Err(DestinationError::InvalidConfig(format!(
+            "publish_id {publish_id} was already committed for a different request (table \
+             selection, schema, write mode or source content changed); refusing to replay it \
+             (use a new publish_id)"
+        )));
+    }
+    serde_json::from_str(&outcome).map_err(|_| {
+        DestinationError::Catalog(format!(
+            "publish journal entry for {publish_id} is unreadable; refusing to replay it"
+        ))
+    })
+}
+
+/// Postgres destination.
+pub struct PostgresDestination {
+    dsn_env: String,
+    schema_prefix: String,
+    dsn: Option<String>,
+    transport: Option<Box<dyn PostgresTransport>>,
+}
+
+impl std::fmt::Debug for PostgresDestination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresDestination")
+            .field("dsn_env", &self.dsn_env)
+            .field("schema_prefix", &self.schema_prefix)
+            .field(
+                "dsn",
+                &self.dsn.as_ref().map(|_| archway_data_core::REDACTED),
+            )
+            .field("transport", &self.transport.is_some())
+            .finish()
+    }
+}
+
+/// Validate a `postgres://` / `postgresql://` DSN without echoing it.
+///
+/// Accepted: optional non-empty userinfo; a host list `host[:port][,host[:port]]` whose
+/// entries are hostnames / IPv4 literals, bracketed IPv6 literals (parsed by
+/// [`Ipv6Addr`]) or percent-encoded absolute socket paths; ports of 1-5 ASCII digits in
+/// `1..=65535`; `key=value` query parameters where `host` (comma-separated hostnames, IP
+/// literals, bracketed IPv6 or absolute socket paths), `hostaddr` (comma-separated IP
+/// literals) and `port` (comma-separated ports) are validated strictly and may appear
+/// once; a `port` list longer than one entry must match the host count; no fragment.
+/// Every refusal is [`DestinationError::InvalidConfig`] naming only `env_name`.
+pub fn validate_postgres_dsn(env_name: &str, dsn: &str) -> Result<()> {
+    let bad = |why: &str| Err(DestinationError::InvalidConfig(format!("{env_name} {why}")));
+    if dsn.len() > MAX_DSN_BYTES {
+        return bad("exceeds the maximum DSN length");
+    }
+    if dsn.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return bad("must not contain whitespace or control characters");
+    }
+    let lower = dsn.to_ascii_lowercase();
+    let Some(rest) = ["postgresql://", "postgres://"]
+        .iter()
+        .find_map(|p| lower.strip_prefix(p).map(|_| &dsn[p.len()..]))
+    else {
+        return bad("must be a postgres:// or postgresql:// DSN");
+    };
+    if rest.contains('#') {
+        return bad("must not contain a fragment");
+    }
+    let (before_query, query) = match rest.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (rest, None),
+    };
+    let authority = before_query.split('/').next().unwrap_or("");
+    let hostlist = match authority.rsplit_once('@') {
+        Some((userinfo, hosts)) => {
+            if userinfo.is_empty() || userinfo.starts_with(':') {
+                return bad("has malformed userinfo");
+            }
+            hosts
+        }
+        None => authority,
+    };
+    let mut query_hosts: Option<usize> = None;
+    let mut query_ports: Option<usize> = None;
+    let mut seen = BTreeSet::new();
+    for pair in query.into_iter().flat_map(|q| q.split('&')) {
+        let Some((k, v)) = pair.split_once('=') else {
+            return bad("has a malformed query parameter");
+        };
+        if k.is_empty() {
+            return bad("has a malformed query parameter");
+        }
+        if !matches!(k, "host" | "hostaddr" | "port") {
+            continue;
+        }
+        if !seen.insert(k) {
+            return bad("repeats a host, hostaddr or port parameter");
+        }
+        let decoded = archway_data_core::pyfmt::py_unquote(v);
+        if decoded.chars().any(char::is_control) {
+            return bad("has a control character in a host or port parameter");
+        }
+        let items: Vec<&str> = decoded.split(',').collect();
+        let (ok, why) = match k {
+            "host" => (
+                items.iter().all(|h| query_host_ok(h)),
+                "has an empty or malformed host parameter",
+            ),
+            "hostaddr" => (
+                items.iter().all(|h| ip_literal(h).is_some()),
+                "has an empty or malformed hostaddr parameter",
+            ),
+            _ => (
+                items.iter().all(|p| port_ok(p)),
+                "has an empty or invalid port parameter",
+            ),
+        };
+        if !ok {
+            return bad(why);
+        }
+        if k == "port" {
+            query_ports = Some(items.len());
+        } else {
+            if query_hosts.is_some_and(|n| n != items.len()) {
+                return bad("has host and hostaddr parameters of different lengths");
+            }
+            query_hosts = Some(items.len());
+        }
+    }
+    if hostlist.is_empty() && query_hosts.is_none() {
+        return bad("must name a host");
+    }
+    if !hostlist.is_empty() {
+        for entry in hostlist.split(',') {
+            if let Err(why) = uri_host_entry_ok(entry) {
+                return bad(why);
+            }
+        }
+    }
+    let host_count = query_hosts.unwrap_or_else(|| hostlist.split(',').count());
+    if let Some(ports) = query_ports
+        && ports > 1
+        && ports != host_count
+    {
+        return bad("has a port list whose length differs from the host list");
+    }
+    Ok(())
+}
+
+/// A port: 1-5 ASCII digits in `1..=65535` (no sign, no whitespace).
+fn port_ok(p: &str) -> bool {
+    (1..=5).contains(&p.len())
+        && p.bytes().all(|b| b.is_ascii_digit())
+        && p.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n))
+}
+
+/// A DNS hostname or dotted IPv4 literal: non-empty `[A-Za-z0-9_-]` labels joined by `.`.
+fn hostname_ok(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 253
+        && h.split('.').all(|l| {
+            !l.is_empty()
+                && l.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+}
+
+/// An IP literal, IPv6 optionally bracketed.
+fn ip_literal(s: &str) -> Option<IpAddr> {
+    match s.strip_prefix('[') {
+        Some(inner) => inner
+            .strip_suffix(']')
+            .and_then(|a| Ipv6Addr::from_str(a).ok())
+            .map(IpAddr::V6),
+        None => IpAddr::from_str(s).ok(),
+    }
+}
+
+/// One element of a (decoded) `host=` query parameter.
+fn query_host_ok(h: &str) -> bool {
+    if h.starts_with('/') {
+        return true;
+    }
+    if h.starts_with('[') || h.contains(':') {
+        return ip_literal(h).is_some_and(|ip| ip.is_ipv6());
+    }
+    hostname_ok(h)
+}
+
+/// One entry of the URI host list: `name[:port]` or `[ipv6][:port]`, where `name` is a
+/// hostname / IPv4 literal or a percent-encoded absolute socket path.
+fn uri_host_entry_ok(entry: &str) -> std::result::Result<(), &'static str> {
+    let (host_ok, port) = match entry.strip_prefix('[') {
+        Some(v6) => {
+            let (addr, tail) = v6.split_once(']').ok_or("has a malformed IPv6 host")?;
+            if Ipv6Addr::from_str(addr).is_err() {
+                return Err("has a malformed IPv6 host");
+            }
+            let port = match tail {
+                "" => None,
+                t => Some(t.strip_prefix(':').ok_or("has a malformed host")?),
+            };
+            (true, port)
+        }
+        None => {
+            let (h, port) = match entry.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (entry, None),
+            };
+            let decoded = archway_data_core::pyfmt::py_unquote(h);
+            let socket = decoded.starts_with('/') && !decoded.chars().any(char::is_control);
+            (socket || hostname_ok(h), port)
+        }
+    };
+    if !host_ok {
+        return Err("has an empty or malformed host");
+    }
+    match port {
+        Some(p) if !port_ok(p) => Err("has an invalid port"),
+        _ => Ok(()),
+    }
+}
+
+/// Secret variants of a DSN: the whole DSN, its userinfo password and any `password=`
+/// query parameter. (Values under 4 characters are skipped by the shared scrubber; they are
+/// protected structurally instead: transport failures never carry driver text.)
+pub(crate) fn dsn_secrets(dsn: &str) -> Vec<String> {
+    let mut out: BTreeSet<String> = secret_variants(dsn);
+    let mut add = |pw: &str| {
+        if !pw.is_empty() {
+            out.extend(secret_variants(pw));
+            out.extend(secret_variants(&archway_data_core::pyfmt::py_unquote(pw)));
+        }
+    };
+    if let Some(rest) = dsn.split_once("://").map(|(_, r)| r) {
+        if let Some((userinfo, _)) = rest.split(['/', '?']).next().unwrap_or("").rsplit_once('@')
+            && let Some((_, password)) = userinfo.split_once(':')
+        {
+            add(password);
+        }
+        if let Some((_, q)) = rest.split_once('?') {
+            for pair in q.split('&') {
+                if let Some(("password", v)) = pair.split_once('=') {
+                    add(v);
+                }
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// DuckDB → Postgres column type.
+fn pg_type(col: &SourceColumn) -> Result<String> {
+    let t = col.duckdb_type.to_ascii_uppercase();
+    let mapped = match t.as_str() {
+        "BOOLEAN" => "boolean".to_string(),
+        "TINYINT" | "SMALLINT" | "UTINYINT" => "smallint".into(),
+        "INTEGER" | "USMALLINT" => "integer".into(),
+        "BIGINT" | "UINTEGER" => "bigint".into(),
+        "UBIGINT" => "numeric(20,0)".into(),
+        // Signed 128-bit: up to 39 decimal digits (|-2^127| = 1.7e38).
+        "HUGEINT" => "numeric(39,0)".into(),
+        "UHUGEINT" => "numeric(39,0)".into(),
+        "FLOAT" | "REAL" => "real".into(),
+        "DOUBLE" => "double precision".into(),
+        "VARCHAR" => "text".into(),
+        "JSON" => "jsonb".into(),
+        "DATE" => "date".into(),
+        "TIME" => "time".into(),
+        "TIMESTAMP" | "TIMESTAMP_S" | "TIMESTAMP_MS" | "TIMESTAMP_NS" => "timestamp".into(),
+        "TIMESTAMP WITH TIME ZONE" => "timestamptz".into(),
+        "BLOB" => "bytea".into(),
+        "UUID" => "uuid".into(),
+        "INTERVAL" => "interval".into(),
+        other if other.starts_with("DECIMAL(") && other.ends_with(')') => {
+            let inner = &other["DECIMAL(".len()..other.len() - 1];
+            if inner.split(',').all(|p| p.trim().parse::<u8>().is_ok()) {
+                format!("numeric({})", inner.replace(' ', ""))
+            } else {
+                return Err(unsupported(col));
+            }
+        }
+        _ => return Err(unsupported(col)),
+    };
+    Ok(mapped)
+}
+
+/// Normalise a `format_type` spelling to the form [`pg_type`] produces.
+fn normalize_pg_type(t: &str) -> String {
+    let t = t.trim().to_ascii_lowercase();
+    let t = match t.as_str() {
+        "timestamp without time zone" => "timestamp".to_string(),
+        "timestamp with time zone" => "timestamptz".to_string(),
+        "time without time zone" => "time".to_string(),
+        "int4" | "int" => "integer".to_string(),
+        "int8" => "bigint".to_string(),
+        "int2" => "smallint".to_string(),
+        "float4" => "real".to_string(),
+        "float8" => "double precision".to_string(),
+        "bool" => "boolean".to_string(),
+        _ => t,
+    };
+    t.replace(", ", ",")
+}
+
+fn unsupported(col: &SourceColumn) -> DestinationError {
+    DestinationError::Unsupported(format!(
+        "column {} has DuckDB type {} with no Postgres mapping",
+        col.name, col.duckdb_type
+    ))
+}
+
+/// The final, staging and backup names of one table in one publish run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostgresTableNames {
+    /// Final table.
+    pub table: String,
+    /// Run-scoped staging table (`<table>__as_<token>`).
+    pub stage: String,
+    /// Run-scoped backup of the previous table during a replace (`<table>__ao_<token>`).
+    pub backup: String,
+}
+
+impl PostgresTableNames {
+    /// Names for `table` in publish `publish_id`; every identifier must fit 63 bytes.
+    pub fn new(table: &str, publish_id: &str) -> Result<Self> {
+        require_identifier("table name", table)?;
+        let token = publish_token(publish_id);
+        let names = PostgresTableNames {
+            table: table.to_string(),
+            stage: format!("{table}__as_{token}"),
+            backup: format!("{table}__ao_{token}"),
+        };
+        for n in [&names.table, &names.stage, &names.backup] {
+            if n.len() > MAX_IDENTIFIER_BYTES {
+                return Err(DestinationError::InvalidConfig(format!(
+                    "table {table}: generated identifier {n} exceeds Postgres' {MAX_IDENTIFIER_BYTES}-byte limit"
+                )));
+            }
+        }
+        Ok(names)
+    }
+}
+
+/// Destination columns for a source table.
+pub fn plan_columns(table: &SourceTable) -> Result<Vec<PostgresColumn>> {
+    table
+        .columns
+        .iter()
+        .map(|c| {
+            Ok(PostgresColumn {
+                name: c.name.clone(),
+                pg_type: pg_type(c)?,
+                nullable: c.nullable,
+            })
+        })
+        .collect()
+}
+
+/// Deterministic DDL for one table's staging load (no `DROP`: the run-scoped staging name
+/// was verified absent; `CREATE TABLE` fails rather than reuse anything).
+pub fn plan_staging_ddl(
+    schema: &str,
+    names: &PostgresTableNames,
+    columns: &[PostgresColumn],
+) -> Result<Vec<PostgresStatement>> {
+    require_identifier("schema", schema)?;
+    let cols = columns
+        .iter()
+        .map(|c| {
+            format!(
+                "{} {}{}",
+                quote_ident(&c.name),
+                c.pg_type,
+                if c.nullable { "" } else { " NOT NULL" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(vec![PostgresStatement::new(
+        format!(
+            "CREATE TABLE {}.{} ({cols})",
+            quote_ident(schema),
+            quote_ident(&names.stage)
+        ),
+        PostgresOp::CreateTable {
+            schema: schema.into(),
+            table: names.stage.clone(),
+            columns: columns.to_vec(),
+        },
+    )])
+}
+
+/// Deterministic swap of the verified staging table into place. `target_exists` comes from
+/// the pre-DDL table listing; only this run's staging / backup tables are ever dropped.
+pub fn plan_swap(
+    schema: &str,
+    names: &PostgresTableNames,
+    columns: &[String],
+    mode: WriteMode,
+    target_exists: bool,
+) -> Vec<PostgresStatement> {
+    let (qs, qt, qstage, qold) = (
+        quote_ident(schema),
+        quote_ident(&names.table),
+        quote_ident(&names.stage),
+        quote_ident(&names.backup),
+    );
+    let s = || schema.to_string();
+    match mode {
+        WriteMode::Replace => {
+            let mut out = Vec::new();
+            if target_exists {
+                out.push(PostgresStatement::new(
+                    format!("ALTER TABLE {qs}.{qt} RENAME TO {qold}"),
+                    PostgresOp::RenameTable {
+                        schema: s(),
+                        from: names.table.clone(),
+                        to: names.backup.clone(),
+                    },
+                ));
+            }
+            out.push(PostgresStatement::new(
+                format!("ALTER TABLE {qs}.{qstage} RENAME TO {qt}"),
+                PostgresOp::RenameTable {
+                    schema: s(),
+                    from: names.stage.clone(),
+                    to: names.table.clone(),
+                },
+            ));
+            if target_exists {
+                out.push(PostgresStatement::new(
+                    format!("DROP TABLE {qs}.{qold}"),
+                    PostgresOp::DropTable {
+                        schema: s(),
+                        table: names.backup.clone(),
+                    },
+                ));
+            }
+            out
+        }
+        WriteMode::Append => {
+            let mut out = Vec::new();
+            if !target_exists {
+                out.push(PostgresStatement::new(
+                    format!("CREATE TABLE {qs}.{qt} (LIKE {qs}.{qstage} INCLUDING ALL)"),
+                    PostgresOp::CreateTableLike {
+                        schema: s(),
+                        table: names.table.clone(),
+                        like: names.stage.clone(),
+                    },
+                ));
+            }
+            let list = columns
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push(PostgresStatement::new(
+                format!("INSERT INTO {qs}.{qt} ({list}) SELECT {list} FROM {qs}.{qstage}"),
+                PostgresOp::InsertSelect {
+                    schema: s(),
+                    table: names.table.clone(),
+                    from: names.stage.clone(),
+                    columns: columns.to_vec(),
+                },
+            ));
+            out.push(PostgresStatement::new(
+                format!("DROP TABLE {qs}.{qstage}"),
+                PostgresOp::DropTable {
+                    schema: s(),
+                    table: names.stage.clone(),
+                },
+            ));
+            out
+        }
+    }
+}
+
+fn journal_ddl(schema: &str) -> PostgresStatement {
+    // `request_fingerprint` / `outcome` are nullable so a freshly created journal and a
+    // migrated legacy one share one layout; publishes always write both, and a row
+    // lacking them is refused on replay.
+    PostgresStatement::new(
+        format!(
+            "CREATE TABLE IF NOT EXISTS {}.{} (publish_id text PRIMARY KEY, connector text NOT NULL, \
+             table_count integer NOT NULL, committed_at timestamptz NOT NULL, \
+             request_fingerprint text, outcome jsonb)",
+            quote_ident(schema),
+            quote_ident(JOURNAL_TABLE)
+        ),
+        PostgresOp::CreateJournal {
+            schema: schema.into(),
+        },
+    )
+}
+
+fn journal_migration(schema: &str) -> PostgresStatement {
+    PostgresStatement::new(
+        format!(
+            "ALTER TABLE {}.{} ADD COLUMN request_fingerprint text, ADD COLUMN outcome jsonb",
+            quote_ident(schema),
+            quote_ident(JOURNAL_TABLE)
+        ),
+        PostgresOp::MigrateJournal {
+            schema: schema.into(),
+        },
+    )
+}
+
+/// Bring the journal to the current layout: a legacy four-column journal is migrated
+/// explicitly; any other layout is refused.
+fn ensure_journal_layout(transport: &mut dyn PostgresTransport, schema: &str) -> Result<()> {
+    let columns: Vec<String> = transport
+        .table_columns(schema, JOURNAL_TABLE)
+        .map_err(tx_err("journal_columns"))?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    if columns == JOURNAL_COLUMNS {
+        return Ok(());
+    }
+    if columns == JOURNAL_COLUMNS_LEGACY {
+        return transport
+            .execute_batch(&[journal_migration(schema)])
+            .map_err(tx_err("journal_migrate"));
+    }
+    Err(DestinationError::Catalog(format!(
+        "publish journal {schema}.{JOURNAL_TABLE} has an unrecognised column layout; refusing to publish"
+    )))
+}
+
+fn journal_insert(
+    schema: &str,
+    publish_id: &str,
+    connector: &str,
+    table_count: u64,
+    request_fingerprint: &str,
+    outcome: &str,
+) -> PostgresStatement {
+    PostgresStatement::new(
+        format!(
+            "INSERT INTO {}.{} (publish_id, connector, table_count, committed_at, request_fingerprint, outcome) \
+             VALUES ({}, {}, {table_count}, now(), {}, {}::jsonb)",
+            quote_ident(schema),
+            quote_ident(JOURNAL_TABLE),
+            quote_literal(publish_id),
+            quote_literal(connector),
+            quote_literal(request_fingerprint),
+            quote_literal(outcome)
+        ),
+        PostgresOp::JournalInsert {
+            schema: schema.into(),
+            publish_id: publish_id.into(),
+            connector: connector.into(),
+            table_count,
+            request_fingerprint: request_fingerprint.into(),
+            outcome: outcome.into(),
+        },
+    )
+}
+
+/// Fold rows into a table content digest (identical in the pre-pass and the stream).
+fn hash_rows(hasher: &mut Sha256, rows: &[TextRow]) -> Result<()> {
+    for row in rows {
+        hasher.update(
+            serde_json::to_vec(row)
+                .map_err(|_| DestinationError::Io("cannot encode row".into()))?,
+        );
+        hasher.update(b"\n");
+    }
+    Ok(())
+}
+
+fn sql_value(cell: Option<&String>) -> Result<String> {
+    match cell {
+        None => Ok("NULL".into()),
+        Some(v) if v.contains('\0') => Err(DestinationError::Unsupported(
+            "Postgres text cannot contain NUL bytes".into(),
+        )),
+        Some(v) => Ok(quote_literal(v)),
+    }
+}
+
+/// One `INSERT` for a batch of rows into the staging table.
+fn insert_statement(
+    schema: &str,
+    stage: &str,
+    columns: &[String],
+    rows: Vec<Vec<Option<String>>>,
+) -> Result<PostgresStatement> {
+    let cols = columns
+        .iter()
+        .map(|c| quote_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let values = rows
+        .iter()
+        .map(|row| {
+            Ok(format!(
+                "({})",
+                row.iter()
+                    .map(|c| sql_value(c.as_ref()))
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ")
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .join(", ");
+    let sql = format!(
+        "INSERT INTO {}.{} ({cols}) VALUES {values}",
+        quote_ident(schema),
+        quote_ident(stage)
+    );
+    Ok(PostgresStatement::new(
+        sql,
+        PostgresOp::Insert {
+            schema: schema.into(),
+            table: stage.into(),
+            columns: columns.to_vec(),
+            rows: RowBatch(rows),
+        },
+    ))
+}
+
+struct TablePlan<'a> {
+    table: &'a SourceTable,
+    names: PostgresTableNames,
+    columns: Vec<PostgresColumn>,
+    /// Rows in the pinned snapshot (pre-pass).
+    rows: u64,
+    /// Hex content digest of the pinned snapshot (pre-pass).
+    content_sha256: String,
+}
+
+/// How a publish transaction ended before `COMMIT` / `ROLLBACK`.
+enum RunOutcome {
+    /// New work staged and journaled: commit it.
+    Fresh,
+    /// The identical request was already committed: roll back, report the original.
+    Replayed(CommittedOutcome),
+}
+
+impl PostgresDestination {
+    /// Build from a manifest `postgres` destination, the scoped environment and an
+    /// optional transport (without one the backend is `PreflightOnly`).
+    pub fn from_spec(
+        spec: &DestinationSpec,
+        env: &BTreeMap<String, String>,
+        transport: Option<Box<dyn PostgresTransport>>,
+    ) -> Result<Self> {
+        let DestinationSpec::Postgres {
+            dsn_env,
+            schema_prefix,
+        } = spec
+        else {
+            return Err(DestinationError::InvalidConfig(format!(
+                "expected a postgres destination, got {}",
+                spec.kind()
+            )));
+        };
+        Ok(PostgresDestination {
+            dsn_env: dsn_env.clone(),
+            schema_prefix: schema_prefix.clone(),
+            dsn: env.get(dsn_env).cloned(),
+            transport,
+        })
+    }
+
+    /// Secret strings to scrub from anything this destination surfaces.
+    pub fn secrets(&self) -> Vec<String> {
+        self.dsn.as_deref().map(dsn_secrets).unwrap_or_default()
+    }
+
+    /// Target schema for a connector: `{schema_prefix}_{connector}` (lowercase, ≤ 63 bytes).
+    pub fn target_schema(&self, connector_name: &str) -> Result<String> {
+        require_identifier("connector_name", connector_name)?;
+        let schema = format!("{}_{}", self.schema_prefix, connector_name).to_ascii_lowercase();
+        require_identifier("schema", &schema)?;
+        if schema.len() > MAX_IDENTIFIER_BYTES {
+            return Err(DestinationError::InvalidConfig(
+                "target schema exceeds Postgres' 63-byte identifier limit".into(),
+            ));
+        }
+        Ok(schema)
+    }
+
+    fn publish_inner(
+        &mut self,
+        req: &DestinationPublishRequest,
+    ) -> Result<DestinationPublishReceipt> {
+        let started = Instant::now();
+        req.validate()?;
+        let schema = self.target_schema(&req.connector_name)?;
+        let pinned = req.pin_source()?;
+        let tables = inspect_source(pinned.path(), &req.source_schema, req.tables.as_deref())?;
+        // Names, types and the source content digests are settled before any transport
+        // call: invalid input fails closed early, and the request fingerprint is known
+        // before a replay decision so a mismatched replay writes nothing.
+        let mut plans = Vec::with_capacity(tables.len());
+        for table in &tables {
+            if table.name == JOURNAL_TABLE {
+                return Err(DestinationError::InvalidConfig(format!(
+                    "table name {JOURNAL_TABLE} is reserved"
+                )));
+            }
+            let names = PostgresTableNames::new(&table.name, &req.publish_id)?;
+            let columns = plan_columns(table)?;
+            let mut hasher = Sha256::new();
+            let rows = for_each_text_batch(
+                pinned.path(),
+                &req.source_schema,
+                table,
+                INSERT_BATCH_ROWS,
+                |batch| hash_rows(&mut hasher, &batch),
+            )?;
+            plans.push(TablePlan {
+                table,
+                names,
+                columns,
+                rows,
+                content_sha256: hex(&hasher.finalize()),
+            });
+        }
+        let mut generated = BTreeSet::new();
+        let finals: BTreeSet<&str> = plans.iter().map(|p| p.names.table.as_str()).collect();
+        for p in &plans {
+            for n in [&p.names.stage, &p.names.backup] {
+                if finals.contains(n.as_str()) || !generated.insert(n.clone()) || n == JOURNAL_TABLE
+                {
+                    return Err(DestinationError::InvalidConfig(format!(
+                        "generated name {n} collides with another table in the batch"
+                    )));
+                }
+            }
+        }
+        let fingerprint = request_fingerprint(
+            req.write_mode,
+            &plans
+                .iter()
+                .map(|p| FingerprintTable {
+                    name: &p.table.name,
+                    columns: &p.table.columns,
+                    row_count: p.rows,
+                    content_sha256: &p.content_sha256,
+                })
+                .collect::<Vec<_>>(),
+        );
+        let transport = self
+            .transport
+            .as_mut()
+            .ok_or_else(|| DestinationError::TransportUnavailable("postgres".into()))?;
+        let mut receipt =
+            DestinationPublishReceipt::new("postgres", req, format!("pg-{}", req.publish_id));
+        let run = |transport: &mut Box<dyn PostgresTransport>,
+                   receipt: &mut DestinationPublishReceipt|
+         -> Result<RunOutcome> {
+            transport
+                .execute_batch(&[
+                    PostgresStatement::new("BEGIN", PostgresOp::Begin),
+                    PostgresStatement::new(
+                        format!("CREATE SCHEMA IF NOT EXISTS {}", quote_ident(&schema)),
+                        PostgresOp::CreateSchema {
+                            schema: schema.clone(),
+                        },
+                    ),
+                    journal_ddl(&schema),
+                ])
+                .map_err(tx_err("begin"))?;
+            ensure_journal_layout(transport.as_mut(), &schema)?;
+            if let Some(entry) = transport
+                .journal_entry(&schema, &req.publish_id)
+                .map_err(tx_err("journal_lookup"))?
+            {
+                return verify_replay(&req.publish_id, &fingerprint, entry)
+                    .map(RunOutcome::Replayed);
+            }
+            let existing = transport
+                .list_tables(&schema)
+                .map_err(tx_err("list_tables"))?;
+            for p in &plans {
+                for n in [&p.names.stage, &p.names.backup] {
+                    if existing.contains(n) {
+                        return Err(DestinationError::InvalidConfig(format!(
+                            "generated name {n} collides with an existing table in schema {schema}; refusing to touch it"
+                        )));
+                    }
+                }
+                if req.write_mode == WriteMode::Append && existing.contains(&p.names.table) {
+                    let got = transport
+                        .table_columns(&schema, &p.names.table)
+                        .map_err(tx_err("table_columns"))?;
+                    let have: BTreeMap<String, String> = got
+                        .into_iter()
+                        .map(|(n, t)| (n, normalize_pg_type(&t)))
+                        .collect();
+                    let want: BTreeMap<String, String> = p
+                        .columns
+                        .iter()
+                        .map(|c| (c.name.clone(), normalize_pg_type(&c.pg_type)))
+                        .collect();
+                    if have != want {
+                        return Err(DestinationError::Unsupported(format!(
+                            "destination table {schema}.{} columns/types differ from the source; refusing to append",
+                            p.names.table
+                        )));
+                    }
+                }
+            }
+            for p in &plans {
+                transport
+                    .execute_batch(&plan_staging_ddl(&schema, &p.names, &p.columns)?)
+                    .map_err(tx_err("create_staging"))?;
+                let names: Vec<String> = p.columns.iter().map(|c| c.name.clone()).collect();
+                let mut hasher = Sha256::new();
+                let mut bytes = 0u64;
+                let streamed = for_each_text_batch(
+                    pinned.path(),
+                    &req.source_schema,
+                    p.table,
+                    INSERT_BATCH_ROWS,
+                    |batch| {
+                        hash_rows(&mut hasher, &batch)?;
+                        let stmt = insert_statement(&schema, &p.names.stage, &names, batch)?;
+                        bytes += stmt.sql.len() as u64;
+                        transport
+                            .execute_batch(std::slice::from_ref(&stmt))
+                            .map_err(tx_err("insert"))
+                    },
+                )?;
+                let got = transport
+                    .table_row_count(&schema, &p.names.stage)
+                    .map_err(tx_err("row_count"))?;
+                if got != streamed {
+                    return Err(DestinationError::Parity(format!(
+                        "staging table for {} has {got} rows, expected {streamed}",
+                        p.table.name
+                    )));
+                }
+                let digest = hex(&hasher.finalize());
+                if streamed != p.rows || digest != p.content_sha256 {
+                    return Err(DestinationError::Parity(format!(
+                        "streamed content of {} differs from the pinned snapshot pre-pass",
+                        p.table.name
+                    )));
+                }
+                receipt.tables_published.push(p.table.name.clone());
+                receipt.rows_exported += streamed;
+                receipt.bytes_written += bytes;
+                receipt
+                    .checksums
+                    .insert(format!("{schema}.{}", p.table.name), digest);
+            }
+            for p in &plans {
+                let names: Vec<String> = p.columns.iter().map(|c| c.name.clone()).collect();
+                let swap = plan_swap(
+                    &schema,
+                    &p.names,
+                    &names,
+                    req.write_mode,
+                    existing.contains(&p.names.table),
+                );
+                transport.execute_batch(&swap).map_err(tx_err("swap"))?;
+            }
+            for p in &plans {
+                receipt
+                    .table_outcomes
+                    .insert(p.table.name.clone(), "committed".into());
+            }
+            let outcome = serde_json::to_string(&CommittedOutcome::of(receipt))
+                .map_err(|_| DestinationError::Io("cannot encode publish outcome".into()))?;
+            transport
+                .execute_batch(&[journal_insert(
+                    &schema,
+                    &req.publish_id,
+                    &req.connector_name,
+                    plans.len() as u64,
+                    &fingerprint,
+                    &outcome,
+                )])
+                .map_err(tx_err("journal_insert"))?;
+            Ok(RunOutcome::Fresh)
+        };
+        match run(transport, &mut receipt) {
+            Ok(RunOutcome::Replayed(original)) => {
+                let _ = transport
+                    .execute_batch(&[PostgresStatement::new("ROLLBACK", PostgresOp::Rollback)]);
+                receipt.replayed = true;
+                original.apply_to(&mut receipt);
+                receipt.warnings.push(
+                    "publish_id already committed for this identical request; returning the \
+                     original outcome, nothing re-applied"
+                        .into(),
+                );
+            }
+            Ok(RunOutcome::Fresh) => {
+                if transport
+                    .execute_batch(&[PostgresStatement::new("COMMIT", PostgresOp::Commit)])
+                    .is_err()
+                {
+                    return Err(DestinationError::CommitUncertain {
+                        publish_id: req.publish_id.clone(),
+                    });
+                }
+            }
+            Err(e) => {
+                let _ = transport
+                    .execute_batch(&[PostgresStatement::new("ROLLBACK", PostgresOp::Rollback)]);
+                return Err(e);
+            }
+        }
+        receipt.wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(receipt)
+    }
+}
+
+impl DestinationBackend for PostgresDestination {
+    fn kind(&self) -> &'static str {
+        "postgres"
+    }
+
+    fn capability(&self) -> DestinationCapability {
+        if self.transport.is_some() {
+            DestinationCapability::ActiveWithTransport
+        } else {
+            DestinationCapability::PreflightOnly
+        }
+    }
+
+    fn preflight(&self) -> Result<()> {
+        require_identifier("destination.schema_prefix", &self.schema_prefix)?;
+        let mut env = BTreeMap::new();
+        if let Some(d) = &self.dsn {
+            env.insert(self.dsn_env.clone(), d.clone());
+        }
+        let dsn = require_env(&env, &self.dsn_env)?;
+        validate_postgres_dsn(&self.dsn_env, dsn).map_err(|e| e.scrub(&self.secrets()))
+    }
+
+    fn publish(
+        &mut self,
+        request: &DestinationPublishRequest,
+    ) -> Result<DestinationPublishReceipt> {
+        self.preflight()?;
+        if self.transport.is_none() {
+            return Err(DestinationError::TransportUnavailable("postgres".into()));
+        }
+        self.publish_inner(request)
+            .map_err(|e| e.scrub(&self.secrets()))
+    }
+}
+
+// ---------------------------------------------------------------- in-memory simulator
+
+/// In-memory table state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryTable {
+    /// `(name, type)` in physical order.
+    pub columns: Vec<(String, String)>,
+    /// Rows in physical column order.
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
+impl MemoryTable {
+    /// Row count.
+    pub fn row_count(&self) -> u64 {
+        self.rows.len() as u64
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JournalLayout {
+    Legacy,
+    Current,
+}
+
+impl JournalLayout {
+    fn columns(self) -> Vec<(String, String)> {
+        let names: &[&str] = match self {
+            JournalLayout::Legacy => &JOURNAL_COLUMNS_LEGACY,
+            JournalLayout::Current => &JOURNAL_COLUMNS,
+        };
+        names
+            .iter()
+            .map(|n| {
+                let ty = match *n {
+                    "table_count" => "integer",
+                    "committed_at" => "timestamp with time zone",
+                    "outcome" => "jsonb",
+                    _ => "text",
+                };
+                (n.to_string(), ty.to_string())
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct MemoryDb {
+    schemas: BTreeSet<String>,
+    tables: BTreeMap<(String, String), MemoryTable>,
+    journal_layouts: BTreeMap<String, JournalLayout>,
+    journal: BTreeMap<(String, String), JournalEntry>,
+}
+
+#[derive(Debug, Default)]
+struct MemoryState {
+    committed: MemoryDb,
+    tx: Option<MemoryDb>,
+    insert_count: usize,
+    fail_on_insert: Option<(usize, TransportErrorCode)>,
+    lose_commit_ack: bool,
+    executed: Vec<String>,
+    created: Vec<String>,
+}
+
+/// Offline transactional Postgres simulator. Clone handles share state, so tests keep
+/// one handle for inspection after moving another into the destination.
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryPostgresTransport {
+    state: Arc<Mutex<MemoryState>>,
+}
+
+impl InMemoryPostgresTransport {
+    /// Fresh empty database.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, MemoryState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Fail the `n`th (1-based, cumulative) `INSERT` as a driver would with `raw_driver_text`
+    /// (classified into a code, then discarded).
+    pub fn fail_on_insert(&self, n: usize, raw_driver_text: impl Into<String>) {
+        let mut s = self.lock();
+        s.insert_count = 0;
+        s.fail_on_insert = Some((n, TransportError::from_driver(&raw_driver_text.into()).code));
+    }
+
+    /// Apply the next `COMMIT` but report its acknowledgement as lost.
+    pub fn lose_next_commit_ack(&self) {
+        self.lock().lose_commit_ack = true;
+    }
+
+    /// Clear any injected failure.
+    pub fn clear_failure(&self) {
+        let mut s = self.lock();
+        s.fail_on_insert = None;
+        s.lose_commit_ack = false;
+    }
+
+    /// Create a committed table directly (simulates pre-existing user tables).
+    pub fn seed_table(
+        &self,
+        schema: &str,
+        table: &str,
+        columns: &[(&str, &str)],
+        rows: Vec<Vec<Option<String>>>,
+    ) {
+        let mut s = self.lock();
+        s.committed.schemas.insert(schema.into());
+        s.committed.tables.insert(
+            (schema.into(), table.into()),
+            MemoryTable {
+                columns: columns
+                    .iter()
+                    .map(|(n, t)| (n.to_string(), t.to_string()))
+                    .collect(),
+                rows,
+            },
+        );
+    }
+
+    /// Committed tables.
+    pub fn committed_tables(&self) -> BTreeMap<(String, String), MemoryTable> {
+        self.lock().committed.tables.clone()
+    }
+
+    /// Committed schemas.
+    pub fn committed_schemas(&self) -> BTreeSet<String> {
+        self.lock().committed.schemas.clone()
+    }
+
+    /// Create a committed journal in the legacy four-column layout holding `publish_id`
+    /// (simulates a journal written before request fingerprints existed).
+    pub fn seed_legacy_journal(&self, schema: &str, publish_id: &str) {
+        let mut s = self.lock();
+        s.committed.schemas.insert(schema.into());
+        s.committed
+            .journal_layouts
+            .insert(schema.into(), JournalLayout::Legacy);
+        s.committed.journal.insert(
+            (schema.into(), publish_id.into()),
+            JournalEntry {
+                request_fingerprint: None,
+                outcome: None,
+            },
+        );
+    }
+
+    /// Committed journal row for `publish_id` in `schema`.
+    pub fn committed_journal_entry(&self, schema: &str, publish_id: &str) -> Option<JournalEntry> {
+        self.lock()
+            .committed
+            .journal
+            .get(&(schema.to_string(), publish_id.to_string()))
+            .cloned()
+    }
+
+    /// Committed journal publish ids per schema.
+    pub fn journal(&self, schema: &str) -> Vec<String> {
+        self.lock()
+            .committed
+            .journal
+            .keys()
+            .filter(|(s, _)| s == schema)
+            .map(|(_, id)| id.clone())
+            .collect()
+    }
+
+    /// Whether a transaction is open.
+    pub fn in_transaction(&self) -> bool {
+        self.lock().tx.is_some()
+    }
+
+    /// SQL verbs executed so far (first word of each statement; never row data).
+    pub fn executed_verbs(&self) -> Vec<String> {
+        self.lock().executed.clone()
+    }
+
+    /// Every table name passed to `CREATE TABLE` so far.
+    pub fn created_tables(&self) -> Vec<String> {
+        self.lock().created.clone()
+    }
+}
+
+fn apply(db: &mut MemoryDb, op: &PostgresOp, created: &mut Vec<String>) -> TResult<()> {
+    let err = |code| Err(TransportError::new(code));
+    let key = |s: &str, t: &str| (s.to_string(), t.to_string());
+    match op {
+        PostgresOp::Begin | PostgresOp::Commit | PostgresOp::Rollback => Ok(()),
+        PostgresOp::CreateSchema { schema } => {
+            db.schemas.insert(schema.clone());
+            Ok(())
+        }
+        PostgresOp::CreateJournal { schema } => {
+            if !db.schemas.contains(schema) {
+                return err(TransportErrorCode::TableNotFound);
+            }
+            db.journal_layouts
+                .entry(schema.clone())
+                .or_insert(JournalLayout::Current);
+            Ok(())
+        }
+        PostgresOp::MigrateJournal { schema } => match db.journal_layouts.get_mut(schema) {
+            Some(layout @ JournalLayout::Legacy) => {
+                *layout = JournalLayout::Current;
+                Ok(())
+            }
+            // `ADD COLUMN` of an existing column / missing table.
+            Some(JournalLayout::Current) => err(TransportErrorCode::ConstraintViolation),
+            None => err(TransportErrorCode::TableNotFound),
+        },
+        PostgresOp::CreateTable {
+            schema,
+            table,
+            columns,
+        } => {
+            if !db.schemas.contains(schema) {
+                return err(TransportErrorCode::TableNotFound);
+            }
+            if db.tables.contains_key(&key(schema, table)) {
+                return err(TransportErrorCode::ConstraintViolation);
+            }
+            created.push(table.clone());
+            db.tables.insert(
+                key(schema, table),
+                MemoryTable {
+                    columns: columns
+                        .iter()
+                        .map(|c| (c.name.clone(), c.pg_type.clone()))
+                        .collect(),
+                    rows: vec![],
+                },
+            );
+            Ok(())
+        }
+        PostgresOp::CreateTableLike {
+            schema,
+            table,
+            like,
+        } => {
+            if db.tables.contains_key(&key(schema, table)) {
+                return err(TransportErrorCode::ConstraintViolation);
+            }
+            let cols = match db.tables.get(&key(schema, like)) {
+                Some(t) => t.columns.clone(),
+                None => return err(TransportErrorCode::TableNotFound),
+            };
+            created.push(table.clone());
+            db.tables.insert(
+                key(schema, table),
+                MemoryTable {
+                    columns: cols,
+                    rows: vec![],
+                },
+            );
+            Ok(())
+        }
+        PostgresOp::DropTable { schema, table } => match db.tables.remove(&key(schema, table)) {
+            Some(_) => Ok(()),
+            None => err(TransportErrorCode::TableNotFound),
+        },
+        PostgresOp::Insert {
+            schema,
+            table,
+            columns,
+            rows,
+        } => {
+            let Some(t) = db.tables.get_mut(&key(schema, table)) else {
+                return err(TransportErrorCode::TableNotFound);
+            };
+            for row in &rows.0 {
+                let mut phys = vec![None; t.columns.len()];
+                for (c, v) in columns.iter().zip(row) {
+                    let Some(i) = t.columns.iter().position(|(n, _)| n == c) else {
+                        return err(TransportErrorCode::TableNotFound);
+                    };
+                    phys[i] = v.clone();
+                }
+                t.rows.push(phys);
+            }
+            Ok(())
+        }
+        PostgresOp::InsertSelect {
+            schema,
+            table,
+            from,
+            columns,
+        } => {
+            // Positional semantics of `INSERT INTO t (list) SELECT list FROM s`: the i-th
+            // selected source column feeds the i-th listed target column.
+            let Some(src) = db.tables.get(&key(schema, from)).cloned() else {
+                return err(TransportErrorCode::TableNotFound);
+            };
+            let Some(dst) = db.tables.get_mut(&key(schema, table)) else {
+                return err(TransportErrorCode::TableNotFound);
+            };
+            let mut src_idx = Vec::new();
+            let mut dst_idx = Vec::new();
+            for c in columns {
+                match (
+                    src.columns.iter().position(|(n, _)| n == c),
+                    dst.columns.iter().position(|(n, _)| n == c),
+                ) {
+                    (Some(s), Some(d)) => {
+                        src_idx.push(s);
+                        dst_idx.push(d);
+                    }
+                    _ => return err(TransportErrorCode::TableNotFound),
+                }
+            }
+            for row in &src.rows {
+                let mut phys = vec![None; dst.columns.len()];
+                for (s, d) in src_idx.iter().zip(&dst_idx) {
+                    phys[*d] = row[*s].clone();
+                }
+                dst.rows.push(phys);
+            }
+            Ok(())
+        }
+        PostgresOp::RenameTable { schema, from, to } => {
+            if db.tables.contains_key(&key(schema, to)) {
+                return err(TransportErrorCode::ConstraintViolation);
+            }
+            match db.tables.remove(&key(schema, from)) {
+                Some(t) => {
+                    db.tables.insert(key(schema, to), t);
+                    Ok(())
+                }
+                None => err(TransportErrorCode::TableNotFound),
+            }
+        }
+        PostgresOp::JournalInsert {
+            schema,
+            publish_id,
+            request_fingerprint,
+            outcome,
+            ..
+        } => {
+            // A legacy journal lacks the columns this insert names.
+            if db.journal_layouts.get(schema) != Some(&JournalLayout::Current) {
+                return err(TransportErrorCode::TableNotFound);
+            }
+            let k = key(schema, publish_id);
+            if db.journal.contains_key(&k) {
+                return err(TransportErrorCode::ConstraintViolation);
+            }
+            db.journal.insert(
+                k,
+                JournalEntry {
+                    request_fingerprint: Some(request_fingerprint.clone()),
+                    outcome: Some(outcome.clone()),
+                },
+            );
+            Ok(())
+        }
+    }
+}
+
+impl PostgresTransport for InMemoryPostgresTransport {
+    fn execute_batch(&mut self, statements: &[PostgresStatement]) -> TResult<()> {
+        let mut s = self.lock();
+        for st in statements {
+            s.executed
+                .push(st.sql.split_whitespace().next().unwrap_or("").to_string());
+            match &st.op {
+                PostgresOp::Begin => {
+                    if s.tx.is_some() {
+                        return Err(TransportError::new(TransportErrorCode::InvalidResponse));
+                    }
+                    s.tx = Some(s.committed.clone());
+                }
+                PostgresOp::Commit => {
+                    let tx =
+                        s.tx.take()
+                            .ok_or(TransportError::new(TransportErrorCode::InvalidResponse))?;
+                    s.committed = tx;
+                    if std::mem::take(&mut s.lose_commit_ack) {
+                        return Err(TransportError::new(TransportErrorCode::ConnectionFailed));
+                    }
+                }
+                PostgresOp::Rollback => {
+                    s.tx = None;
+                }
+                op => {
+                    if let PostgresOp::Insert { .. } = op {
+                        s.insert_count += 1;
+                        if let Some((n, code)) = s.fail_on_insert
+                            && s.insert_count == n
+                        {
+                            return Err(TransportError::new(code));
+                        }
+                    }
+                    let state = &mut *s;
+                    let db = state.tx.as_mut().unwrap_or(&mut state.committed);
+                    apply(db, op, &mut state.created)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn table_row_count(&mut self, schema: &str, table: &str) -> TResult<u64> {
+        let s = self.lock();
+        let db = s.tx.as_ref().unwrap_or(&s.committed);
+        db.tables
+            .get(&(schema.to_string(), table.to_string()))
+            .map(MemoryTable::row_count)
+            .ok_or(TransportError::new(TransportErrorCode::TableNotFound))
+    }
+
+    fn list_tables(&mut self, schema: &str) -> TResult<BTreeSet<String>> {
+        let s = self.lock();
+        let db = s.tx.as_ref().unwrap_or(&s.committed);
+        let mut out: BTreeSet<String> = db
+            .tables
+            .keys()
+            .filter(|(sc, _)| sc == schema)
+            .map(|(_, t)| t.clone())
+            .collect();
+        out.insert(JOURNAL_TABLE.to_string());
+        Ok(out)
+    }
+
+    fn table_columns(&mut self, schema: &str, table: &str) -> TResult<Vec<(String, String)>> {
+        let s = self.lock();
+        let db = s.tx.as_ref().unwrap_or(&s.committed);
+        if table == JOURNAL_TABLE {
+            return db
+                .journal_layouts
+                .get(schema)
+                .map(|l| l.columns())
+                .ok_or(TransportError::new(TransportErrorCode::TableNotFound));
+        }
+        db.tables
+            .get(&(schema.to_string(), table.to_string()))
+            .map(|t| t.columns.clone())
+            .ok_or(TransportError::new(TransportErrorCode::TableNotFound))
+    }
+
+    fn journal_entry(&mut self, schema: &str, publish_id: &str) -> TResult<Option<JournalEntry>> {
+        let s = self.lock();
+        let db = s.tx.as_ref().unwrap_or(&s.committed);
+        Ok(db
+            .journal
+            .get(&(schema.to_string(), publish_id.to_string()))
+            .cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dsn_validation_and_secrets() {
+        for ok in [
+            "postgresql://u:p@db.example.invalid:5432/x?sslmode=require",
+            "postgres:///analytics?host=/var/run/postgresql",
+            "postgres://u@[::1]:5432/x",
+            "postgres://h1:5432,h2:5433/x",
+        ] {
+            validate_postgres_dsn("E", ok).unwrap();
+        }
+        for bad in [
+            "postgres:///x?host=",
+            "postgres:///x",
+            "postgres://u:p@/x",
+            "postgres://h:99999/x",
+            "postgres://h:abc/x",
+            "postgres://h/x?novalue",
+            "postgres://h/x#frag",
+            "postgres://[zz/x",
+            "postgres://h1,,h2/x",
+        ] {
+            assert!(validate_postgres_dsn("E", bad).is_err(), "{bad}");
+        }
+        let secrets = dsn_secrets("postgres://h/x?user=u&password=s3cretpw&sslmode=require");
+        assert!(secrets.contains(&"s3cretpw".to_string()));
+    }
+
+    #[test]
+    fn dsn_validation_is_strict_about_hosts_and_ports() {
+        for ok in [
+            "postgres://[::1]/db",
+            "postgres://u@[::1]:5432/db",
+            "postgres://[2001:db8::1]:65535,[::ffff:10.0.0.1]/db",
+            "postgres:///db?host=/var/run/postgresql",
+            "postgres:///db?host=%2Fvar%2Frun%2Fpostgresql&port=5433",
+            "postgres://%2Fvar%2Frun%2Fpostgresql/db",
+            "postgres://db.example.invalid/db",
+            "postgres://db-1.example.invalid:1/db",
+            "postgres://10.0.0.1:5432/db",
+            "postgres:///db?host=h1,h2&port=5432,5433",
+            "postgres:///db?host=h1,h2&port=5432",
+            "postgres:///db?host=[::1]",
+            "postgres:///db?host=::1",
+            "postgres:///db?hostaddr=10.0.0.1,::1&port=5432",
+            "postgres://h/db?sslmode=require&port=6543",
+        ] {
+            assert!(validate_postgres_dsn("E", ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "postgres://[abc]/db",
+            "postgres://[]/db",
+            "postgres://[::1/db",
+            "postgres://[::1]x/db",
+            "postgres://[::1]:0/db",
+            "postgres://::1/db",
+            "postgres://h:0/db",
+            "postgres://h:70000/db",
+            "postgres://h:65536/db",
+            "postgres://h:+5432/db",
+            "postgres://h:/db",
+            "postgres://h:5432:1/db",
+            "postgres://:5432/db",
+            "postgres://h..x/db",
+            "postgres://h/db?port=abc",
+            "postgres://h/db?port=0",
+            "postgres://h/db?port=",
+            "postgres://h/db?port=5432,",
+            "postgres://h/db?port=1&port=2",
+            "postgres:///db?host=",
+            "postgres:///db?host=[zz]",
+            "postgres:///db?host=[::1",
+            "postgres:///db?host=h1,,h2",
+            "postgres:///db?host=zz:zz",
+            "postgres:///db?host=a&host=b",
+            "postgres:///db?host=h1,h2&port=1,2,3",
+            "postgres:///db?hostaddr=not-an-ip",
+            "postgres:///db?hostaddr=",
+            "postgres:///db?host=h1,h2&hostaddr=10.0.0.1",
+            "postgres:///db?host=%00x",
+        ] {
+            let err = validate_postgres_dsn("PG_DSN", bad).unwrap_err();
+            assert!(matches!(err, DestinationError::InvalidConfig(_)), "{bad}");
+            let text = err.to_string();
+            assert!(text.contains("PG_DSN"), "{bad}: {text}");
+            assert!(
+                !text.contains("postgres://") && !text.contains("db?"),
+                "{bad}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn hugeint_maps_to_39_digits() {
+        let c = SourceColumn {
+            name: "h".into(),
+            duckdb_type: "HUGEINT".into(),
+            nullable: true,
+        };
+        assert_eq!(pg_type(&c).unwrap(), "numeric(39,0)");
+    }
+}

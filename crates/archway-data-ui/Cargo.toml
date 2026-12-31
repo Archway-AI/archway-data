@@ -1,0 +1,29 @@
+[package]
+name = "archway-data-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+archway-data-core = { path = "../archway-data-core" }
+archway-data-ledger = { path = "../archway-data-ledger" }
+archway-data-manifest = { path = "../archway-data-manifest" }
+archway-data-ops = { path = "../archway-data-ops" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+rustix = { version = "1", features = ["fs"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
+
+[dev-dependencies]
+base64 = "0.22"
+chrono = "0.4"
+rusqlite = { version = "0.44", features = ["bundled"] }
+sha2 = "0.10"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

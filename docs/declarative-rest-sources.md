@@ -1,0 +1,127 @@
+# Declarative REST sources
+
+`archway-data-rest` reads JSON over HTTP and writes directly to DuckDB. The Rust library needs no Python worker. Use [a native project](connectors.md#create-a-native-project) with the CLI.
+
+## Source file
+
+Save this as `source.rest.json`. Replace the example host before live use.
+
+```json
+{
+  "schema": "archway.rest-source/1",
+  "name": "example_store",
+  "base_url": "https://api.example.com/v1",
+  "auth": {"type": "bearer", "env": "STORE_ACCESS_TOKEN"},
+  "streams": [{
+    "name": "orders",
+    "path": "/orders",
+    "records_path": "results",
+    "primary_key": ["shop.id", "id"],
+    "write_disposition": "merge",
+    "pagination": {"type": "cursor", "next_path": "paging.next", "param": "after"},
+    "incremental": {
+      "cursor_field": "updated_at", "cursor_param": "since",
+      "cursor_format": "iso8601", "lookback_seconds": 300
+    }
+  }]
+}
+```
+
+Save this response as `fixtures/page1.json`.
+
+```json
+{"results":[{"shop":{"id":1},"id":42,"updated_at":"2025-01-02T03:04:05Z"}]}
+```
+
+Run this example from a Rust caller with Tokio and the crate as dependencies.
+
+```rust
+use archway_data_rest::{Result, test_rest_source_offline};
+use std::path::Path;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let report = test_rest_source_offline(
+        Path::new("source.rest.json"), Path::new("fixtures")
+    ).await?;
+    assert!(report.passed);
+    assert_eq!(report.streams[0].rows_after_second, 1);
+    Ok(())
+}
+```
+
+## Execution
+
+Deserialize with `serde_json::from_slice::<RestSourceSpec>` and call `spec.validate()?`. The caller supplies a scoped `BTreeMap<String, String>` containing only `spec.secret_env_names()`. Keep credentials out of the spec, fixtures, and logs.
+
+```rust
+use archway_data_rest::{ExecutionOptions, RestSourceExecutor, RestSourceSpec, RestSyncReceipt, Result};
+use std::{collections::BTreeMap, path::Path};
+
+async fn ingest(spec: &RestSourceSpec, env: &BTreeMap<String, String>) -> Result<RestSyncReceipt> {
+    let options = ExecutionOptions::default();
+    RestSourceExecutor::probe(spec, env, options).await?;
+    RestSourceExecutor::sync(spec, env, Path::new("store.duckdb"), "raw", options).await
+}
+```
+
+- Source names match `^[a-z][a-z0-9_]{1,48}$`. Stream and dataset names are ASCII SQL identifiers of at most 64 characters. The engine reserves the `_archway_` prefix.
+- Paths extend the base URL path. Put query values in `query_params`. Stream `headers` override `default_headers`. The default method is `get`. Use `post` only with read-only search endpoints or GraphQL queries. Restrict the credential to read access. The library cannot verify a remote endpoint's side effects.
+- The probe reads one page of the first stream without opening DuckDB. An explicit `probe` accepts `path`, `method`, `query_params`, `body`, and `records_path`. The records path must select an array of objects. Use an empty path for a root array.
+- HTTPS is required. The client filters private addresses, refuses redirects, and follows only same-origin links. Tests can enable `allow_loopback_http` for `127.0.0.1`, `[::1]`, or `localhost`. Defaults limit each response to 32 MiB and allow four retries for 429, 500, 502, 503, and 504. The default wait cap is 60 seconds.
+- Each stream commits its rows and `_archway_rest_state` together. Earlier streams remain committed if a later stream fails. `merge` keeps the last row for each supported scalar key tuple. `append` adds every row on each replay. `replace` replaces the snapshot. Append is the default.
+- Tables retain `_archway_raw_json`, `_archway_pk`, `_archway_cursor`, and `_archway_extracted_at`. Each table can promote up to 512 scalar fields with valid column names across all syncs. The four metadata columns do not count toward this limit. Additional fields remain in `_archway_raw_json`. Type conflicts widen to `VARCHAR`. Receipt bytes count the UTF-8 record JSON after deduplication. Request counts include retries and token exchanges.
+
+## Authentication and pagination
+
+| Auth type | Fields |
+| --- | --- |
+| `none` | Default |
+| `bearer` | `env` |
+| `api_key_header` | `header`, `env`, optional literal `prefix` including any space |
+| `basic` | `username_env`, `password_env` |
+| `oauth2_client_credentials` | `token_url`, `client_id_env`, `client_secret_env`, optional `scope` |
+| `oauth2_refresh_token` | Same client fields plus `refresh_token_env`, without `scope` |
+
+The OAuth2 cache lasts for one execution. It uses `expires_in` as the token lifetime, or five minutes if omitted. The client refreshes on the next request once the remaining lifetime falls to 60 seconds or half the lifetime, whichever is shorter.
+
+| Pagination type | Fields |
+| --- | --- |
+| `none` | One response by default |
+| `cursor` | `next_path`, `param`, optional `location` |
+| `next_link` | `link_path` for a relative or absolute URL |
+| `link_header` | `rel`, typically `next` |
+| `offset` | `offset_param`, `limit_param`, `page_size`, optional `start_offset` |
+| `page_number` | `page_param`, `page_size`, `start_page`, optional `page_size_param` |
+
+Pagination `location` and incremental `cursor_location` default to `query_param`. For `json_body_placeholder`, use the parameter name in braces, such as `"variables":{"after":"{{after}}","since":"{{since}}"}`. A single cursor can use `{{cursor}}`. An absent cursor becomes JSON null. Numeric pagination also fills `{{page}}` or `{{offset}}` and `{{limit}}` in a POST body.
+
+The incremental cursor starts at optional `initial_value`. The engine compares RFC 3339 timestamps for `iso8601`, integers for `epoch_seconds` and `epoch_millis`, and lexical values for `string`. Lookback applies only to persisted time values.
+
+### Stream limits and recovery
+
+`max_pages` defaults to 1,000 and accepts 1 through 10,000. `max_records` is optional. Each stream receipt includes `truncated`, which defaults to `false`. It is `true` if a limit cuts a page short or stops a stream whose pagination indicates another page. For offset and page-number pagination, a full page indicates another page. Reaching a limit exactly at a known end leaves `truncated` false.
+
+A truncated sync commits the selected rows and updates `rows_total` and `updated_at_utc`. It preserves the incremental cursor in `_archway_rest_state.cursor_value`. On the first run the cursor stays `NULL`, even if the stream has an `initial_value`.
+
+Raise the limits to cover the full window and run the sync again. The next run starts from the same cursor and can read the same rows again. Use `merge` with a stable primary key to avoid duplicates. A complete sync can advance the cursor to the highest value it read.
+
+## Built-in packs
+
+Use `list_builtin_packs()`, `builtin_pack(name)`, or `builtin_pack_with_base_url(name, base_url)`. Update the returned spec or generated file before live use.
+
+| Pack | Credential | Setup and coverage |
+| --- | --- | --- |
+| `hubspot` | `HUBSPOT_ACCESS_TOKEN` | Contacts, companies, deals, and line items. Keep each [CRM search](https://developers.hubspot.com/docs/api-reference/latest/crm/search-the-crm) within 10,000 results. |
+| `github` | `GITHUB_TOKEN` | Replace `OWNER/REPO`. [Issues](https://docs.github.com/en/rest/issues/issues?apiVersion=2022-11-28) and [commits](https://docs.github.com/en/rest/commits/commits) use `since`. Repositories and pull requests use full merges. |
+| `linear` | `LINEAR_API_KEY` | Issues, projects, teams, and cycles use [GraphQL pagination](https://linear.app/developers/pagination) and an update filter. |
+| `tiktok_ads` | `TIKTOK_ADS_ACCESS_TOKEN` | Replace `ADVERTISER_ID` for campaigns, ad groups, ads, and the [campaign report](https://business-api.tiktok.com/portal/docs/basic-reports/v1.3). |
+| `posthog` | `POSTHOG_API_KEY` | Replace `PROJECT_ID` and set the regional host for events, persons, and cohorts. The [events API](https://posthog.com/docs/api/events) is deprecated and defaults to the last 24 hours. |
+
+## Connector Studio
+
+- `scaffold_rest_source("my_store", None, dir, false)` creates a source, sample page, manifest snippet, and README. Pass `Some("linear")` to start with a pack.
+- `test_rest_source_offline` reads a spec up to 256 KiB, routes API and OAuth requests to loopback, probes once, and replays twice into temporary DuckDB. Supply `<stream>_page1.json`, `<stream>_page2.json`, or shared `page1.json` and `page2.json`. Use relative next URLs. Link headers come from the presence of another fixture. Missing requested pages fail the run.
+- `scaffold_destination_plugin("warehouse", dir, false)` creates a config, checklist, and manifest snippet.
+- `init_project(dir, "shop-1", &["github", "linear"], false)` writes a project manifest, empty credential assignments, source files, and a README. The snippets target the `rest_source` manifest kind.
+- Generators create private directories and write files atomically with mode `0600`. Set `force` to replace existing generated files. Symlinks are refused even with `force`.

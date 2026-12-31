@@ -1,0 +1,496 @@
+//! File generators and loopback fixture replay.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use archway_data_core::{
+    atomic_write_0600, read_regular_file_bounded, refuse_symlink, refuse_symlink_components,
+    secret_variants,
+};
+use axum::{
+    Router,
+    extract::State,
+    http::{HeaderMap, StatusCode, Uri, header::LINK},
+    response::IntoResponse,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{
+    AuthSpec, ExecutionOptions, PaginationSpec, RestError, RestProbeReport, RestSourceExecutor,
+    RestSourceSpec, RestSyncReceipt, Result, SOURCE_SCHEMA, WriteDisposition, builtin_pack, loader,
+    private_dir, spec::source_name,
+};
+
+#[derive(Debug, Serialize)]
+pub struct RestScaffoldReport {
+    pub directory: PathBuf,
+    pub files: Vec<PathBuf>,
+    pub manifest_snippet: Value,
+}
+
+pub type DestinationScaffoldReport = RestScaffoldReport;
+
+#[derive(Debug, Serialize)]
+pub struct InitReport {
+    pub directory: PathBuf,
+    pub files: Vec<PathBuf>,
+    pub manifest_path: PathBuf,
+}
+
+fn write_all(dir: &Path, files: Vec<(String, String)>, force: bool) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for (name, _) in &files {
+        let path = dir.join(name);
+        refuse_symlink_components(&path).map_err(|_| RestError::Io)?;
+        if path.try_exists()? {
+            if !force {
+                return Err(RestError::Exists);
+            }
+            if !path.is_file() {
+                return Err(RestError::Io);
+            }
+        }
+        paths.push(path);
+    }
+    for (path, (_, data)) in paths.iter().zip(files) {
+        private_dir(path.parent().ok_or(RestError::Io)?)?;
+        refuse_symlink(path).map_err(|_| RestError::Io)?;
+        atomic_write_0600(path, data.as_bytes()).map_err(|_| RestError::Io)?;
+    }
+    Ok(paths)
+}
+
+fn pretty(value: &impl Serialize) -> Result<String> {
+    serde_json::to_string_pretty(value)
+        .map(|v| v + "\n")
+        .map_err(|_| RestError::Invalid("cannot encode JSON"))
+}
+
+fn connector(spec: &RestSourceSpec, path: &str) -> Value {
+    json!({
+        "name": spec.name,
+        "kind": "rest_source",
+        "provider": spec.name,
+        "enabled": true,
+        "spec_path": path,
+        "dataset_name": format!("src_{}",spec.name),
+        "database_filename": format!("{}_raw.duckdb",spec.name),
+        "required_env": spec.secret_env_names(),
+        "schedule": {"interval_seconds":3600},
+        "timeout_seconds": 900
+    })
+}
+
+const SETUP: &str = "Use a read-only credential for each source. Replace OWNER and REPO for GitHub, ADVERTISER_ID for TikTok Ads, and PROJECT_ID for PostHog where present. Check the API region and base URL. Pass credentials through the scoped environment map. Keep credentials out of JSON and version control.\n";
+
+pub fn scaffold_rest_source(
+    name: &str,
+    template: Option<&str>,
+    output_dir: &Path,
+    force: bool,
+) -> Result<RestScaffoldReport> {
+    source_name(name)?;
+    let mut spec = match template {
+        Some(key) => builtin_pack(key).ok_or(RestError::Invalid("unknown template"))?,
+        None => serde_json::from_value(json!({
+            "schema": SOURCE_SCHEMA,
+            "name": name,
+            "base_url": "https://api.example.com",
+            "auth": {"type": "bearer", "env": format!("{}_ACCESS_TOKEN", name.to_ascii_uppercase())},
+            "streams": [{
+                "name": "items",
+                "path": "/items",
+                "records_path": "results",
+                "primary_key": ["id"],
+                "write_disposition": "merge",
+                "incremental": {"cursor_field":"updatedAt", "cursor_param":"since", "cursor_format":"iso8601"},
+                "pagination": {"type":"cursor", "next_path":"next", "param":"after"}
+            }]
+        })).map_err(|_| RestError::Invalid("generic template"))?,
+    };
+    spec.name = name.into();
+    spec.validate()?;
+    let manifest_snippet = connector(&spec, "source.rest.json");
+    let stamp = "2025-01-01T00:00:00Z";
+    let fixture = match template {
+        Some("github") => {
+            json!([{"id":1,"sha":"example","updated_at":stamp,"commit":{"committer":{"date":stamp}}}])
+        }
+        Some("linear") => {
+            let mut page = json!({"data":{}});
+            for s in &spec.streams {
+                page["data"][&s.name] = json!({"nodes":[{"id":"example","updatedAt":stamp}],"pageInfo":{"hasNextPage":false}});
+            }
+            page
+        }
+        Some("tiktok_ads") => {
+            json!({"code":0,"data":{"list":[{"ad_id":"1","adgroup_id":"1","campaign_id":"1","dimensions":{"campaign_id":"1"}}]}})
+        }
+        Some("posthog") => {
+            json!({"results":[{"id":1,"uuid":"example","timestamp":stamp}],"next":null})
+        }
+        _ => json!({"results":[{"id":1,"updatedAt":stamp}]}),
+    };
+    let directory = output_dir.join(name);
+    let files = write_all(
+        &directory,
+        vec![
+            ("source.rest.json".into(), pretty(&spec)?),
+            ("fixtures/page1.json".into(), pretty(&fixture)?),
+            ("manifest-snippet.json".into(), pretty(&manifest_snippet)?),
+            (
+                "README.md".into(),
+                format!(
+                    "# {name}\n\nRun `archway-data test-connector --spec source.rest.json --fixtures fixtures`. Add `<stream>_page1.json` and subsequent pages to override the shared fixture.\n\n{SETUP}\nUse `archway-data connect --manifest store-manifest.json --live-probe` before sync.\n"
+                ),
+            ),
+        ],
+        force,
+    )?;
+    Ok(RestScaffoldReport {
+        directory,
+        files,
+        manifest_snippet,
+    })
+}
+
+pub fn scaffold_destination_plugin(
+    name: &str,
+    output_dir: &Path,
+    force: bool,
+) -> Result<DestinationScaffoldReport> {
+    source_name(name)?;
+    let directory = output_dir.join(name);
+    let manifest_snippet =
+        json!({"destination":{"kind":name,"config_path":"destination.config.json"}});
+    let config = json!({"kind":name,"required_env":[],"write_mode":"replace"});
+    let files = write_all(
+        &directory,
+        vec![
+            ("destination.config.json".into(), pretty(&config)?),
+            (
+                "contract_checklist.md".into(),
+                format!(
+                    "# {name} destination contract\n\n- [ ] Validate configuration and scoped credentials.\n- [ ] Probe access without writes.\n- [ ] Publish from a read-only snapshot.\n- [ ] Verify atomic replacement, retries, and rollback.\n- [ ] Report row counts without credentials or customer data.\n- [ ] Register the destination kind before using the manifest snippet.\n"
+                ),
+            ),
+            ("manifest-snippet.json".into(), pretty(&manifest_snippet)?),
+        ],
+        force,
+    )?;
+    Ok(RestScaffoldReport {
+        directory,
+        files,
+        manifest_snippet,
+    })
+}
+
+pub fn init_project(
+    dir: &Path,
+    merchant_id: &str,
+    pack_names: &[&str],
+    force: bool,
+) -> Result<InitReport> {
+    if merchant_id.is_empty()
+        || merchant_id.len() > 64
+        || !merchant_id.as_bytes()[0].is_ascii_alphanumeric()
+        || !merchant_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        || pack_names.is_empty()
+    {
+        return Err(RestError::Invalid("merchant ID or empty pack list"));
+    }
+    let mut files = Vec::new();
+    let mut env = BTreeSet::new();
+    let mut connectors = Vec::new();
+    let mut names = BTreeSet::new();
+    for name in pack_names {
+        if !names.insert(name) {
+            return Err(RestError::Invalid("duplicate pack"));
+        }
+        let spec = builtin_pack(name).ok_or(RestError::Invalid("unknown pack"))?;
+        spec.validate()?;
+        let path = format!("sources/{name}.rest.json");
+        connectors.push(connector(&spec, &path));
+        files.push((path, pretty(&spec)?));
+        for key in spec.secret_env_names() {
+            env.insert(format!("{key}=\n"));
+        }
+    }
+    let root = std::path::absolute(dir)?;
+    let manifest = json!({"schema":"archway.sync-manifest/2","merchant_id":merchant_id,"store_timezone":"UTC",
+        "work_root":root.join("work"),"state_root":root.join("state"),"receipt_dir":root.join("receipts"),
+        "destination":{"kind":"duckdb","raw_subdir":"duckdb","analytics_subdir":"analytics"},"connectors":connectors});
+    files.push(("store-manifest.json".into(), pretty(&manifest)?));
+    files.push((".env.example".into(), env.into_iter().collect()));
+    files.push(("README.md".into(),format!("# {merchant_id}\n\n{SETUP}\nUse the keys in `.env.example` with the Rust executor. The paths in `store-manifest.json` are relative to this file unless absolute. Run `archway-data doctor --manifest store-manifest.json` before sync.\n")));
+    let files = write_all(dir, files, force)?;
+    for name in ["work", "state", "receipts"] {
+        private_dir(&dir.join(name))?;
+    }
+    Ok(InitReport {
+        directory: dir.to_owned(),
+        files,
+        manifest_path: dir.join("store-manifest.json"),
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct OfflineTestReport {
+    pub passed: bool,
+    pub probe: RestProbeReport,
+    pub first_sync: RestSyncReceipt,
+    pub second_sync: RestSyncReceipt,
+    pub streams: Vec<OfflineStreamReport>,
+    pub secrets_scrubbed: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OfflineStreamReport {
+    pub stream_name: String,
+    pub rows_after_first: u64,
+    pub rows_after_second: u64,
+    pub duplicate_merge_keys: u64,
+    pub cursor_persisted: Option<bool>,
+    pub passed: bool,
+}
+
+struct Fixtures {
+    root: PathBuf,
+    links: BTreeMap<String, String>,
+    first: String,
+    pages: Mutex<BTreeMap<String, u32>>,
+}
+
+const FIXTURE_HEADER: &str = "x-archway-fixture-stream";
+const MOCK_TOKEN: &str = "test-offline-access-placeholder";
+
+fn fixture_path(root: &Path, stream: &str, page: u32) -> std::io::Result<PathBuf> {
+    let specific = root.join(format!("{stream}_page{page}.json"));
+    match specific.symlink_metadata() {
+        Ok(_) => Ok(specific),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(root.join(format!("page{page}.json")))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn serve_fixture(
+    State(fixtures): State<Arc<Fixtures>>,
+    uri: Uri,
+    request: HeaderMap,
+) -> std::result::Result<impl IntoResponse, StatusCode> {
+    if uri.path() == "/_archway_token" {
+        return Ok((
+            HeaderMap::new(),
+            json!({"access_token":MOCK_TOKEN,"expires_in":3600})
+                .to_string()
+                .into_bytes(),
+        ));
+    }
+    let name = request
+        .get(FIXTURE_HEADER)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or(&fixtures.first);
+    if !fixtures.links.contains_key(name) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let page = {
+        let mut pages = fixtures
+            .pages
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let n = pages.entry(name.to_owned()).or_default();
+        *n += 1;
+        *n
+    };
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let path = fixture_path(&fixtures.root, &name, page).map_err(|_| StatusCode::NOT_FOUND)?;
+        let bytes =
+            read_regular_file_bounded(&path, ExecutionOptions::default().max_response_bytes)
+                .map_err(|_| StatusCode::NOT_FOUND)?;
+        let mut headers = HeaderMap::new();
+        let rel = &fixtures.links[&name];
+        if !rel.is_empty()
+            && fixture_path(&fixtures.root, &name, page + 1)
+                .is_ok_and(|p| p.symlink_metadata().is_ok())
+        {
+            let link = format!("</_fixture/{}>; rel=\"{rel}\"", page + 1);
+            headers.insert(LINK, link.parse().map_err(|_| StatusCode::BAD_REQUEST)?);
+        }
+        Ok((headers, bytes))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+}
+
+struct Snapshot {
+    count: u64,
+    distinct: u64,
+    cursor: Option<String>,
+    state_rows: u64,
+}
+
+async fn snapshot(path: &Path, spec: &RestSourceSpec) -> Result<Vec<Snapshot>> {
+    let path = path.to_owned();
+    let names: Vec<_> = spec.streams.iter().map(|s| s.name.clone()).collect();
+    tokio::task::spawn_blocking(move || {
+        let config = duckdb::Config::default()
+            .access_mode(duckdb::AccessMode::ReadOnly)?
+            .threads(1)?
+            .enable_external_access(false)?
+            .enable_autoload_extension(false)?;
+        let db = duckdb::Connection::open_with_flags(path, config)?;
+        names
+            .into_iter()
+            .map(|name| {
+                let (count, distinct) = db.query_row(
+                    &format!("SELECT count(*), count(DISTINCT _archway_pk) FROM studio.\"{name}\""),
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let state_rows = db.query_row(
+                    "SELECT rows_total FROM studio._archway_rest_state WHERE stream_name=?",
+                    [&name],
+                    |r| r.get(0),
+                )?;
+                Ok(Snapshot {
+                    count,
+                    distinct,
+                    cursor: loader::cursor(&db, "studio", &name)?,
+                    state_rows,
+                })
+            })
+            .collect()
+    })
+    .await
+    .map_err(|_| RestError::Database)?
+}
+
+struct Server(tokio::task::JoinHandle<()>);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub async fn test_rest_source_offline(
+    spec_path: &Path,
+    fixtures_dir: &Path,
+) -> Result<OfflineTestReport> {
+    refuse_symlink_components(spec_path).map_err(|_| RestError::Io)?;
+    refuse_symlink_components(fixtures_dir).map_err(|_| RestError::Io)?;
+    let bytes = read_regular_file_bounded(spec_path, 256 * 1024).map_err(|_| RestError::Io)?;
+    let mut spec: RestSourceSpec =
+        serde_json::from_slice(&bytes).map_err(|_| RestError::Invalid("source JSON"))?;
+    spec.validate()?;
+    let env: BTreeMap<_, _> = spec
+        .secret_env_names()
+        .into_iter()
+        .enumerate()
+        .map(|(i, k)| (k.to_owned(), format!("test-offline-placeholder-{i}")))
+        .collect();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    spec.base_url = format!("http://{}", listener.local_addr()?);
+    if let AuthSpec::OAuth2ClientCredentials { token_url, .. }
+    | AuthSpec::OAuth2RefreshToken { token_url, .. } = &mut spec.auth
+    {
+        *token_url = format!("{}/_archway_token", spec.base_url);
+    }
+    let mut links = BTreeMap::new();
+    for s in &mut spec.streams {
+        s.headers.insert(FIXTURE_HEADER.into(), s.name.clone());
+        let rel = match &s.pagination {
+            PaginationSpec::LinkHeader { rel } => rel.clone(),
+            _ => String::new(),
+        };
+        links.insert(s.name.clone(), rel);
+    }
+    let fixtures = Arc::new(Fixtures {
+        root: fixtures_dir.to_owned(),
+        first: spec.streams[0].name.clone(),
+        links,
+        pages: Mutex::default(),
+    });
+    let router = Router::new()
+        .fallback(serve_fixture)
+        .with_state(fixtures.clone());
+    let _server = Server(tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    }));
+    let options = ExecutionOptions {
+        allow_loopback_http: true,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let temp = tempfile::tempdir()?;
+    let temp_root = std::fs::canonicalize(temp.path())?;
+    let path = temp_root.join("offline.duckdb");
+    let probe = RestSourceExecutor::probe(&spec, &env, options).await?;
+    let replay = || async {
+        fixtures.pages.lock().map_err(|_| RestError::Io)?.clear();
+        let receipt = RestSourceExecutor::sync(&spec, &env, &path, "studio", options).await?;
+        let state = snapshot(&path, &spec).await?;
+        Ok::<_, RestError>((receipt, state))
+    };
+    let (first_sync, first) = replay().await?;
+    let (second_sync, second) = replay().await?;
+    let mut streams = Vec::new();
+    for (idx, (a, b)) in first.iter().zip(&second).enumerate() {
+        let stream = &spec.streams[idx];
+        let merge = stream.write_disposition == WriteDisposition::Merge;
+        let duplicate_merge_keys = if merge { b.count - b.distinct } else { 0 };
+        let expected = match stream.write_disposition {
+            WriteDisposition::Append => a.count + second_sync.streams[idx].rows_loaded,
+            WriteDisposition::Replace => second_sync.streams[idx].rows_loaded,
+            WriteDisposition::Merge => a.count,
+        };
+        let cursor_persisted = stream
+            .incremental
+            .as_ref()
+            .map(|_| a.cursor.is_some() && a.cursor == b.cursor);
+        let passed = a.count == first_sync.streams[idx].rows_loaded
+            && a.state_rows == a.count
+            && b.state_rows == b.count
+            && b.count == expected
+            && (!merge || a.count == a.distinct)
+            && duplicate_merge_keys == 0
+            && cursor_persisted != Some(false);
+        streams.push(OfflineStreamReport {
+            stream_name: first_sync.streams[idx].stream_name.clone(),
+            rows_after_first: a.count,
+            rows_after_second: b.count,
+            duplicate_merge_keys,
+            cursor_persisted,
+            passed,
+        });
+    }
+    let mut report = OfflineTestReport {
+        passed: streams.iter().all(|s| s.passed),
+        probe,
+        first_sync,
+        second_sync,
+        streams,
+        secrets_scrubbed: true,
+    };
+    let text = pretty(&report)?;
+    report.secrets_scrubbed = env
+        .values()
+        .map(String::as_str)
+        .chain([MOCK_TOKEN])
+        .flat_map(secret_variants)
+        .all(|v| !text.contains(&v));
+    if !report.secrets_scrubbed {
+        return Err(RestError::Response(
+            "offline receipt failed redaction check",
+        ));
+    }
+    Ok(report)
+}

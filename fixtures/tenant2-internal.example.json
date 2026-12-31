@@ -1,0 +1,114 @@
+{
+  "schema": "archway.sync-manifest/2",
+  "merchant_id": "tenant2-internal",
+  "store_timezone": "America/New_York",
+  "work_root": "/var/lib/archway-sync/work",
+  "state_root": "/var/lib/archway-sync/state",
+  "receipt_dir": "/var/lib/archway-sync/receipts",
+  "default_venv_python": "/opt/archway/venvs/archway-sync/bin/python",
+  "max_parallel_connectors": 2,
+  "alert_webhook_url_env": "ARCHWAY_SYNC_ALERT_WEBHOOK_URL",
+  "destination": {
+    "kind": "duckdb",
+    "raw_subdir": "duckdb",
+    "analytics_subdir": "analytics"
+  },
+  "connectors": [
+    {
+      "name": "t2_stripe",
+      "provider": "stripe",
+      "kind": "archway_package",
+      "enabled": true,
+      "consumer_id": "tenant2-internal",
+      "account_id": "acct_EXAMPLETENANT2",
+      "pipeline_name": "stripe_fb1ec292583fd926063e5599",
+      "dataset_name": "t2_src_stripe",
+      "database_filename": "t2_stripe_raw.duckdb",
+      "venv_python": "/opt/archway/venvs/stripe/bin/python",
+      "required_env": ["STRIPE_API_KEY"],
+      "schedule": {"interval_seconds": 1800, "jitter_seconds": 60},
+      "timeout_seconds": 900,
+      "backfill": {
+        "enabled": true,
+        "start_date": "2025-01-01",
+        "chunk_days": 30,
+        "order": "newest_first",
+        "chunk_pause_seconds": 0.5
+      },
+      "incremental": {
+        "lookback_days": 7,
+        "base_url": "https://api.stripe.com/v1",
+        "include_disputes": true,
+        "include_payouts": true,
+        "page_size": 100,
+        "max_pages": 200
+      }
+    },
+    {
+      "name": "t2_shopify",
+      "provider": "shopify",
+      "kind": "archway_package",
+      "enabled": true,
+      "consumer_id": "tenant2-internal",
+      "account_id": "tenant2-example-shop",
+      "pipeline_name": "shopify",
+      "dataset_name": "t2_src_shopify",
+      "database_filename": "t2_shopify_raw.duckdb",
+      "venv_python": "/opt/archway/venvs/shopify/bin/python",
+      "required_env": ["SHOPIFY_ADMIN_ACCESS_TOKEN"],
+      "schedule": {"cron": "*/30 * * * *", "jitter_seconds": 30},
+      "timeout_seconds": 900,
+      "backfill": {
+        "enabled": true,
+        "start_date": "2025-01-01",
+        "chunk_days": 30,
+        "order": "newest_first",
+        "chunk_pause_seconds": 1.0
+      },
+      "incremental": {
+        "lookback_days": 3,
+        "shop_id": "tenant2-internal",
+        "shop_url": "https://tenant2-example.myshopify.com",
+        "admin_api_version": "2026-01",
+        "items_per_page": 250,
+        "tier": "fast"
+      }
+    },
+    {
+      "name": "t2_postgres",
+      "provider": "postgres",
+      "kind": "archway_package",
+      "enabled": false,
+      "consumer_id": "tenant2-internal",
+      "account_id": "tenant2-example-db",
+      "pipeline_name": "postgres_061b4cbc83c773c0f773ed0a",
+      "dataset_name": "postgres_061b4cbc83c773c0f773ed0a",
+      "database_filename": "t2_postgres_raw.duckdb",
+      "venv_python": "/opt/archway/venvs/postgres/bin/python",
+      "required_env": ["POSTGRES_READONLY_DSN"],
+      "schedule": {"cron": "5 */4 * * *", "jitter_seconds": 60},
+      "timeout_seconds": 900,
+      "incremental": {
+        "lookback_days": 2,
+        "tables": [
+          {"name": "ledger_entries", "primary_key": ["id"], "mode": "merge", "cursor_column": "updated_at"}
+        ]
+      }
+    }
+  ],
+  "store_views": {
+    "enabled": true,
+    "mode": "bootstrap_sql",
+    "catalog_filename": "t2_store_catalog.duckdb",
+    "attach_sql_filename": "t2_attach_store.sql",
+    "snapshot_filename": "t2_store_analytics.duckdb",
+    "schema_map": {
+      "t2_stripe": "stripe",
+      "t2_shopify": "shopify",
+      "t2_postgres": "app_db"
+    }
+  },
+  "reconcile": {
+    "enabled": false
+  }
+}

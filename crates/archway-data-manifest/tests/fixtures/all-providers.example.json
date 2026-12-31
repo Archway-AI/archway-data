@@ -1,0 +1,362 @@
+{
+  "schema": "archway.sync-manifest/2",
+  "merchant_id": "acme-store",
+  "store_timezone": "Europe/London",
+  "work_root": "/var/lib/archway-sync/work",
+  "state_root": "/var/lib/archway-sync/state",
+  "receipt_dir": "/var/lib/archway-sync/receipts",
+  "default_venv_python": "/opt/archway/venvs/archway-sync/bin/python",
+  "connectors": [
+    {
+      "name": "shop_eu",
+      "provider": "shopify",
+      "consumer_id": "acme-store",
+      "account_id": "acme-shop",
+      "pipeline_name": "shopify_eu",
+      "dataset_name": "src_shop_eu",
+      "database_filename": "shop_eu_raw.duckdb",
+      "required_env": [
+        "SHOPIFY_ADMIN_ACCESS_TOKEN"
+      ],
+      "schedule": {
+        "interval_seconds": 900
+      },
+      "incremental": {
+        "shop_id": "acme-store",
+        "shop_url": "https://acme.myshopify.com/",
+        "admin_api_version": "2025-10",
+        "shard_id": "eu",
+        "tier": "slow"
+      },
+      "backfill": {
+        "enabled": true,
+        "start_date": "2024-06-01",
+        "chunk_days": 10,
+        "order": "oldest_first"
+      }
+    },
+    {
+      "name": "klav",
+      "provider": "klaviyo",
+      "consumer_id": "acme-store",
+      "account_id": "KLAV1",
+      "pipeline_name": "klaviyo_b6c7b4a4281bf9b6b9dd37cc",
+      "dataset_name": "klaviyo_b6c7b4a4281bf9b6b9dd37cc",
+      "database_filename": "klav_raw.duckdb",
+      "required_env": [
+        "KLAVIYO_API_KEY"
+      ],
+      "schedule": {
+        "interval_seconds": 900
+      },
+      "incremental": {
+        "api_revision": "2025-07-15",
+        "lookback_days": 40,
+        "profiles_initial_value": "2023-01-01T00:00:00+00:00"
+      }
+    },
+    {
+      "name": "meta",
+      "provider": "meta_ads",
+      "consumer_id": "acme-store",
+      "account_id": "123456",
+      "pipeline_name": "meta_ads",
+      "dataset_name": "src_dlt_meta_ads",
+      "database_filename": "meta_raw.duckdb",
+      "required_env": [
+        "META_ADS_ACCESS_TOKEN"
+      ],
+      "schedule": {
+        "interval_seconds": 900
+      },
+      "incremental": {
+        "api_version": "v24.0",
+        "probe_base_url": "https://graph.facebook.com/"
+      }
+    },
+    {
+      "name": "stripe_main",
+      "provider": "stripe",
+      "consumer_id": "acme-store",
+      "account_id": "acct_ABCD1234",
+      "pipeline_name": "stripe_b2d84be0aa8ae6147ca0c9fa",
+      "dataset_name": "src_stripe",
+      "database_filename": "stripe_raw.duckdb",
+      "required_env": [
+        "STRIPE_API_KEY"
+      ],
+      "schedule": {
+        "interval_seconds": 900
+      },
+      "incremental": {
+        "include_payouts": false,
+        "stripe_account": "acct_ABCD1234",
+        "stripe_version": "2024-06-20.acacia",
+        "lookback_days": 0
+      }
+    },
+    {
+      "name": "gads",
+      "provider": "google_ads",
+      "consumer_id": "acme-store",
+      "account_id": "2222222222",
+      "pipeline_name": "google_ads_2222222222_893facc9c853",
+      "dataset_name": "google_ads_2222222222_893facc9c853",
+      "database_filename": "gads_raw.duckdb",
+      "required_env": [
+        "GOOGLE_ADS_CLIENT_ID",
+        "GOOGLE_ADS_CLIENT_SECRET",
+        "GOOGLE_ADS_REFRESH_TOKEN",
+        "GOOGLE_ADS_DEVELOPER_TOKEN"
+      ],
+      "schedule": {
+        "interval_seconds": 900
+      },
+      "incremental": {
+        "customer_id": "2222222222",
+        "api_version": "v21",
+        "lookback_days": 0
+      }
+    },
+    {
+      "name": "pg",
+      "provider": "postgres",
+      "consumer_id": "acme-store",
+      "account_id": "acme-db",
+      "pipeline_name": "postgres_2ab802d0ffc320f8cb197e75",
+      "dataset_name": "postgres_2ab802d0ffc320f8cb197e75",
+      "database_filename": "pg_raw.duckdb",
+      "required_env": [
+        "POSTGRES_READONLY_DSN"
+      ],
+      "schedule": {
+        "interval_seconds": 900
+      },
+      "incremental": {
+        "timeout_seconds": 12.3456,
+        "allow_primary_readonly": true,
+        "tables": [
+          {
+            "mode": "merge",
+            "name": "orders",
+            "primary_key": [
+              "id",
+              "shop_id"
+            ],
+            "cursor_column": "updated_at",
+            "exclude_columns": [
+              "secret_note"
+            ],
+            "tombstone_column": "deleted_at"
+          },
+          {
+            "name": "plans",
+            "primary_key": [
+              "id"
+            ],
+            "mode": "replace"
+          }
+        ]
+      }
+    },
+    {
+      "name": "rc",
+      "provider": "recharge",
+      "consumer_id": "acme-store",
+      "account_id": "acme-rc",
+      "pipeline_name": "recharge_acme_store_acme_rc_5b81494da23d41c1",
+      "dataset_name": "recharge_acme_store_acme_rc_5b81494da23d41c1_raw",
+      "database_filename": "rc_raw.duckdb",
+      "required_env": [
+        "RECHARGE_API_TOKEN"
+      ],
+      "schedule": {
+        "interval_seconds": 900
+      },
+      "incremental": {
+        "api_version": "2021-11",
+        "base_url": "https://api.rechargeapps.com/"
+      },
+      "backfill": {
+        "enabled": true,
+        "start_date": "2024-01-01",
+        "end_date": "2024-12-31"
+      }
+    },
+    {
+      "name": "gg",
+      "provider": "gorgias",
+      "consumer_id": "acme-store",
+      "account_id": "acme-gg",
+      "pipeline_name": "gorgias_2457b1efc0322a00b98d0a1a",
+      "dataset_name": "gorgias_2457b1efc0322a00b98d0a1a",
+      "database_filename": "gg_raw.duckdb",
+      "required_env": [
+        "GORGIAS_API_LOGIN",
+        "GORGIAS_API_KEY"
+      ],
+      "schedule": {
+        "interval_seconds": 900
+      },
+      "incremental": {
+        "base_url": "https://acme.gorgias.com/",
+        "page_limit": 50
+      }
+    },
+    {
+      "name": "ok",
+      "provider": "okendo",
+      "consumer_id": "acme-store",
+      "account_id": "acme.reviews",
+      "pipeline_name": "okendo_1ceacad07f9701b5bcec69cb",
+      "dataset_name": "src_okendo",
+      "database_filename": "ok_raw.duckdb",
+      "required_env": [],
+      "schedule": {
+        "interval_seconds": 900
+      },
+      "incremental": {
+        "allow_public_reviews": true,
+        "timeout_seconds": 45,
+        "base_url": "https://api.okendo.io"
+      }
+    },
+    {
+      "name": "gsc",
+      "provider": "search_console",
+      "consumer_id": "acme-store",
+      "account_id": "acme-gsc",
+      "pipeline_name": "search_console_5d279cfb071cb39f76a2b6c3",
+      "dataset_name": "src_gsc",
+      "database_filename": "gsc_raw.duckdb",
+      "required_env": [
+        "GSC_CLIENT_ID",
+        "GSC_CLIENT_SECRET",
+        "GSC_REFRESH_TOKEN"
+      ],
+      "schedule": {
+        "interval_seconds": 900
+      },
+      "incremental": {
+        "site_urls": [
+          "sc-domain:acme.example",
+          "https://www.acme.example/"
+        ],
+        "search_types": [
+          "web",
+          "image"
+        ],
+        "reports": [
+          "page_report"
+        ],
+        "data_state": "final",
+        "lookback_days": 5
+      }
+    },
+    {
+      "name": "bq",
+      "provider": "bigquery_export",
+      "consumer_id": "acme-store",
+      "account_id": "acme-bq",
+      "pipeline_name": "bq_export_72b950f8c212e6e755dbdca4",
+      "dataset_name": "src_bq",
+      "database_filename": "bq_raw.duckdb",
+      "required_env": [
+        "BIGQUERY_EXPORT_ACCESS_TOKEN"
+      ],
+      "schedule": {
+        "interval_seconds": 900
+      },
+      "incremental": {
+        "source_project": "acme-project-1",
+        "source_dataset": "analytics_1",
+        "tables": [
+          "users",
+          "Events_Lookup"
+        ]
+      }
+    },
+    {
+      "name": "jm",
+      "provider": "judgeme",
+      "consumer_id": "acme-store",
+      "account_id": "acme-jm",
+      "pipeline_name": "judgeme_0e602ce31ccae15f124fd157",
+      "dataset_name": "src_jm",
+      "database_filename": "jm_raw.duckdb",
+      "required_env": [
+        "JUDGEME_API_TOKEN"
+      ],
+      "schedule": {
+        "interval_seconds": 900
+      },
+      "incremental": {
+        "shop_domain": "acme.myshopify.com",
+        "published": false,
+        "base_url": "https://judge.me/api/v1"
+      }
+    },
+    {
+      "name": "rp",
+      "provider": "richpanel",
+      "consumer_id": "acme-store",
+      "account_id": "acme-rp",
+      "pipeline_name": "richpanel_55214f5db93d0656d73d8365",
+      "dataset_name": "src_rp",
+      "database_filename": "rp_raw.duckdb",
+      "required_env": [
+        "RICHPANEL_API_KEY"
+      ],
+      "schedule": {
+        "interval_seconds": 900
+      },
+      "incremental": {
+        "lookback_days": 2,
+        "include_customers": false
+      }
+    },
+    {
+      "name": "custom",
+      "provider": "dlt_source",
+      "consumer_id": "acme-store",
+      "account_id": "acme-custom",
+      "pipeline_name": "custom",
+      "dataset_name": "src_custom",
+      "database_filename": "custom_raw.duckdb",
+      "required_env": [
+        "CUSTOM_API_KEY"
+      ],
+      "schedule": {
+        "interval_seconds": 900
+      },
+      "incremental": {
+        "lookback_days": 3
+      },
+      "kind": "dlt_source",
+      "source": {
+        "entrypoint": {
+          "mode": "module",
+          "module": "acme.sources.feed"
+        },
+        "args_template": [
+          "--mode={mode}",
+          "--from",
+          "{chunk_start}",
+          "--to",
+          "{chunk_end}",
+          "--lb",
+          "{lookback_days}",
+          "--ds",
+          "{dataset_name}",
+          "--db",
+          "{database_path}",
+          "--out",
+          "{result_path}"
+        ],
+        "probe_args": [
+          "--probe"
+        ]
+      }
+    }
+  ]
+}

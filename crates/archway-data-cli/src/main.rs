@@ -1,0 +1,991 @@
+//! `archway-data`: the single-binary Rust ELT orchestrator (SP1 `archway-sync` parity).
+//!
+//! Exit codes follow SP1: `0` ok, `1` run failure / mismatch / unhealthy, `2` invalid
+//! input or operational error, `3` missing credentials, disabled destination or missing
+//! reference environment. Results go to stdout as one line of sorted JSON; errors go to
+//! stderr as `{"status": "error", "error": ...}` with secrets scrubbed.
+#![forbid(unsafe_code)]
+
+mod native;
+mod orchestrator;
+mod publish;
+mod serve;
+mod transform;
+mod util;
+
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use archway_data_core::scrub_str;
+use archway_data_engine::{EngineError, run_reconcile};
+use archway_data_ledger::SyncLedger;
+use archway_data_manifest::{
+    InvocationParams, StoreManifest, ensure_destination_enabled, load_manifest,
+};
+use archway_data_ops::{
+    ConnectOptions, DEFAULT_METRICS_ADDR, HealthOptions, MetricsServer, MetricsState,
+    connect_check, healthcheck_from_env, scaffold_new_source_with,
+};
+use archway_data_rest::{
+    init_project, scaffold_destination_plugin, scaffold_rest_source, test_rest_source_offline,
+};
+use archway_data_worker::{WorkerExecutor, WorkerMode, WorkerPoolConfig};
+use clap::{ArgGroup, Args, Parser, Subcommand};
+use serde_json::{Value, json};
+
+use crate::orchestrator::{Orchestrator, Workers, select_connectors};
+use crate::util::{CliError, collect_secrets, head_chars, json_line, process_env, round_to};
+
+#[derive(Parser)]
+#[command(
+    name = "archway-data",
+    version,
+    about = "Single-binary ELT orchestrator: scheduled sync, resumable backfill, warm dlt workers, native DuckDB compiled-DAG transforms and reconciliation."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args, Debug, Clone, Copy)]
+#[group(multiple = false)]
+struct EngineArgs {
+    /// Serve worker jobs from the warm persistent Python worker pool only.
+    #[arg(long)]
+    warm_pool: bool,
+    /// Serve worker jobs as one-shot subprocesses only.
+    #[arg(long)]
+    subprocess: bool,
+}
+
+impl EngineArgs {
+    /// Default: warm pool, falling back to a subprocess only for spawn/handshake failures.
+    fn mode(self) -> WorkerMode {
+        if self.warm_pool {
+            WorkerMode::WarmPool
+        } else if self.subprocess {
+            WorkerMode::SubprocessFallback
+        } else {
+            WorkerMode::WarmWithFallback
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Strictly validate an archway.sync-manifest/1 or /2 file.
+    Validate {
+        #[arg(long)]
+        manifest: PathBuf,
+    },
+    /// Print the schedule and backfill chunk plan (read-only).
+    Plan {
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Restrict to connector name(s); repeatable.
+        #[arg(long)]
+        connector: Vec<String>,
+    },
+    /// Show freshness, backfill progress, parity and failure status (read-only).
+    Status {
+        #[arg(long)]
+        manifest: PathBuf,
+    },
+    /// Native drop-in for deploy/healthcheck.py (exit 0 healthy, 1 unhealthy, 2 misconfigured).
+    Healthcheck {
+        /// Defaults to $ARCHWAY_SYNC_MANIFEST.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
+    /// Validate credentials and optionally run strictly read-only live probes.
+    Connect {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        connector: Vec<String>,
+        #[arg(long)]
+        live_probe: bool,
+        /// Fail with exit 2 unless every auditable probe proves read-only access.
+        #[arg(long)]
+        require_readonly: bool,
+        /// HTTP probe timeout in seconds, in (0, 300].
+        #[arg(long, default_value_t = 15.0)]
+        timeout: f64,
+    },
+    /// Run all due (or forced) connectors, then transforms, store views, receipts and alerts.
+    Sync {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        connector: Vec<String>,
+        /// Run selected connectors even if not yet due.
+        #[arg(long)]
+        force: bool,
+        /// Rebuild compiled-DAG transforms even when their inputs are provably unchanged.
+        #[arg(long)]
+        no_skip_unchanged: bool,
+        #[command(flatten)]
+        engine: EngineArgs,
+    },
+    /// Run resumable chunked backfills.
+    Backfill {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        connector: Vec<String>,
+        /// Maximum chunks per connector this invocation (>= 1).
+        #[arg(long)]
+        max_chunks: Option<u32>,
+        #[command(flatten)]
+        engine: EngineArgs,
+    },
+    /// Run configured read-only parity checks (exit 0 ok/skipped, 1 mismatch, 2 error, 3 missing env).
+    Reconcile {
+        #[arg(long)]
+        manifest: PathBuf,
+    },
+    /// Scheduler loop with loopback /healthz, /readyz, /metrics and graceful SIGTERM/SIGINT drain.
+    Daemon {
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Observability bind address (loopback only).
+        #[arg(long, default_value = DEFAULT_METRICS_ADDR)]
+        metrics_addr: SocketAddr,
+        /// Do not start the observability server.
+        #[arg(long)]
+        no_metrics: bool,
+        /// Seconds between scheduler polls, in [0, 86400].
+        #[arg(long, default_value_t = 15.0)]
+        poll_interval: f64,
+        /// Stop cleanly after N ticks.
+        #[arg(long)]
+        max_ticks: Option<u64>,
+        /// Rebuild compiled-DAG transforms even when their inputs are provably unchanged.
+        #[arg(long)]
+        no_skip_unchanged: bool,
+        #[command(flatten)]
+        engine: EngineArgs,
+    },
+    /// Create a REST project with one or more built-in packs.
+    Init {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value = "demo")]
+        merchant_id: String,
+        #[arg(long, default_value = "hubspot")]
+        pack: Vec<String>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Check host configuration and credential availability without connecting.
+    Doctor {
+        #[arg(long)]
+        manifest: PathBuf,
+    },
+    /// Scaffold a destination plugin contract.
+    NewDestination {
+        name: String,
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Replay REST fixtures twice against a temporary DuckDB.
+    TestConnector {
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        fixtures: PathBuf,
+    },
+    /// Scaffold a dlt source, a generic REST source or a built-in REST pack.
+    NewSource {
+        name: String,
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[arg(long, default_value = "dlt", value_parser = ["dlt","rest","hubspot","github","linear","tiktok_ads","posthog"])]
+        template: String,
+        /// Overwrite an existing scaffold.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Serve the read-only tenant dashboard (loopback only unless --allow-non-loopback).
+    Ui {
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Dashboard bind address.
+        #[arg(long, default_value = archway_data_ui::DEFAULT_UI_ADDR)]
+        addr: SocketAddr,
+        /// Permit binding a non-loopback address.
+        #[arg(long)]
+        allow_non_loopback: bool,
+    },
+    /// Serve the MCP agent surface over stdio (default) or loopback HTTP.
+    #[command(group(ArgGroup::new("transport").args(["stdio", "http"]).multiple(false)))]
+    Mcp {
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Newline-delimited JSON-RPC on stdin/stdout (the default transport).
+        #[arg(long)]
+        stdio: bool,
+        /// Serve `POST /mcp` on this address instead of stdio.
+        #[arg(long, value_name = "SOCKET_ADDR")]
+        http: Option<SocketAddr>,
+        /// Permit binding a non-loopback --http address.
+        #[arg(long, requires = "http")]
+        allow_non_loopback: bool,
+        /// Absolute directory data_scaffold_source may write into (unset: tool disabled).
+        #[arg(long)]
+        allow_scaffold_root: Option<PathBuf>,
+        /// data_query_analytics row cap, in [1, 1000].
+        #[arg(long, default_value_t = archway_data_mcp::DEFAULT_MAX_QUERY_ROWS as u64,
+              value_parser = clap::value_parser!(u64).range(1..=archway_data_mcp::HARD_MAX_QUERY_ROWS as u64))]
+        max_query_rows: u64,
+        /// Cap in bytes on every JSON-RPC reply on the wire, in [1024, 1048576]: the whole
+        /// stdio line (newline excluded) or HTTP body, for every method, error and batch
+        /// array. Oversized replies become a compact -32603 error.
+        #[arg(long, default_value_t = archway_data_mcp::DEFAULT_MAX_RESPONSE_BYTES)]
+        max_response_bytes: usize,
+    },
+    /// Publish one connector's local DuckDB to its manifest destination (archway.destination-publish/1).
+    ///
+    /// Local DuckDB, file:// Iceberg, SQLite-catalog DuckLake and file:// Parquet always publish.
+    /// Remote destinations are preflight-only unless --live is given.
+    Publish {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        connector: String,
+        /// Source DuckDB (default: the connector's analytics DB if present, else its raw DB).
+        #[arg(long)]
+        source_db: Option<PathBuf>,
+        /// Idempotency key ([A-Za-z0-9_-]{1,64}); retries with the same id never re-append.
+        #[arg(long)]
+        publish_id: Option<String>,
+        /// Enable network writes for Postgres, BigQuery, Iceberg, ClickHouse, Snowflake,
+        /// Parquet Lake and PostgreSQL-backed DuckLake.
+        #[arg(long)]
+        live: bool,
+    },
+    /// Run only the native compiled-DAG transform for one connector (no ledger writes).
+    #[command(hide = true)]
+    Transform {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        connector: String,
+        /// Rebuild even when the inputs are provably unchanged.
+        #[arg(long)]
+        no_skip_unchanged: bool,
+    },
+    /// Time N incremental worker runs for one connector on one engine (no ledger writes).
+    #[command(hide = true)]
+    BenchWorker {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        connector: String,
+        #[arg(long, default_value_t = 5)]
+        runs: u32,
+        #[command(flatten)]
+        engine: EngineArgs,
+    },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let env = process_env();
+    let code = match run(cli.command, &env) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                json_line(&json!({"status": "error", "error": e.message}))
+            );
+            e.code
+        }
+    };
+    std::process::exit(code);
+}
+
+fn print(value: &Value) {
+    println!("{}", json_line(value));
+}
+
+fn cli_error(e: impl std::fmt::Display) -> CliError {
+    CliError::failure(e.to_string())
+}
+
+fn load(path: &Path) -> Result<StoreManifest, CliError> {
+    load_manifest(path).map_err(cli_error)
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CliError::failure(format!("cannot start async runtime: {e}")))
+}
+
+/// SP1 CLI: destinations of the selected enabled connectors must be enabled (exit 3).
+fn ensure_destinations(manifest: &StoreManifest, names: &[String]) -> Result<(), CliError> {
+    for c in select_connectors(manifest, names)? {
+        ensure_destination_enabled(&c.destination).map_err(|e| CliError::missing(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn executor(engine: EngineArgs, manifest: &StoreManifest) -> Result<WorkerExecutor, CliError> {
+    let config = WorkerPoolConfig {
+        replenish_on_recycle: manifest.worker_pool.replenish_on_recycle.unwrap_or(true),
+        ..WorkerPoolConfig::from_manifest_spec(
+            &manifest.worker_pool,
+            manifest.recommended_idle_ttl_seconds(),
+        )
+    };
+    WorkerExecutor::new(engine.mode(), config).map_err(|e| CliError::failure(e.to_string()))
+}
+
+fn run_exit(result: &Value) -> i32 {
+    let failed = result.get("status").and_then(Value::as_str) == Some("failed")
+        || result
+            .get("connectors_failed")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            > 0;
+    i32::from(failed)
+}
+
+fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError> {
+    match command {
+        Command::Validate { manifest } => validate(&manifest),
+        Command::Plan {
+            manifest,
+            connector,
+        } => {
+            let m = load(&manifest)?;
+            print(&Orchestrator::read_only(&m, env)?.plan(&connector)?);
+            Ok(0)
+        }
+        Command::Status { manifest } => {
+            let m = load(&manifest)?;
+            print(&Orchestrator::read_only(&m, env)?.status()?);
+            Ok(0)
+        }
+        Command::Healthcheck { manifest } => {
+            let (code, report) = healthcheck_from_env(manifest.as_deref(), env);
+            println!("{}", report.to_json_line());
+            Ok(code)
+        }
+        Command::Connect {
+            manifest,
+            connector,
+            live_probe,
+            require_readonly,
+            timeout,
+        } => {
+            if !timeout.is_finite() || timeout <= 0.0 || timeout > 300.0 {
+                return Err(CliError::failure(
+                    "--timeout must be a finite number in (0, 300]",
+                ));
+            }
+            if require_readonly && !live_probe {
+                return Err(CliError::failure(
+                    "--require-readonly requires --live-probe",
+                ));
+            }
+            let m = load(&manifest)?;
+            let opts = ConnectOptions {
+                live_probe,
+                require_readonly,
+                timeout_seconds: timeout,
+                connectors: (!connector.is_empty()).then_some(connector),
+            };
+            let report = runtime()?
+                .block_on(connect_check(&m, env, &opts))
+                .map_err(|e| {
+                    CliError::failure(scrub_str(&e.to_string(), &collect_secrets(&m, env)))
+                })?;
+            print(&report.to_value());
+            Ok(report.exit_code())
+        }
+        Command::Sync {
+            manifest,
+            connector,
+            force,
+            no_skip_unchanged,
+            engine,
+        } => {
+            let m = load(&manifest)?;
+            ensure_destinations(&m, &connector)?;
+            with_orchestrator(&m, env, engine, !no_skip_unchanged, |orch| {
+                let result = orch.run_sync(&connector, force, false)?;
+                print(&result);
+                Ok(run_exit(&result))
+            })
+        }
+        Command::Backfill {
+            manifest,
+            connector,
+            max_chunks,
+            engine,
+        } => {
+            if max_chunks == Some(0) {
+                return Err(CliError::failure("--max-chunks must be >= 1"));
+            }
+            let m = load(&manifest)?;
+            ensure_destinations(&m, &connector)?;
+            with_orchestrator(&m, env, engine, true, |orch| {
+                let result = orch.run_backfill(&connector, max_chunks, None, true)?;
+                print(&result);
+                Ok(run_exit(&result))
+            })
+        }
+        Command::Reconcile { manifest } => reconcile(&manifest, env),
+        Command::Daemon {
+            manifest,
+            metrics_addr,
+            no_metrics,
+            poll_interval,
+            max_ticks,
+            no_skip_unchanged,
+            engine,
+        } => {
+            if !poll_interval.is_finite() || !(0.0..=86_400.0).contains(&poll_interval) {
+                return Err(CliError::failure(
+                    "--poll-interval must be a finite number in [0, 86400]",
+                ));
+            }
+            if max_ticks == Some(0) {
+                return Err(CliError::failure("--max-ticks must be >= 1"));
+            }
+            let m = load(&manifest)?;
+            ensure_destinations(&m, &[])?;
+            daemon(
+                &m,
+                env,
+                DaemonOptions {
+                    metrics_addr: (!no_metrics).then_some(metrics_addr),
+                    poll_interval,
+                    max_ticks,
+                    skip_unchanged: !no_skip_unchanged,
+                    engine,
+                },
+            )
+        }
+        Command::Init {
+            dir,
+            merchant_id,
+            pack,
+            force,
+        } => {
+            let packs: Vec<_> = pack.iter().map(String::as_str).collect();
+            let report = init_project(&dir, &merchant_id, &packs, force).map_err(cli_error)?;
+            SyncLedger::open(dir.join("state")).map_err(cli_error)?;
+            print(&json!(report));
+            Ok(0)
+        }
+        Command::Doctor { manifest } => {
+            let report = archway_data_ops::run_doctor(&load(&manifest)?, env);
+            print(&json!(report));
+            Ok(i32::from(report.status == "fail"))
+        }
+        Command::NewDestination {
+            name,
+            output_dir,
+            force,
+        } => {
+            let report =
+                scaffold_destination_plugin(&name, &output_dir, force).map_err(cli_error)?;
+            print(&json!(report));
+            Ok(0)
+        }
+        Command::TestConnector { spec, fixtures } => {
+            match runtime()?.block_on(test_rest_source_offline(&spec, &fixtures)) {
+                Ok(report) => {
+                    print(&json!(report));
+                    Ok(i32::from(!report.passed))
+                }
+                Err(e) => {
+                    print(&json!({"passed":false, "error":e.to_string()}));
+                    Ok(1)
+                }
+            }
+        }
+        Command::NewSource {
+            name,
+            output_dir,
+            template,
+            force,
+        } => {
+            let mut v = if template == "dlt" {
+                json!(scaffold_new_source_with(&name, &output_dir, force).map_err(cli_error)?)
+            } else {
+                let pack = (template != "rest").then_some(template.as_str());
+                json!(scaffold_rest_source(&name, pack, &output_dir, force).map_err(cli_error)?)
+            };
+            v["command"] = json!("new-source");
+            v["status"] = json!("ok");
+            print(&v);
+            Ok(0)
+        }
+        Command::Ui {
+            manifest,
+            addr,
+            allow_non_loopback,
+        } => serve::ui(load(&manifest)?, env, addr, allow_non_loopback),
+        Command::Mcp {
+            manifest,
+            stdio: _,
+            http,
+            allow_non_loopback,
+            allow_scaffold_root,
+            max_query_rows,
+            max_response_bytes,
+        } => {
+            let m = load(&manifest)?;
+            let transport = match http {
+                Some(addr) => serve::McpTransport::Http {
+                    addr,
+                    allow_non_loopback,
+                },
+                None => serve::McpTransport::Stdio,
+            };
+            let opts = serve::McpOptions {
+                manifest_path: manifest,
+                allow_scaffold_root,
+                max_query_rows: usize::try_from(max_query_rows)
+                    .map_err(|_| CliError::failure("--max-query-rows is out of range"))?,
+                max_response_bytes,
+            };
+            serve::mcp(&m, env, opts, transport)
+        }
+        Command::Publish {
+            manifest,
+            connector,
+            source_db,
+            publish_id,
+            live,
+        } => publish::publish(
+            &load(&manifest)?,
+            env,
+            publish::PublishArgs {
+                connector,
+                source_db,
+                publish_id,
+                live,
+            },
+        ),
+        Command::Transform {
+            manifest,
+            connector,
+            no_skip_unchanged,
+        } => {
+            let m = load(&manifest)?;
+            let conn = m.connector(&connector).ok_or_else(|| {
+                CliError::failure(format!("unknown connector name(s): {connector}"))
+            })?;
+            let ledger = SyncLedger::open_read_only(&m.state_root)
+                .map_err(|e| CliError::failure(e.to_string()))?;
+            let secrets = collect_secrets(&m, env);
+            let started = Instant::now();
+            let result = transform::run_native_transform(&m, conn, &ledger, !no_skip_unchanged)
+                .map_err(|e| {
+                    CliError::failure(format!(
+                        "transform_error: {}",
+                        head_chars(&scrub_str(&e, &secrets), 300)
+                    ))
+                })?;
+            print(&json!({
+                "command": "transform",
+                "connector": connector,
+                "transform": result,
+                "process_wall_ms": round_to(started.elapsed().as_secs_f64() * 1000.0, 3),
+            }));
+            Ok(0)
+        }
+        Command::BenchWorker {
+            manifest,
+            connector,
+            runs,
+            engine,
+        } => {
+            let m = load(&manifest)?;
+            let conn = m.connector(&connector).ok_or_else(|| {
+                CliError::failure(format!("unknown connector name(s): {connector}"))
+            })?;
+            ensure_destination_enabled(&conn.destination)
+                .map_err(|e| CliError::missing(e.to_string()))?;
+            with_orchestrator(&m, env, engine, true, |orch| {
+                let mut samples = Vec::new();
+                for i in 0..runs.max(1) {
+                    let t0 = Instant::now();
+                    let outcome =
+                        orch.execute_job(conn, &InvocationParams::incremental(None), true);
+                    let wall = round_to(t0.elapsed().as_secs_f64() * 1000.0, 3);
+                    samples.push(match outcome {
+                        Ok(o) => json!({
+                            "run": i + 1, "wall_ms": wall, "success": o.success, "engine_used": o.engine_used_str(),
+                            "worker_pid": o.worker_pid, "cold_spawn": o.cold_spawn, "worker_reused": o.worker_reused,
+                        }),
+                        Err(e) => json!({"run": i + 1, "wall_ms": wall, "success": false,
+                                         "error": head_chars(&scrub_str(&e, orch.secrets()), 300)}),
+                    });
+                }
+                print(&json!({"command": "bench-worker", "connector": connector, "runs": samples}));
+                Ok(0)
+            })
+        }
+    }
+}
+
+/// Build a runtime + executor, run `f` against a writable orchestrator, then stop warm workers.
+fn with_orchestrator<F>(
+    manifest: &StoreManifest,
+    env: &HashMap<String, String>,
+    engine: EngineArgs,
+    skip_unchanged: bool,
+    f: F,
+) -> Result<i32, CliError>
+where
+    F: FnOnce(&Orchestrator<'_>) -> Result<i32, CliError>,
+{
+    let rt = runtime()?;
+    let exec = {
+        let _guard = rt.enter();
+        executor(engine, manifest)?
+    };
+    let result = {
+        let orch = Orchestrator::writable(
+            manifest,
+            env,
+            Workers {
+                executor: &exec,
+                handle: rt.handle().clone(),
+            },
+        )?
+        .with_dag_skip_unchanged(skip_unchanged);
+        f(&orch)
+    };
+    rt.block_on(exec.shutdown());
+    result
+}
+
+fn validate(path: &Path) -> Result<i32, CliError> {
+    let m = load_manifest(path).and_then(|manifest| {
+        for connector in &manifest.connectors {
+            archway_data_ops::NativeSpec::load(connector)
+                .map_err(|e| archway_data_manifest::ManifestError::Invalid(e.to_string()))?;
+        }
+        Ok(manifest)
+    });
+    let m = match m {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                json_line(&json!({
+                    "status": "error",
+                    "command": "validate",
+                    "error": e.to_string(),
+                    "diagnostic_code": e.diagnostic_code(),
+                }))
+            );
+            return Ok(2);
+        }
+    };
+    let mut providers: Vec<&str> = m.connectors.iter().map(|c| c.provider.as_str()).collect();
+    providers.sort_unstable();
+    providers.dedup();
+    print(&json!({
+        "command": "validate",
+        "status": "ok",
+        "schema": m.schema,
+        "merchant_id": m.merchant_id,
+        "store_timezone": m.store_timezone,
+        "connectors": m.connectors.len(),
+        "enabled_connectors": m.enabled_connectors().map(|c| c.name.clone()).collect::<Vec<_>>(),
+        "providers": providers,
+        "destination": m.destination.kind(),
+        "max_parallel_connectors": m.max_parallel_connectors,
+        "store_views_enabled": m.store_views.enabled,
+        "reconcile_enabled": m.reconcile.enabled,
+        "alert_webhook_configured": m.alert_webhook_url_env.is_some(),
+    }));
+    Ok(0)
+}
+
+fn reconcile(path: &Path, env: &HashMap<String, String>) -> Result<i32, CliError> {
+    let m = load(path)?;
+    let secrets = collect_secrets(&m, env);
+    let ledger = SyncLedger::open(&m.state_root).map_err(|e| CliError::failure(e.to_string()))?;
+    let mut receipt = match run_reconcile(&m, env, Some(&ledger), None) {
+        Ok(r) => r,
+        Err(EngineError::MissingReferenceEnv) => {
+            return Err(CliError::missing("missing reference environment"));
+        }
+        Err(EngineError::Destination) => {
+            return Err(CliError::missing("destination is not enabled"));
+        }
+        Err(e) => return Err(CliError::failure(scrub_str(&e.to_string(), &secrets))),
+    };
+    // Decide from the typed receipt, never from a redacted JSON map.
+    let code = reconcile_exit_code(receipt.status);
+    // Only the variable labels are free text; re-scrub them with the CLI's wider secret set.
+    // Every other field (`schema`, `status`, `kind`, `checks`, ...) is a fixed protocol literal.
+    for check in &mut receipt.checks {
+        check.connector = scrub_str(&check.connector, &secrets);
+        check.name = scrub_str(&check.name, &secrets);
+    }
+    let mut result =
+        serde_json::to_value(&receipt).map_err(|e| CliError::failure(e.to_string()))?;
+    if m.alert_webhook_url_env.is_some() {
+        let manager = archway_data_ops::AlertManager::from_manifest(&m, env, &secrets);
+        result["alert"] = match manager.dispatch(&result, None) {
+            Ok(outcome) => outcome.to_value(),
+            Err(_) => json!({"sent": false, "error": "alert_dispatch_failed"}),
+        };
+    }
+    print(&result);
+    Ok(code)
+}
+
+/// `reconcile` exit code for a typed receipt status.
+fn reconcile_exit_code(status: &str) -> i32 {
+    match status {
+        "ok" | "skipped" => 0,
+        "mismatch" | "failed" => 1,
+        _ => 2,
+    }
+}
+
+struct DaemonOptions {
+    metrics_addr: Option<SocketAddr>,
+    poll_interval: f64,
+    max_ticks: Option<u64>,
+    skip_unchanged: bool,
+    engine: EngineArgs,
+}
+
+/// Best-effort warm-up of one worker per distinct `(venv, tenant)` of the enabled
+/// connectors, so the first tick does not pay the cold spawn. Never fatal: a failure is
+/// reported as a scrubbed stderr event and the tick spawns (or falls back) as usual.
+fn prewarm_workers(
+    rt: &tokio::runtime::Runtime,
+    exec: &WorkerExecutor,
+    manifest: &StoreManifest,
+    secrets: &[String],
+) {
+    let mut keys: Vec<(PathBuf, String)> = manifest
+        .enabled_connectors()
+        .filter(|c| !c.kind.is_native())
+        .map(|c| {
+            (
+                c.venv_python.clone(),
+                format!("{}:{}", manifest.merchant_id, c.consumer_id),
+            )
+        })
+        .collect();
+    keys.sort();
+    keys.dedup();
+    for (venv, tenant) in keys {
+        if let Err(e) = rt.block_on(exec.prewarm(venv, tenant, &[])) {
+            eprintln!(
+                "{}",
+                json_line(&json!({
+                    "event": "worker_prewarm_failed",
+                    "error": head_chars(&scrub_str(&e.to_string(), secrets), 200),
+                }))
+            );
+        }
+    }
+}
+
+fn tick_summary(tick: u64, mode: &str, res: &Value) -> Value {
+    json!({
+        "tick": tick,
+        "mode": mode,
+        "run_id": res.get("run_id").cloned().unwrap_or(Value::Null),
+        "connectors_ok": res.get("connectors_ok").cloned().unwrap_or(json!(0)),
+        "connectors_failed": res.get("connectors_failed").cloned().unwrap_or(json!(0)),
+        "connectors_skipped": res.get("connectors_skipped").cloned().unwrap_or(json!(0)),
+    })
+}
+
+/// Scheduler loop: each tick runs due live syncs first, then (unless a stop was requested)
+/// at most one bounded backfill pass for connectors that are not due. Backfills also yield
+/// to any concurrent sync through the per-connector live marker.
+fn daemon(
+    manifest: &StoreManifest,
+    env: &HashMap<String, String>,
+    opts: DaemonOptions,
+) -> Result<i32, CliError> {
+    let rt = runtime()?;
+    let exec = {
+        let _guard = rt.enter();
+        executor(opts.engine, manifest)?
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (wake_tx, wake_rx) = mpsc::channel::<&'static str>();
+    let signal_name = Arc::new(std::sync::Mutex::new(None::<&'static str>));
+    {
+        let stop = Arc::clone(&stop);
+        let signal_name = Arc::clone(&signal_name);
+        rt.spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let (Ok(mut term), Ok(mut int)) = (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::interrupt()),
+            ) else {
+                return;
+            };
+            let name = tokio::select! {
+                _ = term.recv() => "SIGTERM",
+                _ = int.recv() => "SIGINT",
+            };
+            *signal_name
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(name);
+            stop.store(true, Ordering::SeqCst);
+            let _ = wake_tx.send(name);
+        });
+    }
+    let orch = Orchestrator::writable(
+        manifest,
+        env,
+        Workers {
+            executor: &exec,
+            handle: rt.handle().clone(),
+        },
+    )?
+    .with_dag_skip_unchanged(opts.skip_unchanged);
+    let server = match opts.metrics_addr {
+        None => None,
+        Some(addr) => {
+            let health = HealthOptions::from_env(env).map_err(CliError::failure)?;
+            let state =
+                MetricsState::new(manifest.clone(), health).with_worker_pool(exec.pool().cloned());
+            let server = rt
+                .block_on(MetricsServer::bind(addr, false, state.clone()))
+                .map_err(|e| CliError::failure(e.to_string()))?;
+            state.mark_ready();
+            eprintln!(
+                "{}",
+                json_line(
+                    &json!({"event": "metrics_listening", "addr": server.local_addr().to_string()})
+                )
+            );
+            Some(server)
+        }
+    };
+
+    if !opts.engine.subprocess && manifest.worker_pool.prewarm_on_start.unwrap_or(true) {
+        prewarm_workers(&rt, &exec, manifest, orch.secrets());
+    }
+
+    let mut ticks: u64 = 0;
+    let mut runs: VecDeque<Value> = VecDeque::with_capacity(100);
+    let push = |v: Value, runs: &mut VecDeque<Value>| {
+        if runs.len() == 100 {
+            runs.pop_front();
+        }
+        runs.push_back(v);
+    };
+    while !stop.load(Ordering::SeqCst) {
+        ticks += 1;
+        match orch.run_sync(&[], false, false) {
+            Ok(res) => push(tick_summary(ticks, "sync", &res), &mut runs),
+            Err(e) => push(
+                json!({"tick": ticks, "mode": "sync", "run_id": null, "daemon_tick_error": head_chars(&scrub_str(&e.message, orch.secrets()), 200)}),
+                &mut runs,
+            ),
+        }
+        if !stop.load(Ordering::SeqCst) {
+            match orch.backfill_candidates() {
+                Ok(names) if !names.is_empty() => {
+                    match orch.run_backfill(&names, None, Some(1), false) {
+                        Ok(res) => push(tick_summary(ticks, "backfill", &res), &mut runs),
+                        Err(e) => push(
+                            json!({"tick": ticks, "mode": "backfill", "run_id": null, "daemon_tick_error": head_chars(&scrub_str(&e.message, orch.secrets()), 200)}),
+                            &mut runs,
+                        ),
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => push(
+                    json!({"tick": ticks, "mode": "backfill", "run_id": null, "daemon_tick_error": head_chars(&scrub_str(&e.message, orch.secrets()), 200)}),
+                    &mut runs,
+                ),
+            }
+        }
+        if opts.max_ticks.is_some_and(|max| ticks >= max) || stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if opts.poll_interval > 0.0 {
+            let wait = Duration::from_secs_f64(opts.poll_interval);
+            if let Err(mpsc::RecvTimeoutError::Disconnected) = wake_rx.recv_timeout(wait) {
+                // No signal listener (registration failed): plain sleep, never a busy loop.
+                std::thread::sleep(wait);
+            }
+        }
+    }
+    // Graceful drain: the in-flight tick has finished; stop warm workers and the server.
+    rt.block_on(exec.shutdown());
+    if let Some(server) = server {
+        rt.block_on(server.shutdown());
+    }
+    let signal = *signal_name
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    print(&json!({
+        "command": "daemon",
+        "merchant_id": manifest.merchant_id,
+        "ticks": ticks,
+        "runs": Vec::from(runs),
+        "status": "stopped",
+        "stop_signal": signal,
+        "warm_pool_shutdown": true,
+    }));
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_pool_uses_the_schedule_and_replenishes_unless_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let doc = json!({
+            "schema": "archway.sync-manifest/2", "merchant_id": "test",
+            "work_root": root.join("work"), "state_root": root.join("state"),
+            "receipt_dir": root.join("receipts"),
+            "connectors": [{
+                "name": "orders", "kind": "dlt_source", "provider": "dlt_source",
+                "consumer_id": "test", "account_id": "test", "pipeline_name": "orders",
+                "dataset_name": "src_orders", "database_filename": "orders.duckdb",
+                "venv_python": std::env::current_exe().unwrap(),
+                "source": {"entrypoint": {"mode": "module", "module": "orders"}, "args_template": []},
+                "schedule": {"interval_seconds": 900}
+            }]
+        });
+        let mut disabled = doc.clone();
+        disabled["worker_pool"] = json!({"prewarm_on_start": false, "replenish_on_recycle": false});
+        let engine = EngineArgs {
+            warm_pool: false,
+            subprocess: false,
+        };
+        for (input, replenish) in [(doc, true), (disabled, false)] {
+            let manifest =
+                archway_data_manifest::parse_manifest_bytes(input.to_string().as_bytes()).unwrap();
+            let exec = executor(engine, &manifest).unwrap();
+            let config = exec.pool().unwrap().config();
+            assert_eq!(config.replenish_on_recycle, replenish);
+            assert_eq!(config.idle_ttl, Duration::from_secs(1200));
+        }
+    }
+}

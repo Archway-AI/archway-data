@@ -1,0 +1,14 @@
+/target/
+*.duckdb
+*.duckdb.wal
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.archway-data-runtime.lock
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+*.env
+.DS_Store

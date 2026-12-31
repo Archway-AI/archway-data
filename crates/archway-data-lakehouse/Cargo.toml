@@ -1,0 +1,32 @@
+[package]
+name = "archway-data-lakehouse"
+description = "Pure-Rust SigV4 S3/R2/MinIO and bearer GCS object-store client plus an Apache Iceberg REST Catalog v1 client and remote Iceberg v2 publisher for archway-data."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+archway-data-core = { path = "../archway-data-core" }
+archway-data-destinations = { path = "../archway-data-destinations" }
+archway-data-manifest = { path = "../archway-data-manifest" }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+duckdb = { version = "1", features = ["bundled", "parquet"] }
+hex = "0.4"
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+url = "2"
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time"] }
+
+[lints]
+workspace = true

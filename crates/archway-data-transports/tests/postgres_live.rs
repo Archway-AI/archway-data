@@ -1,0 +1,406 @@
+//! A loopback PostgreSQL v3 peer. Exercise the driver's actual startup,
+//! simple-query, prepared COPY, transaction, and error-response paths.
+use archway_data_destinations::{
+    DestinationBackend, DestinationPublishRequest, PostgresDestination, PostgresTransport,
+    RowBatch, TransportErrorCode as Code,
+};
+use archway_data_manifest::DestinationSpec;
+use archway_data_transports::{LivePostgresTransport, PostgresLiveConfig};
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    thread,
+    time::Duration,
+};
+
+const PASSWORD: &str = "synthetic_dsn_password";
+const ROW: &str = "some_customer_value";
+
+fn body(stream: &mut TcpStream) -> Vec<u8> {
+    let mut len = [0; 4];
+    stream.read_exact(&mut len).unwrap();
+    let mut body = vec![0; u32::from_be_bytes(len) as usize - 4];
+    stream.read_exact(&mut body).unwrap();
+    body
+}
+
+fn send(stream: &mut TcpStream, kind: u8, payload: &[u8]) {
+    let mut frame = vec![kind];
+    frame.extend_from_slice(&(payload.len() as u32 + 4).to_be_bytes());
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame).unwrap();
+}
+
+/// Reply helper for post-command teardown frames (`Close`/`Sync`) where the client may
+/// legitimately drop the TCP socket right after reading `CommandComplete` (Linux `EPIPE`).
+fn try_send(stream: &mut TcpStream, kind: u8, payload: &[u8]) -> bool {
+    let mut frame = vec![kind];
+    frame.extend_from_slice(&(payload.len() as u32 + 4).to_be_bytes());
+    frame.extend_from_slice(payload);
+    match stream.write_all(&frame) {
+        Ok(()) => true,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            false
+        }
+        Err(e) => panic!("mock peer write failed: {e}"),
+    }
+}
+
+fn result(stream: &mut TcpStream, width: u16, rows: &[Vec<&str>]) {
+    let mut fields = width.to_be_bytes().to_vec();
+    for _ in 0..width {
+        fields.extend_from_slice(b"value\0");
+        fields.extend_from_slice(&[0; 6]); // no table OID, no column ordinal
+        fields.extend_from_slice(&25u32.to_be_bytes()); // text
+        fields.extend_from_slice(&[255, 255, 255, 255, 255, 255, 0, 0]);
+    }
+    send(stream, b'T', &fields);
+    for row in rows {
+        let mut buf = width.to_be_bytes().to_vec();
+        for col in row {
+            buf.extend_from_slice(&(col.len() as u32).to_be_bytes());
+            buf.extend_from_slice(col.as_bytes());
+        }
+        send(stream, b'D', &buf);
+    }
+}
+
+fn error(stream: &mut TcpStream, code: &str) {
+    let payload = format!("SERROR\0C{code}\0Mraw sql diagnostic {PASSWORD} {ROW}\0\0");
+    send(stream, b'E', payload.as_bytes());
+}
+
+#[derive(Default)]
+struct Peer {
+    pending: Option<String>,
+    committed: Option<String>,
+    copies: Vec<Vec<u8>>,
+    commits: usize,
+    rollbacks: usize,
+    frames: usize,
+}
+
+impl Peer {
+    fn query(&mut self, stream: &mut TcpStream, sql: &str) {
+        if let Some(code) = sql.strip_prefix("SELECT count(*) FROM \"errors\".\"") {
+            error(stream, code.trim_end_matches('"'));
+            return;
+        }
+        if sql.starts_with("SELECT a.attname") {
+            let cols = [
+                "publish_id",
+                "connector",
+                "table_count",
+                "committed_at",
+                "request_fingerprint",
+                "outcome",
+            ];
+            result(stream, 2, &cols.map(|name| vec![name, "text"]));
+        } else if sql.starts_with("SELECT request_fingerprint") {
+            let mut rows = Vec::new();
+            if let Some(entry) = &self.committed {
+                let parts = entry.split('\'').collect::<Vec<_>>();
+                if sql.ends_with(&format!("E'{}'", parts[1])) {
+                    rows.push(vec![parts[5], parts[7]]);
+                }
+            }
+            result(stream, 2, &rows);
+        } else if sql.starts_with("SELECT c.relname") {
+            result(stream, 1, &[vec!["_archway_publish_journal"]]);
+        } else if sql.starts_with("SELECT count(*)") {
+            result(stream, 1, &[vec!["1"]]);
+        } else if sql.starts_with("INSERT INTO") {
+            assert!(sql.contains("_archway_publish_journal"));
+            self.pending = Some(sql.to_owned());
+        } else if sql == "COMMIT" {
+            self.commits += 1;
+            self.committed = self.pending.take();
+        } else if sql == "ROLLBACK" {
+            self.rollbacks += 1;
+            self.pending = None;
+        } else {
+            assert!(sql == "BEGIN" || sql.starts_with("CREATE ") || sql.starts_with("ALTER "));
+        }
+        send(stream, b'C', b"OK\0");
+    }
+
+    fn serve(mut self, mut stream: TcpStream) -> Self {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        stream.set_nodelay(true).unwrap();
+        let startup = body(&mut stream);
+        assert_eq!(&startup[..4], &196608u32.to_be_bytes());
+        assert!(String::from_utf8_lossy(&startup).contains("statement_timeout=120000"));
+        send(&mut stream, b'R', &[0; 4]);
+        send(&mut stream, b'Z', b"I");
+        let mut copying = false;
+        let mut tag = [0];
+        while stream.read_exact(&mut tag).is_ok() {
+            let payload = body(&mut stream);
+            match tag[0] {
+                b'Q' => {
+                    self.query(
+                        &mut stream,
+                        std::str::from_utf8(&payload[..payload.len() - 1]).unwrap(),
+                    );
+                    send(&mut stream, b'Z', b"I");
+                }
+                b'P' => {
+                    assert!(String::from_utf8_lossy(&payload).contains("FROM STDIN (FORMAT CSV)"));
+                    send(&mut stream, b'1', &[]);
+                }
+                b'D' => {
+                    send(&mut stream, b't', &[0, 0]);
+                    send(&mut stream, b'n', &[]);
+                }
+                b'B' => send(&mut stream, b'2', &[]),
+                b'E' => {
+                    copying = true;
+                    self.copies.push(Vec::new());
+                    send(&mut stream, b'G', &[0, 0, 1, 0, 0]);
+                }
+                b'S' if copying => (),
+                b'S' => {
+                    if !try_send(&mut stream, b'Z', b"I") {
+                        break;
+                    }
+                }
+                b'd' => {
+                    self.frames += 1;
+                    assert!(payload.len() < 70_000);
+                    self.copies.last_mut().unwrap().extend(payload);
+                }
+                b'c' => {
+                    copying = false;
+                    if self.copies.len() == 2 {
+                        error(&mut stream, "23505");
+                    } else {
+                        let rows = self
+                            .copies
+                            .last()
+                            .unwrap()
+                            .iter()
+                            .filter(|&&b| b == b'\n')
+                            .count();
+                        send(&mut stream, b'C', format!("COPY {rows}\0").as_bytes());
+                    }
+                }
+                b'C' => {
+                    if !try_send(&mut stream, b'3', &[]) {
+                        break;
+                    }
+                }
+                b'X' => break,
+                tag => panic!("unknown frontend tag {tag}"),
+            }
+        }
+        self
+    }
+}
+
+fn start() -> (String, thread::JoinHandle<Peer>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let dsn = format!(
+        "postgresql://loader:{PASSWORD}@{}/db?sslmode=disable",
+        listener.local_addr().unwrap()
+    );
+    (
+        dsn,
+        thread::spawn(move || Peer::default().serve(listener.accept().unwrap().0)),
+    )
+}
+
+#[test]
+fn rejects_nonlocal_plaintext_before_dial() {
+    for target in [
+        "db.invalid/db?",
+        "localhost,db.invalid/db?",
+        "localhost/db?hostaddr=192.0.2.10&",
+    ] {
+        let dsn = format!("postgres://loader:{PASSWORD}@{target}sslmode=disable");
+        let err = LivePostgresTransport::connect(&dsn, Default::default())
+            .err()
+            .unwrap();
+        assert_eq!(err.code, Code::PermissionDenied);
+        assert!(!format!("{err} {err:?}").contains(PASSWORD));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sqlstate_mapping_inside_tokio() {
+    let (dsn, server) = start();
+    let mut transport =
+        LivePostgresTransport::connect(&dsn, PostgresLiveConfig::default()).unwrap();
+    for (state, expected) in [
+        ("28000", Code::AuthFailed),
+        ("28P01", Code::AuthFailed),
+        ("23505", Code::ConstraintViolation),
+        ("23503", Code::ConstraintViolation),
+        ("23514", Code::ConstraintViolation),
+        ("42P01", Code::TableNotFound),
+        ("42501", Code::PermissionDenied),
+        ("57014", Code::Timeout),
+        ("08006", Code::ConnectionFailed),
+        ("XX000", Code::TransportFailed),
+    ] {
+        let err = transport.table_row_count("errors", state).unwrap_err();
+        assert_eq!(err.code, expected);
+        for secret in [PASSWORD, ROW, "raw sql diagnostic", "SELECT"] {
+            assert!(!format!("{err} {err:?}").contains(secret));
+        }
+    }
+    drop(transport);
+    server.join().unwrap();
+}
+
+#[test]
+fn bulk_copy_uses_bounded_frames_and_preserves_csv_values() {
+    let (dsn, server) = start();
+    let mut transport = LivePostgresTransport::connect(&dsn, Default::default()).unwrap();
+    let row = vec![Some("a,\"b".into()), None, Some(String::new())];
+    let n = 50_000;
+    let rows = RowBatch(vec![row; n]);
+    let columns = ["a", "b", "c"].map(String::from);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        transport.copy_csv_batch("s", "t", &columns, &rows).unwrap(),
+        n as u64
+    );
+    eprintln!("COPY {n} rows in {:?}", started.elapsed());
+    drop(transport);
+    let peer = server.join().unwrap();
+    assert_eq!(peer.copies, [b"\"a,\"\"b\",,\"\"\n".repeat(n)]);
+    assert!((2..20).contains(&peer.frames));
+}
+
+#[test]
+fn publish_replay_and_rollback() {
+    let (dsn, server) = start();
+    let transport = LivePostgresTransport::connect(&dsn, Default::default()).unwrap();
+    let spec = DestinationSpec::Postgres {
+        dsn_env: "PG_DSN".into(),
+        schema_prefix: "warehouse".into(),
+    };
+    let mut dest = PostgresDestination::from_spec(
+        &spec,
+        &BTreeMap::from([("PG_DSN".into(), dsn)]),
+        Some(Box::new(transport)),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("source.duckdb");
+    duckdb::Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!("CREATE TABLE orders AS SELECT '{ROW}' AS item"))
+        .unwrap();
+    let req = DestinationPublishRequest::new("shop", path).with_publish_id("first");
+    let first = dest.publish(&req).unwrap();
+    assert_eq!(first.rows_exported, 1);
+    assert!(!first.replayed);
+    let replay = dest.publish(&req).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.checksums, first.checksums);
+    assert_eq!(replay.bytes_written, first.bytes_written);
+    let err = dest.publish(&req.with_publish_id("second")).unwrap_err();
+    for secret in [ROW, PASSWORD, "raw sql diagnostic"] {
+        assert!(!format!("{err} {err:?}").contains(secret));
+    }
+    drop(dest);
+    let peer = server.join().unwrap();
+    assert_eq!(peer.commits, 1);
+    assert_eq!(peer.rollbacks, 2);
+    assert_eq!(peer.copies, vec![format!("\"{ROW}\"\n").into_bytes(); 2]);
+}
+
+#[test]
+fn tls_refusal_does_not_fall_back_to_password_startup() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let dsn = format!(
+        "postgres://loader:{PASSWORD}@{}/db",
+        listener.local_addr().unwrap()
+    );
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        assert_eq!(body(&mut socket), 80877103u32.to_be_bytes());
+        socket.write_all(b"N").unwrap();
+        let mut first = [0];
+        assert_eq!(socket.read(&mut first).unwrap(), 0);
+    });
+    let error = LivePostgresTransport::connect(&dsn, Default::default())
+        .err()
+        .unwrap();
+    assert_eq!(error.code, Code::ConnectionFailed);
+    server.join().unwrap();
+}
+
+#[test]
+fn stalled_startup_hits_connect_deadline() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let dsn = format!(
+        "postgres://loader@{}/db?sslmode=disable",
+        listener.local_addr().unwrap()
+    );
+    let limits = PostgresLiveConfig {
+        connect_timeout: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let err = LivePostgresTransport::connect(&dsn, limits).err().unwrap();
+    assert_eq!(err.code, Code::Timeout);
+}
+
+#[test]
+fn pooler_mode_sets_session_before_returning_connection() {
+    for reject in [false, true] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let dsn = format!(
+            "postgres://loader@{}/db?sslmode=disable",
+            listener.local_addr().unwrap()
+        );
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let startup = body(&mut socket);
+            assert!(!startup.split(|&b| b == 0).any(|s| s == b"options"));
+            send(&mut socket, b'R', &[0; 4]);
+            send(&mut socket, b'Z', b"I");
+            let mut tag = [0];
+            socket.read_exact(&mut tag).unwrap();
+            assert_eq!(tag, *b"Q");
+            assert_eq!(
+                body(&mut socket),
+                b"SET statement_timeout = 3500; SET standard_conforming_strings = on\0"
+            );
+            if reject {
+                error(&mut socket, "42501");
+            } else {
+                send(&mut socket, b'C', b"SET\0");
+                send(&mut socket, b'C', b"SET\0");
+            }
+            send(&mut socket, b'Z', b"I");
+        });
+        let limits = PostgresLiveConfig {
+            statement_timeout_via_set: true,
+            statement_timeout: Duration::from_millis(3500),
+            ..Default::default()
+        };
+        let result = LivePostgresTransport::connect(&dsn, limits);
+        server.join().unwrap();
+        if reject {
+            assert_eq!(result.err().unwrap().code, Code::PermissionDenied);
+        } else {
+            result.unwrap();
+        }
+    }
+}

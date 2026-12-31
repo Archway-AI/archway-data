@@ -1,0 +1,650 @@
+//! SP1 parity checks. Only labels and status cross the receipt boundary.
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+    path::Path,
+    process::{Command, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
+
+use archway_data_core::{
+    RECONCILE_RECEIPT_SCHEMA,
+    pyfmt::{py_isoformat_utc, py_unquote},
+    scrub_str, secret_variants, validate_env_var_name,
+};
+use archway_data_ledger::SyncLedger;
+use archway_data_manifest::{
+    ReconcileCheckKind, ReconcileCheckSpec, StoreManifest, connector_db_path,
+    ensure_destination_enabled,
+};
+use chrono::Utc;
+use duckdb::{AccessMode, Config, Connection, types::Value};
+use num_bigint::BigInt;
+use rust_decimal::Decimal;
+use serde::Serialize;
+use wait_timeout::ChildExt;
+
+use crate::{
+    EngineError, check_source,
+    sql_guard::{Dialect, parse_readonly_query},
+};
+
+pub type ReferenceRows = Vec<Vec<Value>>;
+pub type ReferenceEnv = HashMap<String, String>;
+
+/// The reference runner receives only declared variables and prevalidated SQL.
+pub trait ReferenceRunner {
+    fn run(&self, sql: &str, env: &ReferenceEnv) -> Result<ReferenceRows, EngineError>;
+}
+
+impl<F> ReferenceRunner for F
+where
+    F: Fn(&str, &ReferenceEnv) -> Result<ReferenceRows, EngineError>,
+{
+    fn run(&self, sql: &str, env: &ReferenceEnv) -> Result<ReferenceRows, EngineError> {
+        self(sql, env)
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReconcileReceipt {
+    pub schema: &'static str,
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_at_utc: Option<String>,
+    pub checks: Vec<ReconcileCheckResult>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReconcileCheckResult {
+    pub connector: String,
+    pub name: String,
+    pub kind: ReconcileCheckKind,
+    pub status: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Severity {
+    Ok,
+    Mismatch,
+    Error,
+}
+impl Severity {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Mismatch => "mismatch",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Read-only parity connection limited to **one** DuckDB worker thread, so at most
+/// [`MAX_RECONCILE_PARALLELISM`] concurrent checks use at most that many DuckDB threads
+/// in total (DuckDB otherwise defaults to one thread per core per connection).
+fn open_readonly_parity_db(path: &Path) -> Result<Connection, EngineError> {
+    check_source(path)?;
+    let config = Config::default()
+        .access_mode(AccessMode::ReadOnly)?
+        .enable_external_access(false)?
+        .enable_autoload_extension(false)?
+        .threads(1)?;
+    Ok(Connection::open_with_flags(path, config)?)
+}
+
+fn duckdb_rows(path: &Path, sql: &str) -> Result<ReferenceRows, EngineError> {
+    let db = open_readonly_parity_db(path)?;
+    let mut stmt = db.prepare(sql)?;
+    let mut rows = stmt.query([])?;
+    let mut output = Vec::new();
+    while let Some(row) = rows.next()? {
+        output.push(
+            (0..row.as_ref().column_count())
+                .map(|i| row.get(i))
+                .collect::<duckdb::Result<_>>()?,
+        );
+    }
+    Ok(output)
+}
+
+// Same isolated, SELECT-only reference adapter as SP1. The SQL goes over stdin,
+// and stderr (which can contain credentials or rows) is never forwarded.
+const BIGQUERY: &str = r#"
+import json, sys
+from google.cloud import bigquery
+sql = sys.stdin.read()
+with bigquery.Client() as client:
+    dry_run = bigquery.QueryJobConfig(use_legacy_sql=False, dry_run=True)
+    if client.query(sql, job_config=dry_run).statement_type != 'SELECT':
+        raise ValueError('expected a BigQuery SELECT')
+    job = client.query(sql, job_config=bigquery.QueryJobConfig(use_legacy_sql=False))
+    json.dump([tuple(row) for row in job.result()], sys.stdout, default=str)
+"#;
+
+fn bigquery_rows(
+    manifest: &StoreManifest,
+    sql: &str,
+    env: &ReferenceEnv,
+) -> Result<ReferenceRows, EngineError> {
+    let python = manifest
+        .default_venv_python
+        .as_deref()
+        .unwrap_or(Path::new("python3"));
+    let mut child = Command::new(python)
+        .args(["-I", "-B", "-c", BIGQUERY])
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or(EngineError::Database)?;
+    let mut output = child.stdout.take().ok_or(EngineError::Database)?;
+    let bytes = std::thread::scope(|scope| -> Result<_, EngineError> {
+        let writer = scope.spawn(move || input.write_all(sql.as_bytes()));
+        let reader = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            output.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        match child.wait_timeout(Duration::from_secs(180)) {
+            Ok(Some(status)) if status.success() => (),
+            Ok(Some(_)) => return Err(EngineError::Database),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(EngineError::Database);
+            }
+        }
+        writer.join().map_err(|_| EngineError::Database)??;
+        Ok(reader.join().map_err(|_| EngineError::Database)??)
+    })?;
+    let rows: Vec<Vec<serde_json::Value>> =
+        serde_json::from_slice(&bytes).map_err(|_| EngineError::Database)?;
+    rows.into_iter()
+        .map(|row| row.into_iter().map(reference_value).collect())
+        .collect()
+}
+
+fn reference_value(value: serde_json::Value) -> Result<Value, EngineError> {
+    use serde_json::Value as Json;
+    Ok(match value {
+        Json::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Value::BigInt(i)
+            } else if let Some(i) = n.as_u64() {
+                Value::UBigInt(i)
+            } else {
+                Value::Double(n.as_f64().ok_or(EngineError::Database)?)
+            }
+        }
+        Json::Bool(b) => Value::Boolean(b),
+        Json::Null => Value::Null,
+        Json::String(s) => Value::Text(s),
+        Json::Array(values) => Value::List(
+            values
+                .into_iter()
+                .map(reference_value)
+                .collect::<Result<_, _>>()?,
+        ),
+        _ => return Err(EngineError::Database),
+    })
+}
+
+fn number(value: &Value) -> Option<String> {
+    Some(match value {
+        Value::TinyInt(v) => v.to_string(),
+        Value::SmallInt(v) => v.to_string(),
+        Value::Int(v) => v.to_string(),
+        Value::BigInt(v) => v.to_string(),
+        Value::HugeInt(v) => v.to_string(),
+        Value::UTinyInt(v) => v.to_string(),
+        Value::USmallInt(v) => v.to_string(),
+        Value::UInt(v) => v.to_string(),
+        Value::UBigInt(v) => v.to_string(),
+        Value::UHugeInt(v) => v.to_string(),
+        Value::Decimal(v) => v.to_string(),
+        Value::Float(v) if v.is_finite() => f64::from(*v).to_string(),
+        Value::Double(v) if v.is_finite() => v.to_string(),
+        _ => return None,
+    })
+}
+
+fn scalar(rows: &ReferenceRows) -> Result<String, EngineError> {
+    if let [row] = rows.as_slice()
+        && let [value] = row.as_slice()
+    {
+        return match value {
+            Value::Text(text) => Ok(text.trim().to_owned()),
+            _ => number(value).ok_or(EngineError::InvalidInput),
+        };
+    }
+    Err(EngineError::InvalidInput)
+}
+
+// DuckDB DECIMAL(38,s) exceeds rust_decimal's 96-bit coefficient. Compare
+// scaled integers when either conversion or the subtraction would round.
+fn wide_number(text: &str) -> Result<(BigInt, i32), EngineError> {
+    let invalid = || EngineError::InvalidInput;
+    let (base, exponent) = match text.split_once(['e', 'E']) {
+        Some((base, exp)) => (base, exp.parse::<i32>().map_err(|_| invalid())?),
+        None => (text, 0),
+    };
+    let (whole, fraction) = base.split_once('.').unwrap_or((base, ""));
+    if base.len() > 1024
+        || exponent.unsigned_abs() > 1024
+        || !fraction.bytes().all(|c| c.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let digits = format!("{whole}{fraction}");
+    let value = digits.parse::<BigInt>().map_err(|_| invalid())?;
+    Ok((value, fraction.len() as i32 - exponent))
+}
+
+fn compare(left: &str, right: &str, tolerance: &str, counts: bool) -> Result<bool, EngineError> {
+    let parse = Decimal::from_str_exact;
+    if let (Ok(a), Ok(b), Ok(t)) = (parse(left), parse(right), parse(tolerance)) {
+        if t < Decimal::ZERO
+            || (counts
+                && [a, b]
+                    .iter()
+                    .any(|v| *v < Decimal::ZERO || !v.fract().is_zero()))
+        {
+            return Err(EngineError::InvalidInput);
+        }
+        if let Some(diff) = a.checked_sub(b)
+            && diff.scale() == a.scale().max(b.scale())
+        {
+            return Ok(diff.abs() <= t);
+        }
+    }
+    let (a, b, t) = (
+        wide_number(left)?,
+        wide_number(right)?,
+        wide_number(tolerance)?,
+    );
+    let scale = 0.max(a.1).max(b.1).max(t.1);
+    let factor = |n| BigInt::from(10).pow(n as u32);
+    let [a, b, t] = [a, b, t].map(|(v, s)| v * factor(scale - s));
+    if t < BigInt::ZERO
+        || (counts
+            && [&a, &b]
+                .iter()
+                .any(|&v| v < &BigInt::ZERO || v % factor(scale) != BigInt::ZERO))
+    {
+        return Err(EngineError::InvalidInput);
+    }
+    Ok(if a >= b { a - b } else { b - a } <= t)
+}
+
+fn equal_value(a: &Value, b: &Value, bigquery: bool) -> Result<bool, EngineError> {
+    if bigquery {
+        match a {
+            Value::Decimal(v) => return Ok(Value::Text(v.to_string()) == *b),
+            Value::Date32(days) => {
+                let date =
+                    chrono::NaiveDate::from_epoch_days(*days).ok_or(EngineError::InvalidInput)?;
+                return Ok(Value::Text(date.to_string()) == *b);
+            }
+            _ => (),
+        }
+    }
+    if a == b {
+        return Ok(true);
+    }
+    match (number(a), number(b)) {
+        (Some(a), Some(b)) => compare(&a, &b, "0", false),
+        _ => Ok(false),
+    }
+}
+
+fn matches(
+    check: &ReconcileCheckSpec,
+    local: &ReferenceRows,
+    reference: &ReferenceRows,
+    bigquery: bool,
+) -> Result<bool, EngineError> {
+    if check.kind == ReconcileCheckKind::SqlEquality {
+        if local.len() != reference.len() {
+            return Ok(false);
+        }
+        for (left, right) in local.iter().zip(reference) {
+            if left.len() != right.len() {
+                return Ok(false);
+            }
+            for (a, b) in left.iter().zip(right) {
+                if !equal_value(a, b, bigquery)? {
+                    return Ok(false);
+                }
+            }
+        }
+        return Ok(true);
+    }
+    let counts = check.kind == ReconcileCheckKind::RowCountParity;
+    let tolerance = if counts {
+        0.0
+    } else {
+        check.tolerance.unwrap_or(0.0)
+    };
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(EngineError::InvalidInput);
+    }
+    compare(
+        &scalar(local)?,
+        &scalar(reference)?,
+        &tolerance.to_string(),
+        counts,
+    )
+}
+
+fn run_check(
+    manifest: &StoreManifest,
+    check: &ReconcileCheckSpec,
+    scoped: &ReferenceEnv,
+    runner: Option<&dyn ReferenceRunner>,
+) -> Result<bool, EngineError> {
+    let spec = &manifest.reconcile;
+    let bigquery = spec.reference_kind.as_deref() == Some("bigquery");
+    let sql = check.reference_sql.as_ref().unwrap_or(&check.duckdb_sql);
+    // DuckDB prepares and executes intermediate statements in a batch. Give it
+    // only the single query reconstructed from the verified AST.
+    let local_query = parse_readonly_query(&check.duckdb_sql, Dialect::DuckDb)?;
+    let reference_query = parse_readonly_query(
+        sql,
+        if bigquery {
+            Dialect::BigQuery
+        } else {
+            Dialect::DuckDb
+        },
+    )?;
+    let connector = manifest
+        .connector(&check.connector)
+        .ok_or(EngineError::InvalidInput)?;
+    let path = connector_db_path(manifest, connector)?;
+    let local = duckdb_rows(&path, &local_query.to_string())?;
+    let reference = if let Some(runner) = runner {
+        runner.run(sql, scoped)?
+    } else if bigquery {
+        bigquery_rows(manifest, sql, scoped)?
+    } else if let Some(key) = spec.reference_env.first() {
+        duckdb_rows(Path::new(&scoped[key]), &reference_query.to_string())?
+    } else if check.reference_sql.is_some() {
+        duckdb_rows(&path, &reference_query.to_string())?
+    } else {
+        return Err(EngineError::InvalidInput);
+    };
+    matches(check, &local, &reference, bigquery && runner.is_none())
+}
+
+fn receipt_secrets(manifest: &StoreManifest, env: &ReferenceEnv) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for name in manifest.secret_env_names() {
+        let Some(value) = env.get(&name) else {
+            continue;
+        };
+        secrets.push(value.clone());
+        secrets.extend(secret_variants(value));
+        if value.contains("://")
+            && let Ok(url) = archway_data_manifest::urlsplit(value)
+        {
+            secrets.extend(secret_variants(&url.query));
+            if let Some((auth, _)) = url.netloc.rsplit_once('@')
+                && let Some((_, password)) = auth.split_once(':')
+            {
+                secrets.extend(secret_variants(password));
+                secrets.extend(secret_variants(&py_unquote(password)));
+            }
+        }
+    }
+    secrets
+}
+
+/// Bounded parallelism for [`run_reconcile_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconcileOptions {
+    /// Maximum checks evaluated concurrently (clamped to `1..=4`). Every check is
+    /// strictly read-only and opens its DuckDB connections with one thread, so the total
+    /// DuckDB thread budget is `max_parallel`. The built-in BigQuery adapter (which
+    /// spawns a process plus two pipe threads per query) always runs sequentially.
+    /// Results are always reported sorted by check name (a stable sort: checks sharing a
+    /// name keep manifest order), regardless of completion order. Default
+    /// `min(4, available_parallelism)`.
+    pub max_parallel: usize,
+}
+
+/// Upper bound on concurrent parity checks.
+pub const MAX_RECONCILE_PARALLELISM: usize = 4;
+
+impl Default for ReconcileOptions {
+    fn default() -> Self {
+        Self {
+            max_parallel: crate::default_stage_threads().min(MAX_RECONCILE_PARALLELISM),
+        }
+    }
+}
+
+impl ReconcileOptions {
+    /// One check at a time (the pre-M3 behaviour).
+    pub fn sequential() -> Self {
+        Self { max_parallel: 1 }
+    }
+}
+
+fn severity(result: Result<bool, EngineError>) -> Severity {
+    match result {
+        Ok(true) => Severity::Ok,
+        Ok(false) => Severity::Mismatch,
+        Err(_) => Severity::Error,
+    }
+}
+
+/// Evaluate `eval` for every check on at most `max_parallel` scoped threads, returning
+/// severities indexed exactly like `checks`.
+fn evaluate_parallel<F>(
+    checks: &[ReconcileCheckSpec],
+    max_parallel: usize,
+    eval: F,
+) -> Vec<Severity>
+where
+    F: Fn(&ReconcileCheckSpec) -> Severity + Sync,
+{
+    let workers = max_parallel
+        .clamp(1, MAX_RECONCILE_PARALLELISM)
+        .min(checks.len());
+    if workers <= 1 {
+        return checks.iter().map(&eval).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut out = vec![Severity::Error; checks.len()];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(check) = checks.get(i) else {
+                            return done;
+                        };
+                        done.push((i, eval(check)));
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(done) => {
+                    for (i, s) in done {
+                        out[i] = s;
+                    }
+                }
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+    });
+    out
+}
+
+pub fn run_reconcile(
+    manifest: &StoreManifest,
+    env: &ReferenceEnv,
+    ledger: Option<&SyncLedger>,
+    reference_runner: Option<&dyn ReferenceRunner>,
+) -> Result<ReconcileReceipt, EngineError> {
+    match reference_runner {
+        // A caller-supplied runner need not be `Sync`: evaluate it sequentially.
+        Some(runner) => reconcile(manifest, env, ledger, true, |checks, scoped| {
+            checks
+                .iter()
+                .map(|check| severity(run_check(manifest, check, scoped, Some(runner))))
+                .collect()
+        }),
+        None => {
+            // Local DuckDB references run in parallel; BigQuery stays one query at a time
+            // so this entry point never multiplies remote quota use.
+            let options = if manifest.reconcile.reference_kind.as_deref() == Some("bigquery") {
+                ReconcileOptions::sequential()
+            } else {
+                ReconcileOptions::default()
+            };
+            run_reconcile_with_options(manifest, env, ledger, None, &options)
+        }
+    }
+}
+
+/// [`run_reconcile`] with bounded parallel evaluation of the (read-only) checks.
+pub fn run_reconcile_with_options(
+    manifest: &StoreManifest,
+    env: &ReferenceEnv,
+    ledger: Option<&SyncLedger>,
+    reference_runner: Option<&(dyn ReferenceRunner + Sync)>,
+    options: &ReconcileOptions,
+) -> Result<ReconcileReceipt, EngineError> {
+    // The built-in BigQuery adapter costs a process and two I/O threads per query and
+    // uses remote quota: keep it one query at a time, whatever the caller asked for.
+    let max_parallel = if reference_runner.is_none()
+        && manifest.reconcile.reference_kind.as_deref() == Some("bigquery")
+    {
+        1
+    } else {
+        options.max_parallel
+    };
+    reconcile(
+        manifest,
+        env,
+        ledger,
+        reference_runner.is_some(),
+        |checks, scoped| {
+            evaluate_parallel(checks, max_parallel, |check| {
+                let runner = reference_runner.map(|r| r as &dyn ReferenceRunner);
+                severity(run_check(manifest, check, scoped, runner))
+            })
+        },
+    )
+}
+
+fn reconcile(
+    manifest: &StoreManifest,
+    env: &ReferenceEnv,
+    ledger: Option<&SyncLedger>,
+    has_runner: bool,
+    evaluate: impl FnOnce(&[ReconcileCheckSpec], &ReferenceEnv) -> Vec<Severity>,
+) -> Result<ReconcileReceipt, EngineError> {
+    let spec = &manifest.reconcile;
+    let mut receipt = ReconcileReceipt {
+        schema: RECONCILE_RECEIPT_SCHEMA,
+        status: "skipped",
+        reason: Some("disabled"),
+        checked_at_utc: None,
+        checks: Vec::new(),
+    };
+    if !spec.enabled {
+        return Ok(receipt);
+    }
+    if spec.checks.is_empty()
+        || !matches!(spec.reference_kind.as_deref(), Some("duckdb" | "bigquery"))
+    {
+        receipt.status = "error";
+        receipt.reason = Some("invalid_reconcile_config");
+        return Ok(receipt);
+    }
+    let mut scoped = ReferenceEnv::new();
+    for name in &spec.reference_env {
+        validate_env_var_name(name)?;
+        let value = env
+            .get(name)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(EngineError::MissingReferenceEnv)?;
+        scoped.insert(name.clone(), value.clone());
+    }
+    if spec.reference_kind.as_deref() == Some("bigquery")
+        && !has_runner
+        && !scoped.contains_key("GOOGLE_APPLICATION_CREDENTIALS")
+    {
+        return Err(EngineError::MissingReferenceEnv);
+    }
+    // Checks have no side effects, so refusing a disabled destination before running any
+    // of them yields the same error the sequential loop produced.
+    for check in &spec.checks {
+        if let Some(c) = manifest.connector(&check.connector) {
+            ensure_destination_enabled(&c.destination)?;
+        }
+    }
+
+    let secrets = receipt_secrets(manifest, env);
+    let severities = evaluate(&spec.checks, &scoped);
+    debug_assert_eq!(severities.len(), spec.checks.len());
+    // Deterministic receipts: sort by check name. The sort is stable, so checks that
+    // share a name keep manifest declaration order. Completion order never matters.
+    let mut paired: Vec<_> = spec.checks.iter().zip(severities).collect();
+    paired.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
+    let mut statuses = HashMap::new();
+    for (check, severity) in paired {
+        let worst = statuses.entry(&check.connector).or_insert(Severity::Ok);
+        *worst = severity.max(*worst);
+        receipt.checks.push(ReconcileCheckResult {
+            connector: scrub_str(&check.connector, &secrets),
+            name: scrub_str(&check.name, &secrets),
+            kind: check.kind,
+            status: severity.label(),
+        });
+    }
+    let checked = Utc::now();
+    if let Some(ledger) = ledger {
+        for (connector, status) in &statuses {
+            ledger.record_parity_status(connector, status.label(), checked)?;
+        }
+    }
+    receipt.reason = None;
+    receipt.checked_at_utc = Some(py_isoformat_utc(&checked));
+    receipt.status = statuses
+        .into_values()
+        .max()
+        .unwrap_or(Severity::Error)
+        .label();
+    Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parity_connections_use_exactly_one_duckdb_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("db.duckdb");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE t AS SELECT 1 AS x; CHECKPOINT")
+            .unwrap();
+        let db = open_readonly_parity_db(&path).unwrap();
+        let threads: i64 = db
+            .query_row("SELECT current_setting('threads')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(threads, 1);
+        assert_eq!(duckdb_rows(&path, "SELECT x FROM t").unwrap().len(), 1);
+    }
+}

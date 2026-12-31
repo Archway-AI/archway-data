@@ -1,0 +1,358 @@
+{
+  "schema": "archway.sync-manifest/2",
+  "merchant_id": "example-store",
+  "store_timezone": "America/Los_Angeles",
+  "work_root": "/var/lib/archway-sync/work",
+  "state_root": "/var/lib/archway-sync/state",
+  "receipt_dir": "/var/lib/archway-sync/receipts",
+  "dbt_packages_repo": "/opt/archway/archwayai-dbt-packages",
+  "dbt_python": "/opt/archway/venvs/dbt/bin/python",
+  "default_venv_python": "/opt/archway/venvs/archway-sync/bin/python",
+  "max_parallel_connectors": 4,
+  "alert_webhook_url_env": "ARCHWAY_SYNC_ALERT_WEBHOOK_URL",
+  "destination": {
+    "kind": "duckdb",
+    "raw_subdir": "duckdb",
+    "analytics_subdir": "analytics"
+  },
+  "connectors": [
+    {
+      "name": "shopify_main",
+      "provider": "shopify",
+      "kind": "archway_package",
+      "enabled": true,
+      "consumer_id": "example-store",
+      "account_id": "example-merchant-shop",
+      "pipeline_name": "shopify",
+      "dataset_name": "src_shopify",
+      "database_filename": "shopify_raw.duckdb",
+      "venv_python": "/opt/archway/venvs/shopify/bin/python",
+      "required_env": ["SHOPIFY_ADMIN_ACCESS_TOKEN"],
+      "schedule": {"interval_seconds": 900, "jitter_seconds": 30},
+      "timeout_seconds": 900,
+      "backfill": {
+        "enabled": true,
+        "start_date": "2024-01-01",
+        "chunk_days": 30,
+        "order": "newest_first",
+        "chunk_pause_seconds": 1.0
+      },
+      "incremental": {
+        "lookback_days": 3,
+        "shop_id": "example-store",
+        "shop_url": "https://example-merchant.myshopify.com",
+        "admin_api_version": "2026-01",
+        "created_at_min": "2024-01-01T00:00:00Z",
+        "items_per_page": 250,
+        "tier": "all"
+      },
+      "transform": {
+        "dbt_package": "archway_shopify",
+        "analytics_database_filename": "shopify_analytics.duckdb",
+        "raw_attach_alias": "raw_db",
+        "dbt_vars": {
+          "archway_shopify_raw_database": "raw_db",
+          "archway_shopify_raw_schema": "src_shopify"
+        },
+        "use_compiled_dag": true
+      }
+    },
+    {
+      "name": "klaviyo_main",
+      "provider": "klaviyo",
+      "kind": "archway_package",
+      "enabled": true,
+      "consumer_id": "example-store",
+      "account_id": "EXAMPLE_KLAVIYO_ACCT",
+      "pipeline_name": "klaviyo_86a48f983c2675b0cedb7cc1",
+      "dataset_name": "klaviyo_86a48f983c2675b0cedb7cc1",
+      "database_filename": "klaviyo_raw.duckdb",
+      "venv_python": "/opt/archway/venvs/klaviyo/bin/python",
+      "required_env": ["KLAVIYO_API_KEY"],
+      "schedule": {"interval_seconds": 900, "jitter_seconds": 30},
+      "timeout_seconds": 900,
+      "backfill": {
+        "enabled": true,
+        "start_date": "2024-01-01",
+        "chunk_days": 30,
+        "order": "newest_first"
+      },
+      "incremental": {
+        "lookback_days": 7,
+        "api_base_url": "https://a.klaviyo.com/api",
+        "api_revision": "2026-01-15",
+        "timezone": "America/Los_Angeles",
+        "max_requests": 500,
+        "reference_max_requests": 2000,
+        "reference_interval_seconds": 86400
+      },
+      "transform": {
+        "dbt_package": "archway_klaviyo",
+        "analytics_database_filename": "klaviyo_analytics.duckdb",
+        "raw_attach_alias": "raw_db",
+        "dbt_vars": {
+          "klaviyo_raw_database": "raw_db",
+          "klaviyo_raw_schema": "klaviyo_86a48f983c2675b0cedb7cc1"
+        },
+        "use_compiled_dag": true
+      }
+    },
+    {
+      "name": "meta_ads_main",
+      "provider": "meta_ads",
+      "kind": "archway_package",
+      "enabled": true,
+      "consumer_id": "example-store",
+      "account_id": "act_1111111111",
+      "pipeline_name": "meta_ads",
+      "dataset_name": "src_dlt_meta_ads",
+      "database_filename": "meta_ads_raw.duckdb",
+      "venv_python": "/opt/archway/venvs/meta_ads/bin/python",
+      "required_env": ["META_ADS_ACCESS_TOKEN"],
+      "schedule": {"cron": "15 * * * *", "jitter_seconds": 45},
+      "timeout_seconds": 900,
+      "backfill": {
+        "enabled": true,
+        "start_date": "2024-01-01",
+        "chunk_days": 30,
+        "order": "newest_first",
+        "chunk_pause_seconds": 2.0
+      },
+      "incremental": {
+        "lookback_days": 7,
+        "api_version": "v25.0",
+        "tier": "fast",
+        "use_history_updated_since": true
+      },
+      "transform": {
+        "dbt_package": "archway_meta_ads",
+        "analytics_database_filename": "meta_ads_analytics.duckdb",
+        "raw_attach_alias": "raw_db",
+        "dbt_vars": {
+          "meta_ads_raw_database": "raw_db",
+          "meta_ads_raw_schema": "src_dlt_meta_ads"
+        },
+        "use_compiled_dag": true
+      }
+    },
+    {
+      "name": "google_ads_main",
+      "provider": "google_ads",
+      "kind": "archway_package",
+      "enabled": true,
+      "consumer_id": "example-store",
+      "account_id": "1111111111",
+      "pipeline_name": "google_ads_1111111111_ca5ec800a911",
+      "dataset_name": "google_ads_1111111111_ca5ec800a911",
+      "database_filename": "google_ads_raw.duckdb",
+      "venv_python": "/opt/archway/venvs/google_ads/bin/python",
+      "required_env": [
+        "GOOGLE_ADS_CLIENT_ID",
+        "GOOGLE_ADS_CLIENT_SECRET",
+        "GOOGLE_ADS_REFRESH_TOKEN",
+        "GOOGLE_ADS_DEVELOPER_TOKEN"
+      ],
+      "schedule": {"cron": "30 * * * *", "jitter_seconds": 45},
+      "timeout_seconds": 900,
+      "backfill": {
+        "enabled": true,
+        "start_date": "2024-01-01",
+        "chunk_days": 30,
+        "order": "newest_first",
+        "chunk_pause_seconds": 1.0
+      },
+      "incremental": {
+        "lookback_days": 14,
+        "customer_id": "1111111111",
+        "api_version": "v20",
+        "completed_window_policy": "replace_completed_window_v1"
+      },
+      "transform": {
+        "dbt_package": "archway_google_ads",
+        "analytics_database_filename": "google_ads_analytics.duckdb",
+        "raw_attach_alias": "raw_db",
+        "dbt_vars": {
+          "google_ads_database": "raw_db",
+          "google_ads_schema": "google_ads_1111111111_ca5ec800a911"
+        },
+        "use_compiled_dag": true
+      }
+    },
+    {
+      "name": "postgres_app",
+      "provider": "postgres",
+      "kind": "archway_package",
+      "enabled": false,
+      "consumer_id": "example-store",
+      "account_id": "example-app-db",
+      "pipeline_name": "postgres_5de4abf1b52d4133d24d1efa",
+      "dataset_name": "postgres_5de4abf1b52d4133d24d1efa",
+      "database_filename": "postgres_raw.duckdb",
+      "venv_python": "/opt/archway/venvs/postgres/bin/python",
+      "required_env": ["POSTGRES_READONLY_DSN"],
+      "schedule": {"cron": "0 */2 * * *", "jitter_seconds": 60},
+      "timeout_seconds": 900,
+      "incremental": {
+        "lookback_days": 2,
+        "tables": [
+          {"name": "app_orders", "primary_key": ["id"], "mode": "merge", "cursor_column": "updated_at"}
+        ]
+      }
+    },
+    {
+      "name": "recharge_main",
+      "provider": "recharge",
+      "kind": "archway_package",
+      "enabled": false,
+      "consumer_id": "example-store",
+      "account_id": "example-recharge",
+      "pipeline_name": "recharge_example_store_example_recharge_24f4957ba327fd57",
+      "dataset_name": "recharge_example_store_example_recharge_24f4957ba327fd57_raw",
+      "database_filename": "recharge_raw.duckdb",
+      "venv_python": "/opt/archway/venvs/recharge/bin/python",
+      "required_env": ["RECHARGE_API_TOKEN"],
+      "schedule": {"interval_seconds": 3600, "jitter_seconds": 60},
+      "timeout_seconds": 900,
+      "incremental": {"api_version": "2021-11", "lookback_days": 3}
+    },
+    {
+      "name": "gorgias_main",
+      "provider": "gorgias",
+      "kind": "archway_package",
+      "enabled": false,
+      "consumer_id": "example-store",
+      "account_id": "example-helpdesk",
+      "pipeline_name": "gorgias_68343441ebe5568091afada6",
+      "dataset_name": "gorgias_68343441ebe5568091afada6",
+      "database_filename": "gorgias_raw.duckdb",
+      "venv_python": "/opt/archway/venvs/gorgias/bin/python",
+      "required_env": ["GORGIAS_API_LOGIN", "GORGIAS_API_KEY"],
+      "schedule": {"interval_seconds": 3600, "jitter_seconds": 60},
+      "timeout_seconds": 900,
+      "incremental": {"base_url": "https://example-merchant.gorgias.com/", "lookback_days": 3}
+    },
+    {
+      "name": "okendo_main",
+      "provider": "okendo",
+      "kind": "archway_package",
+      "enabled": false,
+      "consumer_id": "example-store",
+      "account_id": "example-reviews-store",
+      "pipeline_name": "okendo_9b3cef58027644ce5f97ac72",
+      "dataset_name": "src_okendo",
+      "database_filename": "okendo_raw.duckdb",
+      "venv_python": "/opt/archway/venvs/okendo/bin/python",
+      "required_env": ["OKENDO_API_KEY"],
+      "schedule": {"cron": "45 */6 * * *", "jitter_seconds": 60},
+      "timeout_seconds": 900,
+      "incremental": {"base_url": "https://api.okendo.io/v1", "lookback_days": 7}
+    },
+    {
+      "name": "ga4_events_shadow",
+      "provider": "bigquery_export",
+      "kind": "archway_package",
+      "enabled": false,
+      "consumer_id": "example-store",
+      "account_id": "example-ga4-export",
+      "pipeline_name": "bq_export_65ede0c4280b3cb99f582b8d",
+      "dataset_name": "src_ga4_events",
+      "database_filename": "ga4_events_raw.duckdb",
+      "venv_python": "/opt/archway/venvs/bigquery_export/bin/python",
+      "required_env": [
+        "BIGQUERY_EXPORT_CLIENT_ID",
+        "BIGQUERY_EXPORT_CLIENT_SECRET",
+        "BIGQUERY_EXPORT_REFRESH_TOKEN"
+      ],
+      "schedule": {"cron": "0 7 * * *", "jitter_seconds": 120},
+      "timeout_seconds": 900,
+      "incremental": {
+        "source_project": "example-ga4-project",
+        "source_dataset": "analytics_000000001",
+        "table_prefix": "events_",
+        "lookback_days": 3,
+        "include_intraday": true,
+        "prune_graduated_intraday": true
+      }
+    },
+    {
+      "name": "custom_reviews_feed",
+      "provider": "dlt_source",
+      "kind": "dlt_source",
+      "enabled": false,
+      "consumer_id": "example-store",
+      "account_id": "example-custom-feed",
+      "pipeline_name": "custom_reviews_feed",
+      "dataset_name": "src_custom_reviews",
+      "database_filename": "custom_reviews_raw.duckdb",
+      "required_env": ["CUSTOM_REVIEWS_API_KEY"],
+      "schedule": {"cron": "20 3 * * *", "jitter_seconds": 60},
+      "timeout_seconds": 900,
+      "incremental": {"lookback_days": 1},
+      "source": {
+        "entrypoint": {"mode": "module", "module": "archway_custom_sources.reviews_feed"},
+        "args_template": [
+          "--mode", "{mode}",
+          "--start", "{chunk_start}",
+          "--end", "{chunk_end}",
+          "--dataset", "{dataset_name}",
+          "--database", "{database_path}",
+          "--state-root", "{state_root}",
+          "--result", "{result_path}"
+        ],
+        "probe_args": ["--probe"],
+        "readonly_asserted": true
+      }
+    }
+  ],
+  "store_views": {
+    "enabled": true,
+    "mode": "bootstrap_sql",
+    "catalog_filename": "store_catalog.duckdb",
+    "attach_sql_filename": "attach_store.sql",
+    "snapshot_filename": "store_analytics.duckdb",
+    "schema_map": {
+      "shopify_main": "shopify",
+      "klaviyo_main": "klaviyo",
+      "meta_ads_main": "meta_ads",
+      "google_ads_main": "google_ads",
+      "postgres_app": "app_db",
+      "recharge_main": "recharge",
+      "gorgias_main": "gorgias",
+      "okendo_main": "okendo",
+      "ga4_events_shadow": "ga4_events",
+      "custom_reviews_feed": "custom_reviews"
+    }
+  },
+  "reconcile": {
+    "enabled": true,
+    "schedule": {"cron": "30 8 * * 1", "jitter_seconds": 0},
+    "reference_kind": "bigquery",
+    "reference_env": ["GOOGLE_APPLICATION_CREDENTIALS"],
+    "checks": [
+      {
+        "name": "shopify_orders_row_parity",
+        "connector": "shopify_main",
+        "kind": "row_count_parity",
+        "duckdb_sql": "select count(*) from src_shopify.orders where created_at >= current_date - interval 7 day",
+        "reference_sql": "select count(*) from example_dataset.orders where created_at >= date_sub(current_date(), interval 7 day)",
+        "tolerance": 0
+      },
+      {
+        "name": "shopify_net_sales_parity",
+        "connector": "shopify_main",
+        "kind": "money_parity",
+        "duckdb_sql": "select coalesce(sum(total_price), 0) from src_shopify.orders where created_at >= current_date - interval 7 day",
+        "reference_sql": "select coalesce(sum(total_price), 0) from example_dataset.orders where created_at >= date_sub(current_date(), interval 7 day)",
+        "tolerance": 0.01
+      },
+      {
+        "name": "meta_ads_spend_parity",
+        "connector": "meta_ads_main",
+        "kind": "money_parity",
+        "duckdb_sql": "select coalesce(sum(spend), 0) from src_dlt_meta_ads.ads_insights where date_start >= current_date - interval 7 day",
+        "reference_sql": "select coalesce(sum(spend), 0) from example_dataset.meta_ads_insights where date_start >= date_sub(current_date(), interval 7 day)",
+        "tolerance": 0.5
+      }
+    ]
+  }
+}

@@ -1,0 +1,443 @@
+//! Honest, reproducible before-vs-after benchmarks for `archway-data` on synthetic fixtures.
+//!
+//! Every trial sample is retained and reported (median, nearest-rank p95, min, max), and
+//! every ratio carries a `faster` / `flat` / `slower` verdict; regressions are reported,
+//! never dropped.
+#![forbid(unsafe_code)]
+
+pub mod dag;
+pub mod fixtures;
+pub mod iceberg;
+pub mod parity;
+pub mod stats;
+pub mod store;
+pub mod worker;
+
+use serde::Serialize;
+
+/// Workload sizes. [`Config::full`] is the published benchmark; [`Config::quick`] is the
+/// smoke-test profile.
+#[derive(Debug, Clone, Serialize)]
+pub struct Config {
+    pub quick: bool,
+    pub trials: usize,
+    /// `(models, orders)` compiled-DAG workloads.
+    pub dag_workloads: Vec<(usize, usize)>,
+    pub worker_jobs: usize,
+    pub worker_import_seconds: Vec<f64>,
+    pub store_orders: usize,
+    pub iceberg_rows: Vec<usize>,
+}
+
+impl Config {
+    pub fn full() -> Self {
+        Self {
+            quick: false,
+            trials: 5,
+            dag_workloads: vec![(3, 50_000), (30, 50_000), (30, 500_000)],
+            worker_jobs: 5,
+            worker_import_seconds: vec![0.0, 0.25],
+            store_orders: 20_000,
+            iceberg_rows: vec![10_000, 50_000],
+        }
+    }
+
+    pub fn quick() -> Self {
+        Self {
+            quick: true,
+            trials: 2,
+            dag_workloads: vec![(3, 2_000), (30, 2_000)],
+            worker_jobs: 2,
+            worker_import_seconds: vec![0.0],
+            store_orders: 1_000,
+            iceberg_rows: vec![1_000, 2_000],
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Host {
+    pub os: &'static str,
+    pub arch: &'static str,
+    pub available_parallelism: usize,
+    pub default_dag_threads: usize,
+    pub profile: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Sections {
+    pub compiled_dag: Vec<dag::DagWorkload>,
+    pub worker_pool: Vec<worker::WorkerScenario>,
+    pub store_views: store::StoreViewsBench,
+    pub iceberg_export: Vec<iceberg::IcebergBench>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub schema: &'static str,
+    pub config: Config,
+    pub host: Host,
+    /// Every value-level parity check in every section passed. When `false` the CLI
+    /// still prints the full report, then exits non-zero.
+    pub parity_ok: bool,
+    /// Which checks failed (`section:item`); empty when `parity_ok`.
+    pub parity_failures: Vec<String>,
+    pub sections: Sections,
+    pub notes: Vec<&'static str>,
+}
+
+impl Report {
+    /// Process exit status for this report: `0` when every parity check passed, `3`
+    /// otherwise (the report itself is always emitted first).
+    pub fn exit_code(&self) -> i32 {
+        if self.parity_ok { 0 } else { 3 }
+    }
+}
+
+impl Sections {
+    /// Labels of every failed parity check.
+    pub fn parity_failures(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for w in &self.compiled_dag {
+            if !w.parity_ok {
+                out.push(format!("compiled_dag:{}", w.workload));
+            }
+        }
+        for sc in &self.worker_pool {
+            if !sc.parity_ok {
+                out.push(format!("worker_pool:{}", sc.scenario));
+            }
+        }
+        if !self.store_views.parity_ok {
+            out.push("store_views".into());
+            out.extend(
+                self.store_views
+                    .parity_failures
+                    .iter()
+                    .map(|f| format!("store_views:{f}")),
+            );
+        }
+        for i in &self.iceberg_export {
+            if !i.parity_ok {
+                out.push(format!("iceberg_export:{}_rows", i.rows));
+                out.extend(
+                    i.parity_failures
+                        .iter()
+                        .map(|f| format!("iceberg_export:{}_rows:{f}", i.rows)),
+                );
+            }
+        }
+        out
+    }
+}
+
+const NOTES: &[&str] = &[
+    "All fixtures are synthetic and generated locally; no network, credentials or customer data.",
+    "Every trial sample is retained in samples_ms; verdict is faster (>=1.05x), flat (0.95x..1.05x) or slower (<0.95x) on medians.",
+    "compiled_dag.baseline_legacy vs optimized is a profile comparison (comparison_kind), not a release-to-release measurement: the pre-M3 profile replayed through the current crate (load_and_verify + execute_compiled_dag_with_options(legacy): second AST verification, 1 DuckDB thread, per-statement auto-commit). It also pays the current crate's DAG clone + canonical hash and stamp-directory maintenance.",
+    "Parity is verified outside every timed interval and never dropped: compiled_dag compares every table and view of every variant's output (every run, including skip ticks) against the retained baseline output with bidirectional EXCEPT ALL + row counts; store_views reads every relation back through attach_store.sql and the snapshot file after the warm-up and after every timed trial, accumulating every mismatch; worker_pool compares status, rows_loaded and tables_touched of every job; iceberg_export re-reads the Parquet files after every trial, and a verifier parity error is recorded in parity_failures instead of aborting the report. Any failure sets parity_ok=false and the CLI exits non-zero after printing the report.",
+    "compiled_dag.optimized_with_stamp includes hashing the raw DB, its WAL and the published analytics DB to write the stamp; skip_if_unchanged includes loading and verifying compiled-dag.json, skip_if_unchanged_engine_only is the engine's own wall_ms for the skip tick.",
+    "compiled_dag.single_transaction_1_thread is an ablation: the optimized path pinned to 1 DuckDB thread, isolating the single-transaction batching from multi-threading.",
+    "Warm-ups: compiled_dag baseline_legacy, single_transaction_1_thread and optimized get one untimed run each; the stamped and skip variants are primed by the trial loop itself. worker_pool runs one untimed cold_subprocess job only; the pool variants get no separate warm-up. Trials of competing variants are interleaved.",
+    "worker_pool time.sleep stands in for dlt/duckdb/provider import cost (scenario name states the duration); interpreter_only has no simulated import. job1 and jobs_total are critical-path timings; prewarmed_pool.job1 excludes the prewarm call (it runs before the sync tick), which is reported in prewarm and, inclusively, in prewarm_plus_jobs_total. cold_spawns_per_trial and prewarm_spawns_per_trial list every trial.",
+    "Speedup ratios are computed from unrounded medians and then rounded; a zero-duration median yields ratio null and verdict unresolved.",
+    "store_views compares two output modes of the current engine; it is not a before/after measurement.",
+    "iceberg_export has no pre-M3 baseline in this lane; absolute throughput only. Parity verification re-reads every Parquet file and diffs both directions with EXCEPT ALL.",
+];
+
+/// A fault-injection callback: `(trial, path)`.
+pub type FaultHook = Box<dyn Fn(usize, &std::path::Path) -> Result<(), String>>;
+
+/// Test seams for proving that parity failures are reported, never hidden. The shipped
+/// binary always uses [`Faults::default`] (no hooks).
+#[derive(Default)]
+pub struct Faults {
+    /// Called with the snapshot file after each timed store-views trial, before its
+    /// parity check.
+    pub store_after_trial: Option<FaultHook>,
+    /// Called with the source DB after each Iceberg publish, before its verification.
+    pub iceberg_after_publish: Option<FaultHook>,
+}
+
+pub fn run(config: Config) -> Result<Report, String> {
+    run_with(config, &Faults::default())
+}
+
+/// [`run`] with fault hooks.
+pub fn run_with(config: Config, faults: &Faults) -> Result<Report, String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .map_err(fixtures::err)?;
+    let none = |_: usize, _: &std::path::Path| Ok(());
+    let sections = Sections {
+        compiled_dag: dag::run(&config)?,
+        worker_pool: worker::run(&config, &rt)?,
+        store_views: store::run_with(
+            &config,
+            faults.store_after_trial.as_deref().unwrap_or(&none),
+        )?,
+        iceberg_export: iceberg::run_with(
+            &config,
+            faults.iceberg_after_publish.as_deref().unwrap_or(&none),
+        )?,
+    };
+    let parity_failures = sections.parity_failures();
+    Ok(Report {
+        schema: "archway.bench-report/1",
+        parity_ok: parity_failures.is_empty(),
+        parity_failures,
+        host: Host {
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            available_parallelism: std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get),
+            default_dag_threads: archway_data_engine::default_stage_threads(),
+            profile: if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            },
+        },
+        config,
+        sections,
+        notes: NOTES.to_vec(),
+    })
+}
+
+const USAGE: &str = "usage: archway-data-bench [--json] [--quick]";
+
+/// The whole CLI: parse `args`, run with `faults`, write the report to `out` and
+/// diagnostics to `diag`, and return the process exit status: `0` when every parity
+/// check passed, `3` when the full report was written but a parity check failed, `1` when
+/// the benchmark could not run, `2` for a usage error.
+pub fn cli_main(
+    args: impl IntoIterator<Item = String>,
+    faults: &Faults,
+    out: &mut dyn std::io::Write,
+    diag: &mut dyn std::io::Write,
+) -> i32 {
+    let (mut json, mut quick) = (false, false);
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--quick" => quick = true,
+            "-h" | "--help" => {
+                let _ = writeln!(out, "{USAGE}");
+                return 0;
+            }
+            other => {
+                let _ = writeln!(diag, "unknown argument {other:?}; {USAGE}");
+                return 2;
+            }
+        }
+    }
+    let config = if quick {
+        Config::quick()
+    } else {
+        Config::full()
+    };
+    let report = match run_with(config, faults) {
+        Ok(report) => report,
+        Err(e) => {
+            let _ = writeln!(diag, "benchmark failed: {e}");
+            return 1;
+        }
+    };
+    let text = if json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(text) => format!("{text}\n"),
+            Err(e) => {
+                let _ = writeln!(diag, "cannot encode report: {e}");
+                return 1;
+            }
+        }
+    } else {
+        summary(&report)
+    };
+    // The full report is always emitted first; a parity failure then fails the run.
+    if out
+        .write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        return 1;
+    }
+    if report.exit_code() != 0 {
+        let _ = writeln!(diag, "parity check failed: {:?}", report.parity_failures);
+    }
+    report.exit_code()
+}
+
+/// Plain-text summary of the medians and ratios.
+pub fn summary(report: &Report) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let s = &report.sections;
+    let _ = writeln!(
+        out,
+        "archway-data bench ({} profile, {} trials) parity: {}",
+        report.host.profile,
+        report.config.trials,
+        if report.parity_ok {
+            "ok".to_string()
+        } else {
+            format!("FAILED {:?}", report.parity_failures)
+        }
+    );
+    for w in &s.compiled_dag {
+        let _ = writeln!(
+            out,
+            "\n[compiled_dag] {} ({} tables, {} views; profile comparison)\n  baseline {:.1} ms | single-tx 1 thread {:.1} ms | optimized {:.1} ms | +stamp {:.1} ms | skip {:.3} ms (engine {:.3} ms)\n  verify double {:.3} ms | single {:.3} ms | value parity: {}",
+            w.workload,
+            w.tables_created,
+            w.views_created,
+            w.baseline_legacy.median_ms,
+            w.single_transaction_1_thread.median_ms,
+            w.optimized.median_ms,
+            w.optimized_with_stamp.median_ms,
+            w.skip_if_unchanged.median_ms,
+            w.skip_if_unchanged_engine_only.median_ms,
+            w.verify_double_parse.median_ms,
+            w.verify_single_parse.median_ms,
+            w.parity_ok
+        );
+        for sp in &w.speedups {
+            let _ = writeln!(out, "  {}", speedup_line(sp));
+        }
+    }
+    for sc in &s.worker_pool {
+        let _ = writeln!(
+            out,
+            "\n[worker_pool] {} ({} jobs/trial; result parity: {})",
+            sc.scenario, sc.jobs_per_trial, sc.parity_ok
+        );
+        for v in &sc.variants {
+            let _ = writeln!(
+                out,
+                "  {:16} job1 {:.1} ms | total {:.1} ms{} | cold spawns/trial {:?}",
+                v.variant,
+                v.job1.median_ms,
+                v.jobs_total.median_ms,
+                match (&v.prewarm, &v.prewarm_plus_jobs_total) {
+                    (Some(p), Some(i)) => format!(
+                        " | prewarm {:.1} ms | prewarm+jobs {:.1} ms",
+                        p.median_ms, i.median_ms
+                    ),
+                    _ => String::new(),
+                },
+                v.cold_spawns_per_trial
+            );
+        }
+        for sp in &sc.speedups {
+            let _ = writeln!(out, "  {}", speedup_line(sp));
+        }
+    }
+    let sv = &s.store_views;
+    let _ = writeln!(
+        out,
+        "\n[store_views] {} connectors x {} orders: bootstrap_sql {:.1} ms | snapshot_copy {:.1} ms | mode parity: {}",
+        sv.connectors,
+        sv.orders_per_connector,
+        sv.bootstrap_sql.median_ms,
+        sv.snapshot_copy.median_ms,
+        sv.parity_ok
+    );
+    for i in &s.iceberg_export {
+        let _ = writeln!(
+            out,
+            "\n[iceberg_export] {} rows: publish {:.1} ms ({:.0} rows/s, {:.2} MB/s) | parity {:.1} ms | parity ok: {}",
+            i.rows,
+            i.publish.median_ms,
+            i.rows_per_sec,
+            i.mb_per_sec,
+            i.parity_verification.median_ms,
+            i.parity_ok
+        );
+    }
+    out
+}
+
+fn speedup_line(sp: &stats::Speedup) -> String {
+    match sp.ratio {
+        Some(r) => format!(
+            "{} -> {}: {r:.2}x ({})",
+            sp.baseline, sp.candidate, sp.verdict
+        ),
+        None => format!("{} -> {}: n/a ({})", sp.baseline, sp.candidate, sp.verdict),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stats::Stats;
+
+    fn report(sections: Sections) -> Report {
+        let parity_failures = sections.parity_failures();
+        Report {
+            schema: "archway.bench-report/1",
+            config: Config::quick(),
+            host: Host {
+                os: "test",
+                arch: "test",
+                available_parallelism: 1,
+                default_dag_threads: 1,
+                profile: "debug",
+            },
+            parity_ok: parity_failures.is_empty(),
+            parity_failures,
+            sections,
+            notes: Vec::new(),
+        }
+    }
+
+    fn store(parity_ok: bool) -> store::StoreViewsBench {
+        store::StoreViewsBench {
+            connectors: 3,
+            orders_per_connector: 1,
+            bootstrap_sql: Stats::from_samples(vec![1.0]),
+            snapshot_copy: Stats::from_samples(vec![1.0]),
+            bootstrap_catalog_bytes: 1,
+            snapshot_bytes: 1,
+            parity: Vec::new(),
+            revenue_sums: Vec::new(),
+            parity_failures: if parity_ok {
+                Vec::new()
+            } else {
+                vec!["trial 1: injected".into()]
+            },
+            parity_ok,
+            speedups: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn any_parity_failure_fails_the_exit_code_but_keeps_the_report() {
+        let ok = report(Sections {
+            compiled_dag: Vec::new(),
+            worker_pool: Vec::new(),
+            store_views: store(true),
+            iceberg_export: Vec::new(),
+        });
+        assert!(ok.parity_ok);
+        assert_eq!(ok.exit_code(), 0);
+        let bad = report(Sections {
+            compiled_dag: Vec::new(),
+            worker_pool: Vec::new(),
+            store_views: store(false),
+            iceberg_export: Vec::new(),
+        });
+        assert!(!bad.parity_ok);
+        assert_eq!(
+            bad.parity_failures,
+            ["store_views", "store_views:trial 1: injected"]
+        );
+        assert_eq!(bad.exit_code(), 3);
+        // The failing report still serializes in full.
+        let json = serde_json::to_value(&bad).unwrap();
+        assert_eq!(json["parity_ok"], false);
+        assert!(json["sections"]["store_views"].is_object());
+    }
+}

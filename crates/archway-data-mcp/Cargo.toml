@@ -1,0 +1,30 @@
+[package]
+name = "archway-data-mcp"
+description = "Governed native Rust MCP server for archway-data (archway.agent-surface.v1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+archway-data-core = { path = "../archway-data-core" }
+archway-data-engine = { path = "../archway-data-engine" }
+archway-data-ledger = { path = "../archway-data-ledger" }
+archway-data-manifest = { path = "../archway-data-manifest" }
+archway-data-ops = { path = "../archway-data-ops" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+duckdb = { version = "1", features = ["bundled"] }
+libc = "0.2"
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "io-util", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "io-util", "time"] }
+
+[lints]
+workspace = true

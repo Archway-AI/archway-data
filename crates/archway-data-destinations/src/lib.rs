@@ -1,0 +1,333 @@
+//! Unified destination backends for `archway-data`.
+//!
+//! Every backend implements [`DestinationBackend`] and returns an
+//! `archway.destination-publish/1` [`DestinationPublishReceipt`]:
+//!
+//! | kind       | backend                         | capability                         |
+//! |------------|---------------------------------|------------------------------------|
+//! | `duckdb`   | [`DuckDbDestination`]           | `ActiveLocal` (data already resident) |
+//! | `iceberg`  | [`IcebergParquetDestination`]   | `ActiveLocal` (local catalog + warehouse) / `PreflightOnly` (remote catalog or object store) |
+//! | `clickhouse`, `snowflake` | [ClickHouseDestination], [SnowflakeDestination] | `ActiveWithTransport` / `PreflightOnly` |
+//! | `parquet_lake` | [ParquetLakeDestination] | `ActiveLocal` or remote via transport |
+//! | `ducklake` | [`DuckLakeDestination`]         | `ActiveLocal` (SQLite) or `ActiveWithTransport` (Postgres) |
+//! | `postgres` | [`PostgresDestination`]         | `ActiveWithTransport` / `PreflightOnly` |
+//! | `bigquery` | [`BigQueryDestination`]         | `ActiveWithTransport` / `PreflightOnly` |
+//!
+//! [`DestinationRouter`] maps a manifest [`archway_data_manifest::DestinationSpec`] to its
+//! backend with no silent fallbacks and scrubs every error of the destination's secrets.
+//! Credentials are read only from an explicit scoped environment map, never the process
+//! environment.
+//!
+//! Every publish carries a durable `publish_id` (generated UUIDv4 or a caller-supplied
+//! idempotency key) and reads its source exclusively through one [`PinnedSource`]
+//! snapshot captured under the source's shared operation lock.
+#![forbid(unsafe_code)]
+
+pub mod auto_publish;
+mod avro;
+pub mod bigquery;
+pub mod clickhouse;
+pub mod duckdb_native;
+pub mod ducklake;
+pub mod error;
+pub mod export;
+pub mod fingerprint;
+pub mod iceberg;
+pub mod parquet_lake;
+pub mod postgres;
+pub mod router;
+pub mod snowflake;
+pub mod util;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+pub use auto_publish::{
+    AutoPublishReport, PublishTarget, TargetPublishOutcome, publish_to_targets,
+};
+pub use bigquery::{
+    BigQueryCopyJob, BigQueryDestination, BigQueryJobOutcome, BigQueryLoadJob, BigQueryTransport,
+    BigQueryTransportError, InMemoryBigQueryTransport, WriteDisposition,
+};
+pub use clickhouse::{
+    ClickHouseConfig, ClickHouseDestination, ClickHouseTransport, InMemoryClickHouseTransport,
+};
+pub use duckdb_native::DuckDbDestination;
+pub use ducklake::{
+    DUCKLAKE_CATALOG_FILENAME, DuckLakeCatalog, DuckLakeDataFile, DuckLakeDestination,
+    DuckLakeSnapshot,
+};
+pub use ducklake::{DuckLakeCatalogTransport, InMemoryDuckLakeCatalogTransport};
+pub use error::{DestinationError, Result, TransportError, TransportErrorCode, TransportFailure};
+pub use export::{SourceColumn, SourceTable, inspect_source, parquet_row_count, source_row_count};
+pub use fingerprint::{FingerprintTable, request_fingerprint};
+pub use iceberg::{
+    IcebergDataFile, IcebergFaultPoint, IcebergField, IcebergNamespaceCommit, IcebergParityReport,
+    IcebergParquetDestination, IcebergRows, IcebergTableSnapshot, NamespaceTableEntry,
+    NamespaceTableStatus, read_iceberg_rows, read_iceberg_snapshot_at,
+    read_iceberg_snapshot_metadata, read_namespace_commit, verify_iceberg_table_parity,
+    verify_namespace_pointers,
+};
+pub use parquet_lake::{
+    LocalParquetObjectTransport, ParquetCompression, ParquetLakeConfig, ParquetLakeDestination,
+    ParquetObjectTransport,
+};
+pub use postgres::{
+    InMemoryPostgresTransport, PostgresColumn, PostgresDestination, PostgresOp, PostgresStatement,
+    PostgresTableNames, PostgresTransport, PostgresTransportError, RowBatch,
+};
+pub use router::{DestinationRouter, ExtendedDestinationSpec, RoutedDestination};
+pub use snowflake::{
+    InMemorySnowflakeTransport, SnowflakeConfig, SnowflakeDestination, SnowflakeTransport,
+};
+pub use util::{PinnedSource, StorageLocation, is_safe_identifier, is_valid_publish_id};
+
+pub(crate) type SharedTransport<T> = Arc<std::sync::Mutex<Box<T>>>;
+
+pub(crate) fn share<T: ?Sized>(transport: Box<T>) -> SharedTransport<T> {
+    Arc::new(std::sync::Mutex::new(transport))
+}
+
+/// Schema id of [`DestinationPublishReceipt`].
+pub const DESTINATION_PUBLISH_SCHEMA: &str = "archway.destination-publish/1";
+
+/// What a backend can do in this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DestinationCapability {
+    /// Publishes to local storage with no network dependency.
+    ActiveLocal,
+    /// Publishes through a configured transport (network client).
+    ActiveWithTransport,
+    /// Only validates configuration; `publish` fails closed.
+    PreflightOnly,
+}
+
+pub use archway_data_manifest::PublishWriteMode as WriteMode;
+
+/// What to publish: tables from one connector's verified source DuckDB file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinationPublishRequest {
+    /// Connector name (ASCII SQL identifier; Iceberg namespace / BigQuery dataset / Postgres schema suffix).
+    pub connector_name: String,
+    /// The connector's source DuckDB file (opened read-only).
+    pub source_duckdb: PathBuf,
+    /// Source schema (default `main`).
+    pub source_schema: String,
+    /// Tables to publish; `None` publishes every base table except `_dlt_*`.
+    pub tables: Option<Vec<String>>,
+    /// Replace or append.
+    pub write_mode: WriteMode,
+    /// Durable publish / idempotency id (`[A-Za-z0-9_-]{1,64}`). [`Self::new`] generates a
+    /// UUIDv4; retrying the *same* request (or one built with the same
+    /// [`Self::with_publish_id`]) lets Postgres / BigQuery skip work already committed.
+    pub publish_id: String,
+    /// Test hook run after the source snapshot is pinned and before export.
+    #[doc(hidden)]
+    pub after_snapshot_hook: SnapshotHook,
+}
+
+/// Callback invoked with the *original* source path once the source is pinned.
+#[derive(Clone, Default)]
+pub struct SnapshotHook(pub Option<SnapshotHookFn>);
+
+/// Shared callback type held by [`SnapshotHook`].
+pub type SnapshotHookFn = Arc<dyn Fn(&Path) + Send + Sync>;
+
+impl std::fmt::Debug for SnapshotHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "SnapshotHook(set)"
+        } else {
+            "SnapshotHook(none)"
+        })
+    }
+}
+
+impl PartialEq for SnapshotHook {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SnapshotHook {}
+
+impl DestinationPublishRequest {
+    /// Publish every table of `main` in `source_duckdb`, replacing destination contents,
+    /// under a freshly generated UUIDv4 `publish_id`.
+    pub fn new(connector_name: impl Into<String>, source_duckdb: impl Into<PathBuf>) -> Self {
+        let connector_name = connector_name.into();
+        DestinationPublishRequest {
+            publish_id: util::derive_uuid(&connector_name),
+            connector_name,
+            source_duckdb: source_duckdb.into(),
+            source_schema: "main".into(),
+            tables: None,
+            write_mode: WriteMode::Replace,
+            after_snapshot_hook: SnapshotHook::default(),
+        }
+    }
+
+    /// Use a caller-supplied idempotency key as the publish id.
+    #[must_use]
+    pub fn with_publish_id(mut self, publish_id: impl Into<String>) -> Self {
+        self.publish_id = publish_id.into();
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_after_snapshot_hook(
+        mut self,
+        hook: impl Fn(&Path) + Send + Sync + 'static,
+    ) -> Self {
+        self.after_snapshot_hook = SnapshotHook(Some(Arc::new(hook)));
+        self
+    }
+
+    /// Pin the source and run the test hook (if any).
+    pub(crate) fn pin_source(&self) -> Result<PinnedSource> {
+        let pinned = PinnedSource::capture(&self.source_duckdb)?;
+        if let Some(hook) = &self.after_snapshot_hook.0 {
+            hook(&self.source_duckdb);
+        }
+        Ok(pinned)
+    }
+
+    /// Restrict the publish to `tables`.
+    #[must_use]
+    pub fn with_tables<I: IntoIterator<Item = S>, S: Into<String>>(mut self, tables: I) -> Self {
+        self.tables = Some(tables.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Set the write mode.
+    #[must_use]
+    pub fn with_write_mode(mut self, mode: WriteMode) -> Self {
+        self.write_mode = mode;
+        self
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        util::require_identifier("connector_name", &self.connector_name)?;
+        util::require_identifier("source_schema", &self.source_schema)?;
+        if !util::is_valid_publish_id(&self.publish_id) {
+            return Err(DestinationError::InvalidConfig(
+                "publish_id must match [A-Za-z0-9_-]{1,64}".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `archway.destination-publish/1` receipt. Contains names, counts, paths and checksums
+/// only: never secrets or row data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestinationPublishReceipt {
+    /// Always [`DESTINATION_PUBLISH_SCHEMA`].
+    pub schema: String,
+    /// Backend identifier from [`DestinationBackend::kind`].
+    pub destination_kind: String,
+    /// Connector name.
+    pub connector_name: String,
+    /// Destination snapshot / run id.
+    pub snapshot_id: String,
+    /// The publish / idempotency id this receipt belongs to.
+    #[serde(default)]
+    pub publish_id: String,
+    /// True when the destination had already committed this `publish_id` and nothing was
+    /// re-applied (idempotent retry).
+    #[serde(default)]
+    pub replayed: bool,
+    /// Tables published, in publish order.
+    pub tables_published: Vec<String>,
+    /// Total rows exported.
+    pub rows_exported: u64,
+    /// Total bytes written: data files plus every metadata artifact the publish created
+    /// (Iceberg: Parquet + Avro manifests + Avro manifest lists + table metadata JSON +
+    /// namespace commit record; DuckLake: newly placed Parquet; Postgres: SQL payload;
+    /// BigQuery: staged Parquet shipped by load jobs).
+    pub bytes_written: u64,
+    /// Destination manifest / catalog path, when one exists locally.
+    pub manifest_path: Option<String>,
+    /// Wall-clock duration in milliseconds.
+    pub wall_ms: u64,
+    /// SHA-256 checksums keyed by published artifact (relative path or table).
+    pub checksums: BTreeMap<String, String>,
+    /// Per-table outcome (`committed`, `already_committed`, ...).
+    #[serde(default)]
+    pub table_outcomes: BTreeMap<String, String>,
+    /// Non-fatal issues after the commit point (e.g. best-effort staging cleanup failures).
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl DestinationPublishReceipt {
+    pub(crate) fn scrub(&mut self, secrets: &[String]) {
+        use archway_data_core::scrub_str;
+        if secrets.is_empty() {
+            return;
+        }
+        for field in [
+            &mut self.connector_name,
+            &mut self.publish_id,
+            &mut self.snapshot_id,
+        ]
+        .into_iter()
+        .chain(&mut self.tables_published)
+        .chain(&mut self.manifest_path)
+        .chain(&mut self.warnings)
+        {
+            *field = scrub_str(field, secrets);
+        }
+        for map in [&mut self.checksums, &mut self.table_outcomes] {
+            *map = std::mem::take(map)
+                .into_iter()
+                .map(|(key, value)| (scrub_str(&key, secrets), value))
+                .collect();
+        }
+    }
+
+    pub(crate) fn new(
+        kind: &str,
+        request: &DestinationPublishRequest,
+        snapshot_id: String,
+    ) -> Self {
+        DestinationPublishReceipt {
+            schema: DESTINATION_PUBLISH_SCHEMA.into(),
+            destination_kind: kind.into(),
+            connector_name: request.connector_name.clone(),
+            snapshot_id,
+            publish_id: request.publish_id.clone(),
+            replayed: false,
+            tables_published: Vec::new(),
+            rows_exported: 0,
+            bytes_written: 0,
+            manifest_path: None,
+            wall_ms: 0,
+            checksums: BTreeMap::new(),
+            table_outcomes: BTreeMap::new(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// A publishable destination.
+pub trait DestinationBackend {
+    /// Manifest destination kind.
+    fn kind(&self) -> &'static str;
+    /// What this backend can do in this process.
+    fn capability(&self) -> DestinationCapability;
+    /// Validate configuration and credentials shape without moving data.
+    fn preflight(&self) -> Result<()>;
+    /// Publish the request's tables; fails closed on any error.
+    fn publish(&mut self, request: &DestinationPublishRequest)
+    -> Result<DestinationPublishReceipt>;
+}

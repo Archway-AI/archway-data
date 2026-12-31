@@ -1,0 +1,12 @@
+.git/
+.github/
+docs/
+**/*.pem
+**/*.key
+**/receipts/
+**/target/
+**/.env*
+**/*.duckdb*
+**/*.sqlite3*
+**/.venv/
+**/__pycache__/

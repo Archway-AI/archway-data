@@ -1,0 +1,160 @@
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::Path,
+};
+
+use archway_data_rest::{
+    RestError, RestSourceSpec, init_project, list_builtin_packs, scaffold_destination_plugin,
+    scaffold_rest_source, test_rest_source_offline,
+};
+use serde_json::{Value, json};
+
+fn check_private(dir: &Path, files: &[std::path::PathBuf]) {
+    assert_eq!(
+        fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for path in files {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_generated_template_replays_with_no_external_credentials() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let packs = list_builtin_packs();
+    for template in packs.iter().map(|p| Some(p.name.as_str())).chain([None]) {
+        let scaffold = scaffold_rest_source("local_copy", template, &root, true).unwrap();
+        check_private(&scaffold.directory, &scaffold.files);
+        assert_eq!(scaffold.files.len(), 4);
+        let fixtures = scaffold.directory.join("fixtures");
+        let file = scaffold.directory.join("source.rest.json");
+        let source: RestSourceSpec = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(source.name, "local_copy");
+        let report = test_rest_source_offline(&file, &fixtures).await.unwrap();
+        assert!(report.passed && report.secrets_scrubbed);
+        assert_eq!(report.probe.requests_made, 1);
+        assert_eq!(report.first_sync.rows_loaded, source.streams.len() as u64);
+        assert_eq!(report.streams.len(), source.streams.len());
+        for stream in report.streams {
+            assert_eq!(stream.rows_after_first, 1);
+            assert_eq!(stream.rows_after_second, 1);
+            assert_eq!(stream.duplicate_merge_keys, 0);
+            assert_ne!(stream.cursor_persisted, Some(false));
+        }
+    }
+}
+
+#[tokio::test]
+async fn offline_overrides_oauth_and_serves_numbered_pages_with_duplicate_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let scaffold = scaffold_rest_source("offline", None, &root, false).unwrap();
+    let fixtures = scaffold.directory.join("fixtures");
+    let file = scaffold.directory.join("source.rest.json");
+    let mut source: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    source["auth"] = json!({"type":"oauth2_refresh_token","token_url":"https://offline.invalid/token",
+        "client_id_env":"CLIENT_ID","client_secret_env":"CLIENT_SECRET","refresh_token_env":"REFRESH"});
+    fs::write(&file, source.to_string()).unwrap();
+    for (n, ids, next) in [(1, vec![1, 2], Some("p2")), (2, vec![2, 3], None)] {
+        let rows = ids
+            .into_iter()
+            .map(|id| json!({"id":id,"updatedAt":format!("2026-01-0{n}T12:00:00Z")}))
+            .collect::<Vec<_>>();
+        fs::write(
+            fixtures.join(format!("items_page{n}.json")),
+            json!({"results":rows,"next":next}).to_string(),
+        )
+        .unwrap();
+    }
+    let report = test_rest_source_offline(&file, &fixtures).await.unwrap();
+    assert!(report.passed);
+    assert_eq!(report.probe.records_found, 2);
+    assert_eq!(report.first_sync.requests_made, 3);
+    assert_eq!(report.second_sync.pages_fetched, 2);
+    assert_eq!(report.streams[0].rows_after_second, 3);
+    assert_eq!(report.streams[0].cursor_persisted, Some(true));
+    assert!(
+        !serde_json::to_string(&report)
+            .unwrap()
+            .contains("test-offline")
+    );
+}
+
+#[test]
+fn project_includes_only_requested_packs_and_blank_environment_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let dir = root.join("new");
+    let packs = ["github", "posthog"];
+    let project = init_project(&dir, "merchant-1", &packs, false).unwrap();
+    check_private(&dir, &project.files);
+    assert_eq!(project.files.len(), 5);
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(&project.manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest["merchant_id"], "merchant-1");
+    for (i, name) in packs.iter().enumerate() {
+        let entry = &manifest["connectors"][i];
+        let bytes = fs::read(dir.join(entry["spec_path"].as_str().unwrap())).unwrap();
+        let spec: RestSourceSpec = serde_json::from_slice(&bytes).unwrap();
+        spec.validate().unwrap();
+        assert_eq!(spec.name, *name);
+        assert_eq!(entry["required_env"], json!(spec.secret_env_names()));
+    }
+    assert_eq!(
+        fs::read_to_string(dir.join(".env.example")).unwrap(),
+        "GITHUB_TOKEN=\nPOSTHOG_API_KEY=\n"
+    );
+    assert!(init_project(&dir, "tenant", &packs, false).is_err());
+    assert!(init_project(&dir, "tenant", &["posthog", "missing"], true).is_err());
+    assert!(init_project(&dir, "tenant", &["github", "github"], true).is_err());
+    assert!(init_project(&dir, "tenant", &packs, true).is_ok());
+}
+
+#[test]
+fn force_preflights_all_files_and_rejects_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let report = scaffold_destination_plugin("warehouse", &root, false).unwrap();
+    check_private(&report.directory, &report.files);
+    assert_eq!(report.files.len(), 3);
+    let file = report.directory.join("destination.config.json");
+    fs::write(&file, "custom").unwrap();
+    assert!(matches!(
+        scaffold_destination_plugin("warehouse", &root, false),
+        Err(RestError::Exists)
+    ));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "custom");
+    scaffold_destination_plugin("warehouse", &root, true).unwrap();
+    assert!(fs::read_to_string(&file).unwrap().contains("warehouse"));
+    let output = root.join("source");
+    fs::create_dir(&output).unwrap();
+    symlink(&file, output.join("README.md")).unwrap();
+    assert!(scaffold_rest_source("source", None, &root, true).is_err());
+    assert!(!output.join("source.rest.json").exists());
+    symlink(&output, root.join("link")).unwrap();
+    assert!(scaffold_destination_plugin("link", &root, true).is_err());
+    assert!(scaffold_rest_source("../escape", None, &root, true).is_err());
+}
+
+#[tokio::test]
+async fn reference_example_replays_as_written() {
+    let doc = include_str!("../../../docs/declarative-rest-sources.md");
+    let mut examples = doc
+        .split("```json\n")
+        .skip(1)
+        .map(|s| s.split_once("```").unwrap().0);
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let path = root.join("source.rest.json");
+    fs::write(&path, examples.next().unwrap()).unwrap();
+    fs::write(root.join("page1.json"), examples.next().unwrap()).unwrap();
+    let report = test_rest_source_offline(&path, &root).await.unwrap();
+    assert!(report.passed);
+    assert_eq!(report.streams[0].rows_after_second, 1);
+}

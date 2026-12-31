@@ -1,0 +1,159 @@
+//! Independent destination commits in caller order.
+use std::{collections::BTreeMap, path::Path, time::Instant};
+
+use archway_data_core::scrub_str;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    DestinationBackend, DestinationError, DestinationPublishReceipt, DestinationPublishRequest,
+    DestinationRouter, ExtendedDestinationSpec, WriteMode, util::sha256_hex,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishTarget<S = ExtendedDestinationSpec> {
+    pub name: String,
+    pub spec: S,
+    pub write_mode: WriteMode,
+    pub tables: Option<Vec<String>>,
+    pub required: bool,
+}
+
+/// A batch may share a router or attach a distinct transport for each target.
+/// Gather secrets across the whole batch before publishing any target.
+pub trait TargetPublisher {
+    type Spec;
+
+    fn secrets(&self, spec: &Self::Spec) -> Vec<String>;
+    fn publish_target(
+        &mut self,
+        spec: &Self::Spec,
+        request: DestinationPublishRequest,
+    ) -> crate::Result<DestinationPublishReceipt>;
+}
+
+impl TargetPublisher for DestinationRouter {
+    type Spec = ExtendedDestinationSpec;
+
+    fn secrets(&self, spec: &Self::Spec) -> Vec<String> {
+        self.extended_secrets(spec)
+    }
+
+    fn publish_target(
+        &mut self,
+        spec: &Self::Spec,
+        request: DestinationPublishRequest,
+    ) -> crate::Result<DestinationPublishReceipt> {
+        self.route_extended(spec)?.publish(&request)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetPublishOutcome {
+    pub name: String,
+    pub publish_id: String,
+    pub required: bool,
+    pub ok: bool,
+    pub receipt: Option<DestinationPublishReceipt>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoPublishReport {
+    pub schema: String,
+    pub run_id: String,
+    pub connector_name: String,
+    pub targets_ok: usize,
+    pub targets_failed: usize,
+    pub all_required_ok: bool,
+    pub results: Vec<TargetPublishOutcome>,
+    pub total_wall_ms: u64,
+}
+
+pub fn target_publish_id(run_id: &str, name: &str) -> String {
+    let raw = format!("{run_id}_{name}");
+    let prefix: String = raw
+        .chars()
+        .take(31)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let digest = sha256_hex(format!("{}:{raw}", run_id.len()).as_bytes());
+    format!("{prefix}_{}", &digest[..32])
+}
+
+pub fn publish_to_targets<P: TargetPublisher>(
+    connector_name: &str,
+    source_duckdb: impl AsRef<Path>,
+    run_id: &str,
+    targets: &[PublishTarget<P::Spec>],
+    router: &mut P,
+) -> AutoPublishReport {
+    let start = Instant::now();
+    let mut secrets = Vec::new();
+    let mut counts = BTreeMap::new();
+    for target in targets {
+        secrets.extend(router.secrets(&target.spec));
+        *counts.entry(target.name.as_str()).or_insert(0) += 1;
+    }
+    let scrub = |s: &str| scrub_str(s, &secrets);
+    let mut results = Vec::with_capacity(targets.len());
+    for target in targets {
+        let id = target_publish_id(run_id, &target.name);
+        let result = if run_id.trim().is_empty()
+            || target.name.trim().is_empty()
+            || counts[target.name.as_str()] != 1
+        {
+            Err(DestinationError::InvalidConfig(
+                "expected a nonempty run id and unique nonempty target names".into(),
+            ))
+        } else {
+            let mut request =
+                DestinationPublishRequest::new(connector_name, source_duckdb.as_ref())
+                    .with_publish_id(&id)
+                    .with_write_mode(target.write_mode);
+            request.tables.clone_from(&target.tables);
+            router.publish_target(&target.spec, request)
+        };
+        let (receipt, error) = match result {
+            Ok(mut receipt) => {
+                receipt.scrub(&secrets);
+                (Some(receipt), None)
+            }
+            Err(e) => (None, Some(scrub(&e.to_string()))),
+        };
+        results.push(TargetPublishOutcome {
+            name: scrub(&target.name),
+            publish_id: scrub(&id),
+            required: target.required,
+            ok: receipt.is_some(),
+            receipt,
+            error,
+        });
+    }
+    let targets_ok = results.iter().filter(|r| r.ok).count();
+    AutoPublishReport {
+        schema: "archway.auto-publish/1".into(),
+        run_id: scrub(run_id),
+        connector_name: scrub(connector_name),
+        targets_ok,
+        targets_failed: results.len() - targets_ok,
+        all_required_ok: results.iter().all(|r| !r.required || r.ok),
+        results,
+        total_wall_ms: start.elapsed().as_millis() as u64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target_publish_id;
+
+    #[test]
+    fn target_ids_distinguish_run_and_name_boundaries() {
+        assert_ne!(target_publish_id("a_b", "c"), target_publish_id("a", "b_c"));
+    }
+}
