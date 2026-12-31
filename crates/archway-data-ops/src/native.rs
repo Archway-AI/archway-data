@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use archway_data_core::{read_regular_file_bounded, refuse_symlink_components};
@@ -14,11 +15,13 @@ use crate::OpsError;
 const MAX_SOURCE_SPEC_BYTES: usize = 256 * 1024;
 
 /// Run a CDC tick under the caller's exclusive DuckDB operation lock.
+/// For snapshots, the caller must direct tempfile to the same private staging directory.
 pub async fn sync_pg_cdc_to_path(
     spec: &PgCdcSpec,
     env: &BTreeMap<String, String>,
     path: &Path,
     dataset: &str,
+    staging: Option<&Path>,
 ) -> Result<PgCdcReceipt, SqlSourceError> {
     let protect = || {
         archway_data_core::fs_safe::protect_duckdb_files(path)
@@ -34,10 +37,14 @@ pub async fn sync_pg_cdc_to_path(
     let mut db = Connection::open_with_flags(path, config)?;
     protect()?;
     if spec.snapshot_mode != CdcSnapshotMode::Never {
-        // PostgreSQL snapshots stage COPY responses in NamedTempFile::new().
-        let temp = std::env::temp_dir()
+        let temp = staging
+            .ok_or(SqlSourceError::Io)?
             .canonicalize()
             .map_err(|_| SqlSourceError::Io)?;
+        let metadata = temp.metadata().map_err(|_| SqlSourceError::Io)?;
+        if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(SqlSourceError::Io);
+        }
         let dir = temp.to_str().ok_or(SqlSourceError::Io)?;
         db.execute_batch(&format!(
             "SET allowed_directories = ['{}']",

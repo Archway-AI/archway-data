@@ -608,6 +608,65 @@ fn connect_reports_missing_credentials_and_validates_flags() {
 }
 
 #[test]
+fn backfill_yields_to_waiting_sync_at_chunk_boundary() {
+    let t = tenant_with(
+        json!({"backfill": {"enabled": true, "start_date": "2026-01-01", "end_date": "2026-01-04", "chunk_days": 2}}),
+        json!({}),
+    );
+    t.seed_raw(&["7.00"]);
+    t.write_dag("handoff");
+
+    // Keep the first chunk in flight until sync holds the shared live marker.
+    let marker = archway_data_core::lock_sidecar_path(&t.root.join("state/locks/orders_feed.live"));
+    let barrier = format!(
+        r#"
+if opts["mode"] == "backfill":
+    import fcntl, time
+    deadline = time.monotonic() + 10
+    with open({marker:?}) as live:
+        while True:
+            try:
+                fcntl.flock(live, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                break
+            fcntl.flock(live, fcntl.LOCK_UN)
+            if time.monotonic() >= deadline:
+                raise RuntimeError("sync did not hold the live marker")
+            time.sleep(.01)
+"#
+    );
+    fs::write(
+        t.root.join("sources/source.py"),
+        format!("{FAKE_SOURCE}{barrier}"),
+    )
+    .unwrap();
+    let mut backfill = t
+        .cmd(&["backfill", "--manifest", t.m(), "--subprocess"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !t.root.join("sources/calls.log").exists() {
+        if Instant::now() >= deadline {
+            let _ = backfill.kill();
+            let _ = backfill.wait();
+            panic!("first chunk did not start");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let sync = t.run(&["sync", "--manifest", t.m(), "--subprocess", "--force"]);
+    let backfill = backfill.wait_with_output().unwrap();
+    let report = stdout_json(&sync);
+    assert!(sync.status.success(), "{report}");
+    assert_eq!(report["connectors"][0]["status"], "ok");
+    let report = stdout_json(&backfill);
+    assert!(backfill.status.success(), "{report}");
+    assert_eq!(report["connectors"][0]["chunks_completed_this_run"], 1);
+    assert_eq!(report["connectors"][0]["yielded_to_sync"], true);
+}
+
+#[test]
 fn backfill_is_chunked_resumable_and_bounded() {
     let t = tenant_with(
         json!({"backfill": {"enabled": true, "start_date": "2026-01-01", "end_date": "2026-01-09", "chunk_days": 3, "order": "oldest_first"}}),

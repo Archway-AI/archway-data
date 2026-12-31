@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -71,6 +72,17 @@ fn snapshot(value: &str) -> Result<CdcSnapshotMode, &'static str> {
     }
 }
 
+fn cdc_staging() -> Result<tempfile::TempDir, CliError> {
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|_| CliError::failure("cannot create CDC staging directory"))?;
+    // Snapshot COPY uses NamedTempFile::new(). Set its default once in this single-command process.
+    tempfile::env::override_temp_dir(dir.path())
+        .map_err(|_| CliError::failure("cannot set CDC staging directory"))?;
+    Ok(dir)
+}
+
 fn summary(pack: &GeneratedPack) -> Value {
     json!({
         "provider": pack.erd_audit.provider,
@@ -121,8 +133,17 @@ pub(super) fn run(command: Commands, env: &HashMap<String, String>) -> Result<i3
                 .map_err(|_| CliError::failure("unsafe DuckDB path"))?;
             let _guard = OperationLock::acquire_exclusive(&path, Duration::ZERO)
                 .map_err(|_| CliError::failure("cannot lock DuckDB for writing"))?;
+            let staging = (spec.snapshot_mode != CdcSnapshotMode::Never)
+                .then(cdc_staging)
+                .transpose()?;
             let receipt = runtime()?
-                .block_on(sync_pg_cdc_to_path(&spec, &scoped, &path, &dataset))
+                .block_on(sync_pg_cdc_to_path(
+                    &spec,
+                    &scoped,
+                    &path,
+                    &dataset,
+                    staging.as_ref().map(tempfile::TempDir::path),
+                ))
                 .map_err(cli_error)?;
             print(&json!({"status":"ok", "command":"cdc", "receipt":receipt}));
         }
@@ -145,11 +166,16 @@ pub(super) fn run(command: Commands, env: &HashMap<String, String>) -> Result<i3
                 let (Some(name), Some(dir)) = (provider, output_dir) else {
                     return Err(CliError::failure("provide --provider and --output-dir"));
                 };
+                let verification = if verify {
+                    let pack = generate_erd_pack(&name).map_err(cli_error)?;
+                    Some(verify_erd_pack_offline(&pack).map_err(cli_error)?)
+                } else {
+                    None
+                };
                 let pack = write_erd_pack(&name, &dir, force).map_err(cli_error)?;
                 let mut report = summary(&pack);
-                if verify {
-                    report["verification"] =
-                        json!(verify_erd_pack_offline(&pack).map_err(cli_error)?);
+                if let Some(result) = verification {
+                    report["verification"] = json!(result);
                 }
                 report
             };

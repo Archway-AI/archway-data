@@ -123,6 +123,28 @@ fn generate_source_lists_all_providers_with_counts_in_name_order() {
 }
 
 #[test]
+fn generate_source_verification_failure_leaves_output_absent() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Offline verification needs a temporary workspace.
+    let invalid = tmp.path().join("not-a-directory");
+    fs::write(&invalid, []).unwrap();
+    cli(
+        tmp.path(),
+        &[
+            "generate-source",
+            "--provider",
+            "stripe",
+            "--output-dir",
+            "pack",
+            "--verify",
+        ],
+        &[("TMPDIR", invalid.to_str().unwrap())],
+        2,
+    );
+    assert!(!tmp.path().join("pack").exists());
+}
+
+#[test]
 fn generate_source_writes_and_verifies_stripe_and_requires_force_to_overwrite() {
     let tmp = tempfile::tempdir().unwrap();
     let mut args = vec![

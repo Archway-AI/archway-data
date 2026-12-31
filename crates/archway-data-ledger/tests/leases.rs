@@ -1,6 +1,6 @@
 use archway_data_ledger::{
-    LeaseError, LeaseStore, PostgresControlPlaneSpec, PostgresLeaseStore, SqliteLeaseStore,
-    SyncLedger,
+    ConnectorLease, LeaseError, LeaseStore, PostgresControlPlaneSpec, PostgresLeaseSql,
+    PostgresLeaseStore, SqliteLeaseStore, SyncLedger,
 };
 use chrono::Utc;
 use rusqlite::Connection;
@@ -156,6 +156,23 @@ fn requires_explicit_loopback_for_plaintext() {
 }
 
 #[test]
+fn postgres_rejects_oversized_sslrootcert() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("ca.pem");
+    let dsn = format!("postgres://127.0.0.1/db?sslrootcert={}", path.display());
+    let mut pem = include_bytes!("fixtures/ca.pem").to_vec();
+    pem.resize(4 * 1024 * 1024, b'\n');
+    std::fs::write(&path, &pem).unwrap();
+    PostgresControlPlaneSpec::from_dsn(&dsn).unwrap();
+    pem.push(b'\n');
+    std::fs::write(&path, pem).unwrap();
+    assert!(matches!(
+        PostgresControlPlaneSpec::from_dsn(&dsn),
+        Err(LeaseError::InvalidDsn)
+    ));
+}
+
+#[test]
 fn postgres_reads_only_valid_names_from_supplied_env() {
     let dsn = "postgresql://localhost/test";
     let env = BTreeMap::from([
@@ -272,6 +289,35 @@ async fn pg_session(listener: &TcpListener, schema: bool) -> TcpStream {
     stream
 }
 
+async fn pg_parse(stream: &mut TcpStream) -> String {
+    let mut kind = stream.read_u8().await.unwrap();
+    if kind == b'C' {
+        pg_message(stream).await;
+        assert_eq!(stream.read_u8().await.unwrap(), b'S');
+        pg_message(stream).await;
+        stream.write_all(b"3\0\0\0\x04Z\0\0\0\x05I").await.unwrap();
+        kind = stream.read_u8().await.unwrap();
+    }
+    assert_eq!(kind, b'P');
+    let parse = pg_message(stream).await;
+    for kind in b"DS" {
+        assert_eq!(stream.read_u8().await.unwrap(), *kind);
+        pg_message(stream).await;
+    }
+    std::str::from_utf8(parse.split(|b| *b == 0).nth(1).unwrap())
+        .unwrap()
+        .to_owned()
+}
+
+async fn pg_execute(stream: &mut TcpStream) {
+    // ParseComplete, parameters (text, text, text, bigint), NoData and Ready.
+    stream.write_all(b"1\0\0\0\x04t\0\0\0\x16\0\x04\0\0\0\x19\0\0\0\x19\0\0\0\x19\0\0\0\x14n\0\0\0\x04Z\0\0\0\x05I").await.unwrap();
+    for kind in b"BES" {
+        assert_eq!(stream.read_u8().await.unwrap(), *kind);
+        pg_message(stream).await;
+    }
+}
+
 #[tokio::test]
 async fn dropped_connection_replays_acquire_on_a_new_session() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -282,25 +328,11 @@ async fn dropped_connection_replays_acquire_on_a_new_session() {
             if first {
                 stream.write_all(b"Z\0\0\0\x05I").await.unwrap();
             }
-            assert_eq!(stream.read_u8().await.unwrap(), b'P');
-            let parse = pg_message(&mut stream).await;
-            assert_eq!(
-                parse.split(|b| *b == 0).nth(1),
-                Some(archway_data_ledger::PostgresLeaseSql::ACQUIRE.as_bytes())
-            );
-            for kind in b"DS" {
-                assert_eq!(stream.read_u8().await.unwrap(), *kind);
-                pg_message(&mut stream).await;
-            }
+            assert_eq!(pg_parse(&mut stream).await, PostgresLeaseSql::ACQUIRE);
             if first {
                 continue;
             }
-            // ParseComplete, parameters (text, text, text, bigint), NoData and Ready.
-            stream.write_all(b"1\0\0\0\x04t\0\0\0\x16\0\x04\0\0\0\x19\0\0\0\x19\0\0\0\x19\0\0\0\x14n\0\0\0\x04Z\0\0\0\x05I").await.unwrap();
-            for kind in b"BES" {
-                assert_eq!(stream.read_u8().await.unwrap(), *kind);
-                pg_message(&mut stream).await;
-            }
+            pg_execute(&mut stream).await;
             // The server reports contention on the retried acquire.
             stream
                 .write_all(b"2\0\0\0\x04C\0\0\0\x0fINSERT 0 0\0Z\0\0\0\x05I")
@@ -322,6 +354,78 @@ async fn dropped_connection_replays_acquire_on_a_new_session() {
     .unwrap();
     assert!(result.is_none());
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn dropped_release_reply_only_succeeds_for_the_same_expired_lease() {
+    for (owner, token, expired, expected) in [
+        ("a", 7, true, true),
+        ("a", 8, true, false),
+        ("b", 7, true, false),
+        ("a", 7, false, false),
+    ] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut first = pg_session(&listener, true).await;
+            first.write_all(b"Z\0\0\0\x05I").await.unwrap();
+            assert_eq!(pg_parse(&mut first).await, PostgresLeaseSql::RELEASE);
+            pg_execute(&mut first).await;
+            drop(first); // Lose the reply after Execute.
+            let mut retry = pg_session(&listener, false).await;
+            assert_eq!(pg_parse(&mut retry).await, PostgresLeaseSql::RELEASE);
+            pg_execute(&mut retry).await;
+            retry
+                .write_all(b"2\0\0\0\x04C\0\0\0\x0dUPDATE 0\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+
+            // Evaluate the verification query against the simulated row at server time 1.
+            let check = pg_parse(&mut retry).await.replace("now()", "1");
+            pg_execute(&mut retry).await;
+            let sql = format!(
+                "WITH archway_connector_leases
+                (merchant_id, connector_name, owner_id, fencing_token, expires_at_utc)
+                AS (VALUES ('store', 'orders', ?, ?, ?)) {check}"
+            );
+            let expiry = if expired { 1 } else { 2 };
+            let found = Connection::open_in_memory()
+                .unwrap()
+                .prepare(&sql)
+                .unwrap()
+                .exists(rusqlite::params![
+                    owner, token, expiry, "store", "orders", "a", 7
+                ])
+                .unwrap();
+            retry.write_all(b"2\0\0\0\x04").await.unwrap();
+            if found {
+                retry.write_all(b"D\0\0\0\x06\0\0").await.unwrap();
+            }
+            retry
+                .write_all(b"C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+        });
+        let spec = PostgresControlPlaneSpec::from_dsn(&format!(
+            "postgres://127.0.0.1:{port}/test?sslmode=disable"
+        ))
+        .unwrap();
+        let store = PostgresLeaseStore::connect(&spec).await.unwrap();
+        let lease = ConnectorLease {
+            merchant_id: "store".into(),
+            connector_name: "orders".into(),
+            owner_id: "a".into(),
+            fencing_token: 7,
+            acquired_at_utc: Utc::now(),
+            expires_at_utc: Utc::now() + TTL,
+        };
+        let result = tokio::time::timeout(Duration::from_secs(5), store.release_lease(&lease))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, expected);
+        server.await.unwrap();
+    }
 }
 
 #[tokio::test]

@@ -49,6 +49,7 @@ const SUCCESS_DIAGS: &[&str] = &[
     "native_no_new_load",
     "native_phase_returned",
 ];
+const CONNECTOR_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Wait for readers (publish snapshots) holding the raw DuckDB's own lock sidecar.
 const DB_WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -261,11 +262,24 @@ impl<'a> Orchestrator<'a> {
     fn run_connector(
         &self,
         connector: &ConnectorSpec,
+        lock_timeout: Duration,
         job: impl FnOnce(&LeaseWatch) -> Result<Value, CliError>,
     ) -> Result<Value, CliError> {
         let run_locked = |watch: &LeaseWatch| {
-            let _lock = ConnectorLock::acquire(&self.manifest.state_root, &connector.name)
-                .map_err(crate::cli_error)?;
+            // Sync holds its live marker while backfill finishes the current chunk.
+            let deadline = Instant::now() + lock_timeout;
+            let _lock = loop {
+                match ConnectorLock::acquire(&self.manifest.state_root, &connector.name) {
+                    Ok(lock) => break lock,
+                    Err(CoreError::LockTimeout(_)) if Instant::now() < deadline => {
+                        watch.check()?;
+                        std::thread::sleep(
+                            (deadline - Instant::now()).min(Duration::from_millis(100)),
+                        );
+                    }
+                    Err(err) => return Err(crate::cli_error(err)),
+                }
+            };
             job(watch)
         };
         let Some(leases) = &self.leases else {
@@ -1239,7 +1253,7 @@ impl<'a> Orchestrator<'a> {
                 .collect::<Result<_, CliError>>()?;
             let markers = Mutex::new(markers);
             results.extend(self.fan_out(&due, |c| {
-                let row = self.run_connector(c, |lease| {
+                let row = self.run_connector(c, CONNECTOR_LOCK_TIMEOUT, |lease| {
                     if !force && !self.ledger.is_due(&c.name, started).map_err(ledger_err)? {
                         return Ok(json!({"name": c.name, "provider": c.provider, "status": "skipped", "reason": "not_due"}));
                     }
@@ -1268,7 +1282,7 @@ impl<'a> Orchestrator<'a> {
         let t0 = Instant::now();
         let selected = self.select(names)?;
         let results = self.fan_out(&selected, |c| {
-            self.run_connector(c, |lease| {
+            self.run_connector(c, Duration::ZERO, |lease| {
                 self.backfill_one(c, max_chunks, default_limit, started, &run_id, lease)
             })
         });

@@ -182,6 +182,10 @@ impl PostgresLeaseSql {
         WHERE merchant_id = $1 AND connector_name = $2 AND owner_id = $3
           AND fencing_token = $4 AND expires_at_utc > now() RETURNING 1";
 
+    const RELEASED: &str = "SELECT 1 FROM archway_connector_leases
+        WHERE merchant_id = $1 AND connector_name = $2 AND owner_id = $3
+          AND fencing_token = $4 AND expires_at_utc <= now()";
+
     pub const SCHEDULE: &str = "INSERT INTO archway_connector_leases
         (merchant_id, connector_name, next_due_utc) VALUES ($1, $2, $3)
         ON CONFLICT (merchant_id, connector_name) DO UPDATE SET next_due_utc = excluded.next_due_utc";
@@ -293,7 +297,8 @@ impl PostgresLeaseStore {
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<Row>, LeaseError> {
         let client = self.client.lock().await.clone();
-        if !client.is_closed() {
+        let attempted = !client.is_closed();
+        if attempted {
             let err = match client.query_opt(sql, params).await {
                 Ok(row) => return Ok(row),
                 Err(err) => err,
@@ -311,7 +316,15 @@ impl PostgresLeaseStore {
             }
             current.clone()
         };
-        replacement.query_opt(sql, params).await.map_err(pg_error)
+        let row = replacement.query_opt(sql, params).await.map_err(pg_error)?;
+        // A lost reply may hide a committed release. A pre-closed client never sent it.
+        if attempted && sql == PostgresLeaseSql::RELEASE && row.is_none() {
+            return replacement
+                .query_opt(PostgresLeaseSql::RELEASED, params)
+                .await
+                .map_err(pg_error);
+        }
+        Ok(row)
     }
 
     /// Set the due time as the scheduler, independently of lease ownership. Workers
@@ -417,16 +430,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
 
-    const PEM: &str = "-----BEGIN CERTIFICATE-----
-MIIBYjCCAQigAwIBAgIUY19nq5WxghY6mLI1MDOR6wvzzVcwCgYIKoZIzj0EAwIw
-FzEVMBMGA1UEAwwMdGVzdC5pbnZhbGlkMB4XDTI2MTIyOTA3MjkwNVoXDTM2MTIy
-NjA3MjkwNVowFzEVMBMGA1UEAwwMdGVzdC5pbnZhbGlkMFkwEwYHKoZIzj0CAQYI
-KoZIzj0DAQcDQgAE1KLtR8YS73EoBUN/yR7HrcuEl7qASD3U/fW23DIo4eoPhWq4
-4WxZaObWsESCH9n74zP9Sxos2V7E2aGk9YMa0qMyMDAwHQYDVR0OBBYEFD1q0Hx5
-JzZtoznY7Y3oC6nUg4dgMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAw
-RQIgXSY6AzzSpzoAv20E1dHHS2bFig5uP6SbfRBij3acTTUCIQDlbUyDtSXGE3XN
-9StSey454Xck0M2YqQ8D3aJELW7nqw==
------END CERTIFICATE-----";
+    const PEM: &str = include_str!("../../tests/fixtures/ca.pem");
 
     #[test]
     fn custom_ca_bundle_requires_verified_tls() {
