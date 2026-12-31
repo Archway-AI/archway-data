@@ -1,4 +1,4 @@
-//! `cargo run --release -p archway-data-bench -- [--json] [--quick]`
+//! `cargo run --release -p archway-data-bench -- [--json | --markdown] [--quick]`
 //!
 //! Exit status: 0 when every timing ran and every value-level parity check passed; 3 when
 //! the report was emitted but a parity check failed; 1 when the benchmark could not run.

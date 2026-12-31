@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-use archway_data_ledger::{LEDGER_FILENAME, RunRecord, SyncLedger, SyncResult};
-use archway_data_manifest::{canonical_connector_scope, load_manifest};
+use archway_data_ledger::{ColumnFingerprint, LEDGER_FILENAME, RunRecord, SyncLedger, SyncResult};
+use archway_data_manifest::{SchemaDriftPolicy, canonical_connector_scope, load_manifest};
 use archway_data_ops::{HealthOptions, write_sync_receipt};
 use archway_data_ui::{DEFAULT_UI_ADDR, bind, router, router_at};
 use axum::{
@@ -37,6 +37,11 @@ fn setup() -> (tempfile::TempDir, PathBuf, Router) {
             "name":"shop","provider":"shopify","consumer_id":merchant,"account_id":"example-shop",
             "pipeline_name":pipeline,"dataset_name":"src_shop","database_filename":"shop_raw.duckdb",
             "required_env":["SHOPIFY_ADMIN_ACCESS_TOKEN"],"schedule":{"interval_seconds":900},
+            "schema_drift_policy":"freeze",
+            "publish_targets":[{"name":"reporting","destination":{
+                "kind":"clickhouse","endpoint_url":"https://db.example.com","database":"private_db",
+                "username_env":"UI_TEST_USER","password_env":"UI_TEST_PASS"
+            },"write_mode":"replace","tables":["private_table"],"live":true}],
             "incremental":{"shop_id":merchant,"shop_url":"https://example.myshopify.com","admin_api_version":"2025-10"}
         }]
     });
@@ -128,6 +133,19 @@ async fn self_contained_and_missing_state_stays_missing() {
     let (_tmp, root, app) = setup();
     let html = get(&app, "/", 200).await;
     assert!(html.contains("<script>") && html.contains("<style>"));
+    assert_eq!(html.matches("role=\"tab\"").count(), 4);
+    assert_eq!(html.matches("role=\"tabpanel\"").count(), 4);
+    for text in [
+        "Overview",
+        "Connectors &amp; Schema Drift",
+        "Publish Receipts",
+        "Doctor Preflight",
+        "/api/doctor",
+        "/api/receipts",
+        "/api/overview",
+    ] {
+        assert!(html.contains(text));
+    }
     for external in ["http://", "https://", "<script src", "<link ", "@import"] {
         assert!(!html.contains(external));
     }
@@ -138,6 +156,92 @@ async fn self_contained_and_missing_state_stays_missing() {
         json!({"receipts":[]})
     );
     assert!(!root.join("state").exists() && !root.join("receipts").exists());
+}
+
+#[tokio::test]
+async fn offline_preflight_and_configuration_work_before_first_sync() {
+    let (_tmp, root, _) = setup();
+    let path = root.join("manifest.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let connectors = doc["connectors"].as_array_mut().unwrap();
+    for kind in ["rest_source", "sql_source"] {
+        let spec = format!("{kind}.json");
+        fs::write(root.join(&spec), r#"{"invalid":"hidden-spec-value"}"#).unwrap();
+        connectors.push(json!({"kind":kind, "name":kind, "spec_path":spec,
+            "database_filename":format!("{kind}_raw.duckdb"), "dataset_name":format!("src_{kind}"),
+            "schedule":{"interval_seconds":3600}}));
+    }
+    connectors.push(
+        json!({"name":"reviews","kind":"dlt_source","provider":"dlt_source",
+        "consumer_id":"example-store","account_id":"reviews","pipeline_name":"reviews",
+        "dataset_name":"src_reviews","database_filename":"reviews_raw.duckdb",
+        "schedule":{"interval_seconds":3600},"incremental":{"lookback_days":1},
+        "source":{"entrypoint":{"mode":"module","module":"example.reviews"},"args_template":[],
+            "readonly_asserted":true}}),
+    );
+    fs::write(&path, doc.to_string()).unwrap();
+    let app = router(load_manifest(&path).unwrap(), HealthOptions::default());
+    let overview = api(&app, "/api/overview", 200).await;
+    let rows = overview["connectors"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["archway_package", "rest_source", "sql_source", "dlt_source"]
+    );
+    assert_eq!(rows[0]["schema_drift_policy"], "freeze");
+    assert_eq!(rows[1]["schema_drift_policy"], "evolve");
+    assert_eq!(
+        rows[0]["publish_targets"],
+        json!([{"name":"reporting","destination_kind":"clickhouse"}])
+    );
+    assert_eq!(rows[1]["publish_targets"], json!([]));
+    for needle in [
+        "https://",
+        "private_",
+        "UI_TEST_",
+        "example.reviews",
+        "hidden-spec-value",
+    ] {
+        assert!(!overview.to_string().contains(needle));
+    }
+    let doctor = api(&app, "/api/doctor", 200).await;
+    assert_eq!(doctor["schema"], "archway.doctor/1");
+    assert_eq!(doctor["status"], "fail");
+    let checks = doctor["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["name"] == "work_root" && c["status"] == "fail")
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["name"] == "source_spec" && c["status"] == "fail")
+    );
+    for check in checks {
+        assert!(matches!(
+            check["status"].as_str(),
+            Some("ok" | "warn" | "fail")
+        ));
+        assert!(check["name"].is_string() && check["detail"].is_string());
+    }
+    for needle in ["hidden-spec-value", "https://", root.to_str().unwrap()] {
+        assert!(!doctor.to_string().contains(needle));
+    }
+    for dir in ["work", "state", "receipts"] {
+        assert!(!root.join(dir).exists());
+    }
+    let response = app
+        .oneshot(
+            Request::post("/api/doctor")
+                .header("host", DEFAULT_UI_ADDR)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 405);
 }
 
 fn fingerprint(dir: &Path) -> Vec<(PathBuf, SystemTime, Vec<u8>)> {
@@ -167,6 +271,19 @@ async fn overview_reads_uncheckpointed_frames_without_touching_wal() {
         )
         .unwrap();
     ledger.record_parity_status("shop", "match", now).unwrap();
+    let column = ColumnFingerprint {
+        schema: "private_schema".into(),
+        table: "private_table".into(),
+        column_name: "private_column".into(),
+        data_type: "VARCHAR".into(),
+        is_nullable: true,
+    };
+    ledger
+        .record_and_evaluate_schema_drift("shop", SchemaDriftPolicy::Freeze, &[column], now)
+        .unwrap();
+    ledger
+        .record_and_evaluate_schema_drift("shop", SchemaDriftPolicy::Freeze, &[], now)
+        .unwrap();
     let day = now.date_naive();
     ledger
         .seed_backfill_chunks("shop", &[(day, day)], "history")
@@ -211,6 +328,12 @@ async fn overview_reads_uncheckpointed_frames_without_touching_wal() {
     assert_eq!(c["consecutive_failures"], 3);
     assert!(c["lag_seconds"].as_f64().unwrap() >= 89.0);
     assert_eq!(c["last_parity_status"], "match");
+    assert_eq!(
+        c["schema_drift"],
+        json!({"evolved":0,"warned":0,"frozen":1})
+    );
+    assert!(!overview.to_string().contains("private_"));
+    api(&app, "/api/doctor", 200).await;
     assert_eq!(c["backfill"]["pending"], 1);
     assert_eq!(overview["recent_runs"][0]["connectors_ok"], 1);
     assert!(!overview.to_string().contains("private-"));
@@ -252,6 +375,48 @@ async fn receipts_refuse_links_traversal_and_payloads() {
 }
 
 #[tokio::test]
+async fn publish_inspection_excludes_payloads_and_diagnostics() {
+    let (_tmp, root, app) = setup();
+    let dir = root.join("receipts");
+    let receipt = json!({"schema":"archway.destination-publish/1","publish_id":"published",
+        "connector_name":"shop","destination_kind":"clickhouse","rows_exported":12,
+        "wall_ms":15,"replayed":false,"bytes_written":212,"tables_published":["hidden"],
+        "warnings":["hidden"],"manifest_path":"https://hidden.example","checksums":{"hidden":"hidden"}});
+    let sync = json!({"run_id":"batch","mode":"sync","connectors_ok":1,
+    "connectors":[{"name":"shop","auto_publish":{
+        "schema":"archway.auto-publish/1","run_id":"batch","results":[
+            {"name":"reporting","ok":true,"receipt":receipt},
+            {"name":"hidden","ok":false,"error":"hidden diagnostics"},
+            {"name":"hidden","ok":true,"receipt":{"schema":"archway.destination-publish/1",
+                "destination_kind":"https://hidden.example","rows_exported":"hidden"}}
+        ]
+    }}]});
+    write_sync_receipt(&dir, &sync, &[]).unwrap();
+    fs::create_dir(dir.join("published")).unwrap();
+    fs::write(dir.join("published/summary.json"), receipt.to_string()).unwrap();
+    let data = api(&app, "/api/receipts", 200).await;
+    let items = data["receipts"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let batch = items.iter().find(|r| r["run_id"] == "batch").unwrap();
+    assert_eq!(batch["connectors_ok"], 1);
+    let outcomes = &batch["publishes"];
+    assert_eq!(
+        outcomes[0],
+        json!({"connector_name":"shop","target_name":"reporting",
+        "destination_kind":"clickhouse","status":"ok","rows_exported":12,"wall_ms":15,
+        "bytes_written":212,"table_count":1,"replayed":false})
+    );
+    assert_eq!(outcomes[1]["status"], "failed");
+    assert!(outcomes[2]["destination_kind"].is_null());
+    let standalone = items
+        .iter()
+        .find(|r| r["publish_id"] == "published")
+        .unwrap();
+    assert_eq!(standalone["publishes"][0]["rows_exported"], 12);
+    assert!(!data.to_string().contains("hidden"));
+}
+
+#[tokio::test]
 async fn receipts_order_by_modification_time_and_cap_at_twenty() {
     let (_tmp, root, app) = setup();
     for n in 1..=22 {
@@ -288,7 +453,7 @@ async fn swapped_receipt_root_is_refused() {
 #[tokio::test]
 async fn rejects_foreign_hosts() {
     let (_tmp, _root, app) = setup();
-    for path in ["/", "/api/overview"] {
+    for path in ["/", "/api/overview", "/api/doctor", "/api/receipts"] {
         request(&app, path, &[], 421).await;
         for host in [
             "evil.example",
@@ -363,6 +528,7 @@ async fn scrubs_manifest_credential_from_all_endpoints() {
             .env_clear()
             .env("UI_TEST_CHILD", "1")
             .env("SHOPIFY_ADMIN_ACCESS_TOKEN", SECRET)
+            .env("UI_TEST_PASS", "reporting")
             .args(["--exact", "scrubs_manifest_credential_from_all_endpoints"])
             .status()
             .unwrap();
@@ -389,5 +555,18 @@ async fn scrubs_manifest_credential_from_all_endpoints() {
         let body = get(&app, path, 200).await;
         assert!(!body.contains(SECRET));
         assert!(body.contains("[REDACTED]"));
+        assert!(!body.contains("reporting"));
     }
+    let doctor = api(&app, "/api/doctor", 200).await;
+    assert!(
+        doctor["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "publish_credentials"
+                && c["status"] == "warn"
+                && c["detail"].as_str().unwrap().contains("[REDACTED]"))
+    );
+    assert!(!doctor.to_string().contains("reporting"));
+    assert!(!doctor.to_string().contains(SECRET));
 }

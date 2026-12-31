@@ -3,61 +3,84 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Sync overview · Archway Data</title>
+<title>Sync console · Archway Data</title>
 <style>
 :root {
-  --paper:#FAF8F5; --ink:#1C1917; --surface:#F3EFE9; --amber:#D97706;
-  --line:#DED8CF; --muted:#675F58; --good:#276345; --bad:#A4371D;
-  font: 15px/1.5 system-ui,sans-serif; font-variant-numeric:tabular-nums;
+  --paper:#faf9f6; --ink:#211f1b; --surface:#f3f0e9; --amber:#bd570d;
+  --line:#e0dbd1; --muted:#675f58; --good:#226143; --bad:#a4371d;
+  font:15px/1.5 system-ui,sans-serif; font-variant-numeric:tabular-nums;
   background:var(--paper); color:var(--ink);
 }
 * { box-sizing:border-box }
-body,h1,h2,p,pre { margin:0 }
+body,h1,h2,p,pre,dl,dd { margin:0 }
 main,nav { width:min(1160px,92%); margin:auto }
 header { border-bottom:1px solid var(--line) }
 nav,.controls,.brand,.headline,label { display:flex; align-items:center; gap:12px }
 nav,.headline { justify-content:space-between; flex-wrap:wrap }
 nav { padding:18px 0 }
 .brand { font-weight:650; letter-spacing:-.03em; font-size:18px }
+.brand span { color:var(--muted); border-left:1px solid var(--line); padding-left:12px; font-size:13px; font-weight:450; letter-spacing:0 }
 svg { color:var(--amber) }
-button,select { font:inherit; color:inherit; border:1px solid #BEB5A8; background:var(--paper); border-radius:7px; padding:7px 12px }
-button,select,label,input { cursor:pointer }
+button,select { font:inherit; color:inherit; border:1px solid #beb5a8; background:white; border-radius:7px; padding:7px 12px }
+button,select,label,input,summary { cursor:pointer }
 button:hover { background:var(--surface) }
 button:disabled { opacity:.65; cursor:wait }
 :focus-visible { outline:3px solid #995000; outline-offset:3px }
-label,.controls,p,table { font-size:14px }
+label,.controls,p,table,details { font-size:14px }
 label { gap:7px }
 input { margin:0; width:16px; height:16px; accent-color:var(--ink) }
-main { padding:36px 0; display:grid; gap:22px; grid-template-columns:minmax(0,3fr) minmax(0,2fr) }
-.full { grid-column:1/-1 }
-h1 { font:normal clamp(32px,5vw,48px)/1.16 Georgia,serif; letter-spacing:-.04em; overflow-wrap:anywhere }
-h2 { font-size:17px; font-weight:630; letter-spacing:-.02em; padding:18px 20px }
-p,th { color:var(--muted) }
-#checked { margin-top:6px }
+main { padding:32px 0 48px }
+h1 { font:normal clamp(32px,5vw,46px)/1.16 Georgia,serif; letter-spacing:-.04em; overflow-wrap:anywhere }
+h2 { font-size:17px; font-weight:630; letter-spacing:-.02em; padding:16px 20px }
+p,th,dt { color:var(--muted) }
+#checked { margin-top:6px; overflow-wrap:anywhere }
 .badge { display:inline-flex; align-items:center; gap:8px; padding:6px 14px; background:var(--surface); border-radius:32px; font-weight:600; text-transform:capitalize }
 .badge::before { content:""; width:8px; height:8px; border-radius:50%; background:currentColor }
 .good { color:var(--good) }
-.badge.good { background:#E2EEE2 }
-.bad,.error { color:var(--bad) }
-.badge.bad { background:#F8E6DC }
+.badge.good { background:#e2eee2 }
+.bad { color:var(--bad) }
+.warn { color:#945109 }
+.badge.bad { background:#f8e6dc }
 ul { margin:12px 0 0; padding-left:22px; overflow-wrap:anywhere }
 ul:empty { display:none }
-section { background:var(--surface); border:1px solid var(--line); border-radius:13px; min-width:0 }
-.scroll { overflow:auto; border-radius:0 0 13px 13px }
+[role=tablist] { display:flex; gap:24px; border-bottom:1px solid var(--line); margin:16px 0 24px }
+[role=tab] { border:none; background:none; padding:12px 0; color:var(--muted); border-bottom:3px solid transparent; border-radius:0; font-weight:550 }
+[role=tab][aria-selected=true] { color:var(--ink); border-color:var(--amber) }
+[role=tab]:focus-visible { outline-offset:0 }
+[role=tabpanel]:not([hidden]) { display:grid; grid-template-columns:minmax(0,1fr); gap:20px }
+dl { display:grid; grid-template-columns:repeat(3,1fr); background:white; border:1px solid var(--line); border-radius:12px; padding:16px 0 }
+dl div { padding:0 20px }
+dl div + div { border-left:1px solid var(--line) }
+dt { font-size:13px }
+dd { font-size:28px; font-weight:550; letter-spacing:-.04em }
+section { background:var(--surface); border:1px solid var(--line); border-radius:12px; min-width:0 }
+.scroll { overflow:auto; border-radius:0 0 12px 12px }
 table { width:100%; border-collapse:collapse; white-space:nowrap; text-align:left }
 td,th { padding:12px 15px; border-top:1px solid var(--line) }
 th { font-weight:500; font-size:13px }
-td { background:var(--paper) }
+td { background:white }
 td:first-child,th:first-child { padding-left:20px }
 td:last-child,th:last-child { padding-right:20px }
 .numeric { text-align:right }
-#connectors td:first-child { font-weight:600 }
+#connectors td:first-child,#drift td:first-child,#checks td:nth-child(2) { font-weight:600 }
+#checks td:last-child { white-space:normal; overflow-wrap:anywhere; min-width:180px }
+#drift td:last-child { white-space:pre }
 progress { accent-color:var(--amber); width:88px; vertical-align:middle; margin-right:10px }
-.empty { color:var(--muted); padding:22px 20px; text-align:center; font-weight:400 !important; white-space:normal }
-.viewer { padding:0 20px 20px }
+.empty { color:var(--muted); padding:22px 20px; text-align:center; font-weight:400 !important; white-space:normal !important }
 select { width:100%; font-size:14px; text-overflow:ellipsis }
 pre { font:13px/1.6 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:anywhere; max-height:320px; overflow:auto; margin-top:14px }
-@media (max-width:940px) { main { grid-template-columns:minmax(0,1fr); padding-top:22px } }
+@media (max-width:760px) {
+  main { padding-top:22px }
+  [role=tablist] { display:grid; grid-template-columns:1fr 1fr; gap:0 10px }
+  [role=tab] { font-size:14px }
+  dl div { padding:0 10px }
+  dt { font-size:12px }
+  dd { font-size:23px }
+  #doctor table { table-layout:fixed; font-size:13px }
+  #doctor th,#checks td { white-space:normal; overflow-wrap:anywhere; padding:10px; min-width:0 }
+  #doctor th:first-child { width:32% }
+  #doctor th:nth-child(2) { width:21% }
+}
 </style>
 </head>
 <body>
@@ -67,7 +90,7 @@ pre { font:13px/1.6 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:
     <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true">
       <path fill="none" stroke="currentColor" stroke-width="4" d="M3 28V15a12 12 0 0 1 24 0v13M10 28V15a5 5 0 0 1 10 0v13"/>
     </svg>
-    Archway Data
+    Archway Data <span>Read-only</span>
   </div>
   <div class="controls">
     <label><input type="checkbox" id="live" checked> Auto-refresh every 30s</label>
@@ -76,39 +99,89 @@ pre { font:13px/1.6 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:
 </nav>
 </header>
 <main>
-  <div class="full">
-    <div class="headline">
-      <h1>Sync overview</h1>
-      <span class="badge" id="health" role="status">Checking</span>
-    </div>
-    <p id="checked">Reading local ledger…</p>
-    <ul id="reasons" class="bad"></ul>
+  <div class="headline">
+    <h1>Sync console</h1>
+    <span class="badge" id="health" role="status">Checking</span>
   </div>
-  <section class="full">
-    <h2 id="connector-title">Connectors</h2>
-    <div class="scroll" tabindex="0" role="region" aria-labelledby="connector-title">
-      <table aria-labelledby="connector-title">
-        <thead><tr><th>Connector</th><th>Last sync</th><th>Last success (UTC)</th><th class="numeric">Lag</th><th class="numeric">Failures</th><th>Parity</th><th>Backfill</th></tr></thead>
-        <tbody id="connectors"></tbody>
-      </table>
-    </div>
-  </section>
-  <section>
-    <h2 id="run-title">Recent runs</h2>
-    <div class="scroll" tabindex="0" role="region" aria-labelledby="run-title">
-      <table aria-labelledby="run-title">
-        <thead><tr><th>Started (UTC)</th><th>Mode</th><th class="numeric">OK</th><th class="numeric">Failed</th><th class="numeric">Duration</th></tr></thead>
-        <tbody id="runs"></tbody>
-      </table>
-    </div>
-  </section>
-  <section>
-    <h2>Sanitized receipts</h2>
-    <div class="viewer">
-      <select id="choice" aria-label="Choose receipt" hidden></select>
-      <pre id="receipt" tabindex="0">Reading local receipts…</pre>
-    </div>
-  </section>
+  <p id="checked">Reading local ledger…</p>
+  <ul id="reasons" class="bad"></ul>
+  <div role="tablist" aria-label="Console views">
+    <button role="tab" id="overview-tab" aria-controls="overview" aria-selected="true">Overview</button>
+    <button role="tab" id="drift-tab" aria-controls="configuration" aria-selected="false" tabindex="-1">Connectors &amp; Schema Drift</button>
+    <button role="tab" id="receipts-tab" aria-controls="receipts" aria-selected="false" tabindex="-1">Publish Receipts</button>
+    <button role="tab" id="doctor-tab" aria-controls="doctor" aria-selected="false" tabindex="-1">Doctor Preflight</button>
+  </div>
+  <div role="tabpanel" id="overview" aria-labelledby="overview-tab">
+    <dl>
+      <div><dt>Enabled connectors</dt><dd id="enabled">—</dd></div>
+      <div><dt>Failing connectors</dt><dd id="failing">—</dd></div>
+      <div><dt>Longest sync lag</dt><dd id="lag">—</dd></div>
+    </dl>
+    <section>
+      <h2 id="connector-title">Connectors</h2>
+      <div class="scroll" tabindex="0" role="region" aria-labelledby="connector-title">
+        <table aria-labelledby="connector-title">
+          <thead><tr><th>Connector</th><th>Last sync</th><th>Last success (UTC)</th><th class="numeric">Lag</th><th class="numeric">Failures</th><th>Parity</th><th>Backfill</th></tr></thead>
+          <tbody id="connectors"></tbody>
+        </table>
+      </div>
+    </section>
+    <section>
+      <h2 id="run-title">Recent runs</h2>
+      <div class="scroll" tabindex="0" role="region" aria-labelledby="run-title">
+        <table aria-labelledby="run-title">
+          <thead><tr><th>Started (UTC)</th><th>Mode</th><th class="numeric">OK</th><th class="numeric">Failed</th><th class="numeric">Duration</th></tr></thead>
+          <tbody id="runs"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+  <div role="tabpanel" id="configuration" aria-labelledby="drift-tab" hidden>
+    <p>Drift counts cover all recorded schema changes. An empty count means there is no baseline yet or the ledger is unavailable.</p>
+    <section>
+      <h2 id="drift-title">Connector policies and destinations</h2>
+      <div class="scroll" tabindex="0" role="region" aria-labelledby="drift-title">
+        <table aria-labelledby="drift-title">
+          <thead><tr><th>Connector</th><th>Kind</th><th>Drift policy</th><th class="numeric">Evolved</th><th class="numeric">Warned</th><th class="numeric">Frozen</th><th>Publish targets</th></tr></thead>
+          <tbody id="drift"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+  <div role="tabpanel" id="receipts" aria-labelledby="receipts-tab" hidden>
+    <p>Inspect the 20 most recent local sync, reconciliation and publish summaries.</p>
+    <select id="choice" aria-label="Choose receipt" hidden></select>
+    <section>
+      <h2 id="publish-title">Publish outcomes</h2>
+      <div class="scroll" tabindex="0" role="region" aria-labelledby="publish-title">
+        <table aria-labelledby="publish-title">
+          <thead><tr><th>Connector</th><th>Target</th><th>Destination</th><th>Status</th><th class="numeric">Tables</th><th class="numeric">Rows</th><th class="numeric">Duration</th></tr></thead>
+          <tbody id="publishes"><tr><td class="empty" colspan="7">Reading receipts…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+    <details id="details" hidden>
+      <summary>Sanitized receipt JSON</summary>
+      <pre id="receipt" tabindex="0"></pre>
+    </details>
+  </div>
+  <div role="tabpanel" id="doctor" aria-labelledby="doctor-tab" hidden>
+    <p>Offline checks inspect local files and credential availability. They never contact a source or destination.</p>
+    <dl>
+      <div><dt>Passed</dt><dd id="ok" class="good">—</dd></div>
+      <div><dt>Warnings</dt><dd id="warn" class="warn">—</dd></div>
+      <div><dt>Failed</dt><dd id="fail" class="bad">—</dd></div>
+    </dl>
+    <section>
+      <h2 id="check-title">Preflight checks</h2>
+      <div class="scroll" tabindex="0" role="region" aria-labelledby="check-title">
+        <table aria-labelledby="check-title">
+          <thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead>
+          <tbody id="checks"><tr><td class="empty" colspan="3">Running checks…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
 </main>
 <script>
 'use strict';
@@ -125,8 +198,8 @@ function lag(seconds) {
 }
 function tone(status) {
   if (['healthy','ok','match','matched','pass'].includes(status)) return 'good';
-  if (['unhealthy','degraded','misconfigured','failed','mismatch','error'].includes(status)) return 'bad';
-  return '';
+  if (['unhealthy','degraded','misconfigured','fail','failed','mismatch','error'].includes(status)) return 'bad';
+  return status === 'warn' ? 'warn' : '';
 }
 function cell(row, text, style = '') {
   const td = row.insertCell();
@@ -145,7 +218,8 @@ function table(id, items, render, placeholder) {
 }
 function connector(row, c) {
   cell(row, c.name);
-  cell(row, c.enabled ? c.last_sync_status ?? 'Never' : 'Disabled', c.enabled ? tone(c.last_sync_status) : '');
+  const sync = c.consecutive_failures == null ? 'Unavailable' : c.last_sync_status ?? 'Never';
+  cell(row, c.enabled ? sync : 'Disabled', c.enabled ? tone(sync) : '');
   cell(row, utc(c.last_sync_ok_utc));
   cell(row, lag(c.lag_seconds), 'numeric');
   cell(row, c.consecutive_failures, c.consecutive_failures ? 'numeric bad' : 'numeric');
@@ -158,6 +232,15 @@ function connector(row, c) {
   bar.setAttribute('aria-label', c.name + ' completed chunks');
   const count = b.completed + ' / ' + b.total;
   cell(row, b.failed ? count + ' · ' + b.failed + ' failed' : count, b.failed ? 'bad' : '').prepend(bar);
+}
+function drift(row, c) {
+  cell(row, c.name + (c.enabled ? '' : ' (disabled)'));
+  cell(row, c.kind);
+  cell(row, c.schema_drift_policy);
+  cell(row, c.schema_drift?.evolved, 'numeric');
+  cell(row, c.schema_drift?.warned, c.schema_drift?.warned ? 'numeric warn' : 'numeric');
+  cell(row, c.schema_drift?.frozen, c.schema_drift?.frozen ? 'numeric bad' : 'numeric');
+  cell(row, c.publish_targets.map(t => t.name + ' · ' + t.destination_kind).join('\n') || 'None');
 }
 function run(row, r) {
   cell(row, utc(r.started_at_utc));
@@ -179,48 +262,96 @@ function overview(data) {
     li.textContent = reason;
     byId('reasons').append(li);
   }
+  const enabled = data?.connectors?.filter(c => c.enabled);
+  const lags = enabled?.map(c => c.lag_seconds).filter(Number.isFinite);
+  byId('enabled').textContent = enabled?.length ?? '—';
+  byId('failing').textContent = data?.recent_runs ? enabled.filter(c => c.consecutive_failures > 0).length : '—';
+  byId('lag').textContent = lags?.length ? lag(Math.max(...lags)) : '—';
   table('connectors', data?.connectors, connector, data ? 'No connectors' : 'Connector status unavailable');
-  table('runs', data?.recent_runs, run, data ? 'No runs yet' : 'Run history unavailable');
+  table('drift', data?.connectors, drift, data ? 'No connectors' : 'Configuration unavailable');
+  table('runs', data?.recent_runs, run, data?.recent_runs ? 'No runs yet' : 'Run history unavailable');
 }
-function receipts(items) {
+function publish(row, item) {
+  cell(row, item.connector_name);
+  cell(row, item.target_name);
+  cell(row, item.destination_kind);
+  cell(row, item.replayed ? 'Replayed' : item.status, tone(item.status));
+  cell(row, item.table_count, 'numeric');
+  cell(row, item.rows_exported?.toLocaleString(), 'numeric');
+  cell(row, item.wall_ms == null ? null : item.wall_ms + ' ms', 'numeric');
+}
+function receipts(data) {
+  const items = data?.receipts;
   const choice = byId('choice');
   const previous = choice.value;
-  choice.hidden = !items?.length;
+  choice.hidden = byId('details').hidden = !items?.length;
   choice.replaceChildren();
-  const output = byId('receipt');
   choice.onchange = null;
+  byId('receipt').textContent = '';
   if (choice.hidden) {
-    output.textContent = items ? 'No receipts yet' : 'Receipts unavailable';
+    table('publishes', [], publish, items ? 'No receipts yet' : 'Receipts unavailable');
     return;
   }
-  for (const [i, item] of items.entries()) {
-    const id = item.run_id || 'Receipt ' + (i + 1);
-    choice.add(new Option([id,item.mode,item.status].filter(Boolean).join(' · '), id));
+  for (const item of items) {
+    const id = item.run_id ?? item.publish_id;
+    const mode = item.mode ?? (item.publish_id ? 'publish' : item.schema === 'archway.sync-receipt/1' ? 'sync' : 'reconcile');
+    choice.add(new Option([id,mode,item.status].filter(Boolean).join(' · '), id));
   }
-  if (items.some(item => item.run_id === previous)) choice.value = previous;
+  if (items.some(item => (item.run_id ?? item.publish_id) === previous)) choice.value = previous;
   choice.onchange = () => {
-    output.textContent = JSON.stringify(items[choice.selectedIndex], null, 2);
+    const item = items[choice.selectedIndex];
+    table('publishes', item.publishes, publish, 'No publish outcomes in this receipt');
+    byId('receipt').textContent = JSON.stringify(item, null, 2);
   };
   choice.onchange();
 }
-async function load(path, render, extract = data => data) {
+function doctor(data) {
+  for (const status of ['ok','warn','fail']) byId(status).textContent = data?.summary[status] ?? '—';
+  table('checks', data?.checks, (row, check) => {
+    cell(row, check.name);
+    cell(row, check.status, tone(check.status));
+    cell(row, check.detail);
+  }, 'Preflight checks unavailable');
+}
+const pending = new Set();
+async function load(path, render) {
+  if (pending.has(path)) return;
+  pending.add(path);
+  byId('refresh').disabled = true;
   try {
     const response = await fetch(path, {cache:'no-store', signal:AbortSignal.timeout(15000)});
     if (!response.ok) throw new Error();
-    render(extract(await response.json()));
+    render(await response.json());
   } catch {
     render(null);
+  } finally {
+    pending.delete(path);
+    byId('refresh').disabled = pending.size > 0;
   }
 }
-async function refresh() {
-  const button = byId('refresh');
-  if (button.disabled) return;
-  button.disabled = true;
-  try {
-    await Promise.all([load('/api/overview', overview), load('/api/receipts', receipts, data => data.receipts)]);
-  } finally {
-    button.disabled = false;
-  }
+function refresh() {
+  load('/api/overview', overview);
+  if (!byId('receipts').hidden) load('/api/receipts', receipts);
+  if (!byId('doctor').hidden) load('/api/doctor', doctor);
+}
+const tabs = Array.from(document.querySelectorAll('[role=tab]'));
+for (const [index, tab] of tabs.entries()) {
+  tab.onclick = () => {
+    for (const item of tabs) {
+      item.setAttribute('aria-selected', item === tab);
+      item.tabIndex = item === tab ? 0 : -1;
+      byId(item.getAttribute('aria-controls')).hidden = item !== tab;
+    }
+    refresh();
+  };
+  tab.onkeydown = event => {
+    const next = {ArrowLeft:index-1, ArrowRight:index+1, Home:0, End:tabs.length-1}[event.key];
+    if (next == null) return;
+    event.preventDefault();
+    const target = tabs[(next + tabs.length) % tabs.length];
+    target.focus();
+    target.click();
+  };
 }
 byId('refresh').onclick = refresh;
 const live = () => byId('live').checked && !document.hidden && refresh();

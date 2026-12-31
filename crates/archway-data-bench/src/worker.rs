@@ -1,5 +1,7 @@
 //! Warm worker pool (`archway.worker-rpc/1`): cold one-shot subprocess vs lazy warm pool vs
 //! prewarmed pool, over a throwaway venv with a synthetic zero-network connector module.
+pub mod startup;
+
 use crate::Config;
 use crate::fixtures::{err, scratch};
 use crate::stats::{Speedup, Stats, ms_since};
@@ -304,6 +306,22 @@ struct VariantRun {
     signatures: Vec<Option<ResultSignature>>,
 }
 
+async fn prewarm(exec: &WorkerExecutor, env: &Venv, tenant: &str) -> Result<(f64, usize), String> {
+    let t0 = Instant::now();
+    let report = exec
+        .prewarm(&env.python, tenant, &["archway_runtime_cli".to_string()])
+        .await
+        .map_err(err)?;
+    let ms = ms_since(t0);
+    if report.loaded != ["archway_runtime_cli"] {
+        return Err("prewarm did not load the connector module".into());
+    }
+    if !report.retained {
+        return Err("prewarmed worker exceeded the pool RSS limit".into());
+    }
+    Ok((ms, usize::from(report.cold_spawn)))
+}
+
 async fn run_variant(
     env: &Venv,
     kind: Kind,
@@ -317,15 +335,8 @@ async fn run_variant(
     };
     let exec = WorkerExecutor::new(mode, WorkerPoolConfig::default()).map_err(err)?;
     let (prewarm, prewarm_spawns) = if kind == Kind::Prewarmed {
-        let t0 = Instant::now();
-        let report = exec
-            .prewarm(&env.python, tenant, &["archway_runtime_cli".to_string()])
-            .await
-            .map_err(err)?;
-        if report.loaded != ["archway_runtime_cli"] || !report.retained {
-            return Err("prewarm did not load and retain the connector module".into());
-        }
-        (Some(ms_since(t0)), usize::from(report.cold_spawn))
+        let (ms, spawns) = prewarm(&exec, env, tenant).await?;
+        (Some(ms), spawns)
     } else {
         (None, 0)
     };

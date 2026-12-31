@@ -1,5 +1,105 @@
 # Benchmarks
 
+## Reproduce the current suite
+
+Run these commands from the workspace root. You need a Rust toolchain, a
+C++ compiler for bundled DuckDB, and Python 3 with `venv`. The benchmark
+creates its fixtures and a temporary Python environment locally. It needs
+no provider accounts, credentials, or network access after the build.
+
+```sh
+cargo run --release --locked -p archway-data-bench -- --markdown
+cargo run --release --locked -p archway-data-bench -- --json
+```
+
+Each command runs a fresh suite. Markdown prints a GitHub table. JSON keeps
+every sample, the host and workload settings, and the parity checks.
+Use `--quick` with either format for a two-trial smoke test.
+The full suite runs five trials per row. The p50 is the median. With
+five samples, the nearest-rank p95 is the maximum. Treat it as a small
+sample, not a production latency bound. A parity failure prints the report
+and sets the exit code to 3.
+
+### What the new benchmarks measure
+
+- [`manifest_scale`](../crates/archway-data-bench/src/manifest_scale.rs)
+  parses a synthetic v2 manifest in memory, validates all 64 connectors,
+  and calls the ledger planner for each one. January 2026 splits into five
+  chunks of up to seven days per connector. The benchmark checks for 320
+  chunks after every trial. Fixture generation and serialization are outside
+  the timer.
+- [`native_rest_vs_worker`](../crates/archway-data-bench/src/worker/startup.rs)
+  measures local startup overhead. The [benchmark crate](../crates/archway-data-bench/Cargo.toml)
+  has no REST transport dependency, so this workload excludes HTTP and
+  ingestion. Each trial runs the direct, prewarmed, and cold paths in order.
+  All three parse the same manifest, verify a compiled DAG, and rebuild
+  three DuckDB models over three existing orders. The worker paths add
+  one synthetic Python job before the rebuild, with no simulated import
+  delay. Prewarm time appears separately. The benchmark checks worker
+  reuse and results, then compares all three relations with an untimed
+  direct rebuild using row counts and `EXCEPT ALL` in both directions.
+
+Both worker benchmarks run before the large DuckDB fixtures. On Linux,
+a spawned process can report its parent's peak memory use. Running the
+worker trials first keeps earlier allocations from triggering the pool's
+512 MiB recycling limit.
+
+### Measured results
+
+One full Markdown run on 2026-12-31 completed with exit code 0. All six
+sections passed their parity or workload checks. The shared Linux x86-64
+host had 8 virtual CPUs and 15.6 GiB of RAM. The build used Rust 1.101.0,
+the workspace release profile, bundled DuckDB crate 1.20001.0 and Python
+3.13.5. The table retains all five-trial ranges.
+
+The direct and prewarmed rebuild ranges overlap. The cold subprocess
+took longer than both in every trial. Prewarming moves interpreter startup
+out of the timed job. Its separate row shows the cost of preparing one
+worker. The `worker_pool` rows time five jobs and likewise exclude any
+explicit prewarm. The simulated import adds a 250 ms sleep per import.
+
+| Benchmark | Workload | p50 (ms) | p95 (ms) | Min (ms) | Max (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `manifest_scale` | 64 connectors, 320 backfill chunks | 16.246 | 23.986 | 15.744 | 23.986 |
+| `native_rest_vs_worker` | Manifest + DuckDB rebuild | 68.156 | 70.513 | 60.195 | 70.513 |
+| `native_rest_vs_worker` | Same rebuild + prewarmed job | 73.237 | 77.065 | 67.508 | 77.065 |
+| `native_rest_vs_worker` | Same rebuild + cold subprocess | 112.799 | 115.178 | 105.370 | 115.178 |
+| `native_rest_vs_worker` | Worker prewarm alone | 50.182 | 53.650 | 45.393 | 53.650 |
+| `compiled_dag` | 3 models, 50000 orders, legacy profile | 126.538 | 147.709 | 118.110 | 147.709 |
+| `compiled_dag` | 3 models, 50000 orders, optimized | 119.595 | 161.903 | 101.614 | 161.903 |
+| `compiled_dag` | 3 models, 50000 orders, skip tick | 12.246 | 17.491 | 11.980 | 17.491 |
+| `compiled_dag` | 30 models, 50000 orders, legacy profile | 469.844 | 483.290 | 421.396 | 483.290 |
+| `compiled_dag` | 30 models, 50000 orders, optimized | 376.566 | 401.899 | 345.828 | 401.899 |
+| `compiled_dag` | 30 models, 50000 orders, skip tick | 47.085 | 51.011 | 46.172 | 51.011 |
+| `compiled_dag` | 30 models, 500000 orders, legacy profile | 1115.414 | 1289.456 | 1045.415 | 1289.456 |
+| `compiled_dag` | 30 models, 500000 orders, optimized | 578.663 | 664.491 | 514.519 | 664.491 |
+| `compiled_dag` | 30 models, 500000 orders, skip tick | 156.696 | 208.367 | 100.612 | 208.367 |
+| `worker_pool` | 5 jobs, `interpreter_only`, `cold_subprocess` | 203.154 | 211.465 | 194.039 | 211.465 |
+| `worker_pool` | 5 jobs, `interpreter_only`, `lazy_warm_pool` | 51.067 | 54.021 | 46.329 | 54.021 |
+| `worker_pool` | 5 jobs, `interpreter_only`, `prewarmed_pool` | 2.802 | 4.496 | 1.931 | 4.496 |
+| `worker_pool` | 5 jobs, `simulated_import_250ms`, `cold_subprocess` | 1460.494 | 1468.662 | 1455.172 | 1468.662 |
+| `worker_pool` | 5 jobs, `simulated_import_250ms`, `lazy_warm_pool` | 302.046 | 306.752 | 299.383 | 306.752 |
+| `worker_pool` | 5 jobs, `simulated_import_250ms`, `prewarmed_pool` | 3.026 | 3.951 | 2.452 | 3.951 |
+| `store_views` | 3 × 20000 orders, bootstrap SQL | 132.241 | 142.049 | 100.327 | 142.049 |
+| `store_views` | 3 × 20000 orders, snapshot copy | 280.022 | 318.532 | 245.709 | 318.532 |
+| `iceberg_export` | 10000 rows, local publish | 286.088 | 609.893 | 265.402 | 609.893 |
+| `iceberg_export` | 50000 rows, local publish | 299.871 | 354.757 | 271.320 | 354.757 |
+
+## Compare operating costs
+
+Use the same sources, sync frequency, concurrency, and retention period for
+each estimate. The table describes deployment models. The local suite
+does not measure another service, a monthly bill, or peak memory.
+
+| Deployment | Resources to account for | Monthly cost inputs | How to verify |
+| --- | --- | --- | --- |
+| Archway Data, single binary | The Rust process runs native sources and DuckDB. Python adapters add [pooled workers](../crates/archway-data-worker/src/pool.rs). | Host hours × host rate, local storage, and backups. The [Apache-2.0 license](../LICENSE) has no per-row fee. | Track CPU time and peak memory for the whole process group, including child workers. Measure raw, staged, and published files. |
+| Self-hosted container per active connector | With N concurrent connector jobs, budget for N connector containers plus the scheduler and any destination services. | Node hours × node rate, persistent volumes, and image storage. Include idle capacity in node hours. | Record concurrency and [container CPU, memory, and I/O](https://docs.docker.com/engine/containers/runmetrics/). Reconcile usage with node bills. |
+| Fully managed ELT billed by monthly active rows (MAR) | The vendor hosts the connector runtime. The customer still supplies the destination. | Apply the contract rate schedule to billable MAR. Include minimums and any separately billed model runs. | Compare the usage report with the invoice. Check [how distinct row keys are counted](https://fivetran.com/docs/core-concepts/usage-based-pricing) for each connection and table. |
+
+Add destination compute, network transfer, and operator time to each estimate
+where applicable. Avoid counting costs already included in a bundled rate.
+
 ## M1 interoperability workload (historical)
 
 These are historical medians from one host. Each ratio divides the comparison
@@ -192,15 +292,12 @@ This reduced replay omits the original store-view and reconciliation checks.
 It reproduces the timing boundaries, not identical machine conditions.
 Do not extrapolate five rows to production throughput or other products.
 
-## Milestone 3 Benchmark Suite (`archway-data-bench`)
+## Milestone 3 benchmark suite (historical)
 
-`archway-data-bench` times the M3 engine, worker-pool and export paths on
-synthetic fixtures generated locally (no network, credentials or customer
-data). It checks value-level parity outside every timed interval and exits
-non-zero if any check fails. These numbers come from one full run (the
-default workload, not `--quick`) and are the unedited medians from its JSON
-report. They compare configurations of the current code; they are not a
-release-to-release or cross-product comparison.
+The following medians come from one full run of the four original sections
+at the revision listed below. They compare configurations of the M3 code
+on synthetic fixtures. The current suite also measures manifest scale and
+worker startup.
 
 ```sh
 cargo run --release --locked -p archway-data-bench -- --json
