@@ -21,6 +21,7 @@ use crate::{
 pub mod builder;
 mod business;
 mod commerce;
+mod klaviyo_meta;
 mod reporting;
 use builder::*;
 
@@ -159,14 +160,14 @@ macro_rules! registry {
 registry!(
     commerce::stripe,
     commerce::shopify,
-    commerce::klaviyo,
+    klaviyo_meta::klaviyo,
     business::salesforce,
     business::zendesk,
     business::intercom,
     business::jira,
     business::asana,
     business::notion,
-    reporting::meta_ads,
+    klaviyo_meta::meta_ads,
     reporting::google_ads,
     reporting::ga4,
     commerce::recharge,
