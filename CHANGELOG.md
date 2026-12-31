@@ -5,6 +5,25 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-31
+
+### Fixed
+
+- PostgreSQL lease acquisition uses a per-request nonce. After a lost reply,
+  only the original request can recover the live lease and fencing token,
+  even when two daemons share an owner ID.
+- Daemons recheck the lease before recording a sync result or marking a
+  backfill chunk complete in the local ledger.
+- `generate-source --verify` writes the pack it verified in memory without
+  generating it a second time.
+
+### Tests
+
+- Stripe mock servers check that invoice line and subscription item
+  requests include `limit=100`.
+- CI runs the lease migration, ownership, and `SKIP LOCKED` test against
+  PostgreSQL 17.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added

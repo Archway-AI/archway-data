@@ -819,6 +819,7 @@ impl<'a> Orchestrator<'a> {
             ),
             ..MetadataUpdate::default()
         };
+        lease.check()?;
         self.ledger
             .record_sync_result(&connector.name, &result)
             .map_err(ledger_err)?;
@@ -990,6 +991,7 @@ impl<'a> Orchestrator<'a> {
                                 .map_err(ledger_err)?;
                             deferred += 1;
                         } else {
+                            lease.check()?;
                             self.ledger
                                 .mark_chunk_completed(chunk.id, &w.native_load_ids)
                                 .map_err(ledger_err)?;
@@ -1076,6 +1078,7 @@ impl<'a> Orchestrator<'a> {
                     && let Some(w) = inv.worker
                 {
                     initialized = true;
+                    lease.check()?;
                     self.ledger
                         .mark_chunk_completed(chunk.id, &w.native_load_ids)
                         .map_err(ledger_err)?;

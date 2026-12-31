@@ -6,7 +6,7 @@ use std::time::Duration;
 use archway_data_core::{OperationLock, read_regular_file_bounded, refuse_symlink_components};
 use archway_data_ops::{HealthOptions, aggregate_fleet_health, sync_pg_cdc_to_path};
 use archway_data_rest::{
-    GeneratedPack, generate_erd_pack, list_erd_packs, verify_erd_pack_offline, write_erd_pack,
+    GeneratedPack, generate_erd_pack, list_erd_packs, verify_erd_pack_offline, write_generated_pack,
 };
 use archway_data_sql_source::{CdcSnapshotMode, PgCdcSpec};
 use clap::Subcommand;
@@ -180,17 +180,13 @@ pub(super) fn run(command: Commands, env: &HashMap<String, String>) -> Result<i3
                 let (Some(name), Some(dir)) = (provider, output_dir) else {
                     return Err(CliError::failure("provide --provider and --output-dir"));
                 };
-                let verification = if verify {
-                    let pack = generate_erd_pack(&name).map_err(cli_error)?;
-                    Some(verify_erd_pack_offline(&pack).map_err(cli_error)?)
-                } else {
-                    None
-                };
-                let pack = write_erd_pack(&name, &dir, force).map_err(cli_error)?;
+                let pack = generate_erd_pack(&name).map_err(cli_error)?;
                 let mut report = summary(&pack);
-                if let Some(result) = verification {
+                if verify {
+                    let result = verify_erd_pack_offline(&pack).map_err(cli_error)?;
                     report["verification"] = json!(result);
                 }
+                write_generated_pack(&pack, &dir, force).map_err(cli_error)?;
                 report
             };
             report["command"] = json!("generate-source");
