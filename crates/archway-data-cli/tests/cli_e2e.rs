@@ -608,6 +608,65 @@ fn connect_reports_missing_credentials_and_validates_flags() {
 }
 
 #[test]
+fn backfill_yields_to_waiting_sync_at_chunk_boundary() {
+    let t = tenant_with(
+        json!({"backfill": {"enabled": true, "start_date": "2026-01-01", "end_date": "2026-01-04", "chunk_days": 2}}),
+        json!({}),
+    );
+    t.seed_raw(&["7.00"]);
+    t.write_dag("handoff");
+
+    // Keep the first chunk in flight until sync holds the shared live marker.
+    let marker = archway_data_core::lock_sidecar_path(&t.root.join("state/locks/orders_feed.live"));
+    let barrier = format!(
+        r#"
+if opts["mode"] == "backfill":
+    import fcntl, time
+    deadline = time.monotonic() + 10
+    with open({marker:?}) as live:
+        while True:
+            try:
+                fcntl.flock(live, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                break
+            fcntl.flock(live, fcntl.LOCK_UN)
+            if time.monotonic() >= deadline:
+                raise RuntimeError("sync did not hold the live marker")
+            time.sleep(.01)
+"#
+    );
+    fs::write(
+        t.root.join("sources/source.py"),
+        format!("{FAKE_SOURCE}{barrier}"),
+    )
+    .unwrap();
+    let mut backfill = t
+        .cmd(&["backfill", "--manifest", t.m(), "--subprocess"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !t.root.join("sources/calls.log").exists() {
+        if Instant::now() >= deadline {
+            let _ = backfill.kill();
+            let _ = backfill.wait();
+            panic!("first chunk did not start");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let sync = t.run(&["sync", "--manifest", t.m(), "--subprocess", "--force"]);
+    let backfill = backfill.wait_with_output().unwrap();
+    let report = stdout_json(&sync);
+    assert!(sync.status.success(), "{report}");
+    assert_eq!(report["connectors"][0]["status"], "ok");
+    let report = stdout_json(&backfill);
+    assert!(backfill.status.success(), "{report}");
+    assert_eq!(report["connectors"][0]["chunks_completed_this_run"], 1);
+    assert_eq!(report["connectors"][0]["yielded_to_sync"], true);
+}
+
+#[test]
 fn backfill_is_chunked_resumable_and_bounded() {
     let t = tenant_with(
         json!({"backfill": {"enabled": true, "start_date": "2026-01-01", "end_date": "2026-01-09", "chunk_days": 3, "order": "oldest_first"}}),
@@ -1261,4 +1320,188 @@ fn freeze_preserves_last_analytics_and_does_not_refresh_store_views() {
     assert!(v["connectors"][0]["transform"].is_null());
     assert!(v.get("post_transform").is_none());
     assert!(fs::read(analytics).unwrap() == accepted);
+}
+
+#[test]
+fn connector_locks_isolate_parallel_syncs_and_exclude_backfill() {
+    let t = tenant();
+    let mut doc: Value = serde_json::from_slice(&fs::read(&t.manifest).unwrap()).unwrap();
+    let mut other = connector(
+        &t.root,
+        json!({
+            "name": "items_feed", "account_id": "items-1", "pipeline_name": "cli_items",
+            "dataset_name": "src_items", "database_filename": "items_raw.duckdb",
+        }),
+    );
+    other.as_object_mut().unwrap().remove("transform");
+    doc["connectors"].as_array_mut().unwrap().push(other);
+    fs::write(&t.manifest, doc.to_string()).unwrap();
+    t.seed_raw(&["3.00"]);
+
+    // Each worker checks its own lock and waits for the other worker to start.
+    let barrier = r#"
+import fcntl, pathlib, sys, time
+root = pathlib.Path(__file__).parent.parent
+name = pathlib.Path(sys.argv[sys.argv.index("--db") + 1]).stem.replace("_raw", "_feed")
+with (root / "state" / "locks" / (name + ".lock")).open() as f:
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        (root / name).touch()
+    else:
+        raise RuntimeError("connector lock missing")
+deadline = time.monotonic() + 10
+while not all((root / n).exists() for n in ("orders_feed", "items_feed")):
+    if time.monotonic() > deadline:
+        raise RuntimeError("connectors did not run concurrently")
+    time.sleep(.01)
+"#;
+    let script = t.root.join("sources/source.py");
+    fs::write(&script, format!("{barrier}{FAKE_SOURCE}")).unwrap();
+    let out = t.run(&["sync", "--manifest", t.m(), "--subprocess"]);
+    let report = stdout_json(&out);
+    assert_eq!(out.status.code(), Some(0), "{report}");
+    assert_eq!(report["connectors_ok"], 2);
+
+    fs::write(script, FAKE_SOURCE).unwrap();
+    let _held =
+        archway_data_core::ConnectorLock::acquire(&t.root.join("state"), "orders_feed").unwrap();
+    for mode in ["sync", "backfill"] {
+        let mut args = vec![mode, "--manifest", t.m(), "--connector", "orders_feed"];
+        if mode == "sync" {
+            args.push("--force");
+        }
+        let out = t.run(&args);
+        let report = stdout_json(&out);
+        assert_eq!(out.status.code(), Some(1), "{report}");
+        assert_eq!(report["connectors_failed"], 1);
+        assert!(
+            report["connectors"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("orders_feed is locked")
+        );
+    }
+    let out = t.run(&[
+        "sync",
+        "--manifest",
+        t.m(),
+        "--connector",
+        "items_feed",
+        "--force",
+    ]);
+    assert_eq!(stdout_json(&out)["connectors_ok"], 1);
+}
+
+fn leased_tick(t: &Tenant) -> Output {
+    t.run(&[
+        "daemon",
+        "--manifest",
+        t.m(),
+        "--max-ticks",
+        "1",
+        "--subprocess",
+        "--no-metrics",
+        "--lease-owner",
+        "local",
+        "--lease-ttl-seconds",
+        "1",
+    ])
+}
+
+#[test]
+fn daemon_skips_a_contended_sqlite_lease_and_releases_after_failure() {
+    use archway_data_ledger::{LeaseStore, SqliteLeaseStore, SyncLedger};
+    let t = tenant();
+    t.seed_raw(&["3.00"]);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ledger = SyncLedger::open(t.root.join("state")).unwrap();
+    let store = SqliteLeaseStore::new(&ledger);
+    let acquire = || {
+        rt.block_on(store.acquire_lease("cli-e2e", "orders_feed", "peer", Duration::from_secs(60)))
+            .unwrap()
+            .unwrap()
+    };
+    let held = acquire();
+    let out = leased_tick(&t);
+    assert_eq!(out.status.code(), Some(0));
+    let report = stdout_json(&out);
+    assert_eq!(report["runs"][0]["connectors_skipped"], 1, "{report}");
+    assert_eq!(report["runs"][0]["connectors_failed"], 0);
+    let event: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(event["event"], "lease_contended");
+    assert_eq!(event["connector"], "orders_feed");
+    assert!(!t.root.join("sources/calls.log").exists());
+    assert!(ledger.get_connector_state("orders_feed").unwrap().is_none());
+    assert!(rt.block_on(store.release_lease(&held)).unwrap());
+
+    // An early lock error and a failed load must both release the lease.
+    let lock =
+        archway_data_core::ConnectorLock::acquire(&t.root.join("state"), "orders_feed").unwrap();
+    let blocked = stdout_json(&leased_tick(&t));
+    assert_eq!(blocked["runs"][0]["connectors_failed"], 1);
+    let state = ledger.get_connector_state("orders_feed").unwrap().unwrap();
+    assert_eq!(state.consecutive_failures, 0);
+    assert!(state.last_sync_status.is_none());
+    drop(lock);
+
+    fs::write(t.root.join("sources/fail.flag"), "").unwrap();
+    let failed = stdout_json(&leased_tick(&t));
+    assert_eq!(failed["runs"][0]["connectors_failed"], 1);
+    let peer = acquire();
+    assert_eq!(peer.fencing_token, held.fencing_token + 3);
+    assert!(rt.block_on(store.release_lease(&peer)).unwrap());
+}
+
+#[test]
+fn daemon_renews_sqlite_lease_during_long_sync() {
+    let t = tenant();
+    t.seed_raw(&["3.00"]);
+    fs::write(
+        t.root.join("sources/source.py"),
+        format!("import time\ntime.sleep(1.3)\n{FAKE_SOURCE}"),
+    )
+    .unwrap();
+    let out = leased_tick(&t);
+    let report = stdout_json(&out);
+    assert_eq!(report["runs"][0]["connectors_ok"], 1, "{report}");
+    let ledger = archway_data_ledger::SyncLedger::open(t.root.join("state")).unwrap();
+    let db = rusqlite::Connection::open(ledger.db_path()).unwrap();
+    let expires: i64 = db
+        .query_row(
+            "SELECT expires_at_utc FROM connector_leases WHERE connector_name = 'orders_feed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(expires, 0);
+}
+
+#[test]
+fn daemon_refuses_zero_ttl_and_unavailable_control_plane_before_sync() {
+    let t = tenant_with(json!({}), json!({"ledger_dsn_env": "LEASE_DSN"}));
+    let args = [
+        "daemon",
+        "--manifest",
+        t.m(),
+        "--max-ticks",
+        "1",
+        "--no-metrics",
+    ];
+    let mut cmd = t.cmd(&args);
+    let out = cmd.args(["--lease-ttl-seconds", "0"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--lease-ttl-seconds"));
+    let missing = t.run(&args);
+    assert_eq!(missing.status.code(), Some(2));
+    let refused = t
+        .cmd(&args)
+        .env("LEASE_DSN", "postgres://127.0.0.1:0/db?sslmode=disable")
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(refused.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(error["error"], "PostgreSQL lease operation failed");
+    assert!(!t.root.join("sources/calls.log").exists());
 }

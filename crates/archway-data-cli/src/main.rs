@@ -6,6 +6,8 @@
 //! stderr as `{"status": "error", "error": ...}` with secrets scrubbed.
 #![forbid(unsafe_code)]
 
+mod commands;
+mod leases;
 mod migrate;
 mod native;
 mod orchestrator;
@@ -78,6 +80,8 @@ impl EngineArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Sources(commands::Commands),
     /// Convert a JSON or YAML inventory into a disabled, editable v2 project.
     Migrate(migrate::Args),
     /// Strictly validate an archway.sync-manifest/1 or /2 file.
@@ -164,6 +168,12 @@ enum Command {
         /// Seconds between scheduler polls, in [0, 86400].
         #[arg(long, default_value_t = 15.0)]
         poll_interval: f64,
+        /// Lease owner ID (defaults to hostname-pid with PostgreSQL). Enables SQLite leases locally.
+        #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        lease_owner: Option<String>,
+        /// Connector lease lifetime in seconds. Renewed every third of the lifetime.
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
+        lease_ttl_seconds: u64,
         /// Stop cleanly after N ticks.
         #[arg(long)]
         max_ticks: Option<u64>,
@@ -364,6 +374,7 @@ fn run_exit(result: &Value) -> i32 {
 
 fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError> {
     match command {
+        Command::Sources(cmd) => commands::run(cmd, env),
         Command::Migrate(args) => {
             print(&migrate::run(args).map_err(cli_error)?);
             Ok(0)
@@ -457,6 +468,8 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
             metrics_addr,
             no_metrics,
             poll_interval,
+            lease_owner,
+            lease_ttl_seconds,
             max_ticks,
             no_skip_unchanged,
             engine,
@@ -477,6 +490,8 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
                 DaemonOptions {
                     metrics_addr: (!no_metrics).then_some(metrics_addr),
                     poll_interval,
+                    lease_owner,
+                    lease_ttl: Duration::from_secs(lease_ttl_seconds),
                     max_ticks,
                     skip_unchanged: !no_skip_unchanged,
                     engine,
@@ -772,6 +787,8 @@ fn reconcile_exit_code(status: &str) -> i32 {
 struct DaemonOptions {
     metrics_addr: Option<SocketAddr>,
     poll_interval: f64,
+    lease_owner: Option<String>,
+    lease_ttl: Duration,
     max_ticks: Option<u64>,
     skip_unchanged: bool,
     engine: EngineArgs,
@@ -831,6 +848,7 @@ fn daemon(
     opts: DaemonOptions,
 ) -> Result<i32, CliError> {
     let rt = runtime()?;
+    let leases = leases::DaemonLeases::open(&rt, manifest, env, opts.lease_owner, opts.lease_ttl)?;
     let exec = {
         let _guard = rt.enter();
         executor(opts.engine, manifest)?
@@ -868,7 +886,8 @@ fn daemon(
             handle: rt.handle().clone(),
         },
     )?
-    .with_dag_skip_unchanged(opts.skip_unchanged);
+    .with_dag_skip_unchanged(opts.skip_unchanged)
+    .with_leases(leases);
     let server = match opts.metrics_addr {
         None => None,
         Some(addr) => {

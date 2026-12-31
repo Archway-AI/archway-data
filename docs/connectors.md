@@ -64,6 +64,62 @@ messages from a replication transport. Scheduled sync runs snapshots.
 }
 ```
 
+## Generate and verify a REST pack
+
+```sh
+archway-data generate-source --list
+archway-data generate-source --provider stripe --output-dir sources/stripe --verify
+```
+
+The list shows stream, entity and improvement counts for all 15 providers.
+Generation writes `source.rest.json`, `erd-audit.json`, `compat_views.sql` and
+`fixtures/`. Use `--force` to replace files. The optional offline verification
+reports row counts for the generated tables and compatibility views.
+
+## Run a PostgreSQL CDC cycle
+
+Save the [logical replication spec](sql-sources.md#postgresql-logical-replication)
+as `orders.cdc.json`. Set the environment variable named by `dsn_env`.
+Run one consumer per replication slot.
+
+```sh
+archway-data cdc --spec orders.cdc.json --duckdb orders.duckdb --dataset src_orders \
+  --snapshot-mode auto --max-transactions 250 --idle-timeout-ms 5000
+```
+
+The command locks the DuckDB file for one cycle and prints a receipt.
+Flags override the spec for that cycle. `auto` takes a snapshot when there is
+no local checkpoint. Use `always` to rebuild the snapshot or `never` to resume
+with existing tables and a slot. Set `--max-wal-lag-bytes` to limit WAL lag.
+
+## Coordinate workers and check fleet health
+
+`sync`, `backfill` and `daemon` lock each connector at
+`state_root/locks/<connector>.lock`. A busy lock fails that connector
+immediately. Other connectors can run in parallel.
+
+```sh
+archway-data daemon --manifest store-manifest.json --lease-owner worker-1 --lease-ttl-seconds 300
+archway-data fleet --manifest first/store-manifest.json --manifest second/store-manifest.json \
+  --max-failures 3 --max-lag-seconds 3600
+```
+
+To coordinate daemons across hosts, set `ledger_dsn_env` to the name of an
+environment variable containing the PostgreSQL control-plane DSN. Startup
+fails with exit 2 if the daemon cannot open the store. Use `sslrootcert`
+in the DSN query to select a trusted PEM bundle. The file must be a regular
+file without symlinks. TLS verifies the certificate chain and hostname.
+
+The PostgreSQL lease owner defaults to the hostname and process ID joined
+by a hyphen. Without `ledger_dsn_env`, passing `--lease-owner` enables SQLite
+leases. The lifetime must be positive and defaults to 300 seconds. The daemon
+renews every third of that interval and releases the lease after each job.
+It logs `lease_contended` and skips busy leases without counting a failure.
+
+Use a distinct merchant ID per fleet manifest. The command exits 0 when
+all tenants are healthy, 1 for degraded or unhealthy tenants and 2 for
+invalid input. Fractional lag limits round up to whole seconds.
+
 ## Packaged sources
 
 Use the exact provider spelling below. Each adapter validates its own

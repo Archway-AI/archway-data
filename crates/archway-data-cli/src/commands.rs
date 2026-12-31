@@ -1,0 +1,250 @@
+use std::collections::{BTreeMap, HashMap};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use archway_data_core::{OperationLock, read_regular_file_bounded, refuse_symlink_components};
+use archway_data_ops::{HealthOptions, aggregate_fleet_health, sync_pg_cdc_to_path};
+use archway_data_rest::{
+    GeneratedPack, generate_erd_pack, list_erd_packs, verify_erd_pack_offline, write_erd_pack,
+};
+use archway_data_sql_source::{CdcSnapshotMode, PgCdcSpec};
+use clap::Subcommand;
+use serde_json::{Value, json};
+
+use crate::{CliError, cli_error, load, print, runtime};
+
+#[derive(Subcommand)]
+pub(super) enum Commands {
+    /// Apply a PostgreSQL logical replication stream to a DuckDB file.
+    Cdc {
+        /// JSON PgCdcSpec with a DSN environment variable name.
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        duckdb: PathBuf,
+        #[arg(long)]
+        dataset: String,
+        #[arg(long)]
+        max_transactions: Option<usize>,
+        #[arg(long)]
+        idle_timeout_ms: Option<u64>,
+        /// Auto takes an initial snapshot only when there is no local checkpoint.
+        #[arg(long, value_parser = snapshot, value_name = "auto|always|never")]
+        snapshot_mode: Option<CdcSnapshotMode>,
+        #[arg(long)]
+        max_wal_lag_bytes: Option<u64>,
+    },
+    /// List built-in ERD packs or generate a REST source and its review files.
+    GenerateSource {
+        #[arg(long, conflicts_with_all = ["provider", "output_dir", "force", "verify"])]
+        list: bool,
+        #[arg(long, required_unless_present = "list")]
+        provider: Option<String>,
+        #[arg(long, required_unless_present = "list")]
+        output_dir: Option<PathBuf>,
+        /// Replace existing pack files.
+        #[arg(long)]
+        force: bool,
+        /// Replay the fixtures and check compatibility views offline.
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Summarize health across tenant manifests without writing to their ledgers.
+    Fleet {
+        /// Supply once per tenant.
+        #[arg(long, required = true)]
+        manifest: Vec<PathBuf>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        max_failures: Option<u32>,
+        /// Freshness limit in [60, 2592000] seconds, rounded up to whole seconds.
+        #[arg(long)]
+        max_lag_seconds: Option<f64>,
+    },
+}
+
+fn snapshot(value: &str) -> Result<CdcSnapshotMode, &'static str> {
+    match value {
+        "auto" => Ok(CdcSnapshotMode::InitialIfNoLsn),
+        "always" => Ok(CdcSnapshotMode::Always),
+        "never" => Ok(CdcSnapshotMode::Never),
+        _ => Err("expected auto, always or never"),
+    }
+}
+
+fn cdc_staging() -> Result<tempfile::TempDir, CliError> {
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|_| CliError::failure("cannot create CDC staging directory"))?;
+    // Snapshot COPY uses NamedTempFile::new(). Set its default once in this single-command process.
+    tempfile::env::override_temp_dir(dir.path())
+        .map_err(|_| CliError::failure("cannot set CDC staging directory"))?;
+    Ok(dir)
+}
+
+fn summary(pack: &GeneratedPack) -> Value {
+    json!({
+        "provider": pack.erd_audit.provider,
+        "streams": pack.spec.streams.len(),
+        "entities": pack.erd_audit.entities.len(),
+        "improvements": pack.erd_audit.improvements.len(),
+    })
+}
+
+pub(super) fn run(command: Commands, env: &HashMap<String, String>) -> Result<i32, CliError> {
+    match command {
+        Commands::Cdc {
+            spec,
+            duckdb,
+            dataset,
+            max_transactions,
+            idle_timeout_ms,
+            snapshot_mode,
+            max_wal_lag_bytes,
+        } => {
+            let invalid = |_| CliError::failure("cannot read CDC specification");
+            refuse_symlink_components(&spec).map_err(invalid)?;
+            let bytes = read_regular_file_bounded(&spec, 256 * 1024).map_err(invalid)?;
+            // A serde diagnostic can contain untrusted field names or literal values.
+            let mut spec: PgCdcSpec = serde_json::from_slice(&bytes)
+                .map_err(|_| CliError::failure("invalid CDC specification"))?;
+            spec.max_transactions = max_transactions.or(spec.max_transactions);
+            spec.idle_timeout_ms = idle_timeout_ms.unwrap_or(spec.idle_timeout_ms);
+            spec.snapshot_mode = snapshot_mode.unwrap_or(spec.snapshot_mode);
+            spec.max_wal_lag_bytes = max_wal_lag_bytes.unwrap_or(spec.max_wal_lag_bytes);
+            spec.validate().map_err(cli_error)?;
+            if dataset.len() > 63
+                || !archway_data_manifest::is_safe_identifier(&dataset)
+                || ["temp", "system", "pg_catalog", "information_schema"]
+                    .iter()
+                    .any(|name| dataset.eq_ignore_ascii_case(name))
+            {
+                return Err(CliError::failure("invalid CDC dataset"));
+            }
+            let dsn = env
+                .get(&spec.dsn_env)
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| CliError::missing("missing CDC DSN environment variable"))?;
+            let scoped = BTreeMap::from([(spec.dsn_env.clone(), dsn.clone())]);
+            let path = std::path::absolute(duckdb)
+                .map_err(|_| CliError::failure("invalid DuckDB path"))?;
+            refuse_symlink_components(&path)
+                .map_err(|_| CliError::failure("unsafe DuckDB path"))?;
+            let _guard = OperationLock::acquire_exclusive(&path, Duration::ZERO)
+                .map_err(|_| CliError::failure("cannot lock DuckDB for writing"))?;
+            let staging = (spec.snapshot_mode != CdcSnapshotMode::Never)
+                .then(cdc_staging)
+                .transpose()?;
+            let receipt = runtime()?
+                .block_on(sync_pg_cdc_to_path(
+                    &spec,
+                    &scoped,
+                    &path,
+                    &dataset,
+                    staging.as_ref().map(tempfile::TempDir::path),
+                ))
+                .map_err(cli_error)?;
+            print(&json!({"status":"ok", "command":"cdc", "receipt":receipt}));
+        }
+        Commands::GenerateSource {
+            list,
+            provider,
+            output_dir,
+            force,
+            verify,
+        } => {
+            let mut report = if list {
+                let mut names = list_erd_packs().to_vec();
+                names.sort_unstable();
+                let mut providers = Vec::with_capacity(names.len());
+                for name in names {
+                    providers.push(summary(&generate_erd_pack(name).map_err(cli_error)?));
+                }
+                json!({"providers":providers})
+            } else {
+                let (Some(name), Some(dir)) = (provider, output_dir) else {
+                    return Err(CliError::failure("provide --provider and --output-dir"));
+                };
+                let verification = if verify {
+                    let pack = generate_erd_pack(&name).map_err(cli_error)?;
+                    Some(verify_erd_pack_offline(&pack).map_err(cli_error)?)
+                } else {
+                    None
+                };
+                let pack = write_erd_pack(&name, &dir, force).map_err(cli_error)?;
+                let mut report = summary(&pack);
+                if let Some(result) = verification {
+                    report["verification"] = json!(result);
+                }
+                report
+            };
+            report["command"] = json!("generate-source");
+            report["status"] = json!("ok");
+            print(&report);
+        }
+        Commands::Fleet {
+            manifest,
+            max_failures,
+            max_lag_seconds,
+        } => {
+            let mut options = HealthOptions::from_env(env).map_err(CliError::failure)?;
+            if let Some(failures) = max_failures {
+                options.max_failures = failures;
+            }
+            if let Some(lag) = max_lag_seconds {
+                if !(60.0..=2_592_000.0).contains(&lag) {
+                    return Err(CliError::failure(
+                        "--max-lag-seconds must be in [60, 2592000]",
+                    ));
+                }
+                options.max_lag_seconds = Some(lag.ceil() as u64);
+            }
+            let manifests = manifest
+                .iter()
+                .map(|path| load(path))
+                .collect::<Result<Vec<_>, _>>()?;
+            let report = aggregate_fleet_health(&manifests, &options).map_err(cli_error)?;
+            print(&serde_json::to_value(&report).map_err(cli_error)?);
+            return Ok(i32::from(report.unhealthy_tenants != 0));
+        }
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn cdc_snapshot_mode_accepts_only_the_cli_spellings() {
+        let parse = |mode: &str| {
+            crate::Cli::try_parse_from([
+                "archway-data",
+                "cdc",
+                "--spec",
+                "source.json",
+                "--duckdb",
+                "raw.duckdb",
+                "--dataset",
+                "orders",
+                "--snapshot-mode",
+                mode,
+            ])
+        };
+        for (arg, expected) in [
+            ("auto", CdcSnapshotMode::InitialIfNoLsn),
+            ("always", CdcSnapshotMode::Always),
+            ("never", CdcSnapshotMode::Never),
+        ] {
+            let crate::Command::Sources(Commands::Cdc { snapshot_mode, .. }) =
+                parse(arg).unwrap().command
+            else {
+                panic!("expected cdc");
+            };
+            assert_eq!(snapshot_mode, Some(expected));
+        }
+        assert!(parse("sometimes").is_err());
+    }
+}

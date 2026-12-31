@@ -1,13 +1,62 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
 use archway_data_core::{read_regular_file_bounded, refuse_symlink_components};
 use archway_data_manifest::{ConnectorKind, ConnectorSpec, StoreManifest, parse_strict_json};
 use archway_data_rest::{ExecutionOptions, RestSourceSpec};
-use archway_data_sql_source::SqlSourceSpec;
+use archway_data_sql_source::{
+    CdcSnapshotMode, PgCdcReceipt, PgCdcSpec, SqlSourceError, SqlSourceSpec, sync_pg_cdc,
+};
+use duckdb::{Config, Connection};
 
 use crate::OpsError;
 
 const MAX_SOURCE_SPEC_BYTES: usize = 256 * 1024;
+
+/// Run a CDC tick under the caller's exclusive DuckDB operation lock.
+/// For snapshots, the caller must direct tempfile to the same private staging directory.
+pub async fn sync_pg_cdc_to_path(
+    spec: &PgCdcSpec,
+    env: &BTreeMap<String, String>,
+    path: &Path,
+    dataset: &str,
+    staging: Option<&Path>,
+) -> Result<PgCdcReceipt, SqlSourceError> {
+    let protect = || {
+        archway_data_core::fs_safe::protect_duckdb_files(path)
+            .map_err(|_| SqlSourceError::Destination)
+    };
+    protect()?;
+    let config = Config::default()
+        .threads(1)?
+        .enable_autoload_extension(false)?
+        .with("autoinstall_known_extensions", "false")?
+        .with("allow_persistent_secrets", "false")?
+        .with("storage_compatibility_version", "v1.4.0")?;
+    let mut db = Connection::open_with_flags(path, config)?;
+    protect()?;
+    if spec.snapshot_mode != CdcSnapshotMode::Never {
+        let temp = staging
+            .ok_or(SqlSourceError::Io)?
+            .canonicalize()
+            .map_err(|_| SqlSourceError::Io)?;
+        let metadata = temp.metadata().map_err(|_| SqlSourceError::Io)?;
+        if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(SqlSourceError::Io);
+        }
+        let dir = temp.to_str().ok_or(SqlSourceError::Io)?;
+        db.execute_batch(&format!(
+            "SET allowed_directories = ['{}']",
+            dir.replace('\'', "''")
+        ))?;
+    }
+    db.execute_batch("SET enable_external_access = false; SET lock_configuration = true;")?;
+    let result = sync_pg_cdc(spec, env, &mut db, dataset).await;
+    drop(db);
+    protect()?;
+    result
+}
 
 /// Parsed and validated source settings shared by doctor, connect and sync.
 pub enum NativeSpec {

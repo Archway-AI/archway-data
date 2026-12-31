@@ -1,16 +1,25 @@
 use super::{ConnectorLease, LeaseError, LeaseFuture, LeaseStore, duration_ms, validate_ids};
+use archway_data_core::{read_regular_file_bounded, refuse_symlink_components};
 use chrono::{DateTime, Utc};
+use rustls::RootCertStore;
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use std::collections::BTreeMap;
+use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use tokio::sync::Mutex;
 use tokio_postgres::config::{Host, SslMode};
+use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Config, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 /// Validated connection settings. Neither the DSN nor driver errors are printable.
+#[derive(Clone)]
 pub struct PostgresControlPlaneSpec {
     config: Config,
+    roots: Option<RootCertStore>,
 }
 
 impl std::fmt::Debug for PostgresControlPlaneSpec {
@@ -22,6 +31,35 @@ impl std::fmt::Debug for PostgresControlPlaneSpec {
             )
             .finish_non_exhaustive()
     }
+}
+
+fn load_roots(encoded_path: &str) -> Result<RootCertStore, LeaseError> {
+    // Decode only this parameter, leaving other query values to tokio-postgres.
+    let mut parts = encoded_path.split('%');
+    let mut bytes = parts.next().unwrap_or_default().as_bytes().to_vec();
+    for part in parts {
+        let (hex, rest) = part.split_at_checked(2).ok_or(LeaseError::InvalidDsn)?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(LeaseError::InvalidDsn);
+        }
+        bytes.push(u8::from_str_radix(hex, 16).map_err(|_| LeaseError::InvalidDsn)?);
+        bytes.extend_from_slice(rest.as_bytes());
+    }
+    let path = Path::new(std::str::from_utf8(&bytes).map_err(|_| LeaseError::InvalidDsn)?);
+    refuse_symlink_components(path).map_err(|_| LeaseError::InvalidDsn)?;
+    // pem_file_iter would reopen the path without O_NOFOLLOW.
+    let pem =
+        read_regular_file_bounded(path, 4 * 1024 * 1024).map_err(|_| LeaseError::InvalidDsn)?;
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(&pem) {
+        roots
+            .add(cert.map_err(|_| LeaseError::InvalidDsn)?)
+            .map_err(|_| LeaseError::InvalidDsn)?;
+    }
+    if roots.is_empty() {
+        return Err(LeaseError::InvalidDsn);
+    }
+    Ok(roots)
 }
 
 impl PostgresControlPlaneSpec {
@@ -40,20 +78,22 @@ impl PostgresControlPlaneSpec {
             return Err(LeaseError::InvalidDsn);
         }
         // tokio-postgres calls verified TLS "require". rustls verifies the CA and hostname.
-        let normalized = dsn.split_once('?').map(|(base, query)| {
-            let query = query
-                .split('&')
-                .map(|p| match p {
+        let (base, query) = dsn.split_once('?').unwrap_or((dsn, ""));
+        let mut root_path = None;
+        let mut params = Vec::new();
+        for param in query.split('&') {
+            if let Some(path) = param.strip_prefix("sslrootcert=") {
+                if path.is_empty() || root_path.replace(path).is_some() {
+                    return Err(LeaseError::InvalidDsn);
+                }
+            } else {
+                params.push(match param {
                     "sslmode=verify-full" | "sslmode=verify-ca" => "sslmode=require",
                     other => other,
-                })
-                .collect::<Vec<_>>()
-                .join("&");
-            format!("{base}?{query}")
-        });
-        let mut config: Config = normalized
-            .as_deref()
-            .unwrap_or(dsn)
+                });
+            }
+        }
+        let mut config: Config = format!("{base}?{}", params.join("&"))
             .parse()
             .map_err(|_| LeaseError::InvalidDsn)?;
         if config.get_hosts().is_empty()
@@ -65,6 +105,9 @@ impl PostgresControlPlaneSpec {
             return Err(LeaseError::InvalidDsn);
         }
         if config.get_ssl_mode() == SslMode::Disable {
+            if root_path.is_some() {
+                return Err(LeaseError::TlsRequired);
+            }
             let mut loopbacks = Vec::new();
             for host in config.get_hosts() {
                 let Host::Tcp(host) = host else {
@@ -94,7 +137,10 @@ impl PostgresControlPlaneSpec {
             config.ssl_mode(SslMode::Require);
         }
         config.connect_timeout(Duration::from_secs(10));
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            roots: root_path.map(load_roots).transpose()?,
+        })
     }
 }
 
@@ -134,7 +180,11 @@ impl PostgresLeaseSql {
 
     pub const RELEASE: &str = "UPDATE archway_connector_leases SET expires_at_utc = '-infinity'
         WHERE merchant_id = $1 AND connector_name = $2 AND owner_id = $3
-          AND fencing_token = $4 AND expires_at_utc > now()";
+          AND fencing_token = $4 AND expires_at_utc > now() RETURNING 1";
+
+    const RELEASED: &str = "SELECT 1 FROM archway_connector_leases
+        WHERE merchant_id = $1 AND connector_name = $2 AND owner_id = $3
+          AND fencing_token = $4 AND expires_at_utc <= now()";
 
     pub const SCHEDULE: &str = "INSERT INTO archway_connector_leases
         (merchant_id, connector_name, next_due_utc) VALUES ($1, $2, $3)
@@ -154,12 +204,24 @@ impl PostgresLeaseSql {
 }
 
 pub struct PostgresLeaseStore {
-    client: Client,
+    spec: PostgresControlPlaneSpec,
+    client: Mutex<Arc<Client>>,
 }
 
 // Pooler/driver errors can contain DSNs and server-controlled text.
 fn pg_error(_: tokio_postgres::Error) -> LeaseError {
     LeaseError::Postgres
+}
+
+fn connection_error(err: &tokio_postgres::Error) -> bool {
+    err.is_closed()
+        || err
+            .source()
+            .is_some_and(|cause| cause.is::<std::io::Error>())
+        || err.code().is_some_and(|code| {
+            let state = code.code();
+            state.starts_with("08") || matches!(state, "57P01" | "57P02")
+        })
 }
 
 fn pg_timestamp(row: &Row, column: &str) -> Result<DateTime<Utc>, LeaseError> {
@@ -187,6 +249,18 @@ fn decode_row(row: Row) -> Result<ConnectorLease, LeaseError> {
 
 impl PostgresLeaseStore {
     pub async fn connect(spec: &PostgresControlPlaneSpec) -> Result<Self, LeaseError> {
+        let client = Self::open_client(spec).await?;
+        client
+            .batch_execute(PostgresLeaseSql::SCHEMA)
+            .await
+            .map_err(pg_error)?;
+        Ok(Self {
+            spec: spec.clone(),
+            client: Mutex::new(Arc::new(client)),
+        })
+    }
+
+    async fn open_client(spec: &PostgresControlPlaneSpec) -> Result<Client, LeaseError> {
         let config = &spec.config;
         let client = if config.get_ssl_mode() == SslMode::Disable {
             let (client, connection) = config.connect(NoTls).await.map_err(pg_error)?;
@@ -195,8 +269,9 @@ impl PostgresLeaseStore {
             });
             client
         } else {
-            let roots =
-                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let roots = spec.roots.clone().unwrap_or_else(|| {
+                RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+            });
             let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
                 rustls::crypto::aws_lc_rs::default_provider(),
             ))
@@ -213,11 +288,43 @@ impl PostgresLeaseStore {
             });
             client
         };
-        client
-            .batch_execute(PostgresLeaseSql::SCHEMA)
-            .await
-            .map_err(pg_error)?;
-        Ok(Self { client })
+        Ok(client)
+    }
+
+    async fn query(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<Row>, LeaseError> {
+        let client = self.client.lock().await.clone();
+        let attempted = !client.is_closed();
+        if attempted {
+            let err = match client.query_opt(sql, params).await {
+                Ok(row) => return Ok(row),
+                Err(err) => err,
+            };
+            // Replaying a claim after a lost reply could acquire a second row.
+            if sql == PostgresLeaseSql::CLAIM_NEXT_DUE || !connection_error(&err) {
+                return Err(pg_error(err));
+            }
+        }
+        // Serialize reconnection only. Other callers can reuse the replacement client.
+        let replacement = {
+            let mut current = self.client.lock().await;
+            if Arc::ptr_eq(&client, &current) {
+                *current = Arc::new(Self::open_client(&self.spec).await?);
+            }
+            current.clone()
+        };
+        let row = replacement.query_opt(sql, params).await.map_err(pg_error)?;
+        // A lost reply may hide a committed release. A pre-closed client never sent it.
+        if attempted && sql == PostgresLeaseSql::RELEASE && row.is_none() {
+            return replacement
+                .query_opt(PostgresLeaseSql::RELEASED, params)
+                .await
+                .map_err(pg_error);
+        }
+        Ok(row)
     }
 
     /// Set the due time as the scheduler, independently of lease ownership. Workers
@@ -229,13 +336,11 @@ impl PostgresLeaseStore {
         due: DateTime<Utc>,
     ) -> Result<(), LeaseError> {
         validate_ids(&[merchant_id, connector_name])?;
-        self.client
-            .execute(
-                PostgresLeaseSql::SCHEDULE,
-                &[&merchant_id, &connector_name, &SystemTime::from(due)],
-            )
-            .await
-            .map_err(pg_error)?;
+        self.query(
+            PostgresLeaseSql::SCHEDULE,
+            &[&merchant_id, &connector_name, &SystemTime::from(due)],
+        )
+        .await?;
         Ok(())
     }
 
@@ -247,15 +352,13 @@ impl PostgresLeaseStore {
         ttl: Duration,
     ) -> Result<Option<ConnectorLease>, LeaseError> {
         validate_ids(&[merchant_id, owner_id])?;
-        self.client
-            .query_opt(
-                PostgresLeaseSql::CLAIM_NEXT_DUE,
-                &[&merchant_id, &owner_id, &duration_ms(ttl)?],
-            )
-            .await
-            .map_err(pg_error)?
-            .map(decode_row)
-            .transpose()
+        self.query(
+            PostgresLeaseSql::CLAIM_NEXT_DUE,
+            &[&merchant_id, &owner_id, &duration_ms(ttl)?],
+        )
+        .await?
+        .map(decode_row)
+        .transpose()
     }
 }
 
@@ -269,15 +372,13 @@ impl LeaseStore for PostgresLeaseStore {
     ) -> LeaseFuture<'a, Option<ConnectorLease>> {
         Box::pin(async move {
             validate_ids(&[merchant_id, connector_name, owner_id])?;
-            self.client
-                .query_opt(
-                    PostgresLeaseSql::ACQUIRE,
-                    &[&merchant_id, &connector_name, &owner_id, &duration_ms(ttl)?],
-                )
-                .await
-                .map_err(pg_error)?
-                .map(decode_row)
-                .transpose()
+            self.query(
+                PostgresLeaseSql::ACQUIRE,
+                &[&merchant_id, &connector_name, &owner_id, &duration_ms(ttl)?],
+            )
+            .await?
+            .map(decode_row)
+            .transpose()
         })
     }
 
@@ -288,30 +389,27 @@ impl LeaseStore for PostgresLeaseStore {
     ) -> LeaseFuture<'a, Option<ConnectorLease>> {
         Box::pin(async move {
             let token = lease.sql_token()?;
-            self.client
-                .query_opt(
-                    PostgresLeaseSql::RENEW,
-                    &[
-                        &lease.merchant_id,
-                        &lease.connector_name,
-                        &lease.owner_id,
-                        &token,
-                        &duration_ms(ttl)?,
-                    ],
-                )
-                .await
-                .map_err(pg_error)?
-                .map(decode_row)
-                .transpose()
+            self.query(
+                PostgresLeaseSql::RENEW,
+                &[
+                    &lease.merchant_id,
+                    &lease.connector_name,
+                    &lease.owner_id,
+                    &token,
+                    &duration_ms(ttl)?,
+                ],
+            )
+            .await?
+            .map(decode_row)
+            .transpose()
         })
     }
 
     fn release_lease<'a>(&'a self, lease: &'a ConnectorLease) -> LeaseFuture<'a, bool> {
         Box::pin(async move {
             let token = lease.sql_token()?;
-            let n = self
-                .client
-                .execute(
+            let released = self
+                .query(
                     PostgresLeaseSql::RELEASE,
                     &[
                         &lease.merchant_id,
@@ -320,9 +418,70 @@ impl LeaseStore for PostgresLeaseStore {
                         &token,
                     ],
                 )
-                .await
-                .map_err(pg_error)?;
-            Ok(n == 1)
+                .await?;
+            Ok(released.is_some())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    const PEM: &str = include_str!("../../tests/fixtures/ca.pem");
+
+    #[test]
+    fn custom_ca_bundle_requires_verified_tls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::write(root.join("custom ca.pem"), format!("{PEM}\n{PEM}\n")).unwrap();
+        let dsn = format!(
+            "postgres://127.0.0.1/db?sslrootcert={}/custom%20ca.pem",
+            root.display()
+        );
+        for mode in ["", "&sslmode=require", "&sslmode=verify-full"] {
+            let spec = PostgresControlPlaneSpec::from_dsn(&format!("{dsn}{mode}")).unwrap();
+            assert_eq!(spec.config.get_ssl_mode(), SslMode::Require);
+            assert_eq!(spec.roots.as_ref().unwrap().len(), 2);
+            assert!(!format!("{spec:?}").contains("custom"));
+        }
+        assert!(matches!(
+            PostgresControlPlaneSpec::from_dsn(&format!("{dsn}&sslmode=disable")),
+            Err(LeaseError::TlsRequired)
+        ));
+        assert!(matches!(
+            PostgresControlPlaneSpec::from_dsn(&format!("{dsn}&sslrootcert=other")),
+            Err(LeaseError::InvalidDsn)
+        ));
+    }
+
+    #[test]
+    fn invalid_ca_never_falls_back_to_default_trust() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let path = root.join("ca.pem");
+        let dsn = format!("postgres://127.0.0.1/db?sslrootcert={}", path.display());
+        let check = || {
+            assert!(matches!(
+                PostgresControlPlaneSpec::from_dsn(&dsn),
+                Err(LeaseError::InvalidDsn)
+            ))
+        };
+        check();
+        for pem in [
+            "",
+            "invalid",
+            "-----BEGIN CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----",
+        ] {
+            fs::write(&path, pem).unwrap();
+            check();
+        }
+        fs::rename(&path, root.join("real.pem")).unwrap();
+        fs::write(root.join("real.pem"), PEM).unwrap();
+        symlink(root.join("real.pem"), path).unwrap();
+        check();
     }
 }

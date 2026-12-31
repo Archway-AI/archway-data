@@ -4,7 +4,7 @@
 //!
 //! Connector work runs on plain OS threads (Python's `ThreadPoolExecutor`), so
 //! `OperationLock` re-entrancy and blocking SQLite/DuckDB calls behave exactly as in SP1.
-//! Only the worker call itself enters the tokio runtime, via `Handle::block_on`.
+//! Worker and lease calls enter the Tokio runtime via `Handle::block_on`.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use archway_data_core::pyfmt::py_isoformat_utc;
 use archway_data_core::{
-    CoreError, OperationLock, WorkerResult, compute_jitter_seconds, lock_sidecar_path,
-    next_cron_utc, scrub_protocol_json, scrub_str,
+    ConnectorLock, CoreError, OperationLock, WorkerResult, compute_jitter_seconds,
+    lock_sidecar_path, next_cron_utc, scrub_protocol_json, scrub_str,
 };
 use archway_data_engine::refresh_store_views;
 use archway_data_ledger::{
@@ -36,6 +36,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
+use crate::leases::{DaemonLeases, LeaseWatch};
 use crate::transform::run_native_transform;
 use crate::util::{
     CliError, collect_secrets, head_chars, new_run_id, round_to, scrub_tail, sort_keys,
@@ -169,6 +170,7 @@ pub struct Orchestrator<'a> {
     workers: Option<Workers<'a>>,
     cfg_dir: PathBuf,
     locks_dir: PathBuf,
+    leases: Option<DaemonLeases>,
     /// Skip compiled-DAG rebuilds whose inputs are provably unchanged (`--no-skip-unchanged`
     /// turns this off).
     dag_skip_unchanged: bool,
@@ -220,6 +222,7 @@ impl<'a> Orchestrator<'a> {
             workers,
             cfg_dir: manifest.work_root.join("runtime-configs"),
             locks_dir: manifest.state_root.join("locks"),
+            leases: None,
             dag_skip_unchanged: true,
         }
     }
@@ -251,20 +254,60 @@ impl<'a> Orchestrator<'a> {
         select_connectors(self.manifest, names)
     }
 
+    pub fn with_leases(mut self, leases: Option<DaemonLeases>) -> Self {
+        self.leases = leases;
+        self
+    }
+
+    fn run_connector(
+        &self,
+        connector: &ConnectorSpec,
+        lock_timeout: Duration,
+        job: impl FnOnce(&LeaseWatch) -> Result<Value, CliError>,
+    ) -> Result<Value, CliError> {
+        let run_locked = |watch: &LeaseWatch| {
+            // Sync holds its live marker while backfill finishes the current chunk.
+            let deadline = Instant::now() + lock_timeout;
+            let _lock = loop {
+                match ConnectorLock::acquire(&self.manifest.state_root, &connector.name) {
+                    Ok(lock) => break lock,
+                    Err(CoreError::LockTimeout(_)) if Instant::now() < deadline => {
+                        watch.check()?;
+                        std::thread::sleep(
+                            (deadline - Instant::now()).min(Duration::from_millis(100)),
+                        );
+                    }
+                    Err(err) => return Err(crate::cli_error(err)),
+                }
+            };
+            job(watch)
+        };
+        let Some(leases) = &self.leases else {
+            return run_locked(&LeaseWatch::default());
+        };
+        match leases.run(&self.manifest.merchant_id, &connector.name, run_locked)? {
+            Some(row) => Ok(row),
+            None => {
+                eprintln!(
+                    "{}",
+                    crate::util::json_line(&json!({
+                        "event": "lease_contended", "connector": self.scrub(&connector.name),
+                    }))
+                );
+                Ok(
+                    json!({"name": connector.name, "provider": connector.provider,
+                    "status": "skipped", "reason": "lease_contended"}),
+                )
+            }
+        }
+    }
+
     fn ensure_locks_dir(&self) -> Result<(), CliError> {
+        archway_data_core::refuse_symlink_components(&self.locks_dir).map_err(crate::cli_error)?;
         std::fs::create_dir_all(&self.locks_dir)
             .map_err(|e| CliError::failure(format!("cannot create locks dir: {e}")))?;
         let _ = std::fs::set_permissions(&self.locks_dir, std::fs::Permissions::from_mode(0o700));
         Ok(())
-    }
-
-    fn connector_lock(&self, name: &str) -> Result<OperationLock, CliError> {
-        self.ensure_locks_dir()?;
-        OperationLock::acquire_exclusive(
-            &self.locks_dir.join(format!("{name}.lock")),
-            CONNECTOR_LOCK_TIMEOUT,
-        )
-        .map_err(|e| CliError::failure(e.to_string()))
     }
 
     fn live_target(&self, name: &str) -> PathBuf {
@@ -571,8 +614,8 @@ impl<'a> Orchestrator<'a> {
         connector: &ConnectorSpec,
         now: DateTime<Utc>,
         run_id: &str,
+        lease: &LeaseWatch,
     ) -> Result<Value, CliError> {
-        let _lock = self.connector_lock(&connector.name)?;
         let started = Utc::now();
         let t0 = Instant::now();
         let state = self
@@ -601,6 +644,7 @@ impl<'a> Orchestrator<'a> {
         }
 
         let before = self.snapshot(connector);
+        lease.check()?;
         let mut native_load = None;
         if ok && connector.kind.is_native() {
             phases_run.push("incremental".into());
@@ -653,6 +697,7 @@ impl<'a> Orchestrator<'a> {
             }
         }
         for phase in phases {
+            lease.check()?;
             if !ok {
                 break;
             }
@@ -690,6 +735,7 @@ impl<'a> Orchestrator<'a> {
             }
         }
 
+        lease.check()?;
         let observation = ok.then(|| self.observe(connector, before));
         if let Some(reason) = observation
             .as_ref()
@@ -714,6 +760,7 @@ impl<'a> Orchestrator<'a> {
         };
         let tx_ok = ok && transform_value.get("status").and_then(Value::as_str) == Some("ok");
 
+        lease.check()?;
         let mut published = None;
         if ok && !connector.publish_targets.is_empty() {
             if connector.transform.is_none() || tx_ok {
@@ -732,6 +779,7 @@ impl<'a> Orchestrator<'a> {
             }
         }
 
+        lease.check()?;
         let finished = Utc::now();
         let prev_fail = state.as_ref().map_or(0, |s| s.consecutive_failures);
         let eff_fail = if ok { 0 } else { prev_fail + 1 };
@@ -824,8 +872,8 @@ impl<'a> Orchestrator<'a> {
         default_limit: Option<u32>,
         now: DateTime<Utc>,
         run_id: &str,
+        lease: &LeaseWatch,
     ) -> Result<Value, CliError> {
-        let _lock = self.connector_lock(&connector.name)?;
         let t0 = Instant::now();
         let bf = &connector.backfill;
         let Some(start_date) = bf.start_date.filter(|_| bf.enabled) else {
@@ -894,6 +942,7 @@ impl<'a> Orchestrator<'a> {
                 if limit.is_some_and(|l| attempted >= l) {
                     break;
                 }
+                lease.check()?;
                 if self.sync_waiting(&connector.name, 0.0) {
                     yielded = true;
                     break;
@@ -913,6 +962,7 @@ impl<'a> Orchestrator<'a> {
                         yielded = true;
                         break 'phases;
                     }
+                    lease.check()?;
                     attempted += 1;
                     let mut params = InvocationParams::backfill(
                         parse_date(&chunk.chunk_start)?,
@@ -921,6 +971,7 @@ impl<'a> Orchestrator<'a> {
                     );
                     params.phase = Some(phase.to_string());
                     let inv = self.invoke_once(connector, &params, initialized);
+                    lease.check()?;
                     engine = inv.engine.clone();
                     if inv.ok
                         && let Some(w) = inv.worker
@@ -981,6 +1032,7 @@ impl<'a> Orchestrator<'a> {
                 .map_err(ledger_err)?;
             let mut reclaimed = false;
             while limit.is_none_or(|l| attempted < l) {
+                lease.check()?;
                 if self.sync_waiting(&connector.name, 0.0) {
                     yielded = true;
                     break;
@@ -1003,6 +1055,7 @@ impl<'a> Orchestrator<'a> {
                     yielded = true;
                     break;
                 }
+                lease.check()?;
                 attempted += 1;
                 let is_first = chunk.order_index == 0 && history_cursor.is_none();
                 let mut params = InvocationParams::backfill(
@@ -1017,6 +1070,7 @@ impl<'a> Orchestrator<'a> {
                 };
                 params.is_first_chunk = is_first;
                 let inv = self.invoke_once(connector, &params, initialized);
+                lease.check()?;
                 engine = inv.engine.clone();
                 if inv.ok
                     && let Some(w) = inv.worker
@@ -1055,6 +1109,7 @@ impl<'a> Orchestrator<'a> {
             }
         }
 
+        lease.check()?;
         if attempted > 0 {
             let meta = MetadataUpdate {
                 connector_kind: Some(connector.kind.as_str().into()),
@@ -1198,7 +1253,12 @@ impl<'a> Orchestrator<'a> {
                 .collect::<Result<_, CliError>>()?;
             let markers = Mutex::new(markers);
             results.extend(self.fan_out(&due, |c| {
-                let row = self.sync_one(c, started, &run_id);
+                let row = self.run_connector(c, CONNECTOR_LOCK_TIMEOUT, |lease| {
+                    if !force && !self.ledger.is_due(&c.name, started).map_err(ledger_err)? {
+                        return Ok(json!({"name": c.name, "provider": c.provider, "status": "skipped", "reason": "not_due"}));
+                    }
+                    self.sync_one(c, started, &run_id, lease)
+                });
                 markers
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1222,7 +1282,9 @@ impl<'a> Orchestrator<'a> {
         let t0 = Instant::now();
         let selected = self.select(names)?;
         let results = self.fan_out(&selected, |c| {
-            self.backfill_one(c, max_chunks, default_limit, started, &run_id)
+            self.run_connector(c, Duration::ZERO, |lease| {
+                self.backfill_one(c, max_chunks, default_limit, started, &run_id, lease)
+            })
         });
         self.finalize("backfill", run_id, started, t0, results, persist_if_empty)
     }

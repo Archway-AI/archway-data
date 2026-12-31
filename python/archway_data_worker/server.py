@@ -118,6 +118,18 @@ class BoundedTail(io.TextIOBase):
 
 
 def _rss_bytes():
+    if sys.platform.startswith("linux"):
+        # VmHWM keeps temporary peaks since exec. ru_maxrss can include the supervisor.
+        try:
+            with open("/proc/self/status", "rb") as status:
+                for line in status:
+                    if line.startswith(b"VmHWM:"):
+                        kb, unit = line[len(b"VmHWM:") :].split()
+                        if unit == b"kB" and kb.isdigit():
+                            return int(kb) * 1024
+                        break
+        except (OSError, ValueError):
+            pass
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return int(peak) if sys.platform == "darwin" else int(peak) * 1024
 
