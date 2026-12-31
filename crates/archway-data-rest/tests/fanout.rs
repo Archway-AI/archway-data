@@ -247,7 +247,7 @@ async fn repeated_parent_ids_request_each_child_once_in_first_seen_order() {
             .unwrap();
     spec.streams[1].parent_stream.as_mut().unwrap().max_parents = Some(2);
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db");
+    let path = dir.path().canonicalize().unwrap().join("db");
     let receipt = RestSourceExecutor::sync(&spec, &Params::new(), &path, "raw", options())
         .await
         .unwrap();

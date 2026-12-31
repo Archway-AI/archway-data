@@ -580,7 +580,11 @@ async fn v2_dispositions_preserve_all_first_or_latest_across_pages_and_runs() {
     ] {
         let mut spec = source(&endpoint, disposition);
         spec.schema = archway_data_rest::SOURCE_SCHEMA_V2.into();
-        let path = tmp.path().join(format!("{disposition}.duckdb"));
+        let path = tmp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(format!("{disposition}.duckdb"));
         for _ in 0..2 {
             assert_eq!(sync(&spec, &path).await.unwrap().pages_fetched, 2);
         }
@@ -601,7 +605,7 @@ async fn projected_blank_timestamps_are_null_and_invalid_timestamps_roll_back() 
                     "projection":{"cursor_field":"event_at"}, "column_map":{"id":"id","event_at":"event_at"}}]
     })).unwrap();
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("timestamps.duckdb");
+    let path = tmp.path().canonicalize().unwrap().join("timestamps.duckdb");
     sync(&spec, &path).await.unwrap();
     spec.base_url = serve(|_| json!([{"id":3, "event_at":"not-a-date"}])).await;
     assert!(matches!(
@@ -643,7 +647,7 @@ async fn only_v2_resolves_array_indices_in_dotted_keys() {
         "streams":[{"name":"items","path":"/rows", "primary_key":["items.0.id"], "write_disposition":"merge"}]
     })).unwrap();
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("paths.duckdb");
+    let path = tmp.path().canonicalize().unwrap().join("paths.duckdb");
     assert!(matches!(
         sync(&spec, &path).await,
         Err(archway_data_rest::RestError::Response(
