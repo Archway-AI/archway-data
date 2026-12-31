@@ -35,6 +35,7 @@ enum Credentials<'a> {
 
 pub(crate) struct AuthResolver<'a> {
     credentials: Credentials<'a>,
+    pub(crate) secondary: Option<Header>,
     secrets: Vec<String>,
 }
 
@@ -64,8 +65,22 @@ impl<'a> AuthResolver<'a> {
                 .filter(|s| !s.trim().is_empty())
                 .ok_or(RestError::Invalid("missing credential"))
         };
+        let mut secondary = None;
         let credentials = match spec {
             AuthSpec::None => Credentials::Anonymous,
+            AuthSpec::BearerWithHeader {
+                env,
+                header,
+                header_env,
+            } => {
+                let name = HeaderName::from_bytes(header.as_bytes())
+                    .map_err(|_| RestError::Invalid("secondary auth header"))?;
+                secondary = Some((name, sensitive(credential(header_env)?)?));
+                Credentials::Fixed((
+                    AUTHORIZATION,
+                    sensitive(&format!("Bearer {}", credential(env)?))?,
+                ))
+            }
             AuthSpec::Bearer { env } => {
                 let value = format!("Bearer {}", credential(env)?);
                 Credentials::Fixed((AUTHORIZATION, sensitive(&value)?))
@@ -139,6 +154,7 @@ impl<'a> AuthResolver<'a> {
         };
         Ok(Self {
             credentials,
+            secondary,
             secrets,
         })
     }
