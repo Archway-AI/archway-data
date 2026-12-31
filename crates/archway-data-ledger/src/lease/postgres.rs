@@ -161,7 +161,18 @@ impl PostgresLeaseSql {
             fencing_token bigint NOT NULL DEFAULT 0 CHECK (fencing_token >= 0),
             next_due_utc timestamptz, PRIMARY KEY (merchant_id, connector_name)
         );
-        ALTER TABLE archway_connector_leases ADD COLUMN IF NOT EXISTS acquire_nonce text;
+        -- Even a no-op ALTER TABLE takes an ACCESS EXCLUSIVE lock.
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'archway_connector_leases'
+                  AND column_name = 'acquire_nonce'
+            ) THEN
+                ALTER TABLE archway_connector_leases ADD COLUMN IF NOT EXISTS acquire_nonce text;
+            END IF;
+        END $$;
         CREATE INDEX IF NOT EXISTS archway_connector_leases_due
             ON archway_connector_leases (merchant_id, next_due_utc, connector_name)
             WHERE next_due_utc IS NOT NULL;

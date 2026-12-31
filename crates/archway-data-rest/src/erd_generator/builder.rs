@@ -188,6 +188,9 @@ impl StreamBlueprint {
             parent_fk_column: fk.into(),
             primary_key: child.contract.primary_key.clone(),
             column_map: child.columns,
+            ndjson_id_prefix: None,
+            ndjson_type_field: None,
+            ndjson_type_value: None,
         });
         self.entities.push(child.contract);
         self

@@ -39,9 +39,57 @@ struct SourceWire {
     #[serde(default)]
     default_headers: Params,
     #[serde(default)]
-    auth: AuthSpec,
+    auth: AuthWire,
     probe: Option<ProbeSpec>,
     streams: Vec<StreamWire>,
+}
+
+#[derive(Default, Deserialize)]
+struct AuthWire {
+    #[serde(default, deserialize_with = "present")]
+    token_header: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    token_prefix: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    extra_headers: Option<Params>,
+    #[serde(default, deserialize_with = "present")]
+    optional_extra_headers: Option<Params>,
+    #[serde(flatten)]
+    common: AuthSpec,
+}
+
+impl AuthWire {
+    fn into_spec(mut self, schema: &str) -> std::result::Result<AuthSpec, &'static str> {
+        if self.token_header.is_some()
+            || self.token_prefix.is_some()
+            || self.extra_headers.is_some()
+            || self.optional_extra_headers.is_some()
+        {
+            match &mut self.common {
+                AuthSpec::OAuth2ClientCredentials {
+                    token_header,
+                    token_prefix,
+                    extra_headers,
+                    optional_extra_headers,
+                    ..
+                }
+                | AuthSpec::OAuth2RefreshToken {
+                    token_header,
+                    token_prefix,
+                    extra_headers,
+                    optional_extra_headers,
+                    ..
+                } if schema == SOURCE_SCHEMA_V2 => {
+                    *token_header = self.token_header.flatten();
+                    *token_prefix = self.token_prefix.flatten();
+                    *extra_headers = self.extra_headers.unwrap_or_default();
+                    *optional_extra_headers = self.optional_extra_headers.unwrap_or_default();
+                }
+                _ => return Err("expected v2 OAuth2 auth"),
+            }
+        }
+        Ok(self.common)
+    }
 }
 
 #[derive(Deserialize)]
@@ -91,12 +139,13 @@ impl TryFrom<SourceWire> for RestSourceSpec {
                 ..wire.common
             });
         }
+        let auth = source.auth.into_spec(&source.schema)?;
         Ok(Self {
             schema: source.schema,
             name: source.name,
             base_url: source.base_url,
             default_headers: source.default_headers,
-            auth: source.auth,
+            auth,
             probe: source.probe,
             streams,
         })
@@ -131,6 +180,14 @@ pub enum AuthSpec {
         client_id_env: String,
         client_secret_env: String,
         scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_header: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_prefix: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extra_headers: Params,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        optional_extra_headers: Params,
     },
     #[serde(rename = "oauth2_refresh_token")]
     OAuth2RefreshToken {
@@ -138,6 +195,14 @@ pub enum AuthSpec {
         client_id_env: String,
         client_secret_env: String,
         refresh_token_env: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_header: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_prefix: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extra_headers: Params,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        optional_extra_headers: Params,
     },
 }
 
@@ -174,8 +239,14 @@ pub struct AsyncJobSpec {
     pub submit_method: HttpMethod,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub submit_body: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit_errors_path: Option<String>,
     pub job_id_path: String,
     pub poll_path: String,
+    #[serde(default)]
+    pub poll_method: HttpMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_body: Option<Value>,
     pub status_path: String,
     pub done_values: Vec<String>,
     pub failed_values: Vec<String>,
@@ -183,6 +254,12 @@ pub struct AsyncJobSpec {
     pub download_url_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_download_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_empty_download: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ndjson_parent_id_field: Option<String>,
     pub format: AsyncDownloadFormat,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poll_interval_ms: Option<u64>,
@@ -190,6 +267,10 @@ pub struct AsyncJobSpec {
     pub max_polls: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +286,12 @@ pub enum AsyncDownloadFormat {
 pub struct ChildTableSpec {
     pub name: String,
     pub array_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ndjson_id_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ndjson_type_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ndjson_type_value: Option<String>,
     pub parent_fk_column: String,
     pub primary_key: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -435,6 +522,9 @@ fn header(name: &str, value: &str, credential: bool) -> Result<()> {
         "host"
         | "content-length"
         | "connection"
+        | "keep-alive"
+        | "proxy-connection"
+        | "proxy-authenticate"
         | "transfer-encoding"
         | "proxy-authorization"
         | "upgrade"
@@ -450,26 +540,146 @@ fn header(name: &str, value: &str, credential: bool) -> Result<()> {
     Ok(())
 }
 
+fn read_only(query: &str) -> bool {
+    !query
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|s| matches!(s, "mutation" | "subscription"))
+}
+
 pub(crate) fn read_only_query(value: &Value) -> Result<()> {
     if let Some(items) = value.as_array() {
         return items.iter().try_for_each(read_only_query);
     }
-    if let Some(query) = value.get("query").and_then(Value::as_str) {
-        let mut words = query.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-        if words.any(|s| matches!(s, "mutation" | "subscription")) {
-            return Err(Invalid("expected a read-only GraphQL query"));
-        }
+    if value
+        .get("query")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !read_only(s))
+    {
+        return Err(Invalid("expected a read-only GraphQL query"));
     }
     Ok(())
 }
 
-fn validate_endpoint(
-    path: &str,
-    method: HttpMethod,
-    body: Option<&Value>,
-    params: &Params,
-    records: &str,
-) -> Result<()> {
+// Accept a narrow GraphQL subset for export submissions. Consume the whole
+// document so aliases, extra operations and sibling fields cannot hide writes.
+struct BulkQuery<'a>(&'a str);
+
+impl<'a> BulkQuery<'a> {
+    fn skip_ignored(&mut self) {
+        loop {
+            self.0 = self
+                .0
+                .trim_start_matches([' ', '\t', '\r', '\n', ',', '\u{feff}']);
+            if !self.0.starts_with('#') {
+                return;
+            }
+            self.0 = self.0.split_once(['\r', '\n']).map_or("", |(_, rest)| rest);
+        }
+    }
+
+    fn take(&mut self, token: &str) -> bool {
+        self.skip_ignored();
+        if let Some(tail) = self.0.strip_prefix(token) {
+            self.0 = tail;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, token: &str) -> Option<()> {
+        self.take(token).then_some(())
+    }
+
+    fn name(&mut self) -> Option<&'a str> {
+        self.skip_ignored();
+        let end = self
+            .0
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(self.0.len());
+        let (name, tail) = self.0.split_at(end);
+        if !ascii_identifier(name) {
+            return None;
+        }
+        self.0 = tail;
+        Some(name)
+    }
+
+    fn literal(&mut self) -> Option<String> {
+        if self.take("\"\"\"") {
+            let (query, tail) = self.0.split_once("\"\"\"")?;
+            self.0 = tail;
+            return (!query.ends_with('\\')).then(|| query.to_owned());
+        }
+        let mut strings = serde_json::Deserializer::from_str(self.0).into_iter::<String>();
+        let query = strings.next()?.ok()?;
+        self.0 = &self.0[strings.byte_offset()..];
+        Some(query)
+    }
+
+    fn export(mut self, body: &Value) -> Option<()> {
+        if self.name()? != "mutation" {
+            return None;
+        }
+        let _operation_name = self.name();
+        let variable = if self.take("(") {
+            self.expect("$")?;
+            let name = self.name()?;
+            self.expect(":")?;
+            self.expect("String")?;
+            self.take("!");
+            self.expect(")")?;
+            Some(name)
+        } else {
+            None
+        };
+        self.expect("{")?;
+        let field = self.name()?;
+        let field = if self.take(":") { self.name()? } else { field };
+        if field != "bulkOperationRunQuery" {
+            return None;
+        }
+        self.expect("(")?;
+        self.expect("query")?;
+        self.expect(":")?;
+        let inner = if let Some(name) = variable {
+            self.expect("$")?;
+            self.expect(name)?;
+            body.get("variables")?.get(name)?.as_str()?.to_owned()
+        } else {
+            self.literal()?
+        };
+        if inner.trim().is_empty() || !read_only(&inner) {
+            return None;
+        }
+        self.expect(")")?;
+        self.expect("{")?;
+        let mut depth = 1_usize;
+        while depth > 0 {
+            if self.take("{") {
+                depth += 1;
+            } else if self.take("}") {
+                depth -= 1;
+            } else if !self.take(":") {
+                self.name()?;
+            }
+        }
+        self.expect("}")?;
+        self.skip_ignored();
+        self.0.is_empty().then_some(())
+    }
+}
+
+pub(crate) fn validate_submit_body(value: &Value) -> Result<()> {
+    if let Some(query) = value.get("query").and_then(Value::as_str)
+        && BulkQuery(query).export(value).is_some()
+    {
+        return Ok(());
+    }
+    read_only_query(value)
+}
+
+fn validate_path(path: &str) -> Result<()> {
     nonempty(path)?;
     let decoded = percent_encoding::percent_decode_str(path)
         .decode_utf8()
@@ -485,11 +695,23 @@ fn validate_endpoint(
     {
         return Err(Invalid("relative endpoint path"));
     }
+    Ok(())
+}
+
+fn validate_endpoint(
+    path: &str,
+    method: HttpMethod,
+    body: Option<&Value>,
+    params: &Params,
+    records: &str,
+    validate_body: fn(&Value) -> Result<()>,
+) -> Result<()> {
+    validate_path(path)?;
     if method == HttpMethod::Get && body.is_some() {
         return Err(Invalid("GET body"));
     }
     if let Some(body) = body {
-        read_only_query(body)?;
+        validate_body(body)?;
     }
     for k in params.keys() {
         nonempty(k)?;
@@ -501,6 +723,7 @@ fn validate_endpoint(
 }
 
 impl RestSourceSpec {
+    /// Required credentials for preflight checks.
     pub fn secret_env_names(&self) -> Vec<&str> {
         match &self.auth {
             AuthSpec::None => vec![],
@@ -515,14 +738,42 @@ impl RestSourceSpec {
             AuthSpec::OAuth2ClientCredentials {
                 client_id_env,
                 client_secret_env,
+                extra_headers,
                 ..
-            } => vec![client_id_env, client_secret_env],
+            } => [client_id_env, client_secret_env]
+                .into_iter()
+                .chain(extra_headers.values())
+                .map(String::as_str)
+                .collect(),
             AuthSpec::OAuth2RefreshToken {
                 client_id_env,
                 client_secret_env,
                 refresh_token_env,
+                extra_headers,
                 ..
-            } => vec![client_id_env, client_secret_env, refresh_token_env],
+            } => [client_id_env, client_secret_env, refresh_token_env]
+                .into_iter()
+                .chain(extra_headers.values())
+                .map(String::as_str)
+                .collect(),
+        }
+    }
+
+    /// Callers may pass these credentials when available.
+    pub fn optional_env_names(&self) -> Vec<&str> {
+        match &self.auth {
+            AuthSpec::OAuth2ClientCredentials {
+                optional_extra_headers,
+                ..
+            }
+            | AuthSpec::OAuth2RefreshToken {
+                optional_extra_headers,
+                ..
+            } => optional_extra_headers
+                .values()
+                .map(String::as_str)
+                .collect(),
+            _ => vec![],
         }
     }
 
@@ -542,7 +793,11 @@ impl RestSourceSpec {
         if url.query().is_some() {
             return Err(Invalid("base URL query"));
         }
-        for name in self.secret_env_names() {
+        for name in self
+            .secret_env_names()
+            .into_iter()
+            .chain(self.optional_env_names())
+        {
             archway_data_core::validate_env_var_name(name)
                 .map_err(|_| Invalid("credential name"))?
         }
@@ -558,11 +813,44 @@ impl RestSourceSpec {
                 prefix,
                 ..
             } => header(name, prefix.as_deref().unwrap_or(""), true)?,
-            AuthSpec::OAuth2ClientCredentials { token_url, .. }
-            | AuthSpec::OAuth2RefreshToken { token_url, .. } => validate_url(
-                &Url::parse(token_url).map_err(|_| Invalid("token URL"))?,
-                allow_local,
-            )?,
+            AuthSpec::OAuth2ClientCredentials {
+                token_url,
+                token_header,
+                token_prefix,
+                extra_headers,
+                optional_extra_headers,
+                ..
+            }
+            | AuthSpec::OAuth2RefreshToken {
+                token_url,
+                token_header,
+                token_prefix,
+                extra_headers,
+                optional_extra_headers,
+                ..
+            } => {
+                if self.schema != SOURCE_SCHEMA_V2
+                    && (token_header.is_some()
+                        || token_prefix.is_some()
+                        || !extra_headers.is_empty()
+                        || !optional_extra_headers.is_empty())
+                {
+                    return Err(Invalid("v2 OAuth2 field on v1 source"));
+                }
+                validate_url(
+                    &Url::parse(token_url).map_err(|_| Invalid("token URL"))?,
+                    allow_local,
+                )?;
+                let name = token_header.as_deref().unwrap_or("authorization");
+                header(name, token_prefix.as_deref().unwrap_or_default(), true)?;
+                let mut names = BTreeSet::from([name.to_ascii_lowercase()]);
+                for name in extra_headers.keys().chain(optional_extra_headers.keys()) {
+                    header(name, "", true)?;
+                    if !names.insert(name.to_ascii_lowercase()) {
+                        return Err(Invalid("duplicate OAuth2 header"));
+                    }
+                }
+            }
             _ => (),
         }
         for (k, v) in &self.default_headers {
@@ -575,6 +863,7 @@ impl RestSourceSpec {
                 p.body.as_ref(),
                 &p.query_params,
                 &p.records_path,
+                read_only_query,
             )?
         }
         let mut tables = BTreeSet::new();
@@ -617,7 +906,7 @@ impl RestSourceSpec {
                     return Err(Invalid("duplicate table name"));
                 }
             }
-            s.validate()?;
+            s.validate(allow_local)?;
             earlier.insert(s.name.as_str(), s);
         }
         Ok(())
@@ -654,8 +943,30 @@ fn validate_columns(map: &Params, injected: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn download_host(host: &str, allow_local: bool) -> Result<()> {
+    if allow_local && matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
+        return Ok(());
+    }
+    if host.len() > 253
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.split('.').any(|label| {
+            !(1..=63).contains(&label.len())
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        || !matches!(url::Host::parse(host), Ok(url::Host::Domain(domain)) if domain == host)
+    {
+        return Err(Invalid("download hostname"));
+    }
+    Ok(())
+}
+
 impl AsyncJobSpec {
-    fn validate(&self, stream: &RestStreamSpec) -> Result<()> {
+    fn validate(&self, stream: &RestStreamSpec, allow_local: bool) -> Result<()> {
         if stream.body.is_some()
             || stream.parent_stream.is_some()
             || !(matches!(stream.pagination, PaginationSpec::None)
@@ -668,10 +979,20 @@ impl AsyncJobSpec {
         if self.format != AsyncDownloadFormat::Json && !stream.records_path.is_empty() {
             return Err(Invalid("records path requires JSON download"));
         }
-        let endpoint =
-            |path: &str| validate_endpoint(path, HttpMethod::Get, None, &Params::new(), "");
+        if let Some(path) = &self.submit_errors_path {
+            dotted(path)?;
+        }
+        if let Some(path) = &self.ndjson_parent_id_field {
+            if self.format != AsyncDownloadFormat::Ndjson {
+                return Err(Invalid("parent ID requires NDJSON download"));
+            }
+            dotted(path)?;
+        }
+        for host in &self.allowed_download_hosts {
+            download_host(host, allow_local)?;
+        }
         if !stream.path.is_empty() {
-            endpoint(&stream.path)?;
+            validate_path(&stream.path)?;
         }
         validate_endpoint(
             &self.submit_path,
@@ -679,13 +1000,21 @@ impl AsyncJobSpec {
             self.submit_body.as_ref(),
             &stream.query_params,
             &stream.records_path,
+            validate_submit_body,
         )?;
         dotted(&self.job_id_path)?;
-        endpoint(&self.poll_path)?;
+        validate_endpoint(
+            &self.poll_path,
+            self.poll_method,
+            self.poll_body.as_ref(),
+            &Params::new(),
+            "",
+            read_only_query,
+        )?;
         dotted(&self.status_path)?;
         match (&self.download_url_path, &self.download_path) {
             (Some(field), None) => dotted(field)?,
-            (None, Some(path)) => endpoint(path)?,
+            (None, Some(path)) => validate_path(path)?,
             _ => return Err(Invalid("expected exactly one download location")),
         }
         if self.done_values.is_empty() {
@@ -736,10 +1065,33 @@ impl ParentStreamSpec {
 }
 
 impl ChildTableSpec {
-    fn validate(&self, disposition: WriteDisposition) -> Result<()> {
+    fn validate(&self, stream: &RestStreamSpec) -> Result<()> {
+        if self.ndjson_id_prefix.is_some()
+            || self.ndjson_type_field.is_some()
+            || self.ndjson_type_value.is_some()
+        {
+            if stream
+                .async_job
+                .as_ref()
+                .is_none_or(|job| job.ndjson_parent_id_field.is_none())
+            {
+                return Err(Invalid("child routing requires NDJSON parent ID"));
+            }
+            if let Some(prefix) = &self.ndjson_id_prefix {
+                nonempty(prefix)?;
+            }
+            match (&self.ndjson_type_field, &self.ndjson_type_value) {
+                (Some(field), Some(value)) => {
+                    dotted(field)?;
+                    nonempty(value)?;
+                }
+                (None, None) => (),
+                _ => return Err(Invalid("incomplete NDJSON child type")),
+            }
+        }
         dotted(&self.array_path)?;
         validate_columns(&self.column_map, Some(&self.parent_fk_column))?;
-        if disposition == WriteDisposition::Merge && self.primary_key.is_empty() {
+        if stream.write_disposition == WriteDisposition::Merge && self.primary_key.is_empty() {
             return Err(Invalid("child merge requires a primary key"));
         }
         let mut keys = BTreeSet::new();
@@ -769,7 +1121,7 @@ impl RestStreamSpec {
             .ok_or(Invalid("missing cursor placeholder"))
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, allow_local: bool) -> Result<()> {
         if let Some(projection) = &self.projection
             && (self.column_map.is_empty()
                 || projection
@@ -780,7 +1132,7 @@ impl RestStreamSpec {
             return Err(Invalid("projected columns or cursor"));
         }
         if let Some(job) = &self.async_job {
-            job.validate(self)?;
+            job.validate(self, allow_local)?;
         } else {
             validate_endpoint(
                 &self.path,
@@ -788,6 +1140,7 @@ impl RestStreamSpec {
                 self.body.as_ref(),
                 &self.query_params,
                 &self.records_path,
+                read_only_query,
             )?;
         }
         if let Some(parent) = &self.parent_stream {
@@ -803,7 +1156,7 @@ impl RestStreamSpec {
             return Err(Invalid("child tables require a parent primary key"));
         }
         for child in &self.child_tables {
-            child.validate(self.write_disposition)?;
+            child.validate(self)?;
         }
         for (k, v) in &self.headers {
             header(k, v, false)?

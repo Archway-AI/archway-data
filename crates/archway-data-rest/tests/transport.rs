@@ -34,6 +34,194 @@ fn options() -> ExecutionOptions {
     }
 }
 
+fn oauth_env() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("ID".into(), "client_placeholder".into()),
+        ("SECRET".into(), "secret_placeholder".into()),
+    ])
+}
+
+#[tokio::test]
+async fn oauth_client_credentials_can_send_a_raw_shopify_token() {
+    for kind in [None, Some("custom")] {
+        let token = post(move || async move {
+            let mut response = json!({"access_token":"issued_placeholder","expires_in":86399});
+            if let Some(value) = kind {
+                response["token_type"] = json!(value);
+            }
+            Json(response)
+        });
+        let records = get(|headers: HeaderMap| async move {
+            if !headers.contains_key("authorization")
+                && headers
+                    .get("x-shopify-access-token")
+                    .is_some_and(|v| v == "issued_placeholder")
+            {
+                Ok("[]")
+            } else {
+                Err(StatusCode::UNAUTHORIZED)
+            }
+        });
+        let mut spec = serve(
+            Router::new()
+                .route("/token", token)
+                .route("/records", records),
+        )
+        .await;
+        spec.schema = "archway.rest-source/2".into();
+        spec.auth = AuthSpec::OAuth2ClientCredentials {
+            token_url: format!("{}/token", spec.base_url),
+            client_id_env: "ID".into(),
+            client_secret_env: "SECRET".into(),
+            scope: None,
+            token_header: Some("X-Shopify-Access-Token".into()),
+            token_prefix: Some(String::new()),
+            extra_headers: BTreeMap::new(),
+            optional_extra_headers: BTreeMap::new(),
+        };
+        RestSourceExecutor::probe(&spec, &oauth_env(), options())
+            .await
+            .unwrap();
+        if kind.is_some() {
+            let mut decoded = serde_json::to_value(&spec).unwrap();
+            decoded["auth"]["token_header"] = json!(null);
+            decoded["auth"]["token_prefix"] = json!(null);
+            let default_spec = serde_json::from_value(decoded).unwrap();
+            assert!(matches!(
+                RestSourceExecutor::probe(&default_spec, &oauth_env(), options()).await,
+                Err(RestError::Response(_))
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn oauth_refresh_sends_required_and_optional_ads_headers_only_to_the_resource() {
+    const REQUIRED: &str = "GOOGLE_ADS_DEVELOPER_TOKEN";
+    const OPTIONAL: &str = "GOOGLE_ADS_LOGIN_CUSTOMER_ID";
+    for optional in [Some("optional_placeholder"), None, Some("")] {
+        let token = post(|headers: HeaderMap| async move {
+            if headers.contains_key("developer-token") || headers.contains_key("login-customer-id")
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            Ok(Json(
+                json!({"access_token":"issued_placeholder","token_type":"bEaReR"}),
+            ))
+        });
+        let records = get(move |headers: HeaderMap| async move {
+            if headers
+                .get("authorization")
+                .is_some_and(|v| v == "Bearer issued_placeholder")
+                && headers
+                    .get("developer-token")
+                    .is_some_and(|v| v == "required_placeholder")
+                && headers
+                    .get("login-customer-id")
+                    .and_then(|v| v.to_str().ok())
+                    == optional.filter(|s| !s.is_empty())
+            {
+                Ok("[]")
+            } else {
+                Err(StatusCode::UNAUTHORIZED)
+            }
+        });
+        let spec = serve(
+            Router::new()
+                .route("/token", token)
+                .route("/records", records),
+        )
+        .await;
+        let mut wire = serde_json::to_value(&spec).unwrap();
+        wire["schema"] = json!("archway.rest-source/2");
+        wire["name"] = json!("optional_placeholder");
+        wire["auth"] = json!({
+            "type":"oauth2_refresh_token", "token_url":format!("{}/token", spec.base_url),
+            "client_id_env":"ID", "client_secret_env":"SECRET", "refresh_token_env":"REFRESH",
+            "extra_headers":{"developer-token":REQUIRED},
+            "optional_extra_headers":{"login-customer-id":OPTIONAL}
+        });
+        let spec: RestSourceSpec = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            spec.secret_env_names(),
+            ["ID", "SECRET", "REFRESH", REQUIRED]
+        );
+        assert_eq!(spec.optional_env_names(), [OPTIONAL]);
+        let mut env = oauth_env();
+        env.insert("REFRESH".into(), "refresh_placeholder".into());
+        if let Some(value) = optional {
+            env.insert(OPTIONAL.into(), value.into());
+        }
+        assert!(matches!(
+            RestSourceExecutor::probe(&spec, &env, options()).await,
+            Err(RestError::Invalid(_))
+        ));
+        env.insert(REQUIRED.into(), "required_placeholder".into());
+        let report = RestSourceExecutor::probe(&spec, &env, options())
+            .await
+            .unwrap();
+        assert_eq!(
+            report.source_name != spec.name,
+            optional.is_some_and(|s| !s.is_empty())
+        );
+    }
+}
+
+#[tokio::test]
+async fn oauth_headers_require_v2_and_distinct_safe_names() {
+    let spec = serve(Router::new()).await;
+    let mut wire = serde_json::to_value(&spec).unwrap();
+    wire["auth"] = json!({
+        "type":"oauth2_client_credentials", "token_url":format!("{}/token", spec.base_url),
+        "client_id_env":"ID", "client_secret_env":"SECRET"
+    });
+    for (key, empty) in [
+        ("token_header", json!(null)),
+        ("token_prefix", json!(null)),
+        ("extra_headers", json!({})),
+        ("optional_extra_headers", json!({})),
+    ] {
+        let mut source = wire.clone();
+        source["auth"][key] = empty;
+        assert!(serde_json::from_value::<RestSourceSpec>(source).is_err());
+    }
+    wire["schema"] = json!("archway.rest-source/2");
+    for additions in [
+        json!({"token_header":"Connection"}),
+        json!({"token_prefix":"bad\r\nprefix"}),
+        json!({"extra_headers":{"Transfer-Encoding":"EXTRA"}}),
+        json!({"optional_extra_headers":{"Host":"EXTRA"}}),
+        json!({"extra_headers":{"X-A":"invalid name"}}),
+        json!({"optional_extra_headers":{"X-A":"invalid name"}}),
+        json!({"extra_headers":{"AUTHORIZATION":"EXTRA"}}),
+        json!({"optional_extra_headers":{"Authorization":"EXTRA"}}),
+        json!({"token_header":"X-A", "extra_headers":{"x-a":"EXTRA"}}),
+        json!({"extra_headers":{"X-A":"EXTRA","x-a":"OTHER"}}),
+        json!({"extra_headers":{"X-A":"EXTRA"},"optional_extra_headers":{"x-a":"OTHER"}}),
+    ] {
+        let mut source = wire.clone();
+        source["auth"]
+            .as_object_mut()
+            .unwrap()
+            .extend(additions.as_object().unwrap().clone());
+        let spec: RestSourceSpec = serde_json::from_value(source).unwrap();
+        assert!(spec.validate().is_err());
+    }
+    for (key, value) in [
+        ("token_header", json!("X-Custom")),
+        ("token_prefix", json!("")),
+        ("extra_headers", json!({"X-A":"EXTRA"})),
+        ("optional_extra_headers", json!({"X-B":"OPTIONAL"})),
+    ] {
+        let mut source = wire.clone();
+        source["auth"][key] = value;
+        let mut spec: RestSourceSpec = serde_json::from_value(source).unwrap();
+        spec.validate().unwrap();
+        spec.schema = "archway.rest-source/1".into();
+        assert!(spec.validate().is_err());
+    }
+}
+
 #[tokio::test]
 async fn sends_scoped_auth_headers_and_preserves_custom_headers() {
     let env = BTreeMap::from([
@@ -151,6 +339,10 @@ async fn oauth_forms_and_cache_lifetime_apply_across_streams() {
                 client_id_env: "ID".into(),
                 client_secret_env: "SECRET".into(),
                 refresh_token_env: "REFRESH".into(),
+                token_header: None,
+                token_prefix: None,
+                extra_headers: BTreeMap::new(),
+                optional_extra_headers: BTreeMap::new(),
             }
         } else {
             AuthSpec::OAuth2ClientCredentials {
@@ -158,6 +350,10 @@ async fn oauth_forms_and_cache_lifetime_apply_across_streams() {
                 client_id_env: "ID".into(),
                 client_secret_env: "SECRET".into(),
                 scope: Some("read:records read:users".into()),
+                token_header: None,
+                token_prefix: None,
+                extra_headers: BTreeMap::new(),
+                optional_extra_headers: BTreeMap::new(),
             }
         };
         let env = BTreeMap::from([
@@ -194,6 +390,10 @@ async fn rejects_missing_credentials_and_unsafe_token_endpoints_before_network_i
         client_id_env: "ID".into(),
         client_secret_env: "SECRET".into(),
         scope: None,
+        token_header: None,
+        token_prefix: None,
+        extra_headers: BTreeMap::new(),
+        optional_extra_headers: BTreeMap::new(),
     };
     let env = BTreeMap::from([
         ("ID".into(), "test-client-placeholder".into()),
@@ -301,4 +501,171 @@ async fn loopback_requires_opt_in_and_response_bytes_are_bounded() {
     let mut opts = options();
     opts.max_response_bytes = 4;
     RestSourceExecutor::probe(&spec, &env, opts).await.unwrap();
+}
+
+#[tokio::test]
+async fn retries_a_truncated_success_body_from_the_start() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut spec = serve(Router::new()).await;
+    spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for body in ["[", "[]"] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap() > 2 {
+                line.clear();
+            }
+            let response =
+                format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{body}");
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let result = RestSourceExecutor::probe(&spec, &BTreeMap::new(), options())
+        .await
+        .unwrap();
+    assert_eq!(result.requests_made, 2);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn timeouts_retry_but_oversized_bodies_fail_immediately() {
+    for timeout in [true, false] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let spec = serve(Router::new().route(
+            "/records",
+            get(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if timeout {
+                        std::future::pending::<()>().await;
+                    }
+                    "[{}]"
+                }
+            }),
+        ))
+        .await;
+        let opts = ExecutionOptions {
+            max_retries: 2,
+            request_timeout_ms: if timeout { 100 } else { 30_000 },
+            max_response_bytes: 3,
+            ..options()
+        };
+        let error = RestSourceExecutor::probe(&spec, &BTreeMap::new(), opts)
+            .await
+            .unwrap_err();
+        if timeout {
+            assert!(matches!(error, RestError::Transport));
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+        } else {
+            assert!(matches!(
+                error,
+                RestError::Response("response exceeds byte limit")
+            ));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn graphql_only_retries_throttling_and_refreshes_expired_tokens() {
+    for code in ["throttled", "RateLimited", "RATE_LIMITED", "ACCESS_DENIED"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let records = post(move || {
+            let attempt = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    Json(json!({
+                        "errors":[{"extensions":{"code":code}}],
+                        "extensions":{"cost":{"requestedQueryCost":10,
+                            "throttleStatus":{"currentlyAvailable":1,"restoreRate":10}}}
+                    }))
+                } else {
+                    Json(json!({"data":[{"id":1}]}))
+                }
+            }
+        });
+        let token =
+            post(|| async { Json(json!({"access_token":"issued_placeholder","expires_in":0})) });
+        let mut spec = serve(
+            Router::new()
+                .route("/records", records)
+                .route("/token", token),
+        )
+        .await;
+        spec.streams[0].method = archway_data_rest::HttpMethod::Post;
+        spec.streams[0].body = Some(json!({"query":"query { data { id } }"}));
+        spec.streams[0].records_path = "data".into();
+        spec.auth = serde_json::from_value(json!({
+            "type":"oauth2_client_credentials","token_url":format!("{}/token", spec.base_url),
+            "client_id_env":"ID", "client_secret_env":"SECRET"
+        }))
+        .unwrap();
+        let start = std::time::Instant::now();
+        let result = RestSourceExecutor::probe(
+            &spec,
+            &oauth_env(),
+            ExecutionOptions {
+                max_retry_wait_ms: 20,
+                ..options()
+            },
+        )
+        .await;
+        if code == "ACCESS_DENIED" {
+            assert!(matches!(
+                result,
+                Err(RestError::Response("API returned errors"))
+            ));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        } else {
+            assert!(start.elapsed() >= std::time::Duration::from_millis(20));
+            let receipt = result.unwrap();
+            assert_eq!((receipt.requests_made, receipt.records_found), (4, 1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn successful_graphql_cost_deficit_delays_the_next_page() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let mut spec = serve(Router::new().route(
+        "/records",
+        get(move |uri: axum::http::Uri| {
+            tx.try_send(std::time::Instant::now()).unwrap();
+            async move {
+                Json(json!({
+                    "data":[{"id":1}], "next":uri.query().is_none().then_some("second"),
+                    "extensions":{"cost":{"actualQueryCost":45,"requestedQueryCost":1,
+                        "throttleStatus":{"currentlyAvailable":5,"restoreRate":1000}}}
+                }))
+            }
+        }),
+    ))
+    .await;
+    spec.streams[0].records_path = "data".into();
+    spec.streams[0].pagination = serde_json::from_value(json!({
+        "type":"cursor","param":"after","next_path":"next"
+    }))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("pages.duckdb");
+    let receipt = RestSourceExecutor::sync(
+        &spec,
+        &BTreeMap::new(),
+        &path,
+        "test_pages",
+        ExecutionOptions {
+            max_retry_wait_ms: 100,
+            ..options()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt.requests_made, 2);
+    let first = rx.try_recv().unwrap();
+    let second = rx.try_recv().unwrap();
+    assert!(second.duration_since(first) >= std::time::Duration::from_millis(40));
 }

@@ -8,7 +8,7 @@
 //! echo a URL that carries a token, so its text is never surfaced) and every result is
 //! scrubbed of every credential value and its encodings.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::Component;
 use std::process::Stdio;
 use std::sync::LazyLock;
@@ -308,11 +308,7 @@ async fn probe_native(
     timeout: Duration,
     require_readonly: bool,
 ) -> Value {
-    let scoped: BTreeMap<_, _> = source
-        .env_names()
-        .into_iter()
-        .filter_map(|key| env.get(key).map(|v| (key.to_owned(), v.clone())))
-        .collect();
+    let scoped = source.scoped_env(env);
     let failed = |error: &str| json!({"ok":false, "readonly_verified":false, "readonly_proven":false, "error":error});
     match source {
         NativeSpec::Rest(spec) => {
