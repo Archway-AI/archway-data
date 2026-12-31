@@ -202,7 +202,11 @@ fn compile_views(
     }
     let columns = validate_contracts(spec, audit, fixtures)?;
     let schema = format!("{}_fivetran", spec.name);
-    let mut sql = format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\";\n");
+    let mut sql = format!(
+        "-- Optional migration adapter. Apply these views to expose compatibility aliases.\n\
+         -- Archway Data is independent. Fivetran is a trademark of Fivetran Inc.\n\
+         CREATE SCHEMA IF NOT EXISTS \"{schema}\";\n"
+    );
     let mut views = BTreeSet::new();
     for entity in &audit.entities {
         let fields = &columns[entity.table_name.as_str()];

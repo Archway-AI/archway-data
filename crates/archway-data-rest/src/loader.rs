@@ -117,7 +117,7 @@ impl<'a> Table<'a> {
         })
     }
 
-    fn key_parts<'r>(&self, record: &'r Value) -> Result<Vec<&'r Value>> {
+    fn key_parts<'r>(&self, record: &'r Value, v2: bool) -> Result<Vec<&'r Value>> {
         self.keys
             .iter()
             .map(|path| {
@@ -127,16 +127,16 @@ impl<'a> Table<'a> {
                         .iter()
                         .find(|(_, target)| *target == path)
                         .map_or(path.as_str(), |(key, _)| key.as_str());
-                    return field(record, source)
+                    return field(record, source, v2)
                         .filter(|v| scalar(v).is_some())
                         .ok_or(RestError::Response("missing projected primary key"));
                 }
-                field(record, path)
+                field(record, path, v2)
                     .filter(|v| !v.is_object() && !v.is_array())
                     .or_else(|| {
                         let (source, _) =
                             self.aliases.iter().find(|(_, target)| *target == path)?;
-                        field(record, source)
+                        field(record, source, v2)
                     })
                     .filter(|v| v.is_boolean() || v.is_number() || v.is_string())
                     .ok_or(RestError::Response("missing or non-scalar primary key"))
@@ -144,20 +144,23 @@ impl<'a> Table<'a> {
             .collect()
     }
 
-    fn promoted(&mut self, record: &Value) -> Result<SqlValue> {
+    fn promoted(&mut self, record: &Value, v2: bool) -> Result<SqlValue> {
         let fields = record
             .as_object()
             .ok_or(RestError::Response("record must be an object"))?;
         let mut values = BTreeMap::new();
         for (source, target) in self.aliases {
-            if let Some(value) = field(record, source).filter(|v| !v.is_null()) {
+            if let Some(value) = field(record, source, v2).filter(|v| !v.is_null()) {
                 if value.is_array() || value.is_object() {
                     return Err(RestError::Response("non-scalar mapped field"));
                 }
                 if self.projected && target.ends_with("_at") {
+                    let Some(timestamp) = utc_timestamp(value)? else {
+                        continue;
+                    };
                     promote(
                         target,
-                        &Value::String(utc_timestamp(value)?),
+                        &Value::String(timestamp),
                         &mut self.columns,
                         &mut values,
                     );
@@ -232,10 +235,13 @@ fn promote(
         .or_insert_with(|| scalar(value).unwrap_or_default());
 }
 
-fn utc_timestamp(value: &Value) -> Result<String> {
+fn utc_timestamp(value: &Value) -> Result<Option<String>> {
     use chrono::{DateTime, SecondsFormat};
     let invalid = || RestError::Response("invalid projected timestamp");
     let text = scalar(value).ok_or_else(invalid)?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
     let time = if let Ok(n) = text.parse::<i64>() {
         if text.trim_start_matches('-').len() > 10 {
             DateTime::from_timestamp_millis(n)
@@ -249,7 +255,7 @@ fn utc_timestamp(value: &Value) -> Result<String> {
             .map_err(|_| invalid())?
             .to_utc()
     };
-    Ok(time.to_rfc3339_opts(SecondsFormat::AutoSi, true))
+    Ok(Some(time.to_rfc3339_opts(SecondsFormat::AutoSi, true)))
 }
 
 fn encode_key(parts: &[&Value]) -> Result<Option<String>> {
@@ -266,6 +272,7 @@ fn stage(
     stream: &RestStreamSpec,
     mut pages: Receiver<Batch>,
     tables: &mut [Table<'_>],
+    v2: bool,
 ) -> Result<Option<String>> {
     conn.execute_batch(
         "CREATE TEMP TABLE _archway_rest_stage (
@@ -286,7 +293,7 @@ fn stage(
         };
         let extracted = Utc::now().to_rfc3339();
         for record in records {
-            let parts = tables[0].key_parts(&record)?;
+            let parts = tables[0].key_parts(&record, v2)?;
             let parent_pk = encode_key(&parts)?;
             let parent_seq = seq;
             let cursor = if let Some(projection) = &stream.projection {
@@ -294,9 +301,11 @@ fn stage(
                     .column_map
                     .iter()
                     .find(|(_, target)| Some(*target) == projection.cursor_field.as_ref());
-                match mapped.and_then(|(source, target)| Some((field(&record, source)?, target))) {
+                match mapped
+                    .and_then(|(source, target)| Some((field(&record, source, v2)?, target)))
+                {
                     Some((value, target)) if target.ends_with("_at") && !value.is_null() => {
-                        Some(utc_timestamp(value)?)
+                        utc_timestamp(value)?
                     }
                     Some((value, _)) => scalar(value),
                     None => None,
@@ -305,7 +314,7 @@ fn stage(
                 stream
                     .incremental
                     .as_ref()
-                    .and_then(|inc| field(&record, &inc.cursor_field))
+                    .and_then(|inc| field(&record, &inc.cursor_field, v2))
                     .and_then(scalar)
             };
             let mut append = |table_id: usize,
@@ -329,16 +338,22 @@ fn stage(
                 seq += 1;
                 Ok(())
             };
-            append(0, &record, &parent_pk, None, tables[0].promoted(&record)?)?;
+            append(
+                0,
+                &record,
+                &parent_pk,
+                None,
+                tables[0].promoted(&record, v2)?,
+            )?;
             for (i, child) in stream.child_tables.iter().enumerate() {
-                let items = match field(&record, &child.array_path) {
+                let items = match field(&record, &child.array_path, v2) {
                     None | Some(Value::Null) if stream.projection.is_none() => continue,
                     Some(Value::Array(items)) => items,
                     _ => return Err(RestError::Response("expected child array")),
                 };
                 if stream.projection.is_some()
                     && let Some((path, _)) = child.array_path.rsplit_once('.')
-                    && let Some(envelope) = field(&record, path)
+                    && let Some(envelope) = field(&record, path, v2)
                     && (envelope.get("has_more") == Some(&Value::Bool(true))
                         || envelope.pointer("/pageInfo/hasNextPage") == Some(&Value::Bool(true))
                         || ["total", "total_count"].iter().any(|key| {
@@ -376,8 +391,14 @@ fn stage(
                     }
                     obj.insert(child.parent_fk_column.clone(), fk.clone());
                     obj.insert("_archway_array_index".to_owned(), Value::from(index));
-                    let pk = encode_key(&table.key_parts(&row)?)?;
-                    append(i + 1, &row, &pk, Some(index as i64), table.promoted(&row)?)?;
+                    let pk = encode_key(&table.key_parts(&row, v2)?)?;
+                    append(
+                        i + 1,
+                        &row,
+                        &pk,
+                        Some(index as i64),
+                        table.promoted(&row, v2)?,
+                    )?;
                 }
             }
         }
@@ -448,7 +469,6 @@ fn write_table(
     table_id: usize,
     columns: Columns,
     disposition: WriteDisposition,
-    v2: bool,
 ) -> Result<()> {
     let child = table_id != 0;
     let select = evolve(tx, target, columns, child)?;
@@ -474,7 +494,7 @@ fn write_table(
             ))?;
         }
         WriteDisposition::Replace => tx.execute_batch(&format!("DELETE FROM {target}"))?,
-        WriteDisposition::Append if v2 => {
+        WriteDisposition::InsertOnly => {
             let key = "coalesce(_archway_pk, _archway_raw_json)";
             tx.execute_batch(&format!(
                 "DELETE {rows} AND seq NOT IN (SELECT min(seq) {rows} GROUP BY {key});
@@ -522,7 +542,7 @@ pub(crate) fn load(
             stream.projection.is_some(),
         )?);
     }
-    let cursor = stage(&tx, stream, pages, &mut tables)?;
+    let cursor = stage(&tx, stream, pages, &mut tables, v2)?;
     // A first page with all-null values must still expose the declared columns.
     for table in &mut tables {
         if table.projected {
@@ -542,7 +562,6 @@ pub(crate) fn load(
             id,
             table.columns,
             stream.write_disposition,
-            v2,
         )?;
     }
     let counts = tx.query_row(

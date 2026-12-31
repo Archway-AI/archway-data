@@ -59,6 +59,17 @@ fn all_packs_replay_and_query_every_view() {
         let report =
             verify_erd_pack_offline(&pack).unwrap_or_else(|err| panic!("{provider}: {err}"));
         assert!(report.offline.passed && report.offline.secrets_scrubbed);
+        assert!(
+            report
+                .offline
+                .streams
+                .iter()
+                .all(|s| s.duplicate_merge_keys == 0)
+        );
+        if provider == "stripe" {
+            assert_eq!(report.table_rows["invoice_line_items"], 11);
+            assert_eq!(report.view_rows["invoice_line_item"], 11);
+        }
         for name in required.split_whitespace() {
             assert!(report.table_rows.contains_key(name), "{provider}.{name}");
         }
@@ -177,17 +188,130 @@ fn rejects_inconsistent_contracts_and_unsafe_artifacts() {
 }
 
 #[test]
-fn missing_or_truncated_child_data_fails_verification() {
-    for has_more in [false, true] {
-        let mut pack = generate_erd_pack("stripe").unwrap();
-        let lines = &mut pack.fixtures.get_mut("invoices_page1.json").unwrap()["data"][0]["lines"];
-        if has_more {
-            lines["has_more"] = json!(true);
-        } else {
-            lines["data"] = json!([]);
-        }
-        assert!(verify_erd_pack_offline(&pack).is_err());
+fn shopify_inline_limits_fail_closed_on_incomplete_children() {
+    for (stream, collection) in [("orders", "lineItems"), ("products", "variants")] {
+        let mut pack = generate_erd_pack("shopify").unwrap();
+        let spec = pack.spec.streams.iter().find(|s| s.name == stream).unwrap();
+        let query = spec.body.as_ref().unwrap()["query"].as_str().unwrap();
+        assert!(query.contains(&format!("{collection}(first: 250)")));
+        let filename = format!("{stream}_page1.json");
+        let child =
+            &mut pack.fixtures.get_mut(&filename).unwrap()["data"][stream]["nodes"][0][collection];
+        child["pageInfo"]["hasNextPage"] = json!(true);
+        assert!(matches!(
+            verify_erd_pack_offline(&pack),
+            Err(RestError::Response("partial child collection"))
+        ));
     }
+}
+
+#[tokio::test]
+async fn stripe_and_jira_fetch_child_pages_for_each_parent() {
+    use axum::{Json, Router, extract::Query, routing::get};
+    use std::collections::BTreeMap;
+    type QueryParams = BTreeMap<String, String>;
+    let stripe = generate_erd_pack("stripe").unwrap();
+    let invoices = stripe.fixtures["invoices_page1.json"].clone();
+    let first_lines = stripe.fixtures["invoice_line_items_page1.json"].clone();
+    let last_line = stripe.fixtures["invoice_line_items_page2.json"].clone();
+    let subscriptions = stripe.fixtures["subscriptions_page1.json"].clone();
+    let jira = generate_erd_pack("jira").unwrap();
+    let issues = jira.fixtures["issues_page1.json"].clone();
+    let router = Router::new()
+        .route("/v1/invoices", get(move || async { Json(invoices) }))
+        .route(
+            "/v1/invoices/in_demo/lines",
+            get(move |Query(q): Query<QueryParams>| async move {
+                Json(match q.get("starting_after") {
+                    None => first_lines,
+                    Some(key) => {
+                        assert_eq!(key, "il_10");
+                        last_line
+                    }
+                })
+            }),
+        )
+        .route(
+            "/v1/subscriptions",
+            get(move || async { Json(subscriptions) }),
+        )
+        .route(
+            "/v1/subscription_items",
+            get(|Query(q): Query<QueryParams>| async move {
+                assert_eq!(q["subscription"], "sub_demo");
+                Json(match q.get("starting_after") {
+                    None => json!({"data":[{"id":"si_first"}],"has_more":true}),
+                    Some(key) => {
+                        assert_eq!(key, "si_first");
+                        json!({"data":[{"id":"si_last"}],"has_more":false})
+                    }
+                })
+            }),
+        )
+        .route(
+            "/rest/api/3/search/jql",
+            get(move |Query(q): Query<QueryParams>| async move {
+                assert!(!q.contains_key("expand"));
+                Json(issues)
+            }),
+        )
+        .route(
+            "/rest/api/3/issue/10001/changelog",
+            get(|Query(q): Query<QueryParams>| async move {
+                assert_eq!(q["maxResults"], "50");
+                let start = q["startAt"].parse::<u32>().unwrap();
+                assert!([0, 50, 100].contains(&start));
+                let values: Vec<_> = (start..(start + 50).min(101))
+                    .map(|id| json!({"id":id}))
+                    .collect();
+                Json(json!({"startAt":start,"maxResults":50,"total":101,"values":values}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap().join("children.duckdb");
+    for (mut spec, names, expected) in [
+        (
+            stripe.spec,
+            vec![
+                "invoices",
+                "invoice_line_items",
+                "subscriptions",
+                "subscription_items",
+            ],
+            vec![(1, 1), (11, 2), (1, 1), (2, 2)],
+        ),
+        (
+            jira.spec,
+            vec!["issues", "issue_changelogs"],
+            vec![(1, 1), (101, 3)],
+        ),
+    ] {
+        spec.base_url = base.clone();
+        spec.auth = AuthSpec::None;
+        spec.streams.retain(|s| names.contains(&s.name.as_str()));
+        let receipt = RestSourceExecutor::sync(
+            &spec,
+            &BTreeMap::new(),
+            &path,
+            &spec.name,
+            ExecutionOptions {
+                allow_loopback_http: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let loaded: Vec<_> = receipt
+            .streams
+            .iter()
+            .map(|s| (s.rows_loaded, s.pages_fetched))
+            .collect();
+        assert_eq!(loaded, expected);
+    }
+    server.abort();
 }
 
 #[tokio::test]

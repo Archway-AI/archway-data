@@ -61,7 +61,17 @@ impl Peer {
         if sql.starts_with("SET ") {
             send(stream, b'C', b"SET\0")
         } else if sql.contains("pg_is_in_recovery") {
-            assert!(sql.contains("rolsuper") && sql.contains("rolbypassrls"));
+            for predicate in [
+                "rolsuper",
+                "rolbypassrls",
+                "'pg_write_all_data'",
+                "'pg_read_server_files'",
+                "'pg_write_server_files'",
+                "'pg_execute_server_program'",
+                "pg_has_role(current_user, r.oid, 'MEMBER')",
+            ] {
+                assert!(sql.contains(predicate), "{sql}");
+            }
             send_rows(
                 stream,
                 &[[
@@ -73,6 +83,7 @@ impl Peer {
             )
         } else if sql.contains("has_table_privilege") {
             assert!(sql.contains("'INSERT, UPDATE, DELETE, TRUNCATE'"));
+            assert!(sql.contains("OR has_schema_privilege(current_user, n.oid, 'CREATE')"));
             assert!(sql.contains("n.nspname = 'public'") && sql.contains("c.relname = 'orders'"));
             send_rows(stream, &[["t", if self.writable { "t" } else { "f" }]])
         } else if sql.contains("information_schema.columns") {

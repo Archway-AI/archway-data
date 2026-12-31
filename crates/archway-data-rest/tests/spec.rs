@@ -267,3 +267,36 @@ fn jobs_require_safe_paths_disjoint_statuses_and_bounded_polling() {
     s["streams"][0]["pagination"] = json!({"type":"next_link","link_path":"next"});
     assert!(rejected(s));
 }
+
+#[test]
+fn insert_only_is_v2_only() {
+    let mut source = valid();
+    source["streams"][0]["write_disposition"] = json!("insert_only");
+    assert!(rejected(source.clone()));
+    source["schema"] = json!("archway.rest-source/2");
+    assert!(!rejected(source));
+}
+
+#[test]
+fn replace_child_requires_a_full_refresh_parent() {
+    let mut spec: RestSourceSpec = serde_json::from_value(v2(json!([
+        {"name":"projects", "path":"/projects"},
+        {"name":"tasks","path":"/projects/{id}/tasks", "write_disposition":"replace","primary_key":["id"],
+        "parent_stream":{"stream":"projects","parent_key":"id","placeholder":"id"}}
+    ]))).unwrap();
+    spec.validate().unwrap();
+    spec.streams[0].incremental = Some(
+        serde_json::from_value(json!({
+            "cursor_field":"updated", "cursor_param":"since", "cursor_format":"epoch_seconds"
+        }))
+        .unwrap(),
+    );
+    assert!(matches!(
+        spec.validate(),
+        Err(archway_data_rest::RestError::Invalid(
+            "replace child stream cannot depend on incremental parent"
+        ))
+    ));
+    spec.streams[1].write_disposition = archway_data_rest::WriteDisposition::Merge;
+    spec.validate().unwrap();
+}

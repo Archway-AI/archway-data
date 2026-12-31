@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, path::Path, time::Instant};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+    time::Instant,
+};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -69,21 +73,26 @@ pub struct RestSourceExecutor;
 #[derive(Default)]
 struct Parents {
     keys: Vec<Value>,
+    seen: HashSet<Value>,
     truncated: bool,
 }
 
 impl Parents {
     fn collect(&mut self, spec: &ParentStreamSpec, rows: &[Value]) -> Result<()> {
         for row in rows {
-            if self.keys.len() == spec.max_parents.unwrap_or(1_000) {
-                self.truncated = true;
-                break;
-            }
-            let key = field(row, &spec.parent_key)
+            let key = field(row, &spec.parent_key, true)
                 .filter(|v| {
                     v.is_number() || v.is_boolean() || v.as_str().is_some_and(|s| !s.is_empty())
                 })
                 .ok_or(RestError::Response("missing or invalid parent key"))?;
+            if self.seen.contains(key) {
+                continue;
+            }
+            if self.keys.len() == spec.max_parents.unwrap_or(1_000) {
+                self.truncated = true;
+                break;
+            }
+            self.seen.insert(key.clone());
             self.keys.push(key.clone());
         }
         Ok(())
@@ -134,7 +143,7 @@ impl<'a> Window<'a> {
         self.remaining == 0 || self.pages == self.stream.max_pages
     }
 
-    fn accept(&mut self, rows: &mut Vec<Value>, parent: Option<&Value>) -> Result<bool> {
+    fn accept(&mut self, rows: &mut Vec<Value>, parent: Option<&Value>, v2: bool) -> Result<bool> {
         self.pages += 1;
         let sliced = rows.len() as u64 > self.remaining;
         if sliced {
@@ -151,7 +160,7 @@ impl<'a> Window<'a> {
         }
         if let Some(inc) = &self.stream.incremental {
             for row in rows {
-                let raw = field(row, &inc.cursor_field)
+                let raw = field(row, &inc.cursor_field, v2)
                     .and_then(scalar)
                     .ok_or(RestError::Response("missing incremental cursor"))?;
                 let value = inc.parse(&raw)?;
@@ -242,7 +251,12 @@ impl<'a> Session<'a> {
                     .or_insert_with(|| Value::Array(vec![]));
             }
         }
-        Reply::extract(headers, json, &stream.records_path)
+        Reply::extract(
+            headers,
+            json,
+            &stream.records_path,
+            self.spec.schema == SOURCE_SCHEMA_V2,
+        )
     }
 
     async fn stream(
@@ -288,7 +302,11 @@ impl<'a> Session<'a> {
             let mut page = Page::new(base, stream, start.as_deref(), 0, None, parent)?;
             for index in 1..=stream.max_pages {
                 let mut reply = self.fetch(stream, &mut page, index == 1).await?;
-                let sliced = window.accept(&mut reply.records, parent)?;
+                let sliced = window.accept(
+                    &mut reply.records,
+                    parent,
+                    self.spec.schema == SOURCE_SCHEMA_V2,
+                )?;
                 for (_, spec, output) in &mut outputs {
                     output.collect(spec, &reply.records)?;
                 }

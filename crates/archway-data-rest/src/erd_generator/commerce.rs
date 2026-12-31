@@ -93,12 +93,16 @@ pub(super) fn stripe() -> ErdBlueprint {
         .deletes("Preserve void invoices by status. Deleted drafts have no list tombstone."),
         json!({"id":"in_demo","customer":"cus_demo","subscription":"sub_demo",
                "amount_due":900,"amount_paid":900,"total":900,"currency":"usd","status":"paid",
-               "created":1735776000,"lines":{"object":"list","has_more":false,
-               "data":[{"id":"il_demo","amount":900,"currency":"usd","quantity":1,"price":{"id":"price_demo"}}]}}),
-    )
-    .child(
-        "lines.data",
-        "invoice_id",
+               "created":1735776000}),
+    );
+    let line = |index, amount| {
+        json!({"id":format!("il_{index}"),"amount":amount,"currency":"usd",
+                              "quantity":1,"price":{"id":"price_demo"}})
+    };
+    let mut invoice_lines = stream(
+        "invoice_line_items",
+        "/v1/invoices/{invoice_id}/lines",
+        "data",
         entity(
             "invoice_line_item",
             "One line within an invoice",
@@ -111,10 +115,15 @@ pub(super) fn stripe() -> ErdBlueprint {
                 ("quantity", "quantity"),
             ],
         )
-        .table("invoice_line_items")
-        .alias("id", "unique_id")
-        .deletes("Replace the invoice's previous lines when the invoice reappears."),
-    );
+        .fk("invoice_id", "invoices.id")
+        .alias("id", "unique_id"),
+        json!({"object":"list","has_more":true,"data":(1..=10).map(|i| line(i, 80)).collect::<Vec<_>>() }),
+    )
+    .parent(parent_id("invoices", "invoice_id"))
+    .pagination(PaginationSpec::Stripe);
+    invoice_lines
+        .pages
+        .push(json!({"object":"list","has_more":false,"data":[line(11, 100)]}));
     let subscriptions = list(
         "subscriptions",
         entity(
@@ -135,31 +144,36 @@ pub(super) fn stripe() -> ErdBlueprint {
         .alias("created_at", "created")
         .deletes("Include canceled subscriptions and retain them with their final status."),
         json!({"id":"sub_demo","customer":"cus_demo","created":1735776000,"status":"active",
-               "currency":"usd","cancel_at_period_end":false,"items":{"object":"list","has_more":false,
-               "data":[{"id":"si_demo","subscription":"sub_demo","price":{"id":"price_demo"},
-                        "quantity":1,"created":1735776000}]}}),
+               "currency":"usd","cancel_at_period_end":false}),
     )
-    .query(&[("status", "all")])
-    .child(
-        "items.data",
-        "subscription_id",
+    .query(&[("status", "all")]);
+    let subscription_items = list(
+        "subscription_items",
         entity(
             "subscription_item",
             "One item within a subscription",
             &["subscription_id", "id"],
-            &[("id", "id"), ("price.id", "price_id"), ("quantity", "quantity"), ("created", "created_at")],
+            &[
+                ("id", "id"),
+                ("price.id", "price_id"),
+                ("quantity", "quantity"),
+                ("created", "created_at"),
+            ],
         )
-        .table("subscription_items")
+        .fk("subscription_id", "subscriptions.id")
         .alias("created_at", "created")
-        .alias("price_id", "plan_id")
-        .deletes("Replace the subscription's previous items on each complete observation."),
-    );
+        .alias("price_id", "plan_id"),
+        json!({"id":"si_demo","subscription":"sub_demo","price":{"id":"price_demo"},
+               "quantity":1,"created":1735776000}),
+    )
+    .parent(parent_id("subscriptions", "subscription_id"))
+    .query(&[("subscription", "{subscription_id}")]);
     blueprint(
         "stripe",
         "https://api.stripe.com",
         "https://fivetran.com/docs/connectors/applications/stripe/connector-schema.md",
         bearer("STRIPE_API_KEY"),
-        vec![customers, charges, invoices, subscriptions],
+        vec![customers, charges, invoices, invoice_lines, subscriptions, subscription_items],
         vec![
             improvement(
                 "Wide billing records",
@@ -195,7 +209,7 @@ pub(super) fn shopify() -> ErdBlueprint {
         "orders",
         "legacyResourceId name createdAt updatedAt cancelledAt customer { legacyResourceId }
          totalPriceSet { shopMoney { amount currencyCode } }
-         lineItems(first: 40) { pageInfo { hasNextPage } nodes {
+         lineItems(first: 250) { pageInfo { hasNextPage } nodes {
            id quantity title sku variant { legacyResourceId } product { legacyResourceId }
            originalUnitPriceSet { shopMoney { amount } }
          }}",
@@ -245,7 +259,7 @@ pub(super) fn shopify() -> ErdBlueprint {
         .table("order_line_items")
         .fk("product_id", "products.id")
         .fk("variant_id", "product_variants.id")
-        .deletes("Remove missing lines when a complete order is observed again."),
+        .deletes("Replace lines on a complete order refresh. The inline limit is 250 line items per order. If pageInfo.hasNextPage is true, the stream fails."),
     );
     let customers = connection(
         "customers",
@@ -272,7 +286,7 @@ pub(super) fn shopify() -> ErdBlueprint {
     );
     let products = connection(
         "products",
-        "legacyResourceId title handle vendor status createdAt updatedAt variants(first: 100) {
+        "legacyResourceId title handle vendor status createdAt updatedAt variants(first: 250) {
            pageInfo { hasNextPage } nodes { legacyResourceId title sku price updatedAt }
          }",
         entity(
@@ -312,7 +326,7 @@ pub(super) fn shopify() -> ErdBlueprint {
             ],
         )
         .table("product_variants")
-        .deletes("Remove missing variants on a complete product refresh."),
+        .deletes("Replace variants on a complete product refresh. The inline limit is 250 variants per product. If pageInfo.hasNextPage is true, the stream fails."),
     );
     blueprint(
         "shopify",

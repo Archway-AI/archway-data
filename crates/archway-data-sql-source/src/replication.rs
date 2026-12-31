@@ -1,5 +1,5 @@
 //! A pgoutput v1 run starts and ends at durable DuckDB transaction boundaries.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use archway_data_core::scrub_str;
@@ -104,27 +104,18 @@ impl PgWireReplicationStream {
     }
 
     async fn audit_role(&mut self, spec: &PgCdcSpec) -> Result<()> {
-        let rows = self.query(
-            "SELECT rolreplication AND NOT EXISTS (
-                SELECT 1 FROM pg_roles elevated
-                WHERE (elevated.rolsuper OR elevated.rolbypassrls OR elevated.rolname = 'pg_write_all_data')
-                  AND pg_has_role(current_user, elevated.oid, 'MEMBER')
-             ) FROM pg_roles WHERE rolname = current_user"
-        ).await?;
+        let rows = self
+            .query(&format!(
+                "SELECT rolreplication AND NOT {} FROM pg_roles WHERE rolname = current_user",
+                postgres::ELEVATED_ROLE
+            ))
+            .await?;
         if field(single(&rows)?, 0)? != "t" {
             return Err(Error::NotReadOnly);
         }
         for table in &spec.tables {
             let grants = self
-                .query(&format!(
-                    "SELECT has_table_privilege(current_user, c.oid, 'SELECT'),
-                        has_table_privilege(current_user, c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE')
-                        OR has_any_column_privilege(current_user, c.oid, 'INSERT, UPDATE')
-                        OR pg_has_role(current_user, c.relowner, 'MEMBER')
-                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-                 WHERE n.nspname = '{}' AND c.relname = '{}' AND c.relkind IN ('r','p')",
-                    table.schema, table.table
-                ))
+                .query(&postgres::table_grants_sql(table, false))
                 .await?;
             let [row] = grants.as_slice() else {
                 return Err(Error::NotReadOnly);
@@ -192,6 +183,28 @@ async fn preflight(
     let system = stream.identify_system().await?;
     if spec.require_readonly_role {
         stream.audit_role(spec).await?;
+    }
+    for table in &spec.tables {
+        let rows = stream
+            .query(&format!(
+                "SELECT a.attname FROM pg_catalog.pg_attribute a
+             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = '{}' AND c.relname = '{}' AND a.attnum > 0 AND NOT a.attisdropped",
+                table.schema, table.table
+            ))
+            .await?;
+        let columns = rows
+            .iter()
+            .map(|row| field(row, 0))
+            .collect::<Result<HashSet<_>>>()?;
+        if table
+            .exclude_columns
+            .iter()
+            .any(|name| !columns.contains(name.as_str()))
+        {
+            return Err(Error::InvalidSpec);
+        }
     }
     let slot = stream.slot(&spec.slot_name, guard).await?;
     Ok((stream, system, slot))
@@ -433,6 +446,19 @@ impl PgWireReplicationStream {
                     wal_end = wal_end.max(end).max(start);
                     guard.check(wal_end, receipt.committed_lsn)?;
                     let msg = pgoutput::decode(payload).map_err(|_| Error::Protocol)?;
+                    // pgoutput supplies transaction boundaries even when an intermediate
+                    // XLogData frame has no WAL position. Check before buffering or committing.
+                    if let Message::Begin {
+                        final_lsn: boundary,
+                        ..
+                    }
+                    | Message::Commit {
+                        end_lsn: boundary, ..
+                    } = &msg
+                    {
+                        wal_end = wal_end.max(*boundary);
+                        guard.check(wal_end, receipt.committed_lsn)?;
+                    }
                     changes.observe(&msg);
                     let commit = applier.apply(db, msg)?;
                     if let Some(commit) = &commit {

@@ -303,6 +303,8 @@ pub enum WriteDisposition {
     Merge,
     #[default]
     Append,
+    #[serde(rename = "insert_only")]
+    InsertOnly,
     Replace,
 }
 
@@ -370,12 +372,12 @@ pub enum PaginationSpec {
     },
 }
 
-pub(crate) fn field<'a>(record: &'a Value, path: &str) -> Option<&'a Value> {
+pub(crate) fn field<'a>(record: &'a Value, path: &str, v2: bool) -> Option<&'a Value> {
     if path.is_empty() {
         return Some(record);
     }
     path.split('.').try_fold(record, |v, key| match v {
-        Value::Array(items) => items.get(key.parse::<usize>().ok()?),
+        Value::Array(items) if v2 => items.get(key.parse::<usize>().ok()?),
         _ => v.get(key),
     })
 }
@@ -576,10 +578,11 @@ impl RestSourceSpec {
             )?
         }
         let mut tables = BTreeSet::new();
-        let mut earlier = BTreeSet::new();
+        let mut earlier = BTreeMap::new();
         for s in &self.streams {
             if self.schema == SOURCE_SCHEMA
                 && (s.projection.is_some()
+                    || s.write_disposition == WriteDisposition::InsertOnly
                     || matches!(s.pagination, PaginationSpec::Stripe)
                     || s.parent_stream.is_some()
                     || s.async_job.is_some()
@@ -588,10 +591,15 @@ impl RestSourceSpec {
             {
                 return Err(Invalid("v2 stream field on v1 source"));
             }
-            if let Some(parent) = &s.parent_stream
-                && !earlier.contains(parent.stream.as_str())
-            {
-                return Err(Invalid("parent must be an earlier stream"));
+            if let Some(parent) = &s.parent_stream {
+                let parent_incremental = earlier
+                    .get(parent.stream.as_str())
+                    .ok_or(Invalid("parent must be an earlier stream"))?;
+                if *parent_incremental && s.write_disposition == WriteDisposition::Replace {
+                    return Err(Invalid(
+                        "replace child stream cannot depend on incremental parent",
+                    ));
+                }
             }
             for name in std::iter::once(&s.name).chain(s.child_tables.iter().map(|c| &c.name)) {
                 identifier(name)?;
@@ -600,7 +608,7 @@ impl RestSourceSpec {
                 }
             }
             s.validate()?;
-            earlier.insert(s.name.as_str());
+            earlier.insert(s.name.as_str(), s.incremental.is_some());
         }
         Ok(())
     }

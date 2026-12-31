@@ -132,6 +132,30 @@ fn flag(row: &SimpleQueryRow, i: usize) -> Result<bool, Error> {
     }
 }
 
+pub(crate) const ELEVATED_ROLE: &str = "EXISTS (
+    SELECT 1 FROM pg_roles r
+    WHERE (r.rolsuper OR r.rolbypassrls OR r.rolname IN
+           ('pg_write_all_data', 'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program'))
+      AND pg_has_role(current_user, r.oid, 'MEMBER'))";
+
+pub(crate) fn table_grants_sql(table: &SqlTableSpec, include_views: bool) -> String {
+    let kinds = if include_views {
+        "'r','p','v','m'"
+    } else {
+        "'r','p'"
+    };
+    format!(
+        "SELECT has_table_privilege(current_user, c.oid, 'SELECT'),
+                (has_table_privilege(current_user, c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE')
+                 OR has_any_column_privilege(current_user, c.oid, 'INSERT, UPDATE')
+                 OR pg_has_role(current_user, c.relowner, 'MEMBER')
+                 OR has_schema_privilege(current_user, n.oid, 'CREATE'))
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = '{}' AND c.relname = '{}' AND c.relkind IN ({kinds})",
+        table.schema, table.table
+    )
+}
+
 async fn setup(client: &Client, spec: &SqlSourceSpec) -> Result<(), Error> {
     if spec.require_readonly {
         client
@@ -151,12 +175,10 @@ async fn setup(client: &Client, spec: &SqlSourceSpec) -> Result<(), Error> {
     if !spec.require_readonly {
         return Ok(());
     }
-    let posture = rows(client,
-        "SELECT current_setting('default_transaction_read_only'), current_setting('transaction_read_only'), \
-         pg_is_in_recovery(), EXISTS (SELECT 1 FROM pg_roles r \
-         WHERE (r.rolsuper OR r.rolbypassrls OR r.rolname = 'pg_write_all_data') \
-         AND pg_has_role(current_user, r.oid, 'MEMBER'))"
-    ).await?;
+    let posture = rows(client, &format!(
+        "SELECT current_setting('default_transaction_read_only'), current_setting('transaction_read_only'),
+                pg_is_in_recovery(), {ELEVATED_ROLE}"
+    )).await?;
     let [role] = posture.as_slice() else {
         return Err(Error::NotReadOnly);
     };
@@ -165,15 +187,7 @@ async fn setup(client: &Client, spec: &SqlSourceSpec) -> Result<(), Error> {
         return Err(Error::NotReadOnly);
     }
     for table in &spec.tables {
-        let sql = format!(
-            "SELECT has_table_privilege(current_user, c.oid, 'SELECT'), \
-             (has_table_privilege(current_user, c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE') \
-             OR has_any_column_privilege(current_user, c.oid, 'INSERT, UPDATE')) \
-             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = '{}' AND c.relname = '{}' AND c.relkind IN ('r','p','v','m')",
-            table.schema, table.table
-        );
-        let grants = rows(client, &sql).await?;
+        let grants = rows(client, &table_grants_sql(table, true)).await?;
         let [grant] = grants.as_slice() else {
             return Err(Error::NotReadOnly);
         };

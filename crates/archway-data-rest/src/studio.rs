@@ -483,14 +483,23 @@ pub(crate) async fn test_rest_source_offline_at(
         let expected = match stream.write_disposition {
             WriteDisposition::Append => a.count + second_sync.streams[idx].rows_loaded,
             WriteDisposition::Replace => second_sync.streams[idx].rows_loaded,
-            WriteDisposition::Merge => a.count,
+            WriteDisposition::Merge | WriteDisposition::InsertOnly => a.count,
         };
         let cursor_persisted = stream.incremental.as_ref().map(|_| {
             let complete = !first_sync.streams[idx].truncated && a.count > 0;
             a.cursor.is_some() == complete && a.cursor == b.cursor
         });
-        let children_passed = a.child_counts == b.child_counts
-            && (!merge || b.child_counts.iter().all(|(rows, keys)| rows == keys));
+        let children_passed = match stream.write_disposition {
+            WriteDisposition::Append => a.child_counts.iter().zip(&b.child_counts).all(
+                |(&(first_rows, first_keys), &(second_rows, second_keys))| {
+                    second_rows == 2 * first_rows && second_keys == first_keys
+                },
+            ),
+            _ => {
+                a.child_counts == b.child_counts
+                    && (!merge || b.child_counts.iter().all(|(rows, keys)| rows == keys))
+            }
+        };
         let passed = a.count == first_sync.streams[idx].rows_loaded
             && a.state_rows == a.count
             && b.state_rows == b.count

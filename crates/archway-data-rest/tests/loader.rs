@@ -453,15 +453,15 @@ async fn later_child_failure_rolls_back_parent_first_child_and_state() {
 }
 
 #[tokio::test]
-async fn append_skips_replayed_keys_and_replace_refreshes_every_table() {
+async fn insert_only_skips_replayed_keys_and_replace_refreshes_every_table() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().canonicalize().unwrap().join("test.duckdb");
     let first = serve(|_| json!([order(1, 10, &[3])])).await;
     let second = serve(|_| json!([order(2, 20, &[4])])).await;
     for (endpoint, disposition, inserted, total) in [
-        (&first, "append", 1, 1),
-        (&first, "append", 0, 1),
-        (&second, "append", 1, 2),
+        (&first, "insert_only", 1, 1),
+        (&first, "insert_only", 0, 1),
+        (&second, "insert_only", 1, 2),
         (&second, "replace", 1, 1),
         (&second, "replace", 1, 1),
     ] {
@@ -537,11 +537,11 @@ async fn mapped_keys_preserve_composite_parent_identity() {
 }
 
 #[tokio::test]
-async fn v2_append_without_a_key_skips_exact_replays() {
+async fn insert_only_without_a_key_skips_exact_replays() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().canonicalize().unwrap().join("test.duckdb");
     let endpoint = serve(|_| json!([{"item":1},{"item":1},{"item":2}])).await;
-    let mut spec = normalized(&endpoint, "append");
+    let mut spec = normalized(&endpoint, "insert_only");
     let stream = &mut spec.streams[0];
     stream.primary_key.clear();
     stream.incremental = None;
@@ -554,4 +554,107 @@ async fn v2_append_without_a_key_skips_exact_replays() {
         .query_row("SELECT count(*) FROM warehouse.orders", [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 2);
+}
+
+#[tokio::test]
+async fn v2_dispositions_preserve_all_first_or_latest_across_pages_and_runs() {
+    let endpoint = serve(|q| {
+        let changed = match (q["since"].as_str(), q.contains_key("after")) {
+            ("10", false) => 20,
+            ("10", true) => 21,
+            (_, false) => 30,
+            (_, true) => 31,
+        };
+        let mut page = json!({"results":[row("store", "item", changed)]});
+        if !q.contains_key("after") {
+            page["next"] = json!("page2");
+        }
+        page
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    for (disposition, expected) in [
+        ("append", "20,21,30,31"),
+        ("insert_only", "20"),
+        ("merge", "31"),
+    ] {
+        let mut spec = source(&endpoint, disposition);
+        spec.schema = archway_data_rest::SOURCE_SCHEMA_V2.into();
+        let path = tmp.path().join(format!("{disposition}.duckdb"));
+        for _ in 0..2 {
+            assert_eq!(sync(&spec, &path).await.unwrap().pages_fetched, 2);
+        }
+        let actual: String = Connection::open(path).unwrap().query_row(
+            "SELECT string_agg(_archway_cursor, ',' ORDER BY _archway_cursor) FROM warehouse.orders",
+            [], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(actual, expected, "{disposition}");
+    }
+}
+
+#[tokio::test]
+async fn projected_blank_timestamps_are_null_and_invalid_timestamps_roll_back() {
+    let endpoint = serve(|_| json!([{"id":1,"event_at":""},{"id":2,"event_at":"   "}])).await;
+    let mut spec: RestSourceSpec = serde_json::from_value(json!({
+        "schema":"archway.rest-source/2", "name":"example", "base_url":endpoint,
+        "streams":[{"name":"events", "path":"/rows","primary_key":["id"],"write_disposition":"merge",
+                    "projection":{"cursor_field":"event_at"}, "column_map":{"id":"id","event_at":"event_at"}}]
+    })).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("timestamps.duckdb");
+    sync(&spec, &path).await.unwrap();
+    spec.base_url = serve(|_| json!([{"id":3, "event_at":"not-a-date"}])).await;
+    assert!(matches!(
+        sync(&spec, &path).await,
+        Err(archway_data_rest::RestError::Response(
+            "invalid projected timestamp"
+        ))
+    ));
+    let counts: (i64, i64, i64) = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*), count(event_at), count(_archway_cursor) FROM warehouse.events",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (2, 0, 0));
+
+    spec.schema = archway_data_rest::SOURCE_SCHEMA.into();
+    spec.streams[0].projection = None;
+    spec.streams[0].column_map.clear();
+    sync(&spec, &path).await.unwrap();
+    let original: String = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT event_at FROM warehouse.events WHERE id=3",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(original, "not-a-date");
+}
+
+#[tokio::test]
+async fn only_v2_resolves_array_indices_in_dotted_keys() {
+    let endpoint = serve(|_| json!([{"items":[{"id":42}]}])).await;
+    let mut spec: RestSourceSpec = serde_json::from_value(json!({
+        "schema":"archway.rest-source/1", "name":"example", "base_url":endpoint,
+        "streams":[{"name":"items","path":"/rows", "primary_key":["items.0.id"], "write_disposition":"merge"}]
+    })).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("paths.duckdb");
+    assert!(matches!(
+        sync(&spec, &path).await,
+        Err(archway_data_rest::RestError::Response(
+            "missing or non-scalar primary key"
+        ))
+    ));
+    spec.schema = archway_data_rest::SOURCE_SCHEMA_V2.into();
+    sync(&spec, &path).await.unwrap();
+    let key: String = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT _archway_pk FROM warehouse.items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(key, "[42]");
 }
