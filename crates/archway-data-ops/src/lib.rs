@@ -37,7 +37,7 @@ pub use metrics::{
     DEFAULT_METRICS_ADDR, DEFAULT_METRICS_PORT, MetricsServer, MetricsState, default_metrics_addr,
     render_metrics, router,
 };
-pub use native::{NativeSpec, rest_options, source_and_manifest_secrets};
+pub use native::{NativeSpec, rest_options, source_and_manifest_secrets, sync_pg_cdc_to_path};
 pub use probes::{ConnectOptions, ConnectReport, collect_secret_values, connect_check};
 pub use scaffold::{ScaffoldReport, scaffold_new_source, scaffold_new_source_with};
 pub use telemetry::{DuckDbTableSnapshot, SnapshotError, SyncTelemetryDelta, compute_sync_delta};

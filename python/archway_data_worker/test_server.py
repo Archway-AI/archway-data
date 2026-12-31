@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import mock_open, patch
 
 _SPEC = importlib.util.spec_from_file_location(
     "archway_data_worker_server", os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")
@@ -18,6 +19,33 @@ server = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(server)
 
 VALID = b'{"schema":"archway.worker-result/1","provider":"dlt_source","status":"loaded"}'
+
+
+class RssTests(unittest.TestCase):
+    def _ping_rss(self, platform, status):
+        with patch.object(sys, "platform", platform), patch.object(server.resource, "getrusage") as usage:
+            usage.return_value.ru_maxrss = 65536
+            with patch("builtins.open", status):
+                out = io.BytesIO()
+                server.Server(io.BytesIO(b'{"op":"ping"}\n'), out).serve()
+                return json.loads(out.getvalue())["rss_bytes"]
+
+    def test_linux_reports_current_resident_bytes(self):
+        status = mock_open(read_data=b"VmHWM:\t 65536 kB\nVmRSS:\t  1234 kB\n")
+        self.assertEqual(self._ping_rss("linux", status), 1234 * 1024)
+
+    def test_linux_falls_back_when_proc_is_unavailable(self):
+        status = mock_open()
+        status.side_effect = FileNotFoundError
+        self.assertEqual(self._ping_rss("linux", status), 65536 * 1024)
+
+    def test_linux_falls_back_for_missing_or_malformed_rss(self):
+        for line in (b"VmSize: 8 kB", b"VmRSS:", b"VmRSS: bad kB", b"VmRSS: 5 MB", b"VmRSS: -1 kB"):
+            with self.subTest(line=line):
+                self.assertEqual(self._ping_rss("linux", mock_open(read_data=line)), 65536 * 1024)
+
+    def test_macos_peak_is_already_in_bytes(self):
+        self.assertEqual(self._ping_rss("darwin", mock_open(read_data=b"VmRSS: 1234 kB")), 65536)
 
 
 class StrictJsonTests(unittest.TestCase):

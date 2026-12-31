@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 const TTL: Duration = Duration::from_secs(30);
 
@@ -245,29 +245,91 @@ async fn postgres_ownership_and_skip_locked_over_real_protocol() {
     assert!(a.claim_next_due(&queue, "a", TTL).await.unwrap().is_none());
 }
 
+async fn pg_message(stream: &mut TcpStream) -> Vec<u8> {
+    let len = stream.read_u32().await.unwrap();
+    let mut data = vec![0; (len - 4) as usize];
+    stream.read_exact(&mut data).await.unwrap();
+    data
+}
+
+async fn pg_session(listener: &TcpListener, schema: bool) -> TcpStream {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let startup = pg_message(&mut stream).await;
+    assert_eq!(&startup[..4], &196608_u32.to_be_bytes());
+    // AuthenticationOk and ReadyForQuery.
+    stream
+        .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+        .await
+        .unwrap();
+    if schema {
+        assert_eq!(stream.read_u8().await.unwrap(), b'Q');
+        let sql = pg_message(&mut stream).await;
+        assert_eq!(
+            sql.strip_suffix(&[0]),
+            Some(archway_data_ledger::PostgresLeaseSql::SCHEMA.as_bytes())
+        );
+    }
+    stream
+}
+
+#[tokio::test]
+async fn dropped_connection_replays_acquire_on_a_new_session() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        for first in [true, false] {
+            let mut stream = pg_session(&listener, first).await;
+            if first {
+                stream.write_all(b"Z\0\0\0\x05I").await.unwrap();
+            }
+            assert_eq!(stream.read_u8().await.unwrap(), b'P');
+            let parse = pg_message(&mut stream).await;
+            assert_eq!(
+                parse.split(|b| *b == 0).nth(1),
+                Some(archway_data_ledger::PostgresLeaseSql::ACQUIRE.as_bytes())
+            );
+            for kind in b"DS" {
+                assert_eq!(stream.read_u8().await.unwrap(), *kind);
+                pg_message(&mut stream).await;
+            }
+            if first {
+                continue;
+            }
+            // ParseComplete, parameters (text, text, text, bigint), NoData and Ready.
+            stream.write_all(b"1\0\0\0\x04t\0\0\0\x16\0\x04\0\0\0\x19\0\0\0\x19\0\0\0\x19\0\0\0\x14n\0\0\0\x04Z\0\0\0\x05I").await.unwrap();
+            for kind in b"BES" {
+                assert_eq!(stream.read_u8().await.unwrap(), *kind);
+                pg_message(&mut stream).await;
+            }
+            // The server reports contention on the retried acquire.
+            stream
+                .write_all(b"2\0\0\0\x04C\0\0\0\x0fINSERT 0 0\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+        }
+    });
+    let spec = PostgresControlPlaneSpec::from_dsn(&format!(
+        "postgres://127.0.0.1:{port}/test?sslmode=disable"
+    ))
+    .unwrap();
+    let store = PostgresLeaseStore::connect(&spec).await.unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.acquire_lease("store", "orders", "a", TTL),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.is_none());
+    server.await.unwrap();
+}
+
 #[tokio::test]
 async fn plaintext_opt_in_sends_schema_and_scrubs_server_errors() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let n = stream.read_u32().await.unwrap();
-        assert_eq!(stream.read_u32().await.unwrap(), 196608); // protocol 3.0 startup
-        let mut params = vec![0; (n - 8) as usize];
-        stream.read_exact(&mut params).await.unwrap();
-        // AuthenticationOk and ReadyForQuery.
-        stream
-            .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
-            .await
-            .unwrap();
-        assert_eq!(stream.read_u8().await.unwrap(), b'Q');
-        let n = stream.read_u32().await.unwrap();
-        let mut sql = vec![0; (n - 4) as usize];
-        stream.read_exact(&mut sql).await.unwrap();
-        assert_eq!(
-            sql.strip_suffix(&[0]),
-            Some(archway_data_ledger::PostgresLeaseSql::SCHEMA.as_bytes())
-        );
+        let mut stream = pg_session(&listener, true).await;
         let message = b"SERROR\0C42501\0Mprivate server diagnostics\0\0";
         stream.write_u8(b'E').await.unwrap();
         stream.write_u32(4 + message.len() as u32).await.unwrap();

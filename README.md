@@ -43,6 +43,9 @@ One binary, `archway-data`. Results go to stdout as one sorted JSON line; errors
 | `plan` | Prints the schedule and backfill chunk plan (read-only). |
 | `status` | Freshness, backfill progress, parity and failure status (read-only). |
 | `healthcheck` | Native drop-in for `deploy/healthcheck.py`. |
+| `fleet` | Repeat `--manifest` to check multiple tenants. Override health thresholds with `--max-failures` and `--max-lag-seconds`. |
+| `cdc` | Applies one PostgreSQL logical replication cycle to DuckDB. Supply `--spec`, `--duckdb` and `--dataset`. |
+| `generate-source` | Use `--list` to compare 15 ERD packs. Write one with `--provider` and `--output-dir`. Add `--verify` for an offline replay. |
 | `connect` | Credential checks plus optional strictly read-only live probes. |
 | `sync` | Runs due connectors, then transforms, store views, receipts and alerts. `--no-skip-unchanged` rebuilds compiled DAGs even when their inputs are unchanged. |
 | `backfill` | Resumable chunked backfills. |
@@ -52,6 +55,11 @@ One binary, `archway-data`. Results go to stdout as one sorted JSON line; errors
 | `ui` | Read-only tenant dashboard on `127.0.0.1:4120` (non-loopback needs `--allow-non-loopback`). |
 | `mcp` | MCP `2024-11-05` agent surface over `--stdio` (default; stdout carries JSON-RPC only) or loopback `--http <ADDR>`. Scaffolding is disabled unless `--allow-scaffold-root` is set. |
 | `publish` | Publishes one connector's local DuckDB to its manifest destination and prints an `archway.destination-publish/1` receipt. `--live` turns on the network transports for remote destinations. |
+
+Sync and backfill lock each connector at `state_root/locks/<connector>.lock`.
+The daemon also uses PostgreSQL leases when the manifest names `ledger_dsn_env`.
+Set `--lease-owner` to choose an ID or enable local SQLite leases.
+`--lease-ttl-seconds` defaults to 300. See [connector coordination](docs/connectors.md#coordinate-workers-and-check-fleet-health).
 
 ## Destinations (`publish`)
 
