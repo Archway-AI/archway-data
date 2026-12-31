@@ -662,3 +662,204 @@ async fn only_v2_resolves_array_indices_in_dotted_keys() {
         .unwrap();
     assert_eq!(key, "[42]");
 }
+
+#[tokio::test]
+async fn declared_columns_keep_their_types_across_null_batches_and_replays() {
+    let blank = serve(|_| {
+        json!([{"id":"1","name":"","units":"","score":"  ","price":"","active":"",
+                "day":"","at":"","payload":"","items":[]}])
+    })
+    .await;
+    let mut spec: RestSourceSpec = serde_json::from_value(json!({
+        "schema":"archway.rest-source/2", "name":"example", "base_url":blank,
+        "streams":[{"name":"metrics", "path":"/rows", "primary_key":["id"],
+            "write_disposition":"merge", "projection":{},
+            "column_map":{"id":"id", "name":"label", "units":"units", "score":"score", "price":"amount",
+                          "active":"active", "day":"day", "at":"observed_at", "payload":"payload"},
+            "column_types":{"label":"varchar","units":"bigint","score":"double","amount":"decimal",
+                            "active":"boolean","day":"date","observed_at":"timestamptz","payload":"json"},
+            "child_tables":[{"name":"items", "array_path":"items", "parent_fk_column":"metric_id",
+                "primary_key":["metric_id","_archway_array_index"], "column_map":{"detail":"detail"},
+                "column_types":{"metric_id":"bigint","detail":"json"}}]
+        }]
+    })).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("typed.duckdb");
+    let values = serve(|_| {
+        serde_json::from_str(
+            r#"[{"id":"2","name":"metric","units":" 9007199254740993 ","score":"1.25",
+            "price":98765432109876.5432,"active":"TrUe","day":"20240229",
+            "at":"2024-02-29T09:00:00+02:00","payload":{"ids":[1,2]},"items":[{"detail":"abc"}]}]"#,
+        )
+        .unwrap()
+    })
+    .await;
+    let declared = [
+        ("active", "BOOLEAN"),
+        ("amount", "DECIMAL(18,4)"),
+        ("day", "DATE"),
+        ("id", "VARCHAR"),
+        ("label", "VARCHAR"),
+        ("observed_at", "TIMESTAMP WITH TIME ZONE"),
+        ("payload", "JSON"),
+        ("score", "DOUBLE"),
+        ("units", "BIGINT"),
+    ]
+    .map(|(name, ty)| (name.to_owned(), ty.to_owned()));
+    for pass in 0..3 {
+        if pass > 0 {
+            spec.base_url = values.clone();
+        }
+        sync(&spec, &path).await.unwrap();
+        let db = Connection::open(&path).unwrap();
+        let types = db
+            .prepare(
+                "SELECT column_name,data_type FROM information_schema.columns
+                WHERE table_schema='warehouse' AND table_name='metrics'
+                  AND NOT starts_with(column_name,'_archway_') ORDER BY column_name",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<duckdb::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(types, declared);
+        let blanks: i64 = db
+            .query_row(
+                "SELECT count(*) FROM warehouse.metrics
+            WHERE id='1' AND label='' AND units IS NULL AND score IS NULL AND amount IS NULL
+            AND active IS NULL AND day IS NULL AND observed_at IS NULL AND payload IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(blanks, 1);
+        if pass > 0 {
+            let matching: i64 = db.query_row("SELECT count(*) FROM warehouse.metrics
+                JOIN warehouse.items ON metric_id=CAST(id AS BIGINT)
+                WHERE units=9007199254740993 AND score=1.25 AND amount=98765432109876.5432
+                AND active AND day=DATE '2024-02-29' AND observed_at=TIMESTAMPTZ '2024-02-29 07:00:00+00'
+                AND CAST(payload AS VARCHAR)='{\"ids\":[1,2]}' AND CAST(detail AS VARCHAR)='\"abc\"'
+                AND typeof(metric_id)='BIGINT' AND typeof(detail)='JSON'",[],|r|r.get(0)).unwrap();
+            assert_eq!(matching, 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn checkpoints_preserve_the_saved_cursor_when_page_three_fails() {
+    let first = serve(|_| json!({"results":[row("a","old",20)]})).await;
+    let later_failure = serve(|query| match query.get("after").map(String::as_str) {
+        None => json!({"results":[row("a","high",100)],"next":"two"}),
+        Some("two") => json!({"results":[row("a","low",30)],"next":"three"}),
+        _ => json!({"results":[{"meta":{"changed":40}}]}),
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    for (disposition, expected_total) in [
+        ("merge", 3),
+        ("insert_only", 3),
+        ("append", 1),
+        ("replace", 1),
+    ] {
+        let path = tmp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(format!("{disposition}.duckdb"));
+        let mut spec = source(&first, disposition);
+        spec.schema = archway_data_rest::SOURCE_SCHEMA_V2.into();
+        sync(&spec, &path).await.unwrap();
+        spec.base_url.clone_from(&later_failure);
+        let options = ExecutionOptions {
+            allow_loopback_http: true,
+            checkpoint_every_pages: Some(2),
+            ..Default::default()
+        };
+        let result =
+            RestSourceExecutor::sync(&spec, &BTreeMap::new(), &path, "warehouse", options).await;
+        assert!(
+            matches!(result, Err(archway_data_rest::RestError::Response(_))),
+            "{disposition}"
+        );
+        let db = Connection::open(&path).unwrap();
+        let state:(String,i64,i64) = db.query_row("SELECT cursor_value,rows_total,
+            (SELECT count(*) FROM warehouse.orders) FROM warehouse._archway_rest_state WHERE stream_name='orders'",
+            [],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(
+            state,
+            ("20".into(), expected_total, expected_total),
+            "{disposition}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_receipt_counts_pages_and_retries_insert_only_keys() {
+    let pages = serve(|query| match query.get("after").map(String::as_str) {
+        None => json!({"results":[row("a","one",70)],"next":"two"}),
+        Some("two") => json!({"results":[row("a","one",90),row("a","two",80)],"next":"three"}),
+        _ => json!({"results":[row("a","three",50)]}),
+    })
+    .await;
+    let mut spec = source(&pages, "insert_only");
+    spec.schema = archway_data_rest::SOURCE_SCHEMA_V2.into();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("checkpoint.duckdb");
+    for expected in [3, 0] {
+        let receipt = RestSourceExecutor::sync(
+            &spec,
+            &BTreeMap::new(),
+            &path,
+            "warehouse",
+            ExecutionOptions {
+                allow_loopback_http: true,
+                checkpoint_every_pages: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.pages_fetched, 3);
+        assert_eq!(receipt.rows_loaded, expected);
+        let db = Connection::open(&path).unwrap();
+        let (bytes, rows, cursor): (u64, u64, String) = db
+            .query_row(
+                "SELECT
+            (SELECT sum(strlen(_archway_raw_json))::BIGINT FROM warehouse.orders),
+            rows_total,cursor_value FROM warehouse._archway_rest_state WHERE stream_name='orders'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(rows, 3);
+        assert_eq!(cursor, "90");
+        assert_eq!(receipt.bytes_written, if expected > 0 { bytes } else { 0 });
+    }
+}
+
+#[tokio::test]
+async fn legacy_insert_only_replays_fractional_records_with_stable_keys() {
+    let first = serve(|_| serde_json::from_str(r#"[{"id":1.00}]"#).unwrap()).await;
+    let second = serve(|_| serde_json::from_str(r#"[{"id":1.0}]"#).unwrap()).await;
+    let mut spec: RestSourceSpec = serde_json::from_value(json!({
+        "schema":"archway.rest-source/2","name":"sample","base_url":first,
+        "streams":[{"name":"with_key","path":"rows","write_disposition":"merge","primary_key":["id"]},
+                   {"name":"without_key","path":"rows","write_disposition":"insert_only"}]
+    })).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap().join("identity.duckdb");
+    sync(&spec, &path).await.unwrap();
+    spec.base_url = second;
+    let replay = sync(&spec, &path).await.unwrap();
+    assert_eq!(replay.streams[1].rows_loaded, 0);
+    let db = Connection::open(&path).unwrap();
+    let rows: (i64, String) = db
+        .query_row(
+            "SELECT count(*),min(_archway_pk) FROM warehouse.with_key",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rows, (1, "[1.0]".to_owned()));
+}

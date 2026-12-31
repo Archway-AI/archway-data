@@ -94,6 +94,8 @@ pub fn builtin_pack(name: &str) -> Option<RestSourceSpec> {
         schema: SOURCE_SCHEMA.into(),
         name: name.into(),
         base_url: pack.base_url.into(),
+        vars: BTreeMap::new(),
+        compat_views: None,
         default_headers,
         auth,
         probe: None,

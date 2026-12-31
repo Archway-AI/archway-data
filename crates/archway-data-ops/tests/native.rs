@@ -5,7 +5,7 @@ use std::{fs, os::unix::fs::symlink, path::Path};
 use archway_data_ledger::SyncLedger;
 use archway_data_manifest::{StoreManifest, load_manifest};
 use archway_data_ops::{
-    ConnectOptions, NativeSpec, collect_secret_values, connect_check, run_doctor,
+    ConnectOptions, NativeSpec, collect_secret_values, connect_check, rest_options, run_doctor,
     source_and_manifest_secrets,
 };
 use common::*;
@@ -51,6 +51,15 @@ fn live(require_readonly: bool) -> ConnectOptions {
     }
 }
 
+#[test]
+fn native_rest_checkpoint_interval_honors_operator_settings() {
+    assert_eq!(rest_options(&env(&[])).checkpoint_every_pages, Some(50));
+    for (setting, expected) in [("3", Some(3)), ("0", None), ("invalid", Some(50))] {
+        let options = rest_options(&env(&[("ARCHWAY_REST_CHECKPOINT_PAGES", setting)]));
+        assert_eq!(options.checkpoint_every_pages, expected);
+    }
+}
+
 #[tokio::test]
 async fn get_proves_readonly_and_only_uses_scoped_credentials() {
     let (_tmp, root) = temp_root();
@@ -90,6 +99,8 @@ async fn optional_oauth_header_is_forwarded_when_present_and_scrubbed() {
         "client_id_env":"SALES_ID", "client_secret_env":"SALES_KEY",
         "optional_extra_headers":{"login-customer-id":"GOOGLE_ADS_LOGIN_CUSTOMER_ID"}
     });
+    doc["vars"] = json!({"tenant":{"env":"TENANT_ID"}});
+    doc["streams"][0]["headers"] = json!({"x-tenant":"{{var.tenant}}"});
     let m = source(&root, "rest_source", &doc);
     fs::create_dir(&m.work_root).unwrap();
     fs::create_dir(&m.receipt_dir).unwrap();
@@ -100,6 +111,15 @@ async fn optional_oauth_header_is_forwarded_when_present_and_scrubbed() {
         ("SALES_KEY", "fixture-value"),
     ]);
     assert!(source_and_manifest_secrets(&m).contains("GOOGLE_ADS_LOGIN_CUSTOMER_ID"));
+    assert!(!source_and_manifest_secrets(&m).contains("TENANT_ID"));
+    assert_eq!(
+        connect_check(&m, &credentials, &live(true))
+            .await
+            .unwrap()
+            .missing_env,
+        ["TENANT_ID"]
+    );
+    credentials.insert("TENANT_ID".into(), "sales".into());
     for (value, expected) in [
         (None, None),
         (Some(" "), None),
@@ -116,6 +136,7 @@ async fn optional_oauth_header_is_forwarded_when_present_and_scrubbed() {
         assert_eq!(exchange.path, "/token");
         assert!(!exchange.headers.contains_key("login-customer-id"));
         assert_eq!(items.path, "/items");
+        assert_eq!(items.headers["x-tenant"], "sales");
         assert_eq!(
             items.headers.get("login-customer-id").map(String::as_str),
             expected
@@ -225,4 +246,54 @@ fn rechecks_file_type_size_json_keys_and_environment_names_at_use() {
     fs::rename(&path, &other).unwrap();
     symlink(other, &path).unwrap();
     check();
+}
+
+#[tokio::test]
+async fn connect_scopes_required_and_optional_source_variables_and_keeps_public_ids_visible() {
+    let (_tmp, root) = temp_root();
+    let server = MockServer::start(|_| Reply::json(200, json!([]))).await;
+    let mut doc = rest(&server.url(), "GET");
+    doc["schema"] = json!("archway.rest-source/2");
+    doc["vars"] = json!({
+        "tenant":{"env":"TENANT_ID"},
+        "version":{"env":"API_VERSION","format":"api_version","default":"v1"},
+        "extra":{"env":"OPTIONAL_HEADER","format":"header_value","required":false},
+        "private":{"env":"PRIVATE_HEADER","format":"header_value","secret":true}
+    });
+    doc["streams"][0]["path"] = json!("/{{var.version}}/{{var.tenant}}");
+    doc["streams"][0]["headers"] = json!({"x-extra":"{{var.extra}}","x-private":"{{var.private}}"});
+    let mut manifest = source(&root, "rest_source", &doc);
+    manifest.connectors[0].required_env = vec!["TENANT_ID".into()];
+    let mut settings = env(&[
+        ("ARCHWAY_ALLOW_LOOPBACK_HTTP", "1"),
+        ("SALES_KEY", "fixture-value"),
+        ("PRIVATE_HEADER", "private-fixture"),
+    ]);
+    let missing = connect_check(&manifest, &settings, &live(true))
+        .await
+        .unwrap();
+    assert_eq!(missing.missing_env, ["TENANT_ID"]);
+    assert!(server.requests().is_empty());
+
+    settings.insert("TENANT_ID".into(), "sales".into());
+    let report = connect_check(&manifest, &settings, &live(true))
+        .await
+        .unwrap();
+    assert_eq!(report.exit_code(), 0);
+    assert!(report.connector("sales").is_some());
+    assert!(!report.to_value().to_string().contains("private-fixture"));
+    let first = &server.requests()[0];
+    assert_eq!(first.path, "/v1/sales");
+    assert_eq!(first.headers["x-private"], "private-fixture");
+    assert!(!first.headers.contains_key("x-extra"));
+
+    settings.insert("OPTIONAL_HEADER".into(), "from-environment".into());
+    settings.insert("API_VERSION".into(), "v2.0".into());
+    let report = connect_check(&manifest, &settings, &live(true))
+        .await
+        .unwrap();
+    assert_eq!(report.exit_code(), 0);
+    let second = &server.requests()[1];
+    assert_eq!(second.path, "/v2.0/sales");
+    assert_eq!(second.headers["x-extra"], "from-environment");
 }

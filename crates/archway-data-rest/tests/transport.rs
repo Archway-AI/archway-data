@@ -669,3 +669,20 @@ async fn successful_graphql_cost_deficit_delays_the_next_page() {
     let second = rx.try_recv().unwrap();
     assert!(second.duration_since(first) >= std::time::Duration::from_millis(40));
 }
+
+#[tokio::test]
+async fn probe_validates_the_resolved_endpoint_before_sending_credentials() {
+    let spec: RestSourceSpec = serde_json::from_value(json!({
+        "schema": "archway.rest-source/2", "name":"store", "base_url":"https://{{var.shop}}",
+        "vars":{"shop":{"env":"SHOP_DOMAIN", "format":"hostname", "example":"example.com"}},
+        "auth":{"type":"bearer","env":"ACCESS"},
+        "streams":[{"name":"orders","path":"/orders"}]
+    }))
+    .unwrap();
+    spec.validate().unwrap();
+    let env = BTreeMap::from([("SHOP_DOMAIN".to_string(), "127.0.0.1".to_string())]);
+    assert!(matches!(
+        RestSourceExecutor::probe(&spec, &env, ExecutionOptions::default()).await,
+        Err(RestError::Invalid("unsafe REST endpoint"))
+    ));
+}

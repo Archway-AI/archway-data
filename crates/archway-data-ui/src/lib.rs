@@ -7,7 +7,7 @@ use archway_data_core::secrets::{KNOWN_STATUS_LITERALS, scrub_str, secret_varian
 use archway_data_ledger::{LedgerError, SyncLedger, parse_iso_utc};
 use archway_data_manifest::StoreManifest;
 use archway_data_ops::{
-    HealthOptions, healthcheck_manifest, run_doctor, source_and_manifest_secrets,
+    HealthOptions, NativeSpec, healthcheck_manifest, run_doctor, source_and_manifest_secrets,
 };
 use axum::{
     Json, Router,
@@ -87,6 +87,21 @@ pub fn router_at(manifest: StoreManifest, options: HealthOptions, addr: SocketAd
             secrets.extend(secret_variants(&value));
             // The offline checks only need presence. Keep values out of their input.
             present_env.insert(name, "present".to_owned());
+        }
+    }
+    for connector in manifest.enabled_connectors() {
+        if let Ok(Some(source)) = NativeSpec::load(connector) {
+            for name in source
+                .required_env_names()
+                .into_iter()
+                .chain(connector.required_env.iter().map(String::as_str))
+            {
+                if !present_env.contains_key(name)
+                    && std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
+                {
+                    present_env.insert(name.to_owned(), "present".to_owned());
+                }
+            }
         }
     }
     Router::new()

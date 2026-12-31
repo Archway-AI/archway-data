@@ -538,11 +538,19 @@ impl StoreManifest {
     /// Every environment variable name whose value must be treated as secret material
     /// (Python `collect_secret_values` name set, including `DOPPLER_TOKEN`).
     pub fn secret_env_names(&self) -> Vec<String> {
+        self.secret_env_names_with(|connector| connector.required_env.clone())
+    }
+
+    /// Collect store credentials with a source-aware classification of connector settings.
+    pub fn secret_env_names_with(
+        &self,
+        connector_secrets: impl Fn(&ConnectorSpec) -> Vec<String>,
+    ) -> Vec<String> {
         let mut names = std::collections::BTreeSet::new();
         names.insert("DOPPLER_TOKEN".to_string());
         names.extend(self.ledger_dsn_env.iter().cloned());
         for c in &self.connectors {
-            names.extend(c.required_env.iter().cloned());
+            names.extend(connector_secrets(c));
             for target in &c.publish_targets {
                 names.extend(
                     target

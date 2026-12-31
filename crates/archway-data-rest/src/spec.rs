@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::{RestError::Invalid, Result, http::validate_url};
+use crate::{RestError::Invalid, Result, SourceVarSpec, http::validate_url};
 
 pub const SOURCE_SCHEMA: &str = "archway.rest-source/1";
 pub const SOURCE_SCHEMA_V2: &str = "archway.rest-source/2";
@@ -13,12 +13,45 @@ pub(crate) const MAX_POLL_INTERVAL_MS: u64 = 60_000;
 pub(crate) const MAX_PROMOTED_COLUMNS: usize = 512;
 type Params = BTreeMap<String, String>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnType {
+    Varchar,
+    Bigint,
+    Double,
+    Decimal,
+    Boolean,
+    Date,
+    Timestamptz,
+    Json,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompatViewsSpec {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_schema: Option<String>,
+}
+
+impl CompatViewsSpec {
+    pub(crate) fn view_schema(&self, source_name: &str) -> String {
+        self.view_schema
+            .clone()
+            .unwrap_or_else(|| format!("{source_name}_fivetran"))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "SourceWire")]
 pub struct RestSourceSpec {
     pub schema: String,
     pub name: String,
     pub base_url: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, SourceVarSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat_views: Option<CompatViewsSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub default_headers: Params,
     #[serde(default)]
@@ -36,6 +69,10 @@ struct SourceWire {
     schema: String,
     name: String,
     base_url: String,
+    #[serde(default, deserialize_with = "present")]
+    vars: Option<BTreeMap<String, SourceVarSpec>>,
+    #[serde(default, deserialize_with = "present")]
+    compat_views: Option<Option<CompatViewsSpec>>,
     #[serde(default)]
     default_headers: Params,
     #[serde(default)]
@@ -96,6 +133,12 @@ impl AuthWire {
 #[serde(deny_unknown_fields)]
 struct StreamWire {
     #[serde(default, deserialize_with = "present")]
+    column_types: Option<BTreeMap<String, ColumnType>>,
+    #[serde(default, deserialize_with = "present")]
+    compat_view: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    compat_column_aliases: Option<Params>,
+    #[serde(default, deserialize_with = "present")]
     projection: Option<ProjectionSpec>,
     #[serde(default, deserialize_with = "present")]
     parent_stream: Option<Option<ParentStreamSpec>>,
@@ -119,12 +162,20 @@ impl TryFrom<SourceWire> for RestSourceSpec {
     type Error = &'static str;
 
     fn try_from(source: SourceWire) -> std::result::Result<Self, Self::Error> {
+        if source.schema == SOURCE_SCHEMA
+            && (source.vars.is_some() || source.compat_views.is_some())
+        {
+            return Err("v2 source field on v1 source");
+        }
         let mut streams = Vec::with_capacity(source.streams.len());
         for wire in source.streams {
             if source.schema == SOURCE_SCHEMA
                 && (wire.projection.is_some()
                     || wire.parent_stream.is_some()
                     || wire.async_job.is_some()
+                    || wire.column_types.is_some()
+                    || wire.compat_view.is_some()
+                    || wire.compat_column_aliases.is_some()
                     || wire.column_map.is_some()
                     || wire.child_tables.is_some())
             {
@@ -134,6 +185,9 @@ impl TryFrom<SourceWire> for RestSourceSpec {
                 projection: wire.projection,
                 parent_stream: wire.parent_stream.flatten(),
                 async_job: wire.async_job.flatten(),
+                column_types: wire.column_types.unwrap_or_default(),
+                compat_view: wire.compat_view.flatten(),
+                compat_column_aliases: wire.compat_column_aliases.unwrap_or_default(),
                 column_map: wire.column_map.unwrap_or_default(),
                 child_tables: wire.child_tables.unwrap_or_default(),
                 ..wire.common
@@ -142,6 +196,8 @@ impl TryFrom<SourceWire> for RestSourceSpec {
         let auth = source.auth.into_spec(&source.schema)?;
         Ok(Self {
             schema: source.schema,
+            vars: source.vars.unwrap_or_default(),
+            compat_views: source.compat_views.flatten(),
             name: source.name,
             base_url: source.base_url,
             default_headers: source.default_headers,
@@ -296,6 +352,12 @@ pub struct ChildTableSpec {
     pub primary_key: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub column_map: Params,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub column_types: BTreeMap<String, ColumnType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat_view: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub compat_column_aliases: Params,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -341,6 +403,12 @@ pub struct RestStreamSpec {
     pub async_job: Option<AsyncJobSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub column_map: Params,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub column_types: BTreeMap<String, ColumnType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat_view: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub compat_column_aliases: Params,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_tables: Vec<ChildTableSpec>,
 }
@@ -369,6 +437,9 @@ impl Default for RestStreamSpec {
             parent_stream: None,
             async_job: None,
             column_map: Params::new(),
+            column_types: BTreeMap::new(),
+            compat_view: None,
+            compat_column_aliases: Params::new(),
             child_tables: Vec::new(),
         }
     }
@@ -723,9 +794,8 @@ fn validate_endpoint(
 }
 
 impl RestSourceSpec {
-    /// Required credentials for preflight checks.
     pub fn secret_env_names(&self) -> Vec<&str> {
-        match &self.auth {
+        let names: Vec<&str> = match &self.auth {
             AuthSpec::None => vec![],
             AuthSpec::BearerWithHeader {
                 env, header_env, ..
@@ -756,7 +826,8 @@ impl RestSourceSpec {
                 .chain(extra_headers.values())
                 .map(String::as_str)
                 .collect(),
-        }
+        };
+        self.with_var_names(names, |var| var.secret)
     }
 
     /// Callers may pass these credentials when available.
@@ -777,17 +848,56 @@ impl RestSourceSpec {
         }
     }
 
+    pub fn required_env_names(&self) -> Vec<&str> {
+        self.with_var_names(self.secret_env_names(), |var| {
+            var.required && var.default.is_none()
+        })
+    }
+
+    pub fn all_env_names(&self) -> Vec<&str> {
+        let mut names = self.secret_env_names();
+        for name in self.optional_env_names() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        self.with_var_names(names, |_| true)
+    }
+
+    fn with_var_names<'a>(
+        &'a self,
+        mut names: Vec<&'a str>,
+        include: impl Fn(&SourceVarSpec) -> bool,
+    ) -> Vec<&'a str> {
+        for var in self.vars.values().filter(|var| include(var)) {
+            if !names.contains(&var.env.as_str()) {
+                names.push(&var.env);
+            }
+        }
+        names
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.validate_for(true)
     }
 
     pub(crate) fn validate_for(&self, allow_local: bool) -> Result<()> {
+        crate::vars::resolve(self, None)?.validate_resolved(allow_local)
+    }
+
+    pub(crate) fn validate_resolved(&self, allow_local: bool) -> Result<()> {
+        if self.schema == SOURCE_SCHEMA && (!self.vars.is_empty() || self.compat_views.is_some()) {
+            return Err(Invalid("v2 source field on v1 source"));
+        }
         if !matches!(self.schema.as_str(), SOURCE_SCHEMA | SOURCE_SCHEMA_V2)
             || self.streams.is_empty()
         {
             return Err(Invalid("schema or empty streams"));
         }
         source_name(&self.name)?;
+        if let Some(views) = &self.compat_views {
+            identifier(&views.view_schema(&self.name))?;
+        }
         let url = Url::parse(&self.base_url).map_err(|_| Invalid("base URL"))?;
         validate_url(&url, allow_local)?;
         if url.query().is_some() {
@@ -867,6 +977,7 @@ impl RestSourceSpec {
             )?
         }
         let mut tables = BTreeSet::new();
+        let mut views = BTreeSet::new();
         let mut earlier: BTreeMap<&str, &RestStreamSpec> = BTreeMap::new();
         for s in &self.streams {
             if self.schema == SOURCE_SCHEMA
@@ -876,7 +987,10 @@ impl RestSourceSpec {
                     || s.parent_stream.is_some()
                     || s.async_job.is_some()
                     || !s.child_tables.is_empty()
-                    || !s.column_map.is_empty())
+                    || !s.column_map.is_empty()
+                    || !s.column_types.is_empty()
+                    || s.compat_view.is_some()
+                    || !s.compat_column_aliases.is_empty())
             {
                 return Err(Invalid("v2 stream field on v1 source"));
             }
@@ -906,6 +1020,16 @@ impl RestSourceSpec {
                     return Err(Invalid("duplicate table name"));
                 }
             }
+            for view in s
+                .compat_view
+                .iter()
+                .chain(s.child_tables.iter().filter_map(|c| c.compat_view.as_ref()))
+            {
+                identifier(view)?;
+                if !views.insert(view.to_ascii_lowercase()) {
+                    return Err(Invalid("duplicate compatibility view"));
+                }
+            }
             s.validate(allow_local)?;
             earlier.insert(s.name.as_str(), s);
         }
@@ -922,7 +1046,21 @@ fn contains_placeholder(body: &Value, token: &str) -> bool {
     }
 }
 
-fn validate_columns(map: &Params, injected: Option<&str>) -> Result<()> {
+pub(crate) fn compat_metadata(column: &str, child: bool) -> bool {
+    matches!(
+        column,
+        "_archway_pk" | "_archway_cursor" | "_archway_extracted_at"
+    ) || (child && column == "_archway_array_index")
+}
+
+fn validate_columns(
+    map: &Params,
+    injected: Option<&str>,
+    types: &BTreeMap<String, ColumnType>,
+    aliases: &Params,
+    projected: bool,
+    child: bool,
+) -> Result<()> {
     if map.len() + usize::from(injected.is_some()) > MAX_PROMOTED_COLUMNS {
         return Err(Invalid("too many mapped columns"));
     }
@@ -938,6 +1076,30 @@ fn validate_columns(map: &Params, injected: Option<&str>) -> Result<()> {
             || !names.insert(target.to_ascii_lowercase())
         {
             return Err(Invalid("column collision"));
+        }
+    }
+    let projected_column =
+        |key: &str| injected == Some(key) || map.values().any(|column| column == key);
+    let mut typed = BTreeSet::new();
+    for column in types.keys() {
+        identifier(column)?;
+        let folded = column.to_ascii_lowercase();
+        if (projected && !projected_column(column)) || !typed.insert(folded) {
+            return Err(Invalid("unknown or duplicate typed column"));
+        }
+    }
+    let mut outputs = names.clone();
+    outputs.insert("_fivetran_synced".into());
+    for (source, alias) in aliases {
+        if !compat_metadata(source, child) {
+            identifier(source)?;
+            if projected && !projected_column(source) {
+                return Err(Invalid("unknown compatibility column"));
+            }
+        }
+        identifier(alias)?;
+        if !outputs.insert(alias.to_ascii_lowercase()) {
+            return Err(Invalid("duplicate compatibility column"));
         }
     }
     Ok(())
@@ -1090,7 +1252,14 @@ impl ChildTableSpec {
             }
         }
         dotted(&self.array_path)?;
-        validate_columns(&self.column_map, Some(&self.parent_fk_column))?;
+        validate_columns(
+            &self.column_map,
+            Some(&self.parent_fk_column),
+            &self.column_types,
+            &self.compat_column_aliases,
+            stream.projection.is_some(),
+            true,
+        )?;
         if stream.write_disposition == WriteDisposition::Merge && self.primary_key.is_empty() {
             return Err(Invalid("child merge requires a primary key"));
         }
@@ -1122,6 +1291,17 @@ impl RestStreamSpec {
     }
 
     fn validate(&self, allow_local: bool) -> Result<()> {
+        if self.projection.is_none()
+            && (self.compat_view.is_some()
+                || !self.compat_column_aliases.is_empty()
+                || self.child_tables.iter().any(|child| {
+                    child.compat_view.is_some() || !child.compat_column_aliases.is_empty()
+                }))
+        {
+            return Err(Invalid(
+                "compatibility views and aliases require projection",
+            ));
+        }
         if let Some(projection) = &self.projection
             && (self.column_map.is_empty()
                 || projection
@@ -1151,6 +1331,10 @@ impl RestStreamSpec {
             self.parent_stream
                 .as_ref()
                 .and_then(|p| p.inject_field.as_deref()),
+            &self.column_types,
+            &self.compat_column_aliases,
+            self.projection.is_some(),
+            false,
         )?;
         if !self.child_tables.is_empty() && self.primary_key.is_empty() {
             return Err(Invalid("child tables require a parent primary key"));

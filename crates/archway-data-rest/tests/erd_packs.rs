@@ -494,3 +494,91 @@ async fn report_pagination_binds_post_bodies_and_follows_job_downloads() {
     }
     server.abort();
 }
+
+#[test]
+fn compatibility_views_quote_and_cast_for_each_dialect() {
+    let mut pack = generate_erd_pack("stripe").unwrap();
+    pack.spec.streams.truncate(1);
+    pack.erd_audit.entities.truncate(1);
+    pack.spec.streams[0]
+        .column_map
+        .insert("metadata".into(), "metadata".into());
+    pack.spec.streams[0].column_types.extend([
+        ("created_at".into(), ColumnType::Timestamptz),
+        ("balance".into(), ColumnType::Decimal),
+        ("delinquent".into(), ColumnType::Boolean),
+        ("email".into(), ColumnType::Varchar),
+        ("metadata".into(), ColumnType::Json),
+    ]);
+    for (dialect, view, source, decimal, timestamp, text, boolean, json_expr) in [
+        (
+            SqlDialect::DuckDb,
+            r#""adapter"."customer""#,
+            r#""src_store"."customers""#,
+            "DECIMAL(18,4)",
+            "TIMESTAMPTZ",
+            "VARCHAR",
+            "BOOLEAN",
+            r#"CAST("metadata" AS JSON)"#,
+        ),
+        (
+            SqlDialect::Postgres,
+            r#""adapter"."customer""#,
+            r#""src_store"."customers""#,
+            "DECIMAL(18,4)",
+            "TIMESTAMPTZ",
+            "VARCHAR",
+            "BOOLEAN",
+            r#"CAST("metadata" AS JSON)"#,
+        ),
+        (
+            SqlDialect::BigQuery,
+            "`adapter.customer`",
+            "`src_store.customers`",
+            "NUMERIC",
+            "TIMESTAMP",
+            "STRING",
+            "BOOL",
+            "PARSE_JSON(`metadata`)",
+        ),
+        (
+            SqlDialect::Snowflake,
+            r#""adapter"."customer""#,
+            r#""src_store"."customers""#,
+            "DECIMAL(18,4)",
+            "TIMESTAMP_TZ",
+            "VARCHAR",
+            "BOOLEAN",
+            r#"PARSE_JSON("metadata")"#,
+        ),
+    ] {
+        let options = CompatViewOptions {
+            dialect,
+            source_schema: "src_store".into(),
+            view_schema: "adapter".into(),
+            catalog: None,
+        };
+        let sql = render_compat_views_sql(&pack.spec, &pack.erd_audit, &options).unwrap();
+        let q = if dialect == SqlDialect::BigQuery {
+            '`'
+        } else {
+            '"'
+        };
+        let create = if dialect == SqlDialect::Postgres {
+            format!("DROP VIEW IF EXISTS {view};\nCREATE VIEW")
+        } else {
+            "CREATE OR REPLACE VIEW".to_owned()
+        };
+        assert_eq!(
+            sql,
+            format!(
+                "-- Archway Data is independent. Fivetran is a trademark of Fivetran Inc.\nCREATE SCHEMA IF NOT EXISTS {q}adapter{q};\n\
+            {create} {view} AS\n  SELECT {q}_archway_extracted_at{q} AS {q}_fivetran_synced{q}, \
+            CAST({q}balance{q} AS {decimal}) AS {q}balance{q}, \
+            CAST({q}created_at{q} AS {timestamp}) AS {q}created_at{q}, \
+            CAST({q}delinquent{q} AS {boolean}) AS {q}delinquent{q}, CAST({q}email{q} AS {text}) AS {q}email{q}, \
+            {q}id{q}, {json_expr} AS {q}metadata{q}, {q}name{q}, CAST({q}created_at{q} AS {timestamp}) AS {q}created{q}\n  FROM {source};\n"
+            )
+        );
+    }
+}

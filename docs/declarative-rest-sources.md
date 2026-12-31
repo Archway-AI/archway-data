@@ -69,8 +69,8 @@ async fn ingest(spec: &RestSourceSpec, env: &BTreeMap<String, String>) -> Result
 - Paths extend the base URL path. Put query values in `query_params`. Stream `headers` override `default_headers`. The default method is `get`. Use `post` only with read-only search endpoints or GraphQL queries. Restrict the credential to read access. The library cannot verify a remote endpoint's side effects.
 - The probe reads one page of the first stream without opening DuckDB. An explicit `probe` accepts `path`, `method`, `query_params`, `body`, and `records_path`. The records path must select an array of objects. Use an empty path for a root array.
 - HTTPS is required. The client filters private addresses, refuses redirects, and follows only same-origin links. Tests can enable `allow_loopback_http` for `127.0.0.1`, `[::1]`, or `localhost`. Defaults limit each response to 32 MiB and allow four retries for 429, 500, 502, 503, and 504. The default wait cap is 60 seconds.
-- Each stream commits its rows, any child tables, and `_archway_rest_state` together. Earlier streams remain committed if a later stream fails. `merge` keeps the last row for each supported scalar key tuple. In both versions, `append` is the default and adds every row, including repeated keys on later pages or runs. Version 2 also supports `insert_only` for immutable events. It keeps the first row for each key. Choose it explicitly when a replay should skip existing keys. `replace` reloads the snapshot.
-- Tables retain `_archway_raw_json`, `_archway_pk`, `_archway_cursor`, and `_archway_extracted_at`. Each table can promote up to 512 scalar fields with valid column names across all syncs. Metadata columns do not count toward this limit. Additional fields remain in `_archway_raw_json`. Type conflicts widen to `VARCHAR`. Receipt bytes count the UTF-8 record JSON after deduplication. Request counts include retries and token exchanges.
+- By default, each stream commits its rows, any child tables, and `_archway_rest_state` together. Earlier streams remain committed if a later stream fails. `merge` keeps the last row for each supported scalar key tuple. In both versions, `append` is the default and adds every row, including repeated keys on later pages or runs. Version 2 also supports `insert_only` for immutable events. It keeps the first row for each key. Choose it explicitly when a replay should skip existing keys. `replace` reloads the snapshot.
+- Tables retain `_archway_raw_json`, `_archway_pk`, `_archway_cursor`, and `_archway_extracted_at`. Each table can promote up to 512 scalar fields with valid column names across all syncs. Metadata columns do not count toward this limit. Additional fields remain in `_archway_raw_json`. Type conflicts in inferred columns widen to `VARCHAR`. Receipt bytes count the UTF-8 record JSON after deduplication. Request counts include retries and token exchanges.
 
 ## Authentication and pagination
 
@@ -106,9 +106,36 @@ A truncated sync commits the selected rows and updates `rows_total` and `updated
 
 Raise the limits to cover the full window and run the sync again. The next run starts from the same cursor and can read the same rows again. Use `merge` with a stable primary key to avoid duplicates. A complete sync can advance the cursor to the highest value it read.
 
+CLI and daemon syncs checkpoint `merge` and `insert_only` streams every 50 pages by default. Set `ARCHWAY_REST_CHECKPOINT_PAGES` to a positive page count to change the interval or to `0` to disable checkpoints. Rust callers can opt in through `ExecutionOptions::checkpoint_every_pages`. Each checkpoint commits the rows and child tables written so far. A retry starts from the previous completed cursor. The receipt sums writes across all checkpoints. Append and replace streams commit once per stream.
+
 ## Version 2
 
 Set `schema` to `archway.rest-source/2` to use `parent_stream`, `async_job`, `child_tables`, or `column_map`. Version 1 rejects these fields even when they are empty or null. Both versions reject unknown configuration fields. Dotted paths in v1 traverse objects only. In v2, a numeric path segment also indexes an array, starting at zero. For example, `items.0.id` reads the first item’s ID in v2.
+
+### Tenant settings and column types
+
+Declare tenant-specific settings in `vars`. For example, this source binds an account ID from the environment. Validation and fixture replay use the example.
+
+```json
+{
+  "schema": "archway.rest-source/2",
+  "name": "campaign_reports",
+  "base_url": "https://example.com",
+  "vars": {
+    "account": {
+      "env": "META_ADS_ACCOUNT_ID",
+      "format": "prefixed_digits",
+      "normalizers": ["trim", "strip_dashes", {"ensure_prefix": "act_"}],
+      "example": "12345"
+    }
+  },
+  "streams": [{"name": "campaigns", "path": "/{{var.account}}/campaigns"}]
+}
+```
+
+A variable is required by default. A `default` supplies a runtime fallback. Set `required` to `false` for an optional header variable. The runtime drops a header that references an unset optional variable. Set `secret` to `true` to scrub its value from receipts. Public tenant IDs remain visible.
+
+On a stream or child table, `column_types` maps output column names to `varchar`, `bigint`, `double`, `decimal`, `boolean`, `date`, `timestamptz`, or `json`. For example, `"column_types": {"amount": "decimal", "items": "json"}` creates a `DECIMAL(18,4)` column and a JSON column. A projected table uses the names from `column_map` and its injected foreign key. Blank strings become SQL null for all declared types except `varchar`. A value that cannot be converted fails the active transaction.
 
 ### Migration note for v2
 

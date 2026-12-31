@@ -13,12 +13,14 @@ pub mod packs;
 mod page;
 pub mod spec;
 pub mod studio;
+pub mod vars;
 
 pub use erd_generator::*;
 pub use executor::*;
 pub use packs::*;
 pub use spec::*;
 pub use studio::*;
+pub use vars::{SourceVarSpec, VarFormat, VarNormalizer};
 
 pub type Result<T> = std::result::Result<T, RestError>;
 

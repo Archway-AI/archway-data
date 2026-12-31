@@ -35,6 +35,36 @@ impl<'de> DeserializeSeed<'de> for StrictSeed {
     }
 }
 
+// With serde_json's arbitrary_precision feature, deserialize_any presents a
+// decimal as a synthetic one-entry map. An actual JSON object key is always
+// Some(string), even when its spelling equals serde_json's private marker.
+enum ObjectKey {
+    Field(String),
+    Number,
+}
+
+impl<'de> Deserialize<'de> for ObjectKey {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = ObjectKey;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object key")
+            }
+
+            fn visit_some<D: Deserializer<'de>>(self, de: D) -> Result<ObjectKey, D::Error> {
+                String::deserialize(de).map(ObjectKey::Field)
+            }
+
+            fn visit_borrowed_str<E: de::Error>(self, _: &'de str) -> Result<ObjectKey, E> {
+                Ok(ObjectKey::Number)
+            }
+        }
+        de.deserialize_option(KeyVisitor)
+    }
+}
+
 struct StrictVisitor;
 
 impl<'de> Visitor<'de> for StrictVisitor {
@@ -78,7 +108,13 @@ impl<'de> Visitor<'de> for StrictVisitor {
     }
     fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
         let mut out = Map::new();
-        while let Some(key) = access.next_key::<String>()? {
+        while let Some(key) = access.next_key::<ObjectKey>()? {
+            let ObjectKey::Field(key) = key else {
+                // Keep the manifest's original finite-number contract.
+                let raw: String = access.next_value()?;
+                let value: f64 = serde_json::from_str(&raw).map_err(de::Error::custom)?;
+                return self.visit_f64(value);
+            };
             if out.contains_key(&key) {
                 return Err(de::Error::custom(format!(
                     "{DUPLICATE_MARKER}{}",
@@ -127,6 +163,14 @@ mod tests {
             v.as_object().unwrap().keys().collect::<Vec<_>>(),
             vec!["z", "a"]
         );
+    }
+
+    #[test]
+    fn decimal_numbers_and_literal_object_keys_remain_distinct() {
+        let doc =
+            parse_strict_json(r#"{"$serde_json::private::Number":"2","value":1.25}"#).unwrap();
+        assert_eq!(doc["$serde_json::private::Number"].as_str(), Some("2"));
+        assert_eq!(doc["value"].as_f64(), Some(1.25));
     }
 
     #[test]

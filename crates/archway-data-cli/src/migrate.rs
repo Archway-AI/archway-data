@@ -403,7 +403,9 @@ pub fn run(args: Args) -> Result<Value> {
             connector["required_env"] = if extension == "sql" {
                 json!([spec["dsn_env"]])
             } else {
-                json!([spec["auth"]["env"]])
+                let rest: archway_data_rest::RestSourceSpec =
+                    serde_json::from_value(spec.clone()).map_err(|_| INVALID)?;
+                json!(rest.required_env_names())
             };
             write_json(&dir.join(&path), &spec)?;
             followups.push(format!("{action} in {path}."));

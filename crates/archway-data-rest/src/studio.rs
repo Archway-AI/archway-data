@@ -82,7 +82,7 @@ fn connector(spec: &RestSourceSpec, path: &str) -> Value {
         "spec_path": path,
         "dataset_name": format!("src_{}",spec.name),
         "database_filename": format!("{}_raw.duckdb",spec.name),
-        "required_env": spec.secret_env_names(),
+        "required_env": spec.required_env_names(),
         "schedule": {"interval_seconds":3600},
         "timeout_seconds": 900
     })
@@ -221,7 +221,7 @@ pub fn init_project(
         let path = format!("sources/{name}.rest.json");
         connectors.push(connector(&spec, &path));
         files.push((path, pretty(&spec)?));
-        for key in spec.secret_env_names() {
+        for key in spec.required_env_names() {
             env.insert(format!("{key}=\n"));
         }
     }
@@ -436,12 +436,14 @@ pub(crate) async fn test_rest_source_offline_at(
     let mut spec: RestSourceSpec =
         serde_json::from_slice(&bytes).map_err(|_| RestError::Invalid("source JSON"))?;
     spec.validate()?;
-    let env: BTreeMap<_, _> = spec
+    let mut env: BTreeMap<_, _> = spec
         .secret_env_names()
         .into_iter()
         .enumerate()
         .map(|(i, k)| (k.to_owned(), format!("test-offline-placeholder-{i}")))
         .collect();
+    env.extend(crate::vars::sample_env(&spec));
+    let secrets = crate::vars::secret_env(&spec, &env)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     spec.base_url = format!("http://{}", listener.local_addr()?);
     if let AuthSpec::OAuth2ClientCredentials { token_url, .. }
@@ -531,7 +533,7 @@ pub(crate) async fn test_rest_source_offline_at(
         secrets_scrubbed: true,
     };
     let text = pretty(&report)?;
-    report.secrets_scrubbed = env
+    report.secrets_scrubbed = secrets
         .values()
         .map(String::as_str)
         .chain([MOCK_TOKEN])

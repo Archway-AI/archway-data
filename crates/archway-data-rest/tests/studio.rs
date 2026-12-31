@@ -162,17 +162,15 @@ async fn reference_example_replays_as_written() {
 #[tokio::test]
 async fn v2_examples_replay_parent_requests_child_tables_and_csv_exports() {
     let doc = include_str!("../../../docs/declarative-rest-sources.md");
-    let mut examples = doc
-        .split_once("## Version 2")
-        .unwrap()
-        .1
-        .split("```json\n")
-        .skip(1)
-        .map(|s| s.split_once("```").unwrap().0);
+    let example = |section: &str| {
+        let (_, section) = doc.split_once(section).unwrap();
+        let (_, code) = section.split_once("```json\n").unwrap();
+        code.split_once("```").unwrap().0
+    };
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let path = root.join("source.rest.json");
-    fs::write(&path, examples.next().unwrap()).unwrap();
+    fs::write(&path, example("### Parent requests and nested tables")).unwrap();
     fs::write(root.join("shops_page1.json"), r#"[{"id":10},{"id":11}]"#).unwrap();
     for n in [1, 2] {
         let row = json!([{"id":n,"customer":{"id":42},"data":{"items":[{"product":{"code":"ABC"}},{"product":{"code":"XYZ"}}]}}]);
@@ -184,7 +182,7 @@ async fn v2_examples_replay_parent_requests_child_tables_and_csv_exports() {
     assert_eq!(report.streams[1].rows_after_second, 2);
     assert_eq!(report.streams[1].duplicate_merge_keys, 0);
 
-    fs::write(&path, examples.next().unwrap()).unwrap();
+    fs::write(&path, example("### Asynchronous reports")).unwrap();
     for (n, text) in [
         (1, r#"{"job":{"id":"42"}}"#),
         (
@@ -201,4 +199,29 @@ async fn v2_examples_replay_parent_requests_child_tables_and_csv_exports() {
     assert_eq!(report.probe.requests_made, 3);
     assert_eq!(report.second_sync.requests_made, 3);
     assert_eq!(report.streams[0].rows_after_second, 2);
+}
+
+#[tokio::test]
+async fn offline_replays_tenant_variables_with_examples_defaults_and_format_samples() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let scaffold = scaffold_rest_source("offline", None, &root, false).unwrap();
+    let file = scaffold.directory.join("source.rest.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    doc["schema"] = json!("archway.rest-source/2");
+    doc["base_url"] = json!("https://{{var.domain}}");
+    doc["vars"] = json!({
+        "domain":{"env":"SHOP_DOMAIN","format":"hostname","example":"example.com"},
+        "tenant":{"env":"TENANT_ID","format":"path_segment","default":"offline"},
+        "account":{"env":"ACCOUNT_ID","format":"prefixed_digits","normalizers":[{"ensure_prefix":"act_"}]}
+    });
+    doc["streams"][0]["path"] = json!("/{{var.tenant}}/{{var.account}}/items");
+    fs::write(&file, doc.to_string()).unwrap();
+    let report = test_rest_source_offline(&file, &scaffold.directory.join("fixtures"))
+        .await
+        .unwrap();
+    assert!(report.passed && report.secrets_scrubbed);
+    assert_eq!(report.probe.source_name, "offline");
+    assert_eq!(report.first_sync.source_name, "offline");
+    assert_eq!(report.second_sync.source_name, "offline");
 }

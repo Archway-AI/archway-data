@@ -1,0 +1,247 @@
+use super::*;
+
+impl SqlDialect {
+    fn quote(self, name: &str) -> String {
+        if self == Self::BigQuery {
+            // BigQuery names are validated before interpolation.
+            format!("`{name}`")
+        } else {
+            format!("\"{}\"", name.replace('"', "\"\""))
+        }
+    }
+
+    fn cast(self, quoted: &str, ty: ColumnType) -> String {
+        use ColumnType::*;
+        let target = match (self, ty) {
+            (Self::BigQuery | Self::Snowflake, Json) => return format!("PARSE_JSON({quoted})"),
+            (Self::BigQuery, Varchar) => "STRING",
+            (Self::BigQuery, Bigint) => "INT64",
+            (Self::BigQuery, Boolean) => "BOOL",
+            (Self::BigQuery, Double) => "FLOAT64",
+            (Self::BigQuery, Decimal) => "NUMERIC",
+            (Self::BigQuery, Timestamptz) => "TIMESTAMP",
+            (Self::Postgres, Double) => "DOUBLE PRECISION",
+            (Self::Snowflake, Timestamptz) => "TIMESTAMP_TZ",
+            _ => ty.duckdb_ddl(),
+        };
+        format!("CAST({quoted} AS {target})")
+    }
+}
+
+impl CompatViewOptions {
+    fn validate(&self) -> Result<()> {
+        identifier(&self.source_schema)?;
+        identifier(&self.view_schema)?;
+        if let Some(catalog) = &self.catalog
+            && (catalog.is_empty()
+                || catalog.chars().any(char::is_control)
+                || (self.dialect == SqlDialect::BigQuery
+                    && !catalog
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))))
+        {
+            return Err(Invalid("invalid compatibility catalog"));
+        }
+        Ok(())
+    }
+
+    fn qualified(&self, schema: &str, table: Option<&str>) -> String {
+        let parts = self
+            .catalog
+            .as_deref()
+            .into_iter()
+            .chain([schema])
+            .chain(table);
+        if self.dialect == SqlDialect::BigQuery {
+            self.dialect.quote(&parts.collect::<Vec<_>>().join("."))
+        } else {
+            parts
+                .map(|p| self.dialect.quote(p))
+                .collect::<Vec<_>>()
+                .join(".")
+        }
+    }
+}
+
+struct ViewTable<'a> {
+    name: &'a str,
+    view: Option<&'a str>,
+    aliases: &'a BTreeMap<String, String>,
+    columns: &'a BTreeMap<String, String>,
+    types: &'a BTreeMap<String, ColumnType>,
+    injected: Option<&'a str>,
+    child: bool,
+    projected: bool,
+}
+
+impl ViewTable<'_> {
+    fn select(&self, dialect: SqlDialect, aliases: &BTreeMap<String, String>) -> Result<String> {
+        let mut fields = BTreeMap::new();
+        for name in self
+            .columns
+            .values()
+            .map(String::as_str)
+            .chain(self.injected)
+        {
+            identifier(name)?;
+            fields.insert(name.to_ascii_lowercase(), (name, None));
+        }
+        for (name, ty) in self.types {
+            identifier(name)?;
+            fields
+                .entry(name.to_ascii_lowercase())
+                .or_insert((name, None))
+                .1 = Some(*ty);
+        }
+        let mut names = BTreeSet::from(["_fivetran_synced".to_owned()]);
+        let mut select = vec![format!(
+            "{} AS {}",
+            dialect.quote("_archway_extracted_at"),
+            dialect.quote("_fivetran_synced")
+        )];
+        let expression = |column: &str, ty: Option<ColumnType>| {
+            let quoted = dialect.quote(column);
+            match ty {
+                Some(ty) => dialect.cast(&quoted, ty),
+                None => quoted,
+            }
+        };
+        for (key, &(field, ty)) in &fields {
+            if !names.insert(key.clone()) {
+                return Err(Invalid("duplicate compatibility column"));
+            }
+            let mut expr = expression(field, ty);
+            if ty.is_some() {
+                expr.push_str(&format!(" AS {}", dialect.quote(field)));
+            }
+            select.push(expr);
+        }
+        for (column, alias) in aliases {
+            identifier(alias)?;
+            let system = crate::spec::compat_metadata(column, self.child);
+            if !system {
+                identifier(column)?;
+            }
+            let source = fields.get(&column.to_ascii_lowercase());
+            if (self.projected && !system && source.is_none())
+                || !names.insert(alias.to_ascii_lowercase())
+            {
+                return Err(Invalid("invalid compatibility alias"));
+            }
+            let (field, ty) = source.copied().unwrap_or((column, None));
+            select.push(format!(
+                "{} AS {}",
+                expression(field, ty),
+                dialect.quote(alias)
+            ));
+        }
+        Ok(select.join(", "))
+    }
+}
+
+/// Render the audit's migration views against the requested source schema.
+pub fn render_compat_views_sql(
+    spec: &RestSourceSpec,
+    audit: &ErdPackAudit,
+    options: &CompatViewOptions,
+) -> Result<String> {
+    if spec.name != audit.provider {
+        return Err(Invalid("ERD source differs from audit"));
+    }
+    render(spec, Some(audit), options).map(|(sql, _)| sql)
+}
+
+pub(crate) fn render_source_compat_views(
+    spec: &RestSourceSpec,
+    options: &CompatViewOptions,
+) -> Result<(String, usize)> {
+    render(spec, None, options)
+}
+
+fn render(
+    spec: &RestSourceSpec,
+    audit: Option<&ErdPackAudit>,
+    options: &CompatViewOptions,
+) -> Result<(String, usize)> {
+    options.validate()?;
+    let dialect = options.dialect;
+    // PostgreSQL creates schemas in the connected database.
+    let schema = if dialect == SqlDialect::Postgres {
+        dialect.quote(&options.view_schema)
+    } else {
+        options.qualified(&options.view_schema, None)
+    };
+    let mut sql = format!(
+        "-- Archway Data is independent. Fivetran is a trademark of Fivetran Inc.\nCREATE SCHEMA IF NOT EXISTS {schema};\n"
+    );
+    let mut names = BTreeSet::new();
+    let mut entities = audit.map(|a| a.entities.iter());
+    for stream in &spec.streams {
+        let parent = ViewTable {
+            name: &stream.name,
+            view: stream.compat_view.as_deref(),
+            aliases: &stream.compat_column_aliases,
+            columns: &stream.column_map,
+            types: &stream.column_types,
+            injected: stream
+                .parent_stream
+                .as_ref()
+                .and_then(|p| p.inject_field.as_deref()),
+            child: false,
+            projected: stream.projection.is_some(),
+        };
+        let children = stream.child_tables.iter().map(|child| ViewTable {
+            name: &child.name,
+            view: child.compat_view.as_deref(),
+            aliases: &child.compat_column_aliases,
+            columns: &child.column_map,
+            types: &child.column_types,
+            injected: Some(&child.parent_fk_column),
+            child: true,
+            projected: stream.projection.is_some(),
+        });
+        for table in std::iter::once(parent).chain(children) {
+            let (view, aliases) = if let Some(entities) = &mut entities {
+                let entity = entities
+                    .next()
+                    .filter(|e| e.table_name == table.name)
+                    .ok_or(Invalid("ERD table differs from audit"))?;
+                (entity.compat_view.as_str(), &entity.column_aliases)
+            } else if let Some(view) = table.view {
+                (view, table.aliases)
+            } else {
+                continue;
+            };
+            identifier(table.name)?;
+            identifier(view)?;
+            if !names.insert(view.to_ascii_lowercase()) {
+                return Err(Invalid("duplicate compatibility view"));
+            }
+            let mut source = options.qualified(&options.source_schema, Some(table.name));
+            if dialect == SqlDialect::DuckDb
+                && options
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&options.source_schema))
+            {
+                // DuckDB strips the view's own catalog from base table references.
+                // Keep all three names when the schema would then be ambiguous.
+                source = format!("query_table('{}')", source.replace('\'', "''"));
+            }
+            let dest = options.qualified(&options.view_schema, Some(view));
+            let select = table.select(dialect, aliases)?;
+            if dialect == SqlDialect::Postgres {
+                sql.push_str(&format!("DROP VIEW IF EXISTS {dest};\nCREATE VIEW"));
+            } else {
+                sql.push_str("CREATE OR REPLACE VIEW");
+            }
+            sql.push_str(&format!(
+                " {dest} AS\n  SELECT {select}\n  FROM {source};\n"
+            ));
+        }
+    }
+    if entities.is_some_and(|mut e| e.next().is_some()) {
+        return Err(Invalid("unexpected ERD entity"));
+    }
+    Ok((sql, names.len()))
+}

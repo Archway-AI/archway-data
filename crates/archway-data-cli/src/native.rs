@@ -25,7 +25,7 @@ pub(crate) fn sync(
         .map_err(|e| e.to_string())?
         .ok_or("expected a native source")?;
     if source
-        .env_names()
+        .required_env_names()
         .into_iter()
         .chain(connector.required_env.iter().map(String::as_str))
         .any(|key| env.get(key).is_none_or(|v| v.trim().is_empty()))

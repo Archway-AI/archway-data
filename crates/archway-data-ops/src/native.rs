@@ -101,6 +101,24 @@ impl NativeSpec {
 
     /// Required credential names, including those omitted from required_env.
     pub fn env_names(&self) -> Vec<&str> {
+        self.secret_env_names()
+    }
+
+    pub fn required_env_names(&self) -> Vec<&str> {
+        match self {
+            Self::Rest(spec) => spec.required_env_names(),
+            Self::Sql(spec) => vec![&spec.dsn_env],
+        }
+    }
+
+    pub fn all_env_names(&self) -> Vec<&str> {
+        match self {
+            Self::Rest(spec) => spec.all_env_names(),
+            Self::Sql(spec) => vec![&spec.dsn_env],
+        }
+    }
+
+    pub fn secret_env_names(&self) -> Vec<&str> {
         match self {
             Self::Rest(spec) => spec.secret_env_names(),
             Self::Sql(spec) => vec![&spec.dsn_env],
@@ -115,14 +133,15 @@ impl NativeSpec {
     }
 
     fn credential_names(&self) -> impl Iterator<Item = &str> {
-        self.env_names()
+        self.secret_env_names()
             .into_iter()
             .chain(self.optional_env_names())
     }
 
-    /// Copy only nonblank credentials declared by this source for sync or probe.
+    /// Copy nonblank credentials and variables declared by this source for sync or probe.
     pub fn scoped_env(&self, env: &HashMap<String, String>) -> BTreeMap<String, String> {
-        self.credential_names()
+        self.all_env_names()
+            .into_iter()
             .filter_map(|key| {
                 env.get(key)
                     .filter(|value| !value.trim().is_empty())
@@ -132,12 +151,17 @@ impl NativeSpec {
     }
 }
 
-/// Test-only loopback HTTP requires an explicit operator opt-in outside the manifest.
+/// Apply operator settings for native REST execution.
 pub fn rest_options(env: &HashMap<String, String>) -> ExecutionOptions {
     ExecutionOptions {
         allow_loopback_http: env
             .get("ARCHWAY_ALLOW_LOOPBACK_HTTP")
             .is_some_and(|v| v == "1"),
+        checkpoint_every_pages: env
+            .get("ARCHWAY_REST_CHECKPOINT_PAGES")
+            .and_then(|v| v.parse().ok())
+            .or(Some(50))
+            .filter(|pages| *pages > 0),
         ..ExecutionOptions::default()
     }
 }
@@ -145,11 +169,29 @@ pub fn rest_options(env: &HashMap<String, String>) -> ExecutionOptions {
 /// Include credentials referenced only in a native spec when scrubbing output.
 /// Invalid specs still fail at the point of use without echoing their contents.
 pub fn source_and_manifest_secrets(manifest: &StoreManifest) -> BTreeSet<String> {
-    let mut names: BTreeSet<_> = manifest.secret_env_names().into_iter().collect();
-    for connector in &manifest.connectors {
-        if let Ok(Some(source)) = NativeSpec::load(connector) {
-            names.extend(source.credential_names().map(str::to_owned));
-        }
-    }
-    names
+    manifest
+        .secret_env_names_with(|connector| {
+            let Ok(Some(source)) = NativeSpec::load(connector) else {
+                return connector.required_env.clone();
+            };
+            let public: BTreeSet<_> = match &source {
+                NativeSpec::Rest(spec) => spec
+                    .vars
+                    .values()
+                    .filter(|var| !var.secret)
+                    .map(|var| var.env.as_str())
+                    .collect(),
+                NativeSpec::Sql(_) => BTreeSet::new(),
+            };
+            connector
+                .required_env
+                .iter()
+                .map(String::as_str)
+                .filter(|key| !public.contains(key))
+                .chain(source.credential_names())
+                .map(str::to_owned)
+                .collect()
+        })
+        .into_iter()
+        .collect()
 }

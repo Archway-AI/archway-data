@@ -22,10 +22,16 @@ pub(super) fn blueprint(
         improvements,
         fivetran_erd_baseline: baseline.into(),
         default_headers: BTreeMap::new(),
+        vars: BTreeMap::new(),
     }
 }
 
 impl ErdBlueprint {
+    pub fn var(mut self, name: &str, spec: SourceVarSpec) -> Self {
+        self.vars.insert(name.into(), spec);
+        self
+    }
+
     pub(super) fn headers(mut self, headers: Pairs<'_>) -> Self {
         self.default_headers = pairs(headers);
         self
@@ -71,12 +77,13 @@ pub(super) fn body_cursor(path: &str, param: &str) -> PaginationSpec {
     }
 }
 
-pub(super) struct EntityBlueprint {
+pub struct EntityBlueprint {
     contract: ErdEntityContract,
     columns: BTreeMap<String, String>,
+    column_types: BTreeMap<String, ColumnType>,
 }
 
-pub(super) fn entity(view: &str, grain: &str, pk: &[&str], columns: Pairs<'_>) -> EntityBlueprint {
+pub fn entity(view: &str, grain: &str, pk: &[&str], columns: Pairs<'_>) -> EntityBlueprint {
     EntityBlueprint {
         contract: ErdEntityContract {
             table_name: String::new(),
@@ -91,10 +98,17 @@ pub(super) fn entity(view: &str, grain: &str, pk: &[&str], columns: Pairs<'_>) -
             column_aliases: BTreeMap::new(),
         },
         columns: pairs(columns),
+        column_types: BTreeMap::new(),
     }
 }
 
 impl EntityBlueprint {
+    pub fn types(mut self, types: &[(&str, ColumnType)]) -> Self {
+        self.column_types
+            .extend(types.iter().map(|&(name, ty)| (name.into(), ty)));
+        self
+    }
+
     pub(super) fn table(mut self, name: &str) -> Self {
         self.contract.table_name = name.into();
         self
@@ -125,7 +139,7 @@ impl EntityBlueprint {
     }
 }
 
-pub(super) fn stream(
+pub fn stream(
     name: &str,
     path: &str,
     records: &str,
@@ -140,6 +154,7 @@ pub(super) fn stream(
             records_path: records.into(),
             primary_key: entity.contract.primary_key.clone(),
             column_map: entity.columns,
+            column_types: entity.column_types,
             ..Default::default()
         },
         entities: vec![entity.contract],
@@ -191,6 +206,9 @@ impl StreamBlueprint {
             ndjson_id_prefix: None,
             ndjson_type_field: None,
             ndjson_type_value: None,
+            column_types: child.column_types,
+            compat_view: None,
+            compat_column_aliases: BTreeMap::new(),
         });
         self.entities.push(child.contract);
         self
