@@ -10,18 +10,19 @@ use archway_data_core::{
     secret_variants,
 };
 use axum::{
-    Router,
+    Json, Router,
     extract::State,
     http::{HeaderMap, StatusCode, Uri, header::LINK},
     response::IntoResponse,
+    routing::post,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    AuthSpec, ExecutionOptions, PaginationSpec, RestError, RestProbeReport, RestSourceExecutor,
-    RestSourceSpec, RestSyncReceipt, Result, SOURCE_SCHEMA, WriteDisposition, builtin_pack, loader,
-    private_dir, spec::source_name,
+    AsyncDownloadFormat, AsyncJobSpec, AuthSpec, ExecutionOptions, PaginationSpec, RestError,
+    RestProbeReport, RestSourceExecutor, RestSourceSpec, RestSyncReceipt, Result, SOURCE_SCHEMA,
+    WriteDisposition, builtin_pack, loader, private_dir, spec::source_name,
 };
 
 #[derive(Debug, Serialize)]
@@ -265,23 +266,88 @@ pub struct OfflineStreamReport {
 
 struct Fixtures {
     root: PathBuf,
-    links: BTreeMap<String, String>,
+    base: url::Url,
+    streams: BTreeMap<String, FixtureStream>,
     first: String,
     pages: Mutex<BTreeMap<String, u32>>,
 }
 
+struct FixtureStream {
+    link_rel: Option<String>,
+    ndjson_job: Option<AsyncJobSpec>,
+}
+
 const FIXTURE_HEADER: &str = "x-archway-fixture-stream";
-const MOCK_TOKEN: &str = "test-offline-access-placeholder";
+const TOKEN_PATH: &str = "/__archway_oauth_token";
+const BULK_DOWNLOAD_PATH: &str = "/__archway_bulk_download";
+const MOCK_TOKEN: &str = "fixture-access-token";
 
 fn fixture_path(root: &Path, stream: &str, page: u32) -> std::io::Result<PathBuf> {
-    let specific = root.join(format!("{stream}_page{page}.json"));
-    match specific.symlink_metadata() {
-        Ok(_) => Ok(specific),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Ok(root.join(format!("page{page}.json")))
+    for stem in [format!("{stream}_page{page}"), format!("page{page}")] {
+        for ext in ["json", "jsonl", "ndjson"] {
+            let path = root.join(format!("{stem}.{ext}"));
+            match path.symlink_metadata() {
+                Ok(_) => return Ok(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
         }
-        Err(e) => Err(e),
     }
+    Err(std::io::ErrorKind::NotFound.into())
+}
+
+fn bulk_fixture(
+    bytes: Vec<u8>,
+    job: &AsyncJobSpec,
+    is_download: bool,
+    base: &url::Url,
+) -> std::result::Result<Vec<u8>, StatusCode> {
+    if is_download {
+        if !bytes.trim_ascii_start().starts_with(b"[") {
+            return Ok(bytes);
+        }
+        let rows: Vec<Value> =
+            serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let mut lines = Vec::new();
+        for row in rows {
+            serde_json::to_writer(&mut lines, &row).map_err(|_| StatusCode::BAD_REQUEST)?;
+            lines.push(b'\n');
+        }
+        return Ok(lines);
+    }
+
+    let mut value: Value = serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let status = crate::spec::field(&value, &job.status_path, true).and_then(crate::spec::scalar);
+    if !status.is_some_and(|state| job.done_values.contains(&state)) {
+        return Ok(bytes);
+    }
+    let Some(path) = &job.download_url_path else {
+        return Ok(bytes);
+    };
+    let pointer = format!(
+        "/{}",
+        path.replace('~', "~0").replace('/', "~1").replace('.', "/")
+    );
+    if let Some(field) = value.pointer_mut(&pointer)
+        && let Some(link) = field.as_str()
+        && !link.trim().is_empty()
+    {
+        if link != "{{mock_download_url}}" {
+            let url = base.join(link).map_err(|_| StatusCode::BAD_REQUEST)?;
+            let fixture_url = url.origin() == base.origin()
+                || (url.path() == BULK_DOWNLOAD_PATH
+                    && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")));
+            if !fixture_url {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        }
+        *field = Value::String(format!(
+            "{}{BULK_DOWNLOAD_PATH}",
+            base.origin().ascii_serialization()
+        ));
+        return serde_json::to_vec(&value).map_err(|_| StatusCode::BAD_REQUEST);
+    }
+    Ok(bytes)
 }
 
 async fn serve_fixture(
@@ -289,19 +355,11 @@ async fn serve_fixture(
     uri: Uri,
     request: HeaderMap,
 ) -> std::result::Result<impl IntoResponse, StatusCode> {
-    if uri.path() == "/_archway_token" {
-        return Ok((
-            HeaderMap::new(),
-            json!({"access_token":MOCK_TOKEN,"expires_in":3600})
-                .to_string()
-                .into_bytes(),
-        ));
-    }
     let name = request
         .get(FIXTURE_HEADER)
         .and_then(|h| h.to_str().ok())
         .unwrap_or(&fixtures.first);
-    if !fixtures.links.contains_key(name) {
+    if !fixtures.streams.contains_key(name) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let page = {
@@ -320,10 +378,17 @@ async fn serve_fixture(
             read_regular_file_bounded(&path, ExecutionOptions::default().max_response_bytes)
                 .map_err(|_| StatusCode::NOT_FOUND)?;
         let mut headers = HeaderMap::new();
-        let rel = &fixtures.links[&name];
-        if !rel.is_empty()
-            && fixture_path(&fixtures.root, &name, page + 1)
-                .is_ok_and(|p| p.symlink_metadata().is_ok())
+        let stream = &fixtures.streams[&name];
+        let bytes = if let Some(job) = &stream.ndjson_job
+            && page > 1
+            && path.extension().is_some_and(|ext| ext == "json")
+        {
+            bulk_fixture(bytes, job, uri.path() == BULK_DOWNLOAD_PATH, &fixtures.base)?
+        } else {
+            bytes
+        };
+        if let Some(rel) = &stream.link_rel
+            && fixture_path(&fixtures.root, &name, page + 1).is_ok()
         {
             let link = format!("</_fixture/{}>; rel=\"{rel}\"", page + 1);
             headers.insert(LINK, link.parse().map_err(|_| StatusCode::BAD_REQUEST)?);
@@ -449,24 +514,49 @@ pub(crate) async fn test_rest_source_offline_at(
     if let AuthSpec::OAuth2ClientCredentials { token_url, .. }
     | AuthSpec::OAuth2RefreshToken { token_url, .. } = &mut spec.auth
     {
-        *token_url = format!("{}/_archway_token", spec.base_url);
+        *token_url = format!("{}{TOKEN_PATH}", spec.base_url);
     }
-    let mut links = BTreeMap::new();
+    let mut streams = BTreeMap::new();
     for s in &mut spec.streams {
         s.headers.insert(FIXTURE_HEADER.into(), s.name.clone());
-        let rel = match &s.pagination {
-            PaginationSpec::LinkHeader { rel } => rel.clone(),
-            _ => String::new(),
+        let link_rel = match &s.pagination {
+            PaginationSpec::LinkHeader { rel } => Some(rel.clone()),
+            _ => None,
         };
-        links.insert(s.name.clone(), rel);
+        if let Some(job) = &mut s.async_job
+            && !job.allowed_download_hosts.is_empty()
+        {
+            job.allowed_download_hosts = vec!["127.0.0.1".into(), "localhost".into()];
+        }
+        let ndjson_job = s
+            .async_job
+            .as_ref()
+            .filter(|job| {
+                job.format == AsyncDownloadFormat::Ndjson && job.download_url_path.is_some()
+            })
+            .cloned();
+        streams.insert(
+            s.name.clone(),
+            FixtureStream {
+                link_rel,
+                ndjson_job,
+            },
+        );
     }
     let fixtures = Arc::new(Fixtures {
         root: fixtures_dir.to_owned(),
         first: spec.streams[0].name.clone(),
-        links,
+        base: url::Url::parse(&spec.base_url).map_err(|_| RestError::Io)?,
+        streams,
         pages: Mutex::default(),
     });
     let router = Router::new()
+        .route(
+            TOKEN_PATH,
+            post(|| async {
+                Json(json!({"access_token":MOCK_TOKEN,"token_type":"Bearer","expires_in":3600}))
+            }),
+        )
         .fallback(serve_fixture)
         .with_state(fixtures.clone());
     let _server = Server(tokio::spawn(async move {

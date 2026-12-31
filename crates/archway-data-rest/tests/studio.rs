@@ -51,7 +51,7 @@ async fn every_generated_template_replays_with_no_external_credentials() {
 }
 
 #[tokio::test]
-async fn offline_overrides_oauth_and_serves_numbered_pages_with_duplicate_keys() {
+async fn offline_refresh_token_replays_numbered_pages_with_duplicate_keys() {
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let scaffold = scaffold_rest_source("offline", None, &root, false).unwrap();
@@ -84,6 +84,67 @@ async fn offline_overrides_oauth_and_serves_numbered_pages_with_duplicate_keys()
             .unwrap()
             .contains("test-offline")
     );
+}
+
+#[tokio::test]
+async fn offline_client_credentials_replays_bulk_json_arrays_and_raw_ndjson() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let spec_file = root.join("source.rest.json");
+    let mut streams = Vec::new();
+    for (name, url, ext) in [
+        ("orders", "{{mock_download_url}}", "json"),
+        ("customers", "/__archway_bulk_download", "jsonl"),
+        ("legacy", "/download", "json"),
+        (
+            "products",
+            "http://localhost:1/__archway_bulk_download",
+            "ndjson",
+        ),
+    ] {
+        streams.push(json!({
+            "name":name, "primary_key":["id"], "write_disposition":"merge",
+            "async_job":{
+                "submit_path":"/jobs", "submit_method":"post", "job_id_path":"job.id",
+                "poll_path":"/jobs/{job_id}", "status_path":"job.status",
+                "done_values":["done"], "failed_values":["failed"], "poll_interval_ms":1,
+                "download_url_path":"job.download.url", "format":"ndjson",
+                "allowed_download_hosts":["storage.example.com"]
+            }
+        }));
+        let fixtures = [
+            json!({"job":{"id":"batch"}}),
+            json!({"job":{"status":"running"}}),
+            json!({"job":{"status":"done","download":{"url":url}}}),
+        ];
+        for (index, fixture) in fixtures.iter().enumerate() {
+            let path = root.join(format!("{name}_page{}.json", index + 1));
+            fs::write(path, fixture.to_string()).unwrap();
+        }
+        let download = if name == "orders" {
+            r#"[{"id":1},{"id":2}]"#
+        } else {
+            "{\"id\":1}\n{\"id\":2}\n"
+        };
+        fs::write(root.join(format!("{name}_page4.{ext}")), download).unwrap();
+    }
+    let source = json!({
+        "name":"bulk_fixture", "schema":"archway.rest-source/2", "base_url":"https://api.invalid",
+        "auth":{"type":"oauth2_client_credentials","token_url":"https://auth.invalid/token",
+            "client_id_env":"CLIENT_ID","client_secret_env":"CLIENT_SECRET"},
+        "streams":streams
+    });
+    fs::write(&spec_file, source.to_string()).unwrap();
+    let report = test_rest_source_offline(&spec_file, &root).await.unwrap();
+    assert!(report.passed && report.secrets_scrubbed);
+    assert_eq!(report.probe.records_found, 2);
+    assert_eq!(report.probe.requests_made, 5);
+    assert_eq!(report.streams.len(), 4);
+    for stream in report.streams {
+        assert_eq!(stream.rows_after_first, 2);
+        assert_eq!(stream.rows_after_second, 2);
+        assert_eq!(stream.duplicate_merge_keys, 0);
+    }
 }
 
 #[test]

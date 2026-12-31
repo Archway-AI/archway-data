@@ -52,7 +52,7 @@ async fn main() -> Result<()> {
 
 ## Execution
 
-Deserialize with `serde_json::from_slice::<RestSourceSpec>` and call `spec.validate()?`. The caller supplies a scoped `BTreeMap<String, String>` containing only `spec.secret_env_names()`. Keep credentials out of the spec, fixtures, and logs.
+Deserialize with `serde_json::from_slice::<RestSourceSpec>` and call `spec.validate()?`. The caller supplies a scoped `BTreeMap<String, String>` containing the available values named by `spec.all_env_names()`. Keep credentials out of the spec, fixtures, and logs.
 
 ```rust
 use archway_data_rest::{ExecutionOptions, RestSourceExecutor, RestSourceSpec, RestSyncReceipt, Result};
@@ -96,7 +96,7 @@ The OAuth2 cache lasts for one execution. It uses `expires_in` as the token life
 
 Pagination `location` and incremental `cursor_location` default to `query_param`. For `json_body_placeholder`, use the parameter name in braces, such as `"variables":{"after":"{{after}}","since":"{{since}}"}`. A single cursor can use `{{cursor}}`. An absent cursor becomes JSON null. Numeric pagination also fills `{{page}}` or `{{offset}}` and `{{limit}}` in a POST body.
 
-The incremental cursor starts at optional `initial_value`. The engine compares RFC 3339 timestamps for `iso8601`, integers for `epoch_seconds` and `epoch_millis`, and lexical values for `string`. Lookback applies only to persisted time values.
+The incremental cursor starts at optional `initial_value`. The engine compares RFC 3339 timestamps for `iso8601`, integers for `epoch_seconds` and `epoch_millis`, and lexical values for `string`. Lookback applies only to persisted time values. In v2, set `cursor_template` to wrap the outgoing incremental value. For example, `"cursor_param": "filter"` with `"cursor_template": "greater-or-equal(datetime,{{cursor}})"` binds a date filter while preserving the raw stored cursor.
 
 ### Stream limits and recovery
 
@@ -258,7 +258,7 @@ Use `list_builtin_packs()`, `builtin_pack(name)`, or `builtin_pack_with_base_url
 
 - `scaffold_rest_source("my_store", None, dir, false)` creates a source, sample page, manifest snippet, and README. Pass `Some("linear")` to start with a pack.
 - `test_rest_source_offline` reads a spec up to 256 KiB, routes API and OAuth requests to loopback, probes once, and replays twice into temporary DuckDB. Supply `<stream>_page1.json`, `<stream>_page2.json`, or shared `page1.json` and `page2.json`. Use relative next URLs. Link headers come from the presence of another fixture. Missing requested pages fail the run.
-- For v2, number fixtures in request order within each stream. Continue numbering across parents. A job uses one file for submission, one per poll, and one for the download. Keep the `.json` filename suffix even for raw CSV or NDJSON downloads.
+- For v2, number fixtures in request order within each stream. Continue numbering across parents. A job uses one file for submission, one per poll, and one for the download. Use `.json` for raw CSV. For NDJSON jobs with `download_url_path`, set the URL in a completed poll fixture to `{{mock_download_url}}`. The local server accepts raw NDJSON in `.jsonl`, `.ndjson`, or `.json` files. It also converts a `.json` array to one object per line.
 - `scaffold_destination_plugin("warehouse", dir, false)` creates a config, checklist, and manifest snippet.
 - `init_project(dir, "shop-1", &["github", "linear"], false)` writes a project manifest, empty credential assignments, source files, and a README. The snippets target the `rest_source` manifest kind.
 - Generators create private directories and write files atomically with mode `0600`. Set `force` to replace existing generated files. Symlinks are refused even with `force`.

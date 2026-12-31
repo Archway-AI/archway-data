@@ -132,6 +132,7 @@ impl AuthWire {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StreamWire {
+    incremental: Option<IncrementalWire>,
     #[serde(default, deserialize_with = "present")]
     column_types: Option<BTreeMap<String, ColumnType>>,
     #[serde(default, deserialize_with = "present")]
@@ -152,6 +153,15 @@ struct StreamWire {
     common: RestStreamSpec,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IncrementalWire {
+    #[serde(default, deserialize_with = "present")]
+    cursor_template: Option<Option<String>>,
+    #[serde(flatten)]
+    common: IncrementalSpec,
+}
+
 fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Option<T>, D::Error> {
@@ -170,7 +180,11 @@ impl TryFrom<SourceWire> for RestSourceSpec {
         let mut streams = Vec::with_capacity(source.streams.len());
         for wire in source.streams {
             if source.schema == SOURCE_SCHEMA
-                && (wire.projection.is_some()
+                && (wire
+                    .incremental
+                    .as_ref()
+                    .is_some_and(|inc| inc.cursor_template.is_some())
+                    || wire.projection.is_some()
                     || wire.parent_stream.is_some()
                     || wire.async_job.is_some()
                     || wire.column_types.is_some()
@@ -182,6 +196,10 @@ impl TryFrom<SourceWire> for RestSourceSpec {
                 return Err("v2 stream field on v1 source");
             }
             streams.push(RestStreamSpec {
+                incremental: wire.incremental.map(|i| IncrementalSpec {
+                    cursor_template: i.cursor_template.flatten(),
+                    ..i.common
+                }),
                 projection: wire.projection,
                 parent_stream: wire.parent_stream.flatten(),
                 async_job: wire.async_job.flatten(),
@@ -471,6 +489,8 @@ pub enum WriteDisposition {
 pub struct IncrementalSpec {
     pub cursor_field: String,
     pub cursor_param: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_template: Option<String>,
     #[serde(default)]
     pub cursor_location: CursorLocation,
     pub cursor_format: CursorFormat,
@@ -981,7 +1001,11 @@ impl RestSourceSpec {
         let mut earlier: BTreeMap<&str, &RestStreamSpec> = BTreeMap::new();
         for s in &self.streams {
             if self.schema == SOURCE_SCHEMA
-                && (s.projection.is_some()
+                && (s
+                    .incremental
+                    .as_ref()
+                    .is_some_and(|inc| inc.cursor_template.is_some())
+                    || s.projection.is_some()
                     || s.write_disposition == WriteDisposition::InsertOnly
                     || matches!(s.pagination, PaginationSpec::Stripe)
                     || s.parent_stream.is_some()
@@ -1385,6 +1409,12 @@ impl RestStreamSpec {
             Ok(())
         };
         if let Some(i) = &self.incremental {
+            if i.cursor_template
+                .as_ref()
+                .is_some_and(|t| !t.contains("{{cursor}}") || t.contains(char::is_control))
+            {
+                return Err(Invalid("incremental cursor template"));
+            }
             dotted(&i.cursor_field)?;
             param(&i.cursor_param, i.cursor_location)?;
             if let Some(v) = &i.initial_value {

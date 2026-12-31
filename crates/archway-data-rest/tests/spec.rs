@@ -521,3 +521,28 @@ fn default_view_schema_accepts_the_longest_source_name() {
     spec.name = "a".repeat(56);
     assert!(spec.validate().is_err());
 }
+
+#[test]
+fn cursor_templates_require_v2_a_placeholder_and_no_control_characters() {
+    let mut spec = valid();
+    spec["streams"][0]["incremental"] = json!({
+        "cursor_field":"datetime","cursor_param":"filter","cursor_format":"iso8601",
+        "cursor_template":"greater-or-equal(datetime,{{cursor}})"
+    });
+    assert!(rejected(spec.clone()));
+    let mut null_template = spec.clone();
+    null_template["streams"][0]["incremental"]["cursor_template"] = Value::Null;
+    assert!(rejected(null_template));
+    spec["schema"] = json!("archway.rest-source/2");
+    assert!(!rejected(spec.clone()));
+    for template in [
+        "",
+        "{cursor}",
+        "{{cursor}}\r",
+        "\n{{cursor}}",
+        "{{cursor}}\0",
+    ] {
+        spec["streams"][0]["incremental"]["cursor_template"] = json!(template);
+        assert!(rejected(spec.clone()));
+    }
+}

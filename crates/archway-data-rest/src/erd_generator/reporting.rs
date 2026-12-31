@@ -462,6 +462,7 @@ pub(super) fn gong() -> ErdBlueprint {
         cursor_field: "metaData.started".into(),
         cursor_param: "fromDateTime".into(),
         cursor_location: CursorLocation::JsonBodyPlaceholder,
+        cursor_template: None,
         cursor_format: CursorFormat::Iso8601,
         lookback_seconds: 86400,
         initial_value: None,

@@ -92,6 +92,44 @@ fn all_packs_replay_and_query_every_view() {
 }
 
 #[test]
+fn bulk_export_blueprint_replays_ndjson_into_its_compatibility_view() {
+    let mut blueprint = erd_blueprint("shopify").unwrap();
+    blueprint.provider = "shopify_bulk".into();
+    blueprint.auth = serde_json::from_value(json!({
+        "type":"oauth2_client_credentials","token_url":"https://shop.example.com/token",
+        "client_id_env":"SHOP_CLIENT_ID","client_secret_env":"SHOP_CLIENT_SECRET"
+    }))
+    .unwrap();
+    let mut customers = builder::stream(
+        "customers",
+        "",
+        "",
+        builder::entity("customer", "One row per customer", &["id"], &[("id", "id")]),
+        json!({"id":"bulk-job"}),
+    );
+    customers.spec.async_job = Some(
+        serde_json::from_value(json!({
+            "submit_method":"post", "submit_path":"jobs", "job_id_path":"id",
+            "poll_path":"jobs/{job_id}", "status_path":"status",
+            "done_values":["done"], "failed_values":["failed"],
+            "download_url_path":"result.url", "format":"ndjson",
+            "allowed_download_hosts":["exports.example.com"]
+        }))
+        .unwrap(),
+    );
+    customers.pages.extend([
+        json!({"status":"done","result":{"url":"{{mock_download_url}}"}}),
+        json!([{"id":"customer-1"},{"id":"customer-2"}]),
+    ]);
+    blueprint.streams = vec![customers];
+    let pack = generate_erd_pack_from_blueprint(&blueprint).unwrap();
+    let report = verify_erd_pack_offline(&pack).unwrap();
+    assert_eq!(report.table_rows["customers"], 2);
+    assert_eq!(report.view_rows["customer"], 2);
+    assert_eq!(report.offline.second_sync.compat_views_applied, 1);
+}
+
+#[test]
 fn exports_are_reproducible_private_and_refuse_symlinks() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

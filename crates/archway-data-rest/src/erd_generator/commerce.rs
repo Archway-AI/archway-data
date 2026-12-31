@@ -659,6 +659,7 @@ pub(super) fn braze() -> ErdBlueprint {
         cursor_field: "last_edited".into(),
         cursor_param: "last_edit.time[gt]".into(),
         cursor_location: CursorLocation::QueryParam,
+        cursor_template: None,
         cursor_format: CursorFormat::Iso8601,
         lookback_seconds: 60,
         initial_value: None,
