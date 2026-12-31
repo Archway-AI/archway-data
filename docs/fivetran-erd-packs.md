@@ -1,6 +1,6 @@
 # Fivetran-informed REST packs
 
-Each pack compiles a published Fivetran entity relationship diagram (ERD) into a bounded set of Archway tables. The generator ships 15 blueprints for `archway.rest-source/2`. The existing `hubspot`, `github`, `linear`, `tiktok_ads`, and `posthog` packs stay in the v1 registry.
+Each pack compiles a published Fivetran entity relationship diagram (ERD) into a bounded set of Archway tables. The generator builds sources for `archway.rest-source/2`. The existing `hubspot`, `github`, `linear`, `tiktok_ads`, and `posthog` packs stay in the v1 registry.
 
 Fivetran is a trademark of Fivetran Inc. Archway Data is an independent open-source project. Its canonical tables use normalized Archway schemas and `_archway_*` metadata. Each generated pack installs compatibility views after all streams sync successfully. Set `compat_views.enabled` to `false` in the source to disable installation.
 
@@ -45,6 +45,28 @@ Each entity records its grain, ordered primary key, local foreign keys mapped to
 - **Privacy.** Restrict access to raw tables. The audit lists promoted PII. Raw JSON can also contain unlisted personal data, including custom fields and conversation text. Views omit raw JSON but still expose selected PII. Use synthetic fixtures only.
 - **Deletes.** Merge keeps unobserved parents. For inline child tables, a complete returned parent replaces its child set, including an empty array. Separately paginated child streams merge by key and retain previously loaded rows absent from a later response. Missing arrays and explicit signs of incomplete expansion fail the projected stream. Resolve the provider limit before retrying. Use provider tombstones or a separate erasure process for hard deletes.
 
+## Shopify setup and accounting
+
+Set `SHOPIFY_SHOP_DOMAIN` to the tenant host, such as `example-shop.myshopify.com`. For existing custom apps, `shopify` reads `SHOPIFY_ACCESS_TOKEN`. For eligible apps using [client credentials](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens/client-credentials-grant), set `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET`. Use the `shopify_bulk` auth block in either pack. Confirm access to protected customer fields and request `read_all_orders` for history beyond the default order window.
+
+Run one bulk query at a time per shop because the pack polls `currentBulkOperation`. A bulk sync writes to its own schema. Avoid counting the same orders twice when combining backfill and incremental data. Merge on `id` for orders and on `order_id, id` for lines.
+
+The standard queries request up to 20 lines and 5 shipping lines per order, 25 variants per product, 10 levels per inventory item, and 100 lines and 50 adjustments per refund. The loader rejects incomplete nested pages. Use the bulk pack for large order line collections. Larger collections on other tables need separately paginated requests. The refund stream accepts up to 10,000 parent orders per sync.
+
+For the [Fivetran Shopify package](https://github.com/fivetran/dbt_shopify), set these variables in `dbt_project.yml` and point the DuckDB profile at the synced database.
+
+```yaml
+vars:
+  shopify_schema: shopify_fivetran
+  shopify_api: rest
+```
+
+The 17 canonical tables keep legacy IDs as `BIGINT` and GraphQL IDs as strings. The DuckDB views expose the numeric part of each line ID as text in both `order_line.id` and `order_line_refund.order_line_id`. They also normalize enum case for dbt. Seven extra views expand JSON arrays into `discount_allocation`, `tax_line`, `order_shipping_tax_line`, `inventory_quantity`, `order_tag`, `customer_tag`, and `product_tag`. The package can build empty staging models for data outside this pack, such as shop metadata and media.
+
+Join order lines to product variants on `variant_id`, then to inventory items on `inventory_item_id`. The unit cost is the current value, so it can differ from the cost at the time of sale.
+
+The compatibility test subtracts discounts and refunds from the order subtotal. The dbt orders model starts with gross line sales and deducts line allocations and merchandise returns adjusted for refund discrepancies. [Shopify's subtotal](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/Order#field-Order.fields.subtotalPriceSet) already reflects discounts. For [Shopify reporting](https://help.shopify.com/en/manual/reports-and-analytics/shopify-reports/report-types/default-reports/sales-report), account for discounts once and separate merchandise returns from tax and shipping refunds. Group amounts by shop currency.
+
 ## Provider catalog
 
 The links point to the Fivetran schema for each pack. Before a live sync, replace tenant hosts ending in `.invalid`, and replace zero-filled account or property IDs in every request path, including job submission. Bind the environment names in `spec.all_env_names()` through the connector's scoped credential configuration. Keep values out of the spec and fixtures.
@@ -52,7 +74,8 @@ The links point to the Fivetran schema for each pack. Before a live sync, replac
 | Pack and baseline | Canonical tables | API choices and limits |
 | --- | --- | --- |
 | [stripe](https://fivetran.com/docs/connectors/applications/stripe/connector-schema.md) | customers, products, prices, balance_transactions, balance_transaction_fees, payment_intents, charges, refunds, payouts, disputes, invoices, invoice_line_items, subscriptions, subscription_items, credit_notes | Page by [last object ID](https://docs.stripe.com/api/pagination) in batches of 100. Only balance_transactions, refunds and credit_notes use `created[gte]` with a five-minute lookback. Refresh the other lists and their items each sync so later cancellations and payments reach the views. |
-| [shopify](https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md) | orders, order_line_items, customers, products, product_variants | Set the shop host. Admin GraphQL requests up to 250 line items per order and 250 variants per product inline. A nested `pageInfo.hasNextPage` fails the stream. Orders and products above this ceiling require separately paginated child queries. Legacy resource IDs are strings. Line items use GraphQL IDs. |
+| [shopify](https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md) | orders, order_line_items, order_shipping_lines, order_discount_codes, transactions, fulfillments, refunds, order_line_refunds, order_adjustments, customers, products, product_variants, locations, inventory_items, inventory_levels, collections, abandoned_checkouts | Admin GraphQL 2026-10. Six streams use a ten-minute lookback on `updatedAt`. Locations refresh in full. Each returned order triggers a refund query. |
+| [shopify_bulk](https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md) | orders, order_line_items | Export historical orders and lines via Bulk Operations. The loader joins NDJSON by GraphQL ID before projecting numeric order IDs. |
 | [klaviyo](https://fivetran.com/docs/connectors/applications/klaviyo/connector-schema.md) | profiles, campaigns, flows, events | Follow JSON API links. Keep profile and event properties in raw JSON. Avoid inferring a campaign from a message ID. |
 | [salesforce](https://fivetran.com/docs/connectors/applications/salesforce/connector-schema) | accounts, contacts, opportunities, leads | Set the instance host. SOQL `queryAll` follows `nextRecordsUrl`. It retains visible `IsDeleted` flags. Purged records can disappear. |
 | [zendesk](https://fivetran.com/docs/connectors/applications/zendesk/connector-schema) | tickets, ticket_tags, users, organizations | Set the subdomain. Read tags from each ticket as scalar values. The key is ticket ID and tag. |

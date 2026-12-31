@@ -511,6 +511,9 @@ fn stage(
                 }
                 let fk = match parts.as_slice() {
                     [part] => (*part).clone(),
+                    [_, id] if stream.projection.is_some() && stream.child_fk_index() == 1 => {
+                        (*id).clone()
+                    }
                     _ => Value::String(
                         parent_pk
                             .clone()

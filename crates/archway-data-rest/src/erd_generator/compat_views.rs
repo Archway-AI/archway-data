@@ -174,6 +174,12 @@ fn render(
     let mut sql = format!(
         "-- Archway Data is independent. Fivetran is a trademark of Fivetran Inc.\nCREATE SCHEMA IF NOT EXISTS {schema};\n"
     );
+    let shopify = dialect == SqlDialect::DuckDb
+        && matches!(spec.name.as_str(), "shopify" | "shopify_bulk")
+        && spec
+            .vars
+            .get("shop_domain")
+            .is_some_and(|v| v.env == "SHOPIFY_SHOP_DOMAIN");
     let mut names = BTreeSet::new();
     let mut entities = audit.map(|a| a.entities.iter());
     for stream in &spec.streams {
@@ -235,9 +241,20 @@ fn render(
             } else {
                 sql.push_str("CREATE OR REPLACE VIEW");
             }
-            sql.push_str(&format!(
-                " {dest} AS\n  SELECT {select}\n  FROM {source};\n"
-            ));
+            let mut query = format!("SELECT {select}\n  FROM {source}");
+            if shopify {
+                query = shopify::dbt_query(view, query, &schema);
+            }
+            sql.push_str(&format!(" {dest} AS\n  {query};\n"));
+            if shopify && spec.name == "shopify" {
+                for (name, query) in shopify::dbt_arrays(view, &dest) {
+                    if !names.insert(name.to_owned()) {
+                        return Err(Invalid("duplicate compatibility view"));
+                    }
+                    let dest = options.qualified(&options.view_schema, Some(name));
+                    sql.push_str(&format!("CREATE OR REPLACE VIEW {dest} AS\n  {query};\n"));
+                }
+            }
         }
     }
     if entities.is_some_and(|mut e| e.next().is_some()) {

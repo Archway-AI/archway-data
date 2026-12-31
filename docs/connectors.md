@@ -70,7 +70,7 @@ archway-data generate-source --list
 archway-data generate-source --provider stripe --output-dir sources/stripe --verify
 ```
 
-The list shows stream, entity and improvement counts for all 15 providers.
+The list shows stream, entity and improvement counts for all registered providers.
 Generation writes `source.rest.json`, `erd-audit.json`, `compat_views.sql` and
 `fixtures/`. Use `--force` to replace files. The optional offline verification
 reports row counts for the generated tables and compatibility views.

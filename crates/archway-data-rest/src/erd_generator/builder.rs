@@ -198,7 +198,13 @@ impl StreamBlueprint {
             .contract
             .foreign_keys
             .entry(fk.into())
-            .or_insert_with(|| format!("{}.{}", parent.table_name, parent.primary_key[0]));
+            .or_insert_with(|| {
+                format!(
+                    "{}.{}",
+                    parent.table_name,
+                    parent.primary_key[self.spec.child_fk_index()]
+                )
+            });
         self.spec.child_tables.push(ChildTableSpec {
             name: child.contract.table_name.clone(),
             array_path: path.into(),

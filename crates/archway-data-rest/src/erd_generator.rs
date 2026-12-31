@@ -24,6 +24,7 @@ mod commerce;
 mod google_ga4;
 mod klaviyo_meta;
 mod reporting;
+mod shopify;
 mod stripe_recharge;
 use builder::*;
 
@@ -161,7 +162,8 @@ macro_rules! registry {
 
 registry!(
     stripe_recharge::stripe,
-    commerce::shopify,
+    shopify::shopify,
+    shopify::shopify_bulk,
     klaviyo_meta::klaviyo,
     business::salesforce,
     business::zendesk,
@@ -333,7 +335,9 @@ fn validate_contracts(
                 || contract
                     .foreign_keys
                     .get(&child.parent_fk_column)
-                    .is_none_or(|v| v != &format!("{}.{}", s.name, s.primary_key[0]))
+                    .is_none_or(|v| {
+                        v != &format!("{}.{}", s.name, s.primary_key[s.child_fk_index()])
+                    })
             {
                 return Err(Invalid("child contract mismatch"));
             }
