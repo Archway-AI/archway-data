@@ -2,12 +2,12 @@
   "schema": "archway.sync-manifest/2",
   "merchant_id": "example-store",
   "store_timezone": "America/Los_Angeles",
-  "work_root": "/var/lib/archway-sync/work",
-  "state_root": "/var/lib/archway-sync/state",
-  "receipt_dir": "/var/lib/archway-sync/receipts",
-  "dbt_packages_repo": "/opt/archway/archwayai-dbt-packages",
+  "work_root": "/opt/archway/example/var/work",
+  "state_root": "/opt/archway/example/var/state",
+  "receipt_dir": "/opt/archway/example/var/receipts",
+  "dbt_packages_repo": "/opt/archway/example/dbt-packages",
   "dbt_python": "/opt/archway/venvs/dbt/bin/python",
-  "default_venv_python": "/opt/archway/venvs/archway-sync/bin/python",
+  "default_venv_python": "/opt/archway/venvs/default/bin/python",
   "max_parallel_connectors": 4,
   "alert_webhook_url_env": "ARCHWAY_SYNC_ALERT_WEBHOOK_URL",
   "destination": {
@@ -289,7 +289,7 @@
       "timeout_seconds": 900,
       "incremental": {"lookback_days": 1},
       "source": {
-        "entrypoint": {"mode": "module", "module": "archway_custom_sources.reviews_feed"},
+        "entrypoint": {"mode": "module", "module": "example_sources.reviews_feed"},
         "args_template": [
           "--mode", "{mode}",
           "--start", "{chunk_start}",

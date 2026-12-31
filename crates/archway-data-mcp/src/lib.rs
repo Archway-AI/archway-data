@@ -26,7 +26,7 @@ pub const PROTOCOL_VERSION: &str = "2024-11-05";
 /// `serverInfo.name`.
 pub const SERVER_NAME: &str = "archway-data";
 /// `serverInfo.version`.
-pub const SERVER_VERSION: &str = "0.1.0";
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Agent surface contract tag.
 pub const AGENT_SURFACE_CONTRACT: &str = "archway.agent-surface.v1";
 /// Largest accepted JSON-RPC request frame (1 MiB).

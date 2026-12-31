@@ -1,77 +1,153 @@
-# Provision a private DigitalOcean host for Archway Data
+# Run Archway Data on a private Linux host
 
-Get approval for the cost and production change. Use Bash with `doctl` authenticated to the intended account. Stop on any error, unexpected account, existing host or conflicting firewall. If creation times out, check inventory before retrying.
+This example runs one `archway-data daemon` under systemd. It uses local
+DuckDB storage, a SQLite ledger, and a private network for administration.
+For multiple tenants, give each one a separate Unix account, service,
+environment file, data directory, and loopback metrics port.
 
-## Check the target and cost
+## Restrict network access
 
-Export `DO_VPC_UUID` and a unique `DO_NODE` name such as `data-host-01`. The example uses `DO_REGION=nyc2`. Override it to match the VPC. Run the provisioning blocks in the same shell.
+Start with a host that has a recovery console and no public inbound rules.
+Allow outbound access to the sources, destinations, and update services
+you use. Keep SSH, metrics, and any UI off the public internet.
 
-```bash
-set -euo pipefail
-: "${DO_VPC_UUID:?set the target VPC UUID}"
-: "${DO_NODE:?set a unique host name}"
-DO_REGION=${DO_REGION:-nyc2}
-DO_SIZE=${DO_SIZE:-s-2vcpu-4gb-amd}
-doctl account get
-doctl vpcs get "$DO_VPC_UUID" --format Name,Region,ID
-doctl compute size list --format Slug,PriceMonthly | grep -E '^s-(2vcpu-4gb|4vcpu-8gb)-amd[[:space:]]'
-doctl compute droplet list --format Name,ID,Region,VPCUUID
-doctl compute firewall list
-```
+For Tailscale SSH, restrict the network and SSH policies to approved
+operators and a non-root account on the tagged host. Install Tailscale,
+then enroll the host from the recovery console.
 
-Confirm the [VPC](https://docs.digitalocean.com/reference/doctl/reference/vpcs/get/) is in `$DO_REGION` and the chosen size is available there. Check the [account price](https://docs.digitalocean.com/reference/doctl/reference/compute/size/list/) against the budget estimate. Get fresh approval if the price differs.
-
-| Size | Monthly budget | Use |
-| --- | ---: | --- |
-| `s-2vcpu-4gb-amd` | $24/mo | Start here for serial syncs and small transforms |
-| `s-4vcpu-8gb-amd` | $48/mo | Choose for concurrent backfills or memory pressure during DuckDB transforms |
-
-## Create with no inbound rules
-
-First configure the tailnet to allow only approved operators to reach `tag:server` on TCP 22 and to use [Tailscale SSH](https://tailscale.com/kb/1193/tailscale-ssh). Set `BOOTSTRAP` to a reviewed, secret-free cloud-init file that installs Tailscale and provides private console access. Set `SSH_KEY_ID` to the approved DO public key ID to prevent password email. Never put enrollment keys, tokens or login URLs in user data or logs.
-
-```bash
-test -r "${BOOTSTRAP:?set the bootstrap path}"
-: "${SSH_KEY_ID:?set the registered key ID}"
-doctl compute tag create "$DO_NODE"
-doctl compute firewall create --name "$DO_NODE-egress" --tag-names "$DO_NODE" \
-  --outbound-rules 'protocol:tcp,ports:1-65535,address:0.0.0.0/0 protocol:udp,ports:1-65535,address:0.0.0.0/0 protocol:icmp,address:0.0.0.0/0'
-```
-
-Verify the [firewall](https://docs.digitalocean.com/reference/doctl/reference/compute/firewall/create/) has the dedicated tag, no inbound rules and no pending changes. Confirm no other policy grants inbound access. Keep outbound connectivity for enrollment, package updates and syncs.
-
-```bash
-doctl compute droplet create "$DO_NODE" --region "$DO_REGION" --vpc-uuid "$DO_VPC_UUID" \
-  --image ubuntu-24-04-x64 --size "$DO_SIZE" --tag-name "$DO_NODE" \
-  --ssh-keys "$SSH_KEY_ID" --user-data-file "$BOOTSTRAP" --wait \
-  --format ID,Name,Region,VPCUUID,Tags,Status
-```
-
-Check the [Droplet](https://docs.digitalocean.com/reference/doctl/reference/compute/droplet/create/) is attached to the firewall. From the private recovery console, enroll the host interactively. Follow the login link in a trusted browser. Never open public SSH.
-
-```bash
-set -euo pipefail
-sudo cloud-init status --wait
+```sh
 sudo tailscale up --ssh --advertise-tags=tag:server
 tailscale status
 ```
 
-Verify the host name and tag in the Tailscale admin console. From your workstation, set `OPERATOR` to the approved non-root account. Test `tailscale ssh "$OPERATOR@$DO_NODE"` using the registered host name. Keep the recovery console open. Disable ordinary SSH with `sudo systemctl disable --now ssh.socket ssh.service`. Reconnect over Tailscale and inspect `sudo ss -lntup`. Keep metrics and any UI on loopback. Confirm zero public inbound rules.
+Keep enrollment keys and login links out of cloud-init data and logs.
+Confirm the tag in the admin console. Test a new SSH session over the
+private network before disabling any existing access path. Keep the
+recovery console open while you reconnect. Check listening sockets with
+`sudo ss -lntup` and verify the firewall rules. Other private networks
+can use the same service configuration below.
 
-## Switch one tenant from `archway-sync` v2 to `archway-data` without migration
+## Prepare the service account and storage
 
-1. Stage the verified Linux x64 binary, worker and matching Python connector virtual environment. Give each tenant a separate Unix account, service, private directories (0700) and Doppler service token scoped read-only to that tenant's config. Use a protected credential store to supply the token to the tenant's `doppler run --` launcher. Never share an environment between tenants.
-2. Pause the Python v2 scheduler and drain all workers. Take a verified, encrypted, consistent backup of the complete stopped state including SQLite WAL sidecars, DuckDB, dlt state, receipts, manifest and compiled DAG. For a host move, restore that snapshot privately at the same paths and preserve ownership and 0600 file modes. Keep the original writer stopped.
-3. Inside the tenant launcher, set `ARCHWAY_SYNC_MANIFEST` to the existing v2 manifest path. Compare status, cursors and backfill counts with the last Python checkpoint. Do not initialize a new ledger, migrate schemas or reset cursors.
+Install a verified release binary at `/usr/local/bin/archway-data`, owned
+by root and executable by the service account. Create a non-login system
+user and group named `archway-data`. On a new host, run the following
+commands as root.
 
-```bash
-set -euo pipefail
-manifest=${ARCHWAY_SYNC_MANIFEST:?existing v2 manifest required}
-archway-data validate --manifest "$manifest"
-archway-data status --manifest "$manifest"
-archway-data healthcheck --manifest "$manifest"
-archway-data reconcile --manifest "$manifest"
+```sh
+useradd --system --user-group --home-dir /var/lib/archway-data --no-create-home \
+  --shell /usr/sbin/nologin archway-data
+install -d -o root -g archway-data -m 0750 /etc/archway-data
+install -d -o archway-data -g archway-data -m 0700 /var/lib/archway-data \
+  /var/lib/archway-data/work /var/lib/archway-data/state /var/lib/archway-data/receipts
 ```
 
-4. Require healthy output and passing configured parity checks. A skipped check provides no parity evidence. Start only the Rust service with `archway-data daemon --manifest "$ARCHWAY_SYNC_MANIFEST" --no-metrics` under the same launcher. After the first due run, repeat the checks and confirm freshness, receipt status and checkpoint continuity before switching another tenant.
-5. On mismatch or regression, stop Rust with SIGTERM and wait for drain. Check for completed writes before restarting Python against the latest consistent v2 state. If the host changed, transfer the stopped state back first. If writes are ambiguous or you need to restore a backup, consult the incident lead before restarting to avoid replay. Record the host ID, approved cost, release revision, check outcomes and rollback decision without tenant data.
+Save the [manifest](connectors.md) as `/etc/archway-data/store-manifest.json`.
+Copy its source specs alongside it, preserving their relative paths.
+Use root ownership, group `archway-data`, and mode `0640` for these files.
+Set the three manifest paths to separate directories.
+
+| Field | Path |
+| --- | --- |
+| `work_root` | `/var/lib/archway-data/work` |
+| `state_root` | `/var/lib/archway-data/state` |
+| `receipt_dir` | `/var/lib/archway-data/receipts` |
+
+Reserve space for a second analytics database during staged rebuilds.
+Native REST and SQL sources need no Python installation. For a custom
+Python source, install its virtual environment outside home directories
+and give the service account read and execute access.
+
+## Supply credentials and install the unit
+
+Keep only environment variable names in the manifest and specs. Use a
+secret manager to write `/etc/archway-data/service.env` as root with
+mode `0600`. Use one `NAME=value` assignment per line. Grant only the
+access each connector needs. Keep values out of the unit, command line,
+logs, and version control. Restart the service after rotating credentials.
+
+Save the following unit as `/etc/systemd/system/archway-data.service`.
+Adjust `TimeoutStopSec` to allow the longest in-flight tick to finish.
+`KillMode=mixed` sends the initial termination signal to the daemon so
+it can drain workers before systemd enforces the timeout.
+
+```ini
+[Unit]
+Description=Archway Data scheduler
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=archway-data
+Group=archway-data
+WorkingDirectory=/var/lib/archway-data
+EnvironmentFile=/etc/archway-data/service.env
+ExecStartPre=/usr/local/bin/archway-data validate --manifest /etc/archway-data/store-manifest.json
+ExecStart=/usr/local/bin/archway-data daemon --manifest /etc/archway-data/store-manifest.json
+Restart=on-failure
+RestartSec=10s
+KillMode=mixed
+TimeoutStopSec=30min
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/archway-data
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
+```
+
+## Start and monitor the daemon
+
+Review the enabled connectors and schedules first. Starting the daemon
+can immediately run due syncs and backfills. Run these commands as root.
+
+```sh
+systemd-analyze verify /etc/systemd/system/archway-data.service
+systemctl daemon-reload
+systemctl enable --now archway-data.service
+systemctl status archway-data.service
+curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:9108/readyz
+```
+
+Readiness confirms startup. After the first due run, check the ledger,
+connector freshness, and receipts. Run the following commands on the host.
+
+```sh
+manifest=/etc/archway-data/store-manifest.json
+sudo -u archway-data /usr/local/bin/archway-data status --manifest "$manifest"
+curl -fsS http://127.0.0.1:9108/healthz
+```
+
+Scrape `/metrics` on the same loopback address. The default health policy
+flags three consecutive failures. Set `ARCHWAY_HEALTH_MAX_FAILURES` to
+change that limit. Set `ARCHWAY_HEALTH_MAX_LAG_SECONDS` to enable a
+freshness limit that fits your schedule.
+
+If you disable the HTTP server with `--no-metrics`, run
+`archway-data healthcheck --manifest "$manifest"` with the service
+environment. For configured parity checks, run
+`archway-data reconcile --manifest "$manifest"` in that environment.
+A skipped check gives no evidence of parity.
+
+## Back up and recover
+
+Stop the service with `systemctl stop archway-data.service`. Confirm that
+the daemon and workers have drained and no other writer is active. Take
+an encrypted snapshot of the manifest, specs, compiled DAG, and all three
+data directories. Include SQLite WAL sidecars, DuckDB files, connector
+state, publish journals, and receipts. Test restoration in isolation.
+
+Before restarting a restored service, verify ownership and permissions,
+compare cursors and backfill counts with the last checkpoint, and check
+for writes that reached the destination after the snapshot. Resolve any
+uncertain writes before replaying a job. Keep the original writer stopped
+during recovery.

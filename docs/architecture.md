@@ -1,16 +1,21 @@
 # How a sync runs
 
-The `archway-data` binary owns scheduling, state, process supervision, and
-DuckDB execution. Python runs the connector code. The worker server is
-embedded in the binary and also shipped as source. Operators supply the
-Python interpreter, `dlt`, and the provider packages their connectors use.
+The single `archway-data` Rust binary schedules loads, writes raw tables to
+DuckDB, runs compiled DAGs, and publishes tables to multiple destinations.
+Native [REST and GraphQL sources](declarative-rest-sources.md) use
+`rest_source`. Native [SQL sources](sql-sources.md) use `sql_source` for
+PostgreSQL, MySQL, and MariaDB snapshots. Run `archway-data cdc` separately
+for PostgreSQL logical replication. None of these paths requires Python.
 
 1. Rust validates the manifest, resolves the schedule in the store's time
    zone, and plans due work. Live syncs take priority over backfill chunks.
-2. The supervisor sends each load to an isolated Python worker. The worker
-   reads a source, loads the local raw DuckDB database, and reports progress.
-3. Rust checks the result. On a compiled DAG cache hit, the engine builds
-   the analytics database without starting Python or dbt for the transform.
+2. Native connectors write directly to the raw DuckDB database. For custom
+   Python connectors, the optional warm worker pool runs `dlt_source` jobs.
+   The binary embeds the worker server. You supply Python and the connector's
+   dependencies, including `dlt` when needed.
+3. After a successful load, the engine can build the analytics database
+   from a cached compiled DAG without starting Python or dbt. The publisher
+   sends raw or transformed tables to the configured `publish_targets`.
 4. The runtime records state and emits receipts. Store views expose selected
    datasets. Reconciliation checks row counts, exact decimal amounts, or SQL
    equality against a reference. A successful load alone establishes no
@@ -29,14 +34,15 @@ provider selection.
 
 ### 2. Ledger
 
-`archway-sync-ledger.sqlite3` uses SQLite WAL and `PRAGMA user_version = 2`.
+The SQLite ledger under `state_root` uses WAL and `PRAGMA user_version = 2`.
+See [`LEDGER_FILENAME`](../crates/archway-data-ledger/src/lib.rs) for its filename.
 `connector_state` tracks freshness including `last_sync_ok_utc`,
 `sync_runs` records attempts, and `backfill_chunks` records resumable work.
 Writers coordinate with a POSIX lock on `.archway-data-runtime.lock`.
 Read-only inspection must leave state unchanged, even before the first run.
 Keep the ledger and its WAL together when taking a consistent backup.
 
-### 3. Worker result and RPC
+### 3. Python worker result and RPC
 
 A one-shot module or script writes an `archway.worker-result/1` file. The
 warm pool uses `archway.worker-rpc/1` over stdio to reuse interpreters
@@ -93,9 +99,10 @@ header while retaining SQL checks. Test both readers after an upgrade.
 ## Destination routing
 
 `sync`, `daemon`, and `backfill` load DuckDB. Use `publish` for a separate
-publication from a connector's local database. Remote destinations need
-`publish --live`, which attaches the network transports. Without it they
-stay preflight-only.
+publication from a connector's local database. Enable remote writes with
+`publish --live` or set `live: true` on each automatic publish target that
+needs network access. Otherwise remote targets stop at preflight. See
+[destination settings](destinations.md) for credentials and write modes.
 
 | Destination | `publish` | `publish --live` |
 | --- | --- | --- |
@@ -106,7 +113,7 @@ stay preflight-only.
 | BigQuery | Preflight | OAuth2 token exchange, REST v2 load and copy jobs; job IDs derived from the publish make retries idempotent |
 | Iceberg, `https://` REST catalog with `s3://` or `gs://` warehouse | Preflight | S3, R2 or MinIO (SigV4) or GCS (bearer) objects, Iceberg REST Catalog v1 compare-and-swap commits, durable publish journal |
 | Iceberg, `https://` catalog with a local warehouse | Preflight | Preflight (exit 3, no local fallback) |
-| DuckLake, PostgreSQL catalog or object storage | Preflight | Preflight (exit 3) |
+| DuckLake, PostgreSQL catalog | Preflight | PostgreSQL catalog updates with Parquet files on a shared local `data_path` |
 
 Unavailable transports fail closed with exit 3. With `--live`, a missing
 credential exits 3, a malformed credential document or an insecure endpoint
@@ -121,7 +128,6 @@ reads the same journal, so retrying with the same `--publish-id` reconciles
 an uncertain commit instead of appending twice. Keep the journal with the
 ledger in backups.
 
-The local Iceberg catalog URI is a Rust extension that Python v2 rejects.
 A Postgres or BigQuery [source](connectors.md) has a separate code path from
 its destination.
 
@@ -129,10 +135,10 @@ its destination.
 
 When evaluating Airbyte, Fivetran, and Archway Data, check the specific
 source, destination, schema changes, and recovery procedure you need.
-Archway Data can run on one host without a container per connector. You own
-Python dependency updates, capacity, backups, and recovery. The local lock
-does not coordinate independent hosts. If you need managed operations,
-evaluate who handles upgrades and failed syncs under each offering. If you
-need a particular connector, test incremental replay and deletion handling
-on a representative fixture. The [benchmarks](benchmarks.md) compare
-Archway implementations and configurations only.
+You can [run Archway Data on one host](private-host-provisioning.md)
+without a container per connector. You manage capacity, backups, recovery,
+and any optional Python dependencies. For multiple hosts, configure
+[PostgreSQL leases](connectors.md#coordinate-workers-and-check-fleet-health).
+Test incremental replay and deletion handling on a representative fixture.
+The [benchmarks](benchmarks.md) compare Archway implementations and
+configurations only.

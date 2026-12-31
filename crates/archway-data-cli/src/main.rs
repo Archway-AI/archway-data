@@ -1,8 +1,9 @@
-//! `archway-data`: the single-binary Rust ELT orchestrator (SP1 `archway-sync` parity).
+//! `archway-data` is a single-binary Rust ELT orchestrator.
 //!
-//! Exit codes follow SP1: `0` ok, `1` run failure / mismatch / unhealthy, `2` invalid
-//! input or operational error, `3` missing credentials, disabled destination or missing
-//! reference environment. Results go to stdout as one line of sorted JSON; errors go to
+//! Exit codes are `0` for success, `1` for a failed run, mismatch, or unhealthy status,
+//! `2` for invalid input or an operational error, and `3` for missing credentials,
+//! a disabled destination, or a missing reference environment.
+//! Results go to stdout as one line of sorted JSON. Errors go to
 //! stderr as `{"status": "error", "error": ...}` with secrets scrubbed.
 #![forbid(unsafe_code)]
 
@@ -102,7 +103,7 @@ enum Command {
         #[arg(long)]
         manifest: PathBuf,
     },
-    /// Native drop-in for deploy/healthcheck.py (exit 0 healthy, 1 unhealthy, 2 misconfigured).
+    /// Check manifest, ledger, connector staleness, and failure counts for monitoring
     Healthcheck {
         /// Defaults to $ARCHWAY_SYNC_MANIFEST.
         #[arg(long)]
@@ -343,7 +344,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
         .map_err(|e| CliError::failure(format!("cannot start async runtime: {e}")))
 }
 
-/// SP1 CLI: destinations of the selected enabled connectors must be enabled (exit 3).
+/// Exit with code 3 if a selected, enabled connector has a disabled destination.
 fn ensure_destinations(manifest: &StoreManifest, names: &[String]) -> Result<(), CliError> {
     for c in select_connectors(manifest, names)? {
         ensure_destination_enabled(&c.destination).map_err(|e| CliError::missing(e.to_string()))?;
