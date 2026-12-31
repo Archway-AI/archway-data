@@ -409,8 +409,20 @@ impl PgWireReplicationStream {
             let reply = match copy_data(&body)? {
                 CopyData::Keepalive { end, reply, .. } => {
                     wal_end = wal_end.max(end);
+                    guard.check(wal_end, receipt.committed_lsn)?;
+                    // A quiet publication may send only keepalives. The WAL end
+                    // from an earlier data frame can be ahead of decoded changes.
+                    let advance = end > receipt.committed_lsn
+                        && !applier.in_transaction()
+                        && !self.has_partial_frame();
+                    if advance {
+                        let tx = db.transaction()?;
+                        cdc::save_checkpoint(&tx, &spec.slot_name, end)?;
+                        tx.commit()?;
+                        receipt.committed_lsn = end;
+                    }
                     receipt.wal_lag_bytes = guard.check(wal_end, receipt.committed_lsn)?;
-                    reply
+                    reply || advance
                 }
                 CopyData::Wal {
                     start,

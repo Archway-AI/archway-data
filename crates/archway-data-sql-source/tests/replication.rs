@@ -262,6 +262,32 @@ fn contents(db: &Connection) -> String {
 }
 
 #[tokio::test]
+async fn idle_keepalive_commits_checkpoint_before_feedback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("warehouse.duckdb");
+    let mut db = Connection::open(&file).unwrap();
+    target(&db);
+    let observer = db.try_clone().unwrap();
+    let mut source = spec();
+    source.idle_timeout_ms = 200;
+    let receipt = run(&mut db, &source, |listener| async move {
+        let mut peer = Peer::existing(&listener, "0/10").await;
+        peer.keepalive(0x40).await;
+        peer.expect_status(0x40).await;
+        assert_eq!(checkpoint(&observer), 0x40);
+        peer.expect_disconnect().await;
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(receipt.committed_lsn, PgLsn(0x40));
+    assert_eq!(receipt.transactions_applied, 0);
+    assert_eq!(receipt.wal_lag_bytes, 0);
+    drop(db);
+    assert_eq!(checkpoint(&Connection::open(file).unwrap()), 0x40);
+}
+
+#[tokio::test]
 async fn streams_multiple_transactions_and_excludes_private_values() {
     let mut db = Connection::open_in_memory().unwrap();
     target(&db);
@@ -414,7 +440,7 @@ async fn exported_snapshot_commits_its_consistent_point_before_wal_feedback() {
         copy.complete(b"COMMIT\0", b"I").await;
 
         replication.start("0/28").await;
-        replication.keepalive(0x40).await;
+        replication.keepalive(0x28).await;
         replication.expect_status(0x28).await;
         replication.expect_disconnect().await;
     })

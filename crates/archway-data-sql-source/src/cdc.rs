@@ -293,7 +293,7 @@ impl CdcApplier {
                 return Err(CdcError::Identity);
             }
         }
-        if columns.is_empty() || columns.len() + mapping.exclude.len() != keep.len() {
+        if columns.is_empty() {
             return Err(CdcError::Relation);
         }
         Ok(TargetRelation {
