@@ -351,6 +351,14 @@ fn temporary_shadow_tables_cannot_capture_wal_or_checkpoint() {
         &mut apply,
         vec![begin(10), relation(), insert("1", "durable"), commit(10)],
     );
+    let saved: i64 = db
+        .query_row(
+            "SELECT confirmed_lsn FROM main._archway_cdc_state WHERE slot_name='orders_slot'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved, 11);
     db.execute_batch(
         "DROP TABLE temp.main.copied_orders; DROP TABLE temp.main._archway_cdc_checkpoints",
     )

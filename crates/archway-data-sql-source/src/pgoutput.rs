@@ -12,6 +12,15 @@ impl fmt::Display for PgLsn {
     }
 }
 
+impl serde::Serialize for PgLsn {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 impl FromStr for PgLsn {
     type Err = PgOutputError;
 

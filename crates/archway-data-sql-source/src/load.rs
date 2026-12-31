@@ -257,7 +257,7 @@ impl<'a> TableLoad<'a> {
     }
 }
 
-fn keys(table: &SqlTableSpec) -> String {
+pub(crate) fn keys(table: &SqlTableSpec) -> String {
     table
         .primary_key
         .iter()

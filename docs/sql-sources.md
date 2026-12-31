@@ -53,7 +53,63 @@ With the default guard enabled, MySQL sets session transactions read-only and ch
 
 ## PostgreSQL logical replication
 
-`pgoutput::decode` accepts one protocol-v1 plugin message per call. It handles Begin, Commit, Relation, Insert, Update, Delete, Truncate, Origin and Type. `PgLsn` parses and displays PostgreSQL's hexadecimal `X/Y` format. A replication transport supplies plugin payloads after stripping the WAL envelope. Configure publication column lists on the publisher to exclude sensitive columns from replication. [PostgreSQL logical replication message formats](https://www.postgresql.org/docs/current/protocol-logicalrep-message-formats.html)
+Call `sync_pg_cdc(&spec, &scoped_env, &mut duckdb_connection, dataset).await` with a `PgCdcSpec`. The function runs one pgoutput v1 tick. Use a persistent DuckDB file, allow local CSV reads for snapshots, and hold the destination operation lock for the whole tick. Give each source, publication, and destination mapping its own replication slot. Run only one consumer per slot.
+
+```json
+{
+  "dsn_env": "ORDERS_SOURCE_DSN",
+  "slot_name": "orders_sync",
+  "publication_name": "orders_changes",
+  "tables": [{
+    "schema": "public",
+    "table": "orders",
+    "write_disposition": "merge",
+    "primary_key": ["id"],
+    "exclude_columns": ["customer_email"]
+  }],
+  "max_transactions": 250,
+  "idle_timeout_ms": 5000
+}
+```
+
+Enable logical WAL and create a publication for the configured tables. Publish the same rows and columns that the snapshot reads. Row filters and partial publications can make a full snapshot disagree with subsequent changes. Use a primary key or a replica identity that identifies one row after projection. The source role needs `LOGIN`, `REPLICATION`, schema access, and `SELECT`. The default audit rejects elevated roles, table owners, and write grants, including column grants.
+
+| Field | Default and limits |
+| --- | --- |
+| `slot_name`, `publication_name` | Required. Each must match `^[a-z_][a-z0-9_]{0,62}$`. |
+| `dsn_env` | Required key in the scoped environment. Use the PostgreSQL URL format above. |
+| `tables` | 1 to 1,024 distinct relations. Schema defaults to `public`. Target names must be unique. CDC refuses `max_rows`. |
+| `snapshot_mode` | `initial_if_no_lsn` by default. Also accepts `always` and `never`. |
+| `max_wal_lag_bytes` | 536870912 bytes by default. Range 1 MiB to 64 GiB. |
+| `status_interval_ms` | 10000 by default. Range 100 to 60000. |
+| `idle_timeout_ms` | 5000 by default. Range 50 to 300000. Keepalives do not extend the idle period. |
+| `max_transactions` | Unset by default. Range 1 to 1000000 per tick. Replays do not count. |
+| `allow_loopback_plaintext` | Defaults to `false`. Plaintext needs both `true` and `sslmode=disable` on loopback. |
+| `require_readonly_role` | Defaults to `true`. Set to `false` to skip the role and grant audit. |
+
+Both connections require verified TLS by default. The client uses WebPKI roots and checks the server name. It supports SCRAM-SHA-256, MD5, and password authentication over TLS. A plaintext connection rejects a cleartext password challenge.
+
+### Snapshot and resume
+
+With `initial_if_no_lsn`, a missing local checkpoint starts a snapshot. The runtime creates a logical slot and exports its snapshot. If the slot already exists, a temporary slot exports a fresh snapshot. This also handles retries after a failed snapshot. The publisher needs a free slot for this operation. A second connection imports the snapshot into a read-only repeatable-read transaction. COPY reads only the projected columns. DuckDB replaces all mapped targets and commits them with the consistent LSN in one transaction. A failed COPY leaves the prior targets and checkpoint intact.
+
+`always` refreshes every target on each tick. `never` requires an existing slot and prepared targets. Without a local checkpoint, use `never` only when the targets already match the slot's confirmed position. The runtime records that position in DuckDB before streaming. If the slot has advanced beyond a saved checkpoint, the tick fails with `CheckpointMismatch`. Restore a consistent snapshot before resuming.
+
+CDC always applies the published operations, including hard deletes and truncates. It ignores snapshot cursor watermarks and write dispositions. `exclude_columns` must name exact source columns. The applier projects insert, update, and identity tuples before binding them to DuckDB. It rejects excluded identity keys and ambiguous full-row matches. The publisher can still send excluded values over the wire.
+
+### Feedback and lag
+
+Each transaction commits its changes and checkpoint together. Read `main._archway_cdc_state` for the current checkpoint. This view uses the same durable row as the low-level applier. The client reports the committed LSN for all three feedback positions after a commit, on a requested keepalive, and at the status interval. An interrupted transaction times out without advancing its checkpoint. A retry skips transactions already present in DuckDB.
+
+The runtime checks slot lag before streaming, polls during long snapshots, and checks the WAL end on data and keepalive frames. `WalLagExceeded` includes the lag and limit in bytes. **Stopping the consumer leaves the slot retaining WAL.** Monitor disk space and `restart_lsn` on the publisher. Configure a server-side retention limit and a recovery plan for invalidated slots. Investigate lag before resuming. The runtime never drops or advances the permanent slot to bypass the guard.
+
+`PgCdcReceipt` serializes the slot and publication names, snapshot flag, start and committed LSNs in hexadecimal `X/Y` format, applied transaction count, insert, update, delete and truncate counts, lag in bytes, and status update count. Row counts cover newly applied WAL transactions. The receipt omits credentials and row data.
+
+See the [PostgreSQL replication protocol](https://www.postgresql.org/docs/current/protocol-replication.html) and [pgoutput message formats](https://www.postgresql.org/docs/current/protocol-logicalrep-message-formats.html).
+
+### Low-level applier
+
+`pgoutput::decode` accepts one protocol-v1 plugin message after the WAL envelope. It handles Begin, Commit, Relation, Insert, Update, Delete, Truncate, Origin and Type.
 
 Create a `cdc::CdcApplier` with a slot name and `DeleteMode`. Call `map_table` for each source relation and its existing DuckDB target. Pass messages to `apply_bytes` in order. On Commit, a successful receipt exposes `confirmed_lsn` and `replayed`. Acknowledge the publisher only after that commit succeeds. Effects and the slot's checkpoint in `main._archway_cdc_checkpoints` commit together. The signed `BIGINT` column stores all 64 LSN bits. The applier compares them as unsigned positions. Replaying a confirmed transaction skips its row changes.
 

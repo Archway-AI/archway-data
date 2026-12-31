@@ -13,7 +13,12 @@ use url::Url;
 pub mod cdc;
 mod load;
 mod mysql;
+mod pg_wire;
 pub mod pgoutput;
+pub mod replication;
+pub use replication::{
+    CdcSnapshotMode, PgCdcReceipt, PgCdcSpec, PgWireReplicationStream, WalLagGuard, sync_pg_cdc,
+};
 mod postgres;
 pub mod spec;
 
@@ -42,6 +47,10 @@ pub enum SqlSourceError {
     Io,
     #[error("row limit prevents advancing the cursor")]
     CursorStalled,
+    #[error("replication slot and DuckDB checkpoint are inconsistent")]
+    CheckpointMismatch,
+    #[error("WAL lag of {lag_bytes} bytes exceeds the limit of {limit_bytes} bytes")]
+    WalLagExceeded { lag_bytes: u64, limit_bytes: u64 },
 }
 
 impl From<duckdb::Error> for SqlSourceError {
