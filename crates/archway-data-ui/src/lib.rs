@@ -3,10 +3,12 @@
 
 mod receipts;
 
-use archway_data_core::secrets::{KNOWN_STATUS_LITERALS, scrub_str};
+use archway_data_core::secrets::{KNOWN_STATUS_LITERALS, scrub_str, secret_variants};
 use archway_data_ledger::{LedgerError, SyncLedger, parse_iso_utc};
 use archway_data_manifest::StoreManifest;
-use archway_data_ops::{HealthOptions, collect_secret_values, healthcheck_manifest};
+use archway_data_ops::{
+    HealthOptions, healthcheck_manifest, run_doctor, source_and_manifest_secrets,
+};
 use axum::{
     Json, Router,
     extract::{Request, State},
@@ -16,7 +18,7 @@ use axum::{
     routing::get,
 };
 use serde_json::{Value, json};
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, io, net::SocketAddr, sync::Arc};
 use tokio::{net::TcpListener, sync::Semaphore};
 
 pub const DEFAULT_UI_ADDR: &str = "127.0.0.1:4120";
@@ -46,6 +48,7 @@ struct Dashboard {
     manifest: StoreManifest,
     options: HealthOptions,
     secrets: Vec<String>,
+    present_env: HashMap<String, String>,
     blocking_slots: Arc<Semaphore>,
 }
 
@@ -65,11 +68,27 @@ pub fn router_at(manifest: StoreManifest, options: HealthOptions, addr: SocketAd
             authorities.push(host.to_owned());
         }
     }
-    let names = manifest.secret_env_names().into_iter();
-    let env = names
-        .filter_map(|name| std::env::var(&name).ok().map(|v| (name, v)))
-        .collect();
-    let secrets = collect_secret_values(&manifest, &env);
+    let mut names = source_and_manifest_secrets(&manifest);
+    // Doctor also checks non-secret transport settings such as usernames.
+    for destination in std::iter::once(&manifest.destination).chain(
+        manifest.connectors.iter().flat_map(|connector| {
+            std::iter::once(&connector.destination)
+                .chain(connector.publish_targets.iter().map(|t| &t.destination))
+        }),
+    ) {
+        names.extend(destination.env_names().into_iter().map(str::to_owned));
+    }
+    let mut secrets = Vec::new();
+    let mut present_env = HashMap::new();
+    for name in names {
+        if let Ok(value) = std::env::var(&name)
+            && !value.trim().is_empty()
+        {
+            secrets.extend(secret_variants(&value));
+            // The offline checks only need presence. Keep values out of their input.
+            present_env.insert(name, "present".to_owned());
+        }
+    }
     Router::new()
         .route("/", get(async || Html(include_str!("index.html"))))
         .route(
@@ -77,6 +96,7 @@ pub fn router_at(manifest: StoreManifest, options: HealthOptions, addr: SocketAd
             get(|state| endpoint(state, Page::Overview)),
         )
         .route("/healthz", get(|state| endpoint(state, Page::Health)))
+        .route("/api/doctor", get(|state| endpoint(state, Page::Doctor)))
         .route(
             "/api/receipts",
             get(|state| endpoint(state, Page::Receipts)),
@@ -90,6 +110,7 @@ pub fn router_at(manifest: StoreManifest, options: HealthOptions, addr: SocketAd
             manifest,
             options,
             secrets,
+            present_env,
             blocking_slots: Arc::new(Semaphore::new(4)),
         }))
 }
@@ -132,7 +153,7 @@ async fn headers(mut response: Response) -> Response {
             "content-security-policy",
             concat!(
                 "default-src 'self'; style-src 'unsafe-inline'; ",
-                "script-src 'sha256-KpJWZ4P8n56qTNBwixVCyPMB4lUj717ZC8yLsjNrqbU='; ",
+                "script-src 'sha256-hO5xKLNNQQBUYfvuMzB0EpwRFC0BkSiJd83kVx5B1cU='; ",
                 "frame-ancestors 'none'; base-uri 'none'; form-action 'none'; connect-src 'self'",
             ),
         ),
@@ -156,6 +177,7 @@ enum Page {
     Overview,
     Health,
     Receipts,
+    Doctor,
 }
 
 async fn endpoint(State(app): State<Arc<Dashboard>>, page: Page) -> Output {
@@ -166,10 +188,23 @@ async fn endpoint(State(app): State<Arc<Dashboard>>, page: Page) -> Output {
         // A disconnected request can leave its blocking task running.
         let _permit = permit;
         if matches!(page, Page::Receipts) {
-            return match receipts::list(&app.manifest.receipt_dir, &app.secrets) {
+            return match receipts::list(&app.manifest, &app.secrets) {
                 Ok(items) => (StatusCode::OK, Json(json!({"receipts":items}))),
                 Err(_) => unavailable(),
             };
+        }
+        if matches!(page, Page::Doctor) {
+            let report = run_doctor(&app.manifest, &app.present_env);
+            let checks: Vec<_> = report.checks.iter().map(|c| json!({
+                "name": c.name, "status": c.status, "detail": scrub_str(&c.message, &app.secrets)
+            })).collect();
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "schema": report.schema, "status": report.status,
+                    "summary": report.summary, "checks": checks
+                })),
+            );
         }
         let (_, report) = healthcheck_manifest(&app.manifest, &app.options);
         let mut body = report.to_value();
@@ -177,12 +212,9 @@ async fn endpoint(State(app): State<Arc<Dashboard>>, page: Page) -> Output {
             for row in rows.iter_mut() {
                 row["last_sync_status"] = status(&row["last_sync_status"]);
             }
-            if matches!(page, Page::Overview) {
-                let Ok(runs) = enrich(&app.manifest, rows) else {
-                    return unavailable();
-                };
-                body["recent_runs"] = runs;
-            }
+        }
+        if matches!(page, Page::Overview) && add_overview(&app.manifest, &mut body).is_err() {
+            return unavailable();
         }
         scrub(&mut body, &app.secrets);
         let code = if matches!(page, Page::Health) && !report.is_healthy() {
@@ -230,10 +262,38 @@ fn timestamp(s: &str) -> Value {
     json!(parse_iso_utc(s).map(|t| t.to_rfc3339()))
 }
 
+fn add_overview(manifest: &StoreManifest, body: &mut Value) -> Result<(), LedgerError> {
+    let mut rows = match body["connectors"].take() {
+        Value::Array(mut rows) => {
+            body["recent_runs"] = enrich(manifest, &mut rows)?;
+            rows
+        }
+        // Configuration remains useful before the first run creates a ledger.
+        _ => manifest
+            .connectors
+            .iter()
+            .map(|c| json!({"name": c.name, "enabled": c.enabled}))
+            .collect(),
+    };
+    for (row, connector) in rows.iter_mut().zip(&manifest.connectors) {
+        row["kind"] = json!(connector.kind);
+        row["schema_drift_policy"] = json!(connector.schema_drift_policy);
+        row["publish_targets"] = connector
+            .publish_targets
+            .iter()
+            .map(|t| json!({"name": t.name, "destination_kind": t.destination.kind()}))
+            .collect();
+    }
+    body["connectors"] = Value::Array(rows);
+    Ok(())
+}
+
 fn enrich(manifest: &StoreManifest, rows: &mut [Value]) -> Result<Value, LedgerError> {
     let ledger = SyncLedger::open_read_only(&manifest.state_root)?;
+    let metrics = ledger.telemetry_metrics()?;
     for (row, connector) in rows.iter_mut().zip(&manifest.connectors) {
         let name = &connector.name;
+        row["schema_drift"] = json!(metrics.drift.get(name));
         let state = ledger.get_connector_state(name)?;
         let backfill = ledger.backfill_progress(name, None)?;
         row["backfill"] = json!(backfill);

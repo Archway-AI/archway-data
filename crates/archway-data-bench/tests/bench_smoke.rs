@@ -1,4 +1,4 @@
-//! `--quick --json` runs every section end to end and emits a well-formed report.
+//! Both report formats run every section end to end with the quick workload.
 use serde_json::Value;
 use std::process::Command;
 
@@ -44,6 +44,19 @@ fn quick_json_report_has_every_section() {
     assert_eq!(report["parity_failures"], serde_json::json!([]));
     assert!(!report["notes"].as_array().unwrap().is_empty());
     let s = &report["sections"];
+
+    let scale = &s["manifest_scale"];
+    assert_eq!(scale["connectors"], 64);
+    assert_eq!(scale["planned_chunks"], 320);
+    stats_ok(scale);
+    assert_eq!(scale["p50_ms"], scale["median_ms"]);
+
+    let native = &s["native_rest_vs_worker"];
+    assert_eq!(native["workload"], "manifest_and_duckdb_rebuild");
+    assert_eq!(native["parity_ok"], true);
+    for key in ["direct", "prewarm", "prewarmed_worker", "cold_subprocess"] {
+        stats_ok(&native[key]);
+    }
 
     let dag = s["compiled_dag"].as_array().unwrap();
     assert_eq!(
@@ -155,4 +168,49 @@ fn quick_json_report_has_every_section() {
         assert!(i["rows_per_sec"].as_f64().unwrap() > 0.0);
         assert!(i["mb_per_sec"].as_f64().unwrap() > 0.0);
     }
+}
+
+#[test]
+fn quick_markdown_reports_all_sections() {
+    let out = Command::new(env!("CARGO_BIN_EXE_archway-data-bench"))
+        .args(["--quick", "--markdown"])
+        .env_remove("PYTHONPATH")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let table = String::from_utf8(out.stdout).unwrap();
+    assert!(table.contains("| Benchmark | Workload | p50 (ms) | p95 (ms) |"));
+    assert!(table.contains("Parity passed"));
+    assert!(table.contains("64 connectors"));
+    assert!(table.contains("DuckDB"));
+    for section in [
+        "manifest_scale",
+        "native_rest_vs_worker",
+        "compiled_dag",
+        "worker_pool",
+        "store_views",
+        "iceberg_export",
+    ] {
+        assert!(
+            table
+                .lines()
+                .any(|line| line.starts_with(&format!("| `{section}` |"))),
+            "{table}"
+        );
+    }
+}
+
+#[test]
+fn conflicting_formats_fail_before_running_the_benchmark() {
+    let out = Command::new(env!("CARGO_BIN_EXE_archway-data-bench"))
+        .args(["--markdown", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("usage:"));
 }

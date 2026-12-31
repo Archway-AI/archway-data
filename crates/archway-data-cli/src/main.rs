@@ -6,6 +6,7 @@
 //! stderr as `{"status": "error", "error": ...}` with secrets scrubbed.
 #![forbid(unsafe_code)]
 
+mod migrate;
 mod native;
 mod orchestrator;
 mod publish;
@@ -77,6 +78,8 @@ impl EngineArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Convert a JSON or YAML inventory into a disabled, editable v2 project.
+    Migrate(migrate::Args),
     /// Strictly validate an archway.sync-manifest/1 or /2 file.
     Validate {
         #[arg(long)]
@@ -361,6 +364,10 @@ fn run_exit(result: &Value) -> i32 {
 
 fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError> {
     match command {
+        Command::Migrate(args) => {
+            print(&migrate::run(args).map_err(cli_error)?);
+            Ok(0)
+        }
         Command::Validate { manifest } => validate(&manifest),
         Command::Plan {
             manifest,

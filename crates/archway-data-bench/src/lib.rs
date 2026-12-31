@@ -8,6 +8,9 @@
 pub mod dag;
 pub mod fixtures;
 pub mod iceberg;
+pub mod manifest_scale;
+mod markdown;
+pub use markdown::markdown;
 pub mod parity;
 pub mod stats;
 pub mod store;
@@ -66,6 +69,8 @@ pub struct Host {
 
 #[derive(Debug, Serialize)]
 pub struct Sections {
+    pub manifest_scale: manifest_scale::ManifestScale,
+    pub native_rest_vs_worker: worker::startup::Startup,
     pub compiled_dag: Vec<dag::DagWorkload>,
     pub worker_pool: Vec<worker::WorkerScenario>,
     pub store_views: store::StoreViewsBench,
@@ -98,6 +103,9 @@ impl Sections {
     /// Labels of every failed parity check.
     pub fn parity_failures(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if !self.native_rest_vs_worker.parity_ok {
+            out.push("native_rest_vs_worker".into());
+        }
         for w in &self.compiled_dag {
             if !w.parity_ok {
                 out.push(format!("compiled_dag:{}", w.workload));
@@ -133,6 +141,8 @@ impl Sections {
 
 const NOTES: &[&str] = &[
     "All fixtures are synthetic and generated locally; no network, credentials or customer data.",
+    "manifest_scale times strict parsing and validation in memory plus backfill planning for 64 connectors over January 2026 in 7-day chunks.",
+    "native_rest_vs_worker is a local startup comparison without HTTP. Every trial parses the manifest and rebuilds three DuckDB models over three orders. The worker paths add one synthetic job without import delay. Prewarm is measured separately. All models are compared with a retained direct rebuild.",
     "Every trial sample is retained in samples_ms; verdict is faster (>=1.05x), flat (0.95x..1.05x) or slower (<0.95x) on medians.",
     "compiled_dag.baseline_legacy vs optimized is a profile comparison (comparison_kind), not a release-to-release measurement: the pre-M3 profile replayed through the current crate (load_and_verify + execute_compiled_dag_with_options(legacy): second AST verification, 1 DuckDB thread, per-statement auto-commit). It also pays the current crate's DAG clone + canonical hash and stamp-directory maintenance.",
     "Parity is verified outside every timed interval and never dropped: compiled_dag compares every table and view of every variant's output (every run, including skip ticks) against the retained baseline output with bidirectional EXCEPT ALL + row counts; store_views reads every relation back through attach_store.sql and the snapshot file after the warm-up and after every timed trial, accumulating every mismatch; worker_pool compares status, rows_loaded and tables_touched of every job; iceberg_export re-reads the Parquet files after every trial, and a verifier parity error is recorded in parity_failures instead of aborting the report. Any failure sets parity_ok=false and the CLI exits non-zero after printing the report.",
@@ -172,8 +182,12 @@ pub fn run_with(config: Config, faults: &Faults) -> Result<Report, String> {
         .map_err(fixtures::err)?;
     let none = |_: usize, _: &std::path::Path| Ok(());
     let sections = Sections {
-        compiled_dag: dag::run(&config)?,
+        manifest_scale: manifest_scale::run(config.trials)?,
+        native_rest_vs_worker: rt.block_on(worker::startup::run(config.trials))?,
+        // On Linux a spawned child can report the parent's peak RSS. Run worker
+        // trials before the large DAG fixtures can trigger the pool's RSS limit.
         worker_pool: worker::run(&config, &rt)?,
+        compiled_dag: dag::run(&config)?,
         store_views: store::run_with(
             &config,
             faults.store_after_trial.as_deref().unwrap_or(&none),
@@ -206,7 +220,7 @@ pub fn run_with(config: Config, faults: &Faults) -> Result<Report, String> {
     })
 }
 
-const USAGE: &str = "usage: archway-data-bench [--json] [--quick]";
+const USAGE: &str = "usage: archway-data-bench [--json | --markdown] [--quick]";
 
 /// The whole CLI: parse `args`, run with `faults`, write the report to `out` and
 /// diagnostics to `diag`, and return the process exit status: `0` when every parity
@@ -218,10 +232,21 @@ pub fn cli_main(
     out: &mut dyn std::io::Write,
     diag: &mut dyn std::io::Write,
 ) -> i32 {
-    let (mut json, mut quick) = (false, false);
+    enum Format {
+        Text,
+        Json,
+        Markdown,
+    }
+    let mut format = Format::Text;
+    let mut quick = false;
     for arg in args {
         match arg.as_str() {
-            "--json" => json = true,
+            "--json" if !matches!(format, Format::Markdown) => format = Format::Json,
+            "--markdown" if !matches!(format, Format::Json) => format = Format::Markdown,
+            "--json" | "--markdown" => {
+                let _ = writeln!(diag, "choose one report format. {USAGE}");
+                return 2;
+            }
             "--quick" => quick = true,
             "-h" | "--help" => {
                 let _ = writeln!(out, "{USAGE}");
@@ -245,16 +270,16 @@ pub fn cli_main(
             return 1;
         }
     };
-    let text = if json {
-        match serde_json::to_string_pretty(&report) {
+    let text = match format {
+        Format::Text => summary(&report),
+        Format::Markdown => markdown(&report),
+        Format::Json => match serde_json::to_string_pretty(&report) {
             Ok(text) => format!("{text}\n"),
             Err(e) => {
                 let _ = writeln!(diag, "cannot encode report: {e}");
                 return 1;
             }
-        }
-    } else {
-        summary(&report)
+        },
     };
     // The full report is always emitted first; a parity failure then fails the run.
     if out
@@ -285,6 +310,21 @@ pub fn summary(report: &Report) -> String {
         } else {
             format!("FAILED {:?}", report.parity_failures)
         }
+    );
+    let scale = &s.manifest_scale;
+    let _ = writeln!(
+        out,
+        "\n[manifest_scale] {} connectors, {} backfill chunks | p50 {:.3} ms | p95 {:.3} ms",
+        scale.connectors, scale.planned_chunks, scale.p50_ms, scale.timing.p95_ms
+    );
+    let native = &s.native_rest_vs_worker;
+    let _ = writeln!(
+        out,
+        "\n[native_rest_vs_worker] local manifest + DuckDB rebuild, no HTTP | direct {:.3} ms | with prewarmed job {:.3} ms (prewarm alone {:.3} ms) | with cold subprocess {:.3} ms",
+        native.direct.median_ms,
+        native.prewarmed_worker.median_ms,
+        native.prewarm.median_ms,
+        native.cold_subprocess.median_ms
     );
     for w in &s.compiled_dag {
         let _ = writeln!(
@@ -413,28 +453,43 @@ mod tests {
         }
     }
 
+    fn sections(store_ok: bool) -> Sections {
+        let timing = || Stats::from_samples(vec![1.0]);
+        Sections {
+            manifest_scale: manifest_scale::ManifestScale {
+                connectors: 64,
+                planned_chunks: 320,
+                p50_ms: 1.0,
+                timing: timing(),
+            },
+            native_rest_vs_worker: worker::startup::Startup {
+                workload: "manifest_and_duckdb_rebuild",
+                direct: timing(),
+                prewarm: timing(),
+                prewarmed_worker: timing(),
+                cold_subprocess: timing(),
+                parity_ok: true,
+            },
+            compiled_dag: Vec::new(),
+            worker_pool: Vec::new(),
+            store_views: store(store_ok),
+            iceberg_export: Vec::new(),
+        }
+    }
+
     #[test]
     fn any_parity_failure_fails_the_exit_code_but_keeps_the_report() {
-        let ok = report(Sections {
-            compiled_dag: Vec::new(),
-            worker_pool: Vec::new(),
-            store_views: store(true),
-            iceberg_export: Vec::new(),
-        });
+        let ok = report(sections(true));
         assert!(ok.parity_ok);
         assert_eq!(ok.exit_code(), 0);
-        let bad = report(Sections {
-            compiled_dag: Vec::new(),
-            worker_pool: Vec::new(),
-            store_views: store(false),
-            iceberg_export: Vec::new(),
-        });
+        let bad = report(sections(false));
         assert!(!bad.parity_ok);
         assert_eq!(
             bad.parity_failures,
             ["store_views", "store_views:trial 1: injected"]
         );
         assert_eq!(bad.exit_code(), 3);
+        assert!(markdown(&bad).contains("Parity failed"));
         // The failing report still serializes in full.
         let json = serde_json::to_value(&bad).unwrap();
         assert_eq!(json["parity_ok"], false);

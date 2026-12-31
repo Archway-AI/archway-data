@@ -28,6 +28,15 @@ pub fn manifest(
     connectors: &[&str],
     store_mode: &str,
 ) -> Result<StoreManifest, String> {
+    let doc = manifest_document(root, connectors, store_mode)?;
+    parse_manifest_bytes(&serde_json::to_vec(&doc).map_err(err)?).map_err(err)
+}
+
+pub(crate) fn manifest_document(
+    root: &Path,
+    connectors: &[&str],
+    store_mode: &str,
+) -> Result<Value, String> {
     let exe = std::env::current_exe().map_err(err)?;
     let connector = |name: &str| {
         json!({
@@ -39,14 +48,13 @@ pub fn manifest(
             "transform":{"dbt_package":"bench","analytics_database_filename":format!("{name}.duckdb")}
         })
     };
-    let doc = json!({
+    Ok(json!({
         "schema":"archway.sync-manifest/2","merchant_id":"bench",
         "work_root":root.join("work"),"state_root":root.join("state"),"receipt_dir":root.join("receipts"),
         "dbt_packages_repo":root,"dbt_python":exe,"default_venv_python":exe,
         "connectors":connectors.iter().map(|c| connector(c)).collect::<Vec<_>>(),
         "store_views":{"enabled":true,"mode":store_mode}
-    });
-    parse_manifest_bytes(&serde_json::to_vec(&doc).map_err(err)?).map_err(err)
+    }))
 }
 
 /// Raw commerce DB: `orders` (n rows), `customers` (n/10), `line_items` (2n).
