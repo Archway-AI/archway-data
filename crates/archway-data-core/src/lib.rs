@@ -31,7 +31,10 @@ pub use fs_safe::{
     atomic_write_0600, read_regular_file_bounded, refuse_symlink, refuse_symlink_components,
     resolve_lenient,
 };
-pub use lock::{LOCK_SIDECAR_SUFFIX, OperationLock, lock_sidecar_path};
+pub use lock::{
+    ConnectorLock, LOCK_SIDECAR_SUFFIX, OperationLock, lock_sidecar_path,
+    validate_connector_lock_name,
+};
 pub use secrets::{
     FORBIDDEN_ENV_EXACT, FORBIDDEN_ENV_PREFIXES, KNOWN_DIAGNOSTIC_CODES, KNOWN_STATUS_LITERALS,
     PROTOCOL_FIXED_FIELDS, PROTOCOL_KEYS, REDACTED, SAFE_BASELINE_ENV, build_scoped_env,

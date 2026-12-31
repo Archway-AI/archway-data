@@ -14,6 +14,7 @@
 pub mod alerts;
 pub mod doctor;
 pub mod error;
+pub mod fleet;
 pub mod healthcheck;
 mod http;
 pub mod metrics;
@@ -27,6 +28,7 @@ pub mod telemetry;
 pub use alerts::{AlertManager, AlertOutcome, ReceiptPaths, write_sync_receipt};
 pub use doctor::{DoctorCheck, DoctorReport, DoctorSummary, run_doctor};
 pub use error::OpsError;
+pub use fleet::{FleetHealthReport, TenantHealthSummary, aggregate_fleet_health};
 pub use healthcheck::{
     EXIT_HEALTHY, EXIT_MISCONFIGURED, EXIT_UNHEALTHY, HealthOptions, HealthReport, healthcheck,
     healthcheck_from_env, healthcheck_manifest,

@@ -1,13 +1,13 @@
 use std::collections::{BTreeSet, HashMap};
 
 use archway_data_core::{read_regular_file_bounded, refuse_symlink_components};
-use archway_data_manifest::{
-    ConnectorKind, ConnectorSpec, MAX_MANIFEST_BYTES, StoreManifest, parse_strict_json,
-};
+use archway_data_manifest::{ConnectorKind, ConnectorSpec, StoreManifest, parse_strict_json};
 use archway_data_rest::{ExecutionOptions, RestSourceSpec};
 use archway_data_sql_source::SqlSourceSpec;
 
 use crate::OpsError;
+
+const MAX_SOURCE_SPEC_BYTES: usize = 256 * 1024;
 
 /// Parsed and validated source settings shared by doctor, connect and sync.
 pub enum NativeSpec {
@@ -25,7 +25,8 @@ impl NativeSpec {
             || OpsError::InvalidArgument(format!("invalid source spec for {}", conn.name));
         let path = conn.spec_path.as_deref().ok_or_else(invalid)?;
         refuse_symlink_components(path).map_err(|_| invalid())?;
-        let bytes = read_regular_file_bounded(path, MAX_MANIFEST_BYTES).map_err(|_| invalid())?;
+        let bytes =
+            read_regular_file_bounded(path, MAX_SOURCE_SPEC_BYTES).map_err(|_| invalid())?;
         let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
         let doc = parse_strict_json(text).map_err(|_| invalid())?;
         let source = match conn.kind {

@@ -16,7 +16,7 @@ pub use archway_data_core::BackfillOrder;
 pub const MANIFEST_SCHEMA_V1: &str = "archway.sync-manifest/1";
 /// `archway.sync-manifest/2`.
 pub const MANIFEST_SCHEMA_V2: &str = "archway.sync-manifest/2";
-/// Maximum manifest size in bytes (256 KiB).
+/// Maximum root manifest size in bytes (256 KiB).
 pub const MAX_MANIFEST_BYTES: usize = 262_144;
 
 /// Connector schedule: exactly one of `interval_seconds` / `cron`.
@@ -481,13 +481,19 @@ pub struct StoreManifest {
     pub dbt_python: Option<PathBuf>,
     /// Default connector interpreter.
     pub default_venv_python: Option<PathBuf>,
-    /// Max parallel connectors in `[1, 16]`.
+    /// Max parallel connectors in `[1, 16]`, or `[1, 128]` with connector shards.
     pub max_parallel_connectors: u32,
     #[serde(default, skip_serializing_if = "WorkerPoolSpec::is_default")]
     pub worker_pool: WorkerPoolSpec,
     /// Env var holding the alert webhook URL.
     pub alert_webhook_url_env: Option<String>,
-    /// Connectors (1..=64).
+    /// Resolved directory of connector shard files, when configured in v2.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connectors_dir: Option<PathBuf>,
+    /// Environment variable holding the optional PostgreSQL control-plane DSN.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ledger_dsn_env: Option<String>,
+    /// One to 64 inline connectors, or up to 1024 total with connector shards.
     pub connectors: Vec<ConnectorSpec>,
     /// Default destination.
     pub destination: DestinationSpec,
@@ -534,6 +540,7 @@ impl StoreManifest {
     pub fn secret_env_names(&self) -> Vec<String> {
         let mut names = std::collections::BTreeSet::new();
         names.insert("DOPPLER_TOKEN".to_string());
+        names.extend(self.ledger_dsn_env.iter().cloned());
         for c in &self.connectors {
             names.extend(c.required_env.iter().cloned());
             for target in &c.publish_targets {

@@ -9,7 +9,7 @@ use std::path::Path;
 
 use archway_data_core::{CoreError, LOCK_SIDECAR_SUFFIX, refuse_symlink_components};
 use archway_data_ledger::{LEDGER_FILENAME, LedgerError, SyncLedger};
-use archway_data_manifest::{DestinationSpec, StoreManifest};
+use archway_data_manifest::{DestinationSpec, StoreManifest, inspect_connector_shards};
 use rustix::fs::{Access, Mode, OFlags, access, open, statvfs};
 use serde::Serialize;
 
@@ -124,6 +124,7 @@ fn check_ledger(state: &Path) -> DoctorCheck {
 
 #[derive(Default)]
 struct LockAudit {
+    connector_lock_files: BTreeSet<String>,
     busy: usize,
     stale: usize,
     unsafe_files: usize,
@@ -149,6 +150,10 @@ impl LockAudit {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or_default();
+                // A released connector lock persists and may contain its last owner's PID.
+                if in_locks_dir && self.connector_lock_files.contains(file_name) {
+                    return Ok(());
+                }
                 let unexpected_marker = in_locks_dir && !file_name.ends_with(LOCK_SIDECAR_SUFFIX);
                 let target = file_name
                     .strip_suffix(LOCK_SIDECAR_SUFFIX)
@@ -239,7 +244,37 @@ pub fn run_doctor(manifest: &StoreManifest, env: &HashMap<String, String>) -> Do
     let state = check_root(&mut checks, "state_root", &manifest.state_root, true);
     check_root(&mut checks, "receipts_root", &manifest.receipt_dir, false);
 
-    let mut locks = LockAudit::default();
+    if let Some(dir) = &manifest.connectors_dir {
+        checks.push(match inspect_connector_shards(dir) {
+            Ok(count) => DoctorCheck::new(
+                "connectors_dir",
+                OK,
+                format!("{count} readable shard files"),
+            ),
+            Err(_) => DoctorCheck::new(
+                "connectors_dir",
+                FAIL,
+                "connector shards unreadable or invalid",
+            ),
+        });
+    }
+    if let Some(name) = &manifest.ledger_dsn_env {
+        let present = env.get(name).is_some_and(|value| !value.trim().is_empty());
+        checks.push(if present {
+            DoctorCheck::new("ledger_dsn_env", OK, format!("{name} present"))
+        } else {
+            DoctorCheck::new("ledger_dsn_env", FAIL, format!("{name} missing or empty"))
+        });
+    }
+
+    let mut locks = LockAudit {
+        connector_lock_files: manifest
+            .connectors
+            .iter()
+            .map(|c| format!("{}.lock", c.name))
+            .collect(),
+        ..Default::default()
+    };
     if state {
         checks.push(check_ledger(&manifest.state_root));
         locks.scan(&manifest.state_root.join("locks"), true);

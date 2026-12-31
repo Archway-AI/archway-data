@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use archway_data_core::lock_sidecar_path;
+use archway_data_core::{ConnectorLock, lock_sidecar_path};
 use archway_data_ledger::{LEDGER_FILENAME, SyncLedger};
 use archway_data_manifest::{DestinationSpec, StoreManifest, load_manifest};
 use archway_data_ops::{DoctorCheck, DoctorReport, run_doctor};
@@ -161,6 +161,7 @@ fn detects_orphaned_and_unsafe_locks_without_removing_them() {
     let locks = manifest.state_root.join("locks");
     fs::create_dir(&locks).unwrap();
     fs::write(locks.join("old.lock"), []).unwrap();
+    drop(ConnectorLock::acquire(&manifest.state_root, "shop").unwrap());
     let live = fs::File::create(lock_sidecar_path(&locks.join("shop.live"))).unwrap();
     fs2::FileExt::lock_shared(&live).unwrap();
     let report = run_doctor(&manifest, &env);
@@ -201,4 +202,56 @@ fn rejects_symlink_roots_and_missing_or_corrupt_ledger_without_repair() {
     fs::write(&path, b"invalid ledger").unwrap();
     assert_eq!(check(&run_doctor(&manifest, &env), "ledger").status, "fail");
     assert_eq!(fs::read(path).unwrap(), b"invalid ledger");
+}
+
+#[test]
+fn rechecks_configured_shards_and_control_plane_env_offline() {
+    let (_tmp, root) = temp_root();
+    let shards = root.join("sources");
+    fs::create_dir(&shards).unwrap();
+    let shard = shards.join("private-shard-name.json");
+    fs::write(
+        &shard,
+        shopify("shop", "https://example.myshopify.com").to_string(),
+    )
+    .unwrap();
+    let manifest = load_manifest(&write_manifest(
+        &root,
+        vec![],
+        json!({
+            "connectors_dir": "sources",
+            "ledger_dsn_env": "CONTROL_PLANE_DSN"
+        }),
+    ))
+    .unwrap();
+    let env = env(&[("CONTROL_PLANE_DSN", "fixture-dsn-value")]);
+    let healthy = run_doctor(&manifest, &env);
+    assert_eq!(check(&healthy, "connectors_dir").status, "ok");
+    assert!(
+        check(&healthy, "connectors_dir")
+            .message
+            .contains("1 readable shard")
+    );
+    assert_eq!(check(&healthy, "ledger_dsn_env").status, "ok");
+    assert!(
+        !serde_json::to_string(&healthy)
+            .unwrap()
+            .contains("fixture-dsn-value")
+    );
+
+    fs::remove_file(&shard).unwrap();
+    symlink(root.join("manifest.json"), &shard).unwrap();
+    for missing in [
+        HashMap::new(),
+        HashMap::from([("CONTROL_PLANE_DSN".into(), " ".into())]),
+    ] {
+        let report = run_doctor(&manifest, &missing);
+        assert_eq!(check(&report, "connectors_dir").status, "fail");
+        assert_eq!(check(&report, "ledger_dsn_env").status, "fail");
+        assert!(
+            !serde_json::to_string(&report)
+                .unwrap()
+                .contains("private-shard-name")
+        );
+    }
 }
