@@ -119,12 +119,12 @@ class BoundedTail(io.TextIOBase):
 
 def _rss_bytes():
     if sys.platform.startswith("linux"):
-        # After exec, ru_maxrss can still reflect the supervisor's memory use.
+        # VmHWM keeps temporary peaks since exec. ru_maxrss can include the supervisor.
         try:
             with open("/proc/self/status", "rb") as status:
                 for line in status:
-                    if line.startswith(b"VmRSS:"):
-                        kb, unit = line[len(b"VmRSS:") :].split()
+                    if line.startswith(b"VmHWM:"):
+                        kb, unit = line[len(b"VmHWM:") :].split()
                         if unit == b"kB" and kb.isdigit():
                             return int(kb) * 1024
                         break

@@ -19,11 +19,18 @@ pub struct DaemonLeases {
 }
 
 fn default_owner(env: &HashMap<String, String>) -> Result<String, CliError> {
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .ok()
-        .or_else(|| env.get("HOSTNAME").cloned())
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
-        .filter(|s| !s.trim().is_empty())
+    let nonempty = |s: &String| !s.trim().is_empty();
+    let read_host = |path: &str| std::fs::read_to_string(path).ok().filter(nonempty);
+    let host = read_host("/proc/sys/kernel/hostname")
+        .or_else(|| env.get("HOSTNAME").cloned().filter(nonempty))
+        .or_else(|| read_host("/etc/hostname"))
+        .or_else(|| {
+            let output = std::process::Command::new("hostname").output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            String::from_utf8(output.stdout).ok().filter(nonempty)
+        })
         .ok_or_else(|| CliError::failure("cannot determine hostname, set --lease-owner"))?;
     Ok(format!("{}-{}", host.trim(), std::process::id()))
 }
@@ -118,4 +125,15 @@ impl DaemonLeases {
         }
         result.map(Some)
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn default_owner_without_hostname_env() {
+    let owner = default_owner(&HashMap::new()).unwrap();
+    let host = owner
+        .strip_suffix(&format!("-{}", std::process::id()))
+        .unwrap();
+    assert!(!host.is_empty());
+    assert_eq!(host, host.trim());
 }

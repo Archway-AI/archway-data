@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -30,22 +31,38 @@ class RssTests(unittest.TestCase):
                 server.Server(io.BytesIO(b'{"op":"ping"}\n'), out).serve()
                 return json.loads(out.getvalue())["rss_bytes"]
 
-    def test_linux_reports_current_resident_bytes(self):
-        status = mock_open(read_data=b"VmHWM:\t 65536 kB\nVmRSS:\t  1234 kB\n")
-        self.assertEqual(self._ping_rss("linux", status), 1234 * 1024)
+    def test_linux_reports_peak_resident_bytes(self):
+        status = mock_open(read_data=b"VmHWM:\t 32768 kB\nVmRSS:\t  1234 kB\n")
+        self.assertEqual(self._ping_rss("linux", status), 32768 * 1024)
 
     def test_linux_falls_back_when_proc_is_unavailable(self):
         status = mock_open()
         status.side_effect = FileNotFoundError
         self.assertEqual(self._ping_rss("linux", status), 65536 * 1024)
 
-    def test_linux_falls_back_for_missing_or_malformed_rss(self):
-        for line in (b"VmSize: 8 kB", b"VmRSS:", b"VmRSS: bad kB", b"VmRSS: 5 MB", b"VmRSS: -1 kB"):
+    def test_linux_falls_back_for_missing_or_malformed_hwm(self):
+        for line in (b"VmRSS: 8 kB", b"VmHWM:", b"VmHWM: bad kB", b"VmHWM: 5 MB", b"VmHWM: -1 kB"):
             with self.subTest(line=line):
                 self.assertEqual(self._ping_rss("linux", mock_open(read_data=line)), 65536 * 1024)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux procfs")
+    def test_linux_peak_excludes_parent_and_retains_temporary_allocation(self):
+        parent = bytearray(96 * 1024 * 1024)
+        child = """
+import runpy, sys
+rss_bytes = runpy.run_path(sys.argv[1])["_rss_bytes"]
+before = rss_bytes()
+temporary = bytearray(48 * 1024 * 1024)
+del temporary
+print(before, rss_bytes())
+"""
+        output = subprocess.check_output([sys.executable, "-I", "-B", "-c", child, server.__file__])
+        before, after = map(int, output.split())
+        self.assertLess(before, len(parent))
+        self.assertGreater(after, before + 32 * 1024 * 1024)
+
     def test_macos_peak_is_already_in_bytes(self):
-        self.assertEqual(self._ping_rss("darwin", mock_open(read_data=b"VmRSS: 1234 kB")), 65536)
+        self.assertEqual(self._ping_rss("darwin", mock_open(read_data=b"VmHWM: 1234 kB")), 65536)
 
 
 class StrictJsonTests(unittest.TestCase):
