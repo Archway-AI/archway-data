@@ -297,7 +297,7 @@ async fn incremental_filter_template_binds_the_saved_watermark_on_the_wire() {
         RestSourceExecutor::sync(
             &spec,
             &Params::new(),
-            &db.path().join("db"),
+            &db.path().canonicalize().unwrap().join("db"),
             "raw",
             options(),
         )
