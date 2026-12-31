@@ -88,7 +88,7 @@ async fn klaviyo_filters_both_channels_and_resumes_each_cursor_with_lookback() {
         ),
     );
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("marketing.duckdb");
+    let path = dir.path().canonicalize().unwrap().join("marketing.duckdb");
     sync_pack(
         "klaviyo",
         app,
@@ -101,8 +101,8 @@ async fn klaviyo_filters_both_channels_and_resumes_each_cursor_with_lookback() {
     assert_eq!(
         filters["profiles"],
         [
-            "greater-or-equal(updated,1970-01-01T00:00:00Z)",
-            "greater-or-equal(updated,2025-01-02T03:55:00+04:00)",
+            "greater-than(updated,1970-01-01T00:00:00Z)",
+            "greater-than(updated,2025-01-02T03:55:00+04:00)",
         ]
     );
     assert_eq!(
@@ -125,7 +125,7 @@ async fn klaviyo_filters_both_channels_and_resumes_each_cursor_with_lookback() {
          CROSS JOIN klaviyo_fivetran.segment g
          WHERE p.state = 'OR' AND typeof(p.properties) = 'JSON'
            AND l.opt_in_process = 'double_opt_in' AND g.is_active AND NOT g.is_starred
-           AND m.integration_id = 'integration_demo' AND c.channel = 'email' AND s.channel = 'sms'
+           AND m.integration_id = 'integration_demo' AND s.id = 'sms_campaign_demo'
            AND c.name = 'Summer' AND c.status = 'Sent' AND NOT c.archived
            AND c.sent_at = TIMESTAMPTZ '2025-01-02 08:00:00+00' AND c.scheduled_at < c.sent_at
            AND typeof(c.archived) = 'BOOLEAN' AND typeof(e.datetime) = 'TIMESTAMP WITH TIME ZONE'
@@ -177,7 +177,7 @@ async fn meta_ads_requests_the_selected_account_and_preserves_purchase_roas() {
         },
     );
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("marketing.duckdb");
+    let path = dir.path().canonicalize().unwrap().join("marketing.duckdb");
     let env = Params::from([
         ("META_ADS_ACCOUNT_ID".into(), " 42 ".into()),
         ("META_ADS_ACCESS_TOKEN".into(), "offline-placeholder".into()),

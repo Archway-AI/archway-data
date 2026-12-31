@@ -29,13 +29,13 @@ fn klaviyo_entity(view: &str, grain: &str, columns: &[(&str, &str)]) -> EntityBl
         .alias("updated_at", "updated")
 }
 
-fn klaviyo_incremental(stream: StreamBlueprint, field: &str) -> StreamBlueprint {
+fn klaviyo_incremental(stream: StreamBlueprint, field: &str, operator: &str) -> StreamBlueprint {
     stream
         .query(&[("sort", field)])
         .incremental(IncrementalSpec {
             cursor_field: format!("attributes.{field}"),
             cursor_param: "filter".into(),
-            cursor_template: Some(format!("greater-or-equal({field},{})", "{{cursor}}")),
+            cursor_template: Some(format!("{operator}({field},{})", "{{cursor}}")),
             cursor_location: CursorLocation::QueryParam,
             cursor_format: CursorFormat::Iso8601,
             lookback_seconds: 300,
@@ -55,7 +55,6 @@ fn klaviyo_campaigns(name: &str, view: &str, channel: &str) -> StreamBlueprint {
                 ("attributes.name", "name"),
                 ("attributes.status", "status"),
                 ("attributes.archived", "archived"),
-                ("attributes.channel", "channel"),
                 ("attributes.send_time", "send_time"),
                 ("attributes.scheduled_at", "scheduled_at"),
                 ("attributes.created_at", "created_at"),
@@ -70,7 +69,7 @@ fn klaviyo_campaigns(name: &str, view: &str, channel: &str) -> StreamBlueprint {
         .alias("send_time", "sent_at")
         .deletes("Keep the archive flag on returned campaigns. Absence does not imply deletion."),
         json!({"type":"campaign","id":format!("{view}_demo"),"attributes":{
-            "name":"Summer","status":"Sent","archived":false,"channel":channel,
+            "name":"Summer","status":"Sent","archived":false,
             "send_time":"2025-01-02T08:00:00Z","scheduled_at":"2025-01-01T20:00:00Z",
             "created_at":"2025-01-01T00:00:00Z","updated_at":"2025-01-02T08:00:00Z"}}),
     )
@@ -252,13 +251,13 @@ pub(super) fn klaviyo() -> ErdBlueprint {
         },
         vec![
             metrics,
-            klaviyo_incremental(profiles, "updated"),
+            klaviyo_incremental(profiles, "updated", "greater-than"),
             klaviyo_campaigns("campaigns", "campaign", "email"),
             klaviyo_campaigns("sms_campaigns", "sms_campaign", "sms"),
             flows,
             lists,
             segments,
-            klaviyo_incremental(events, "datetime"),
+            klaviyo_incremental(events, "datetime", "greater-or-equal"),
         ],
         vec![
             improvement(
