@@ -37,10 +37,15 @@ Each directory under `crates/` has the prefix `archway-data-`.
 | ledger | SQLite state and backfill chunks |
 | worker | Python pool and subprocess supervision |
 | engine | DuckDB transforms, store views, and reconciliation |
+| rest | Declarative REST and GraphQL ingestion, built-in packs, and Connector Studio |
+| sql-source | Native PostgreSQL and MySQL/MariaDB snapshots and PostgreSQL CDC |
 | ops | Health, probes, metrics, alerts, and scaffolding |
 | destinations | Publication routing and writers |
+| transports | Live database, warehouse, and object-storage network transports |
+| lakehouse | S3/R2/MinIO and GCS object-store clients, Iceberg REST Catalog v1 client, and remote Iceberg publisher |
 | ui | Read-only dashboard |
 | mcp | Agent tools over stdio and HTTP |
+| bench | Release benchmark suite with value-level parity checks |
 | cli | Commands, scheduling, and daemon lifecycle |
 
 The Python RPC server lives in `python/archway_data_worker/`. Check the

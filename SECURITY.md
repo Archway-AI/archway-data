@@ -2,9 +2,9 @@
 
 ## Supported versions
 
-During the 0.1 preview, report issues against the current main branch. Once
-0.1.0 ships, the latest patch in the 0.1 series receives security fixes.
-Older patches, forks, and third-party connector packages have no backport
+The latest patch release in the `0.2.x` series (`v0.2.1` is live) and the
+current `main` branch receive security fixes. Older minor series, earlier
+patches, forks, and third-party connector packages have no backport
 commitment.
 
 ## Report a vulnerability privately

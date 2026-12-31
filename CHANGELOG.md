@@ -5,6 +5,22 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- REST and GraphQL connectors retry throttled requests, stream bulk exports in
+  bounded JSONL batches with cross-origin download isolation, and accept custom
+  OAuth headers and optional credentials scrubbed from output. (#11)
+- Offline Shopify starter manifest, GraphQL source spec, and synthetic order
+  fixtures alongside refreshed public connector and self-hosting guides. (#10)
+
+### Fixed
+
+- MCP initialization and HTTP health responses report the `archway-data`
+  package version. (#10)
+- Bulk export jobs enforce connect and read timeouts, remaining job deadlines,
+  record limits, and cursor preservation on truncation. PostgreSQL lease
+  migration checks for the nonce column before taking a migration lock. (#11)
+
 ## [0.2.1] - 2026-12-31
 
 ### Fixed
@@ -122,7 +138,7 @@ Initial Apache-2.0 open-source release of Archway Data (`archway-data`).
   `CVE-2026-119375` / `RUSTSEC-2026-0459`) and test-only `rsa` `0.10`
   (resolving `RUSTSEC-2023-0071`); verified `cargo-deny` clean across all 15
   workspace crates (`advisories ok, bans ok, licenses ok, sources ok`).
-- Qualified at 110,000–138,000 rows/s for PostgreSQL `COPY`, a 30+ hour
+- Qualified at 110,000 to 138,000 rows/s for PostgreSQL `COPY`, a 30+ hour
   two-tenant shadow soak (631,000+ committed rows, zero failures), live
   zero-Python `rest_source` + Hive ZSTD Parquet Lake dogfooding, and
   623/623 Rust + 20/20 Python tests passing on Linux and macOS CI.

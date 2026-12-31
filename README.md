@@ -1,6 +1,87 @@
 # Archway Data (`archway-data`)
 
+[![CI](https://github.com/Archway-AI/archway-data/actions/workflows/ci.yml/badge.svg)](https://github.com/Archway-AI/archway-data/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Release v0.2.1](https://img.shields.io/badge/Release-v0.2.1-0f766e.svg)](https://github.com/Archway-AI/archway-data/releases/tag/v0.2.1)
+[![Rust + DuckDB](https://img.shields.io/badge/Engine-Rust%20%2B%20DuckDB-dea584.svg)](Cargo.toml)
+
 > **The `uv` of Airbyte:** A single-binary Apache-2.0 Rust ELT engine + warm `dlt` Python worker pool + embedded DuckDB compiled-DAG executor and reconciliation engine. Zero Docker-per-connector overhead, zero JVM/Temporal/Kubernetes sprawl, zero MAR tax.
+
+```mermaid
+flowchart LR
+  REST["Native REST and GraphQL (rest_source)"] --> BIN["archway-data (Rust binary)"]
+  SQL["Native SQL and CDC (sql_source)"] --> BIN
+  DLT["Warm dlt Python Pool (worker-rpc/1)"] --> BIN
+  BIN <--> LEDGER["SQLite WAL Ledger and Locks"]
+  BIN --> DUCK["Embedded DuckDB (compiled-dag/1 and reconcile)"]
+  DUCK --> DEST["Destinations (DuckDB, Iceberg, DuckLake, Postgres, BigQuery, ClickHouse, Snowflake, Parquet)"]
+  BIN --> OPS["Read-Only UI and MCP Server (2024-11-05)"]
+```
+
+## Install
+
+### Prebuilt binaries (`v0.2.1`)
+
+Download a verified [v0.2.1 release archive](https://github.com/Archway-AI/archway-data/releases/tag/v0.2.1) and place `archway-data` on your `PATH`. Linux binaries require glibc 2.36 or newer (Debian 12+, Ubuntu 24.04+).
+
+macOS (Apple Silicon, `aarch64-apple-darwin`):
+
+```sh
+curl -fsSLO https://github.com/Archway-AI/archway-data/releases/download/v0.2.1/archway-data-v0.2.1-aarch64-apple-darwin.tar.gz
+tar -xzf archway-data-v0.2.1-aarch64-apple-darwin.tar.gz
+./archway-data --help
+```
+
+Linux x86_64 (`x86_64-unknown-linux-gnu`):
+
+```sh
+curl -fsSLO https://github.com/Archway-AI/archway-data/releases/download/v0.2.1/archway-data-v0.2.1-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf archway-data-v0.2.1-x86_64-unknown-linux-gnu.tar.gz
+./archway-data --help
+```
+
+Linux arm64 (`aarch64-unknown-linux-gnu`):
+
+```sh
+curl -fsSLO https://github.com/Archway-AI/archway-data/releases/download/v0.2.1/archway-data-v0.2.1-aarch64-unknown-linux-gnu.tar.gz
+tar -xzf archway-data-v0.2.1-aarch64-unknown-linux-gnu.tar.gz
+./archway-data --help
+```
+
+Verify archive checksums against [SHA256SUMS.txt](https://github.com/Archway-AI/archway-data/releases/download/v0.2.1/SHA256SUMS.txt). On macOS or Linux with Homebrew, download [archway-data.rb](https://github.com/Archway-AI/archway-data/releases/download/v0.2.1/archway-data.rb) and run `brew install --formula ./archway-data.rb`.
+
+### Build with Cargo
+
+Requires Rust stable (edition 2024) and a C++ compiler for bundled DuckDB.
+
+```sh
+cargo install --git https://github.com/Archway-AI/archway-data --tag v0.2.1 --locked archway-data-cli
+```
+
+From a local clone:
+
+```sh
+cargo install --path crates/archway-data-cli --locked
+```
+
+### Run with Docker
+
+```sh
+docker compose -f docker-compose.quickstart.yml run --rm archway-data --help
+```
+
+## Quickstart
+
+Run the 60-second offline Shopify starter demo from a repository clone. No credentials or network calls are required.
+
+```sh
+git clone https://github.com/Archway-AI/archway-data.git
+cd archway-data
+archway-data validate --manifest fixtures/shopify-starter-manifest.example.json
+archway-data test-connector --spec fixtures/sources/shopify.rest.json --fixtures fixtures/shopify
+```
+
+`validate` checks the manifest and GraphQL spec. `test-connector` replays synthetic Shopify order fixtures twice into a temporary DuckDB database and merges `orders` on `id`, so both runs report one row. See [Configure and test a connector](docs/connectors.md) to point the starter at a live shop or scaffold a project with `archway-data init`.
 
 ## Why Archway Data?
 
@@ -8,7 +89,7 @@
 - **Warm persistent `dlt` worker pool (`archway.worker-rpc/1`):** Eliminates cold Python + `dlt` import overhead across ticks and chunks while keeping full compatibility with every `dlt` source and all 13 Archway Commerce Packs (`shopify`, `klaviyo`, `meta_ads`, `stripe`, `google_ads`, `postgres`, `recharge`, `gorgias`, `okendo`, `search_console`, `bigquery_export`, `judgeme`, `richpanel`) plus arbitrary `dlt_source` connectors.
 - **Zero-Python warm transforms (`archway.compiled-dag/1`):** Executes pre-compiled dbt SQL DAGs natively in Rust + embedded DuckDB with `sql_sha256` and AST read-only verification (`SET enable_external_access = false`) and atomic `0600` swaps. Models build in one transaction, and a deterministic DAG whose raw inputs, DAG and published analytics database are byte-for-byte unchanged is skipped (`skip_if_unchanged`, on by default; `--no-skip-unchanged` forces a rebuild).
 - **Built-in accounting-grade parity (`archway-data reconcile`):** Read-only `row_count_parity`, exact `Decimal` `money_parity`, and `sql_equality` with secret-free receipts and stateful webhook alerting.
-- **Zero-migration drop-in upgrade:** Reads and writes the exact same `archway.sync-manifest/2`, SQLite WAL ledger v2, `compiled-dag.json`, and receipt files as Python `archway-sync` v2.
+- **Stable on-disk contracts:** Reads and writes versioned `archway.sync-manifest/2` manifests, SQLite WAL v2 ledgers, `compiled-dag.json` transform graphs, and JSON receipts.
 
 ## Native connectors
 
@@ -78,7 +159,7 @@ Set `--lease-owner` to choose an ID or enable local SQLite leases.
 
 Supply credentials through the environment variables named by each destination. BigQuery reads a Google credential JSON document. Remote Iceberg reads a JSON document with `catalog_token`, `catalog_warehouse`, `s3_access_key_id`, `s3_secret_access_key`, `s3_session_token`, `s3_region`, `s3_endpoint`, `s3_addressing`, `gcs_token` and `gcs_endpoint` (unknown keys are refused). Every endpoint must be `https://`. `publish --live` exit codes: `0` published; `1` transport failure, unknown commit outcome (retry with the same `--publish-id`), conflict, parity or I/O failure; `2` invalid configuration or credential document, symlink or unsupported input; `3` missing credentials or no transport for this destination. Errors and receipts are scrubbed of every credential value.
 
-`sync`, `backfill` and `daemon` still load only into `duckdb` destinations. The `file://` Iceberg catalog is an archway-data extension; Python `archway-sync` v2 rejects that manifest spelling.
+`sync`, `backfill`, and `daemon` load into local `duckdb` destinations. Use `publish` or `publish_targets` to write to remote warehouses and lakehouse catalogs.
 
 Add [`publish_targets`](docs/connectors.md#publish-after-sync) to a DuckDB connector to publish after a successful sync.
 DuckDB snapshots measure net row growth separately from the loaded row count.
@@ -109,4 +190,4 @@ The repository hygiene test checks public files and filenames for private identi
 
 ## License
 
-Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
