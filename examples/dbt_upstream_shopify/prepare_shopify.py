@@ -6,6 +6,14 @@ from pathlib import Path
 
 import duckdb
 
+
+def require_one_update(table: str, count: int) -> None:
+    if count != 1:
+        raise RuntimeError(
+            f"Expected to update 1 row in src_shopify.{table} for order 1006, updated {count}"
+        )
+
+
 source = Path(os.environ["DEMO_WORK_DIR"]) / "duckdb" / "shopify_raw.duckdb"
 reporting = Path(os.environ["SHOPIFY_DUCKDB"])
 shutil.copyfile(source, reporting)
@@ -21,6 +29,7 @@ with duckdb.connect(reporting, config={"storage_compatibility_version": "v1.4.0"
         where order_id = 1006 and price * quantity = 24
         """
     )
+    require_one_update("order_line_items", db.fetchone()[0])
     db.execute(
         """
         update src_shopify.orders
@@ -29,6 +38,7 @@ with duckdb.connect(reporting, config={"storage_compatibility_version": "v1.4.0"
         where id = 1006 and total_tax = 0
         """
     )
+    require_one_update("orders", db.fetchone()[0])
     db.execute(
         """
         update src_shopify.transactions
@@ -36,4 +46,5 @@ with duckdb.connect(reporting, config={"storage_compatibility_version": "v1.4.0"
         where order_id = 1006 and kind = 'SALE'
         """
     )
+    require_one_update("transactions", db.fetchone()[0])
     db.execute("COMMIT")
