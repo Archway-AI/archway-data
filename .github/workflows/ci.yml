@@ -129,10 +129,12 @@ jobs:
           python3.12 -m venv "$RUNNER_TEMP/dbt-venv"
           "$RUNNER_TEMP/dbt-venv/bin/python" -m pip install -r "$DBT_PROJECT_DIR/requirements.txt"
           echo "$RUNNER_TEMP/dbt-venv/bin" >> "$GITHUB_PATH"
-          echo "DEMO_WORK_DIR=$RUNNER_TEMP/demo/work" >> "$GITHUB_ENV"
-          echo "DBT_TARGET_DUCKDB=$RUNNER_TEMP/commerce.duckdb" >> "$GITHUB_ENV"
-          echo "SHOPIFY_DUCKDB=$RUNNER_TEMP/upstream_shopify.duckdb" >> "$GITHUB_ENV"
-          echo "STRIPE_DUCKDB=$RUNNER_TEMP/upstream_stripe.duckdb" >> "$GITHUB_ENV"
+          {
+            echo "DEMO_WORK_DIR=$RUNNER_TEMP/demo/work"
+            echo "DBT_TARGET_DUCKDB=$RUNNER_TEMP/commerce.duckdb"
+            echo "SHOPIFY_DUCKDB=$RUNNER_TEMP/upstream_shopify.duckdb"
+            echo "STRIPE_DUCKDB=$RUNNER_TEMP/upstream_stripe.duckdb"
+          } >> "$GITHUB_ENV"
       - name: Run the offline demo and probes with an empty environment
         run: |
           set -euo pipefail
