@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod receipts;
+pub mod setup;
 
 use archway_data_core::secrets::{KNOWN_STATUS_LITERALS, scrub_str, secret_variants};
 use archway_data_ledger::{LedgerError, SyncLedger, parse_iso_utc};

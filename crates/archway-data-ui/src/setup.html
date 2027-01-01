@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="archway-csrf" content="{{CSRF_TOKEN}}">
+<title>Guided setup · Archway Data</title>
+<style>
+:root {
+  --paper:#faf9f6; --ink:#211f1b; --surface:#f3f0e9; --amber:#bd570d;
+  --line:#e0dbd1; --muted:#675f58; --good:#226143; --bad:#a4371d;
+  font:15px/1.5 system-ui,sans-serif; font-variant-numeric:tabular-nums;
+  background:var(--paper); color:var(--ink); overflow-wrap:anywhere;
+}
+* { box-sizing:border-box }
+body,h1,h2,p,ol,fieldset,input { margin:0 }
+[hidden] { display:none !important }
+main,.bar { width:min(950px,92%); margin:auto }
+header { border-bottom:1px solid var(--line) }
+.bar,.brand,.row,.actions,.choice,.badge,li { display:flex; align-items:center; gap:12px }
+.bar,.row,.actions { justify-content:space-between; flex-wrap:wrap }
+.bar { padding:18px 0 }
+.brand { font-weight:650; letter-spacing:-.03em; font-size:18px }
+.brand span { color:var(--muted); border-left:1px solid var(--line); padding-left:12px; font-size:13px; font-weight:450; letter-spacing:0 }
+svg { color:var(--amber) }
+main { padding:30px 0 45px }
+ol { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; padding:0 0 30px }
+li { gap:9px; font-size:14px; font-weight:550; color:var(--muted); border-bottom:3px solid var(--line); padding:0 0 12px }
+li b { width:25px; line-height:25px; text-align:center; border-radius:50%; background:var(--surface); font-size:13px }
+[aria-current=step] { color:var(--ink); border-color:var(--amber) }
+[aria-current=step] b { color:white; background:#a5480a }
+.done { border-color:var(--good) }
+.done b,.badge.good { background:#e2eee2; color:var(--good) }
+fieldset { padding:0; border:none; min-width:0 }
+h1 { font:normal clamp(32px,5vw,46px)/1.16 Georgia,serif; letter-spacing:-.04em; margin-bottom:8px }
+h2,.title { font-size:16px; font-weight:630; letter-spacing:-.02em }
+p,small { color:var(--muted) }
+p,button,input { font-size:14px }
+small { font-size:13px }
+button,input { font:inherit; color:inherit; border:1px solid #beb5a8; background:white; border-radius:7px; padding:9px 14px }
+button { font-weight:550; cursor:pointer }
+button:hover,.choice:hover { background:var(--surface) }
+button.primary { background:var(--ink); color:white; border-color:var(--ink); padding-inline:20px }
+button.primary:hover { background:#493e34 }
+fieldset:disabled button { opacity:.65; cursor:wait }
+:focus-visible { outline:3px solid #995000; outline-offset:3px }
+h1:focus { outline:none }
+#merchant { width:min(100%,370px); display:block; margin:7px 0 4px }
+.block { margin-top:24px }
+#bundles,#packs { display:grid; gap:10px; margin-top:10px; grid-template-columns:repeat(2,minmax(0,1fr)) }
+#bundles button { text-align:left; padding:16px 18px; border-color:var(--line); border-radius:12px }
+#bundles small { display:block; margin-top:4px; font-weight:400 }
+#packs { grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px }
+.choice { padding:11px 14px; cursor:pointer; background:white; border:1px solid var(--line); border-radius:8px; gap:9px; font-size:14px; font-weight:550 }
+.choice small { margin-left:auto; font-weight:400 }
+input[type=checkbox] { accent-color:#a5480a; width:16px; height:16px; flex-shrink:0; cursor:pointer }
+#bundles [aria-pressed=true],.choice:has(:checked) { border-color:var(--amber); background:#fff4e8 }
+.badge { display:inline-flex; gap:7px; padding:4px 11px; background:var(--surface); border-radius:32px; font-size:13px; font-weight:600 }
+.badge::before { content:""; width:7px; height:7px; border-radius:50%; background:currentColor }
+.bad,#error { color:var(--bad) }
+.badge.bad,#error:not(:empty) { background:#f8e6dc }
+.panel { margin-top:18px; background:var(--surface); border:1px solid var(--line); border-radius:12px; overflow:hidden }
+.panel h2,.item { padding:13px 18px }
+.item { background:white }
+.item + .item,h2 + .item { border-top:1px solid var(--line) }
+.field { display:grid; grid-template-columns:1fr 1fr; gap:8px 24px; align-items:center }
+.field input { width:100%; min-width:0; font-size:16px }
+.field code { display:block; font-size:13px; font-weight:600; margin-bottom:5px }
+.field small { margin-right:8px }
+.field p,.item p { margin-top:5px }
+.actions { margin-top:22px; border-top:1px solid var(--line); padding:16px 0 }
+.actions .primary { margin-left:auto }
+#create { position:sticky; bottom:0; background:var(--paper) }
+#wizard:disabled #create { position:static }
+#message,#error:not(:empty) { padding:12px 16px; border-radius:8px; margin:12px 0 }
+#message { position:sticky; top:8px; background:var(--surface); border:1px solid var(--line); color:var(--ink) }
+#message:empty { display:none }
+#project { margin-bottom:12px }
+#summary { margin-top:14px; font-weight:600; color:var(--ink) }
+.command { display:block; padding:12px 16px; background:var(--ink); color:white; border-radius:7px; margin:10px 0 18px; white-space:pre-wrap }
+@media (max-width:750px) {
+  #packs { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .field { grid-template-columns:minmax(0,1fr) }
+  li { font-size:12px; flex-direction:column; gap:5px }
+  .choice { flex-wrap:wrap; padding:10px; gap:6px }
+  .choice small { width:100%; padding-left:22px }
+  .bar { gap:6px }
+  .brand { gap:8px; font-size:16px }
+  .brand span { padding-left:8px }
+  main { padding-top:20px }
+  ol { padding-bottom:22px }
+}
+@media (max-width:550px) {
+  #bundles { grid-template-columns:1fr }
+  .bar>.badge { display:none }
+  .actions button { flex:1 0 auto; padding-inline:10px }
+  #create { gap:8px; padding-block:10px }
+  #create p { font-size:13px }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="brand">
+      <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true">
+        <path fill="none" stroke="currentColor" stroke-width="4" d="M3 28V15a12 12 0 0 1 24 0v13M10 28V15a5 5 0 0 1 10 0v13"/>
+      </svg>
+      Archway Data <span>Guided setup</span>
+    </div>
+    <span class="badge good">Local only</span>
+  </div>
+</header>
+<main>
+  <ol aria-label="Setup progress">
+    <li><b>1</b> Connectors</li>
+    <li><b>2</b> Credentials</li>
+    <li><b>3</b> Test</li>
+    <li><b>4</b> First sync</li>
+  </ol>
+  <p id="project" hidden></p>
+  <p id="message" role="status"></p>
+  <p id="error" role="alert" tabindex="-1"></p>
+  <fieldset id="wizard">
+    <section hidden>
+      <h1 tabindex="-1">Choose connectors</h1>
+      <p>Give your store an ID. Start with a Shopify bundle or pick individual connectors.</p>
+      <div class="block">
+        <label class="title" for="merchant">Merchant ID</label>
+        <input id="merchant" placeholder="my-store" maxlength="64" required pattern="[a-zA-Z0-9][a-zA-Z0-9_\-]*" aria-describedby="hint">
+        <small id="hint">Start with a letter or number. Use up to 64 letters, numbers, hyphens or underscores.</small>
+      </div>
+      <h2 class="block">Shopify bundles</h2>
+      <div id="bundles"></div>
+      <div class="block row"><h2>All connectors</h2><span class="badge" id="count" role="status"></span></div>
+      <div id="packs"></div>
+      <div class="actions" id="create">
+        <p>Archway will use the directory you chose on the command line.</p>
+        <button class="primary" id="init">Create project</button>
+      </div>
+    </section>
+    <section hidden>
+      <h1 tabindex="-1">Configure credentials</h1>
+      <p>Use read-only credentials. Archway saves them in a local <code>.env</code> file that only your user can read or write. Leave a configured field blank to keep its value.</p>
+      <div id="fields"></div>
+      <div class="actions"><button class="primary" id="save">Save and continue</button></div>
+    </section>
+    <section hidden>
+      <h1 tabindex="-1">Test connections</h1>
+      <p>Send a read-only request to each service to check access before syncing data.</p>
+      <div id="checks" class="panel" aria-live="polite"></div>
+      <div class="actions">
+        <button id="edit">Edit credentials</button>
+        <button class="primary" id="test">Test connections</button>
+        <button class="primary" id="next" hidden>Continue to first sync</button>
+      </div>
+    </section>
+    <section hidden>
+      <h1 tabindex="-1" id="sync-title">Run first sync</h1>
+      <p id="sync-intro">Load data into your local DuckDB project. Large stores can take a few minutes.</p>
+      <div id="results" class="panel"></div>
+      <p id="summary" role="status"></p>
+      <div class="actions" id="sync-actions">
+        <button id="back">Back to tests</button>
+        <button class="primary" id="sync">Run first sync</button>
+      </div>
+      <div class="block" id="commands" hidden>
+        <h2>View the live dashboard</h2>
+        <p>Stop setup with Ctrl+C to free the port. Load the project's <code>.env</code> into your environment for credential checks, then start the read-only dashboard.</p>
+        <code class="command" id="ui-command"></code>
+        <h2>Keep data up to date</h2>
+        <p>In another terminal, load the project's <code>.env</code> into the daemon environment before starting scheduled syncs.</p>
+        <code class="command" id="daemon-command"></code>
+      </div>
+    </section>
+  </fieldset>
+  <noscript>Enable JavaScript to use guided setup.</noscript>
+</main>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const csrf = document.querySelector('meta[name="archway-csrf"]').content;
+let catalog, project;
+
+function node(tag, text, style = '') {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  element.className = style;
+  return element;
+}
+function nameOf(id) {
+  const brands = {github:'GitHub',hubspot:'HubSpot',posthog:'PostHog',tiktok_ads:'TikTok Ads',ga4:'Google Analytics 4'};
+  return brands[id] ?? id.split('_').map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
+}
+function show(step) {
+  byId('error').textContent = '';
+  document.querySelectorAll('li').forEach((item, i) => {
+    item.classList.toggle('done', i + 1 < step);
+    item.setAttribute('aria-current', i + 1 === step ? 'step' : 'false');
+  });
+  document.querySelectorAll('section').forEach((section, i) => section.hidden = i + 1 !== step);
+  document.querySelector('section:not([hidden]) h1').focus({preventScroll:true});
+  window.scrollTo(0,0);
+}
+async function api(action, body) {
+  const options = {cache:'no-store', redirect:'error'};
+  if (body) {
+    options.method = 'POST';
+    options.headers = {'Content-Type':'application/json','X-Archway-Csrf':csrf};
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch('/api/setup/' + action, options);
+  const result = await response.json().catch(() => null);
+  if (response.status === 409) throw new Error('Another setup action is running. Wait for it to finish, then retry.');
+  if (response.status === 403) throw new Error('Setup access expired. Reload this page from the local setup address.');
+  if (response.status === 413) throw new Error('The request exceeds 64 KiB. Check the size of the values you entered.');
+  if (!response.ok || !result) throw new Error(result?.error || 'Setup could not complete this request. Check the local server and retry.');
+  return result;
+}
+async function run(message, action) {
+  byId('error').textContent = '';
+  byId('wizard').disabled = true;
+  byId('message').textContent = message;
+  try {
+    await action();
+  } catch (error) {
+    byId('error').textContent = error instanceof TypeError ? 'Cannot reach setup. Check that the local server is running and reload.' : error.message;
+    byId('error').focus();
+  } finally {
+    byId('message').textContent = '';
+    byId('wizard').disabled = false;
+  }
+}
+function selected() {
+  return Array.from(byId('packs').querySelectorAll(':checked'), input => input.value);
+}
+function updateSelection() {
+  const names = selected();
+  byId('count').textContent = names.length + ' of ' + catalog.packs.length + ' selected';
+  catalog.bundles.forEach(({packs}, i) => {
+    byId('bundles').children[i].setAttribute('aria-pressed', names.length === packs.length && packs.every(name => names.includes(name)));
+  });
+}
+function choose() {
+  for (const {name,packs} of catalog.bundles) {
+    const button = node('button', name === 'shopify-subs' ? 'Shopify Subscriptions' : 'Shopify Growth', 'title');
+    button.append(node('small',packs.map(nameOf).join(', ')));
+    button.onclick = () => {
+      for (const input of byId('packs').querySelectorAll('input')) input.checked = packs.includes(input.value);
+      updateSelection();
+    };
+    byId('bundles').append(button);
+  }
+  for (const pack of catalog.packs.slice().sort((a,b) => a.name.localeCompare(b.name))) {
+    const label = node('label',nameOf(pack.name),'choice');
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.value = pack.name;
+    label.prepend(input);
+    label.append(node('small',pack.stream_count + (pack.stream_count === 1 ? ' stream' : ' streams')));
+    byId('packs').append(label);
+  }
+  byId('packs').onchange = updateSelection;
+  updateSelection();
+  show(1);
+}
+function credentials() {
+  const latest = project.latest_sync;
+  byId('project').hidden = false;
+  byId('project').textContent = [project.merchant_id, latest && 'Last sync ' + latest.status, latest?.wall_ms != null && latest.wall_ms + ' ms'].filter(Boolean).join(' · ');
+  const fields = byId('fields');
+  fields.replaceChildren();
+  const seen = new Set();
+  for (const name of project.connectors) {
+    const pack = catalog.packs.find(p => p.name === name);
+    if (!pack) throw new Error('This project contains a connector that guided setup does not support.');
+    const panel = node('div','','panel');
+    panel.append(node('h2',nameOf(name)));
+    for (const key of [...pack.required_env,...pack.optional_env]) {
+      if (seen.has(key)) {
+        panel.append(node('p', key + ' uses the same value as above.', 'item'));
+        continue;
+      }
+      seen.add(key);
+      const tenant = pack.vars[key];
+      const saved = project.env[key];
+      const required = pack.required_env.includes(key);
+      const label = node('label','','item field');
+      const caption = node('span','');
+      caption.append(node('code',key), node('small',required ? 'Required' : 'Optional'),
+        node('span',saved ? 'Configured' : 'Missing', 'badge' + (saved ? ' good' : required ? ' bad' : '')));
+      if (tenant?.description) caption.append(node('p',tenant.description));
+      const input = document.createElement('input');
+      input.type = tenant ? 'text' : 'password';
+      input.name = key;
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      input.autocapitalize = 'none';
+      input.placeholder = saved ? 'Leave blank to keep' : tenant?.example || '';
+      label.append(caption,input);
+      panel.append(label);
+    }
+    fields.append(panel);
+  }
+  show(2);
+}
+function results(id, items, render) {
+  const list = byId(id);
+  list.replaceChildren();
+  for (const item of items) {
+    const row = node('div','','item');
+    const headline = node('div','','row');
+    headline.append(node('strong',nameOf(item.name)));
+    row.append(headline);
+    const [status,style,detail] = render(item);
+    headline.append(node('span',status,'badge ' + style));
+    if (detail) row.append(node('p',detail));
+    if (item.error) row.append(node('p',item.error,'bad'));
+    list.append(row);
+  }
+}
+byId('init').onclick = () => {
+  const merchant = byId('merchant');
+  if (!merchant.reportValidity()) return;
+  run('Creating your project…', async () => {
+    const packs = selected();
+    if (!packs.length) throw new Error('Choose at least one connector.');
+    await api('init',{merchant_id:merchant.value,packs,force:false});
+    project = await api('status');
+    credentials();
+  });
+};
+byId('save').onclick = () => run('Checking credentials…', async () => {
+  const entries = {};
+  for (const input of byId('fields').querySelectorAll('input')) {
+    if (input.value) entries[input.name] = input.value;
+  }
+  if (Object.keys(entries).length) {
+    await api('env',{entries});
+    byId('fields').replaceChildren();
+  }
+  project = await api('status');
+  credentials();
+  const missing = catalog.packs.filter(p => project.connectors.includes(p.name)).flatMap(p => p.required_env).filter(key => !project.env[key]);
+  if (missing.length) throw new Error('Fill in the remaining required fields. ' + [...new Set(missing)].join(', '));
+  results('checks',project.connectors.map(name => ({name})),() => ['Ready','']);
+  byId('next').hidden = true;
+  byId('test').hidden = false;
+  show(3);
+});
+byId('edit').onclick = () => show(2);
+byId('test').onclick = () => run('Testing live connections…', async () => {
+  const {connectors} = await api('probe',{connectors:project.connectors});
+  results('checks',connectors,c => c.ok ? ['Connected','good'] : [
+    'Failed','bad',c.missing_env.length ? 'Add ' + c.missing_env.join(', ') + ' in Credentials.' : 'Check your account details and read permissions, then retry.'
+  ]);
+  const passed = connectors.length === project.connectors.length && connectors.every(c => c.ok);
+  byId('next').hidden = !passed;
+  byId('test').hidden = passed;
+  byId('test').textContent = 'Test again';
+  byId('checks').scrollIntoView({block:'nearest'});
+});
+byId('next').onclick = () => {
+  results('results',project.connectors.map(name => ({name})),() => ['Ready','']);
+  byId('summary').textContent = '';
+  byId('commands').hidden = true;
+  show(4);
+};
+byId('back').onclick = () => show(3);
+byId('sync').onclick = () => run('Syncing data… Keep this page open.', async () => {
+  const report = await api('sync',{connectors:project.connectors});
+  results('results',report.connectors,c => [
+    c.status, c.status === 'ok' ? 'good' : 'bad',
+    [(c.rows ?? 0).toLocaleString() + ' rows',c.wall_ms + ' ms','Schema ' + c.schema_status,'Parity ' + c.parity].join(' · ')
+  ]);
+  byId('summary').textContent = 'Sync ' + report.status + ' · ' + report.wall_ms + ' ms · Parity ' + report.parity;
+  byId('sync').textContent = 'Retry sync';
+  if (report.status === 'ok') {
+    byId('sync-title').textContent = 'First sync complete';
+    byId('sync-actions').hidden = byId('sync-intro').hidden = true;
+  }
+  byId('commands').hidden = false;
+  byId('ui-command').textContent = project.ui_command;
+  byId('daemon-command').textContent = project.daemon_command;
+  show(4);
+});
+run('Reading local project…', async () => {
+  [catalog,project] = await Promise.all([api('catalog'),api('status')]);
+  if (project.exists) credentials();
+  else choose();
+});
+</script>
+</body>
+</html>
