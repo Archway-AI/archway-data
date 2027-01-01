@@ -1,0 +1,23 @@
+dbt_commerce_smoke:
+  target: demo
+  outputs:
+    demo:
+      type: duckdb
+      path: "{{ env_var('DBT_TARGET_DUCKDB') }}"
+      threads: 1
+      attach:
+        - path: "{{ env_var('DEMO_WORK_DIR') }}/duckdb/shopify_raw.duckdb"
+          alias: raw_shopify
+          read_only: true
+        - path: "{{ env_var('DEMO_WORK_DIR') }}/duckdb/meta_ads_raw.duckdb"
+          alias: raw_meta_ads
+          read_only: true
+        - path: "{{ env_var('DEMO_WORK_DIR') }}/duckdb/google_ads_raw.duckdb"
+          alias: raw_google_ads
+          read_only: true
+        - path: "{{ env_var('DEMO_WORK_DIR') }}/duckdb/klaviyo_raw.duckdb"
+          alias: raw_klaviyo
+          read_only: true
+        - path: "{{ env_var('DEMO_WORK_DIR') }}/duckdb/stripe_raw.duckdb"
+          alias: raw_stripe
+          read_only: true

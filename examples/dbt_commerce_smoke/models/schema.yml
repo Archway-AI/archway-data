@@ -1,0 +1,54 @@
+version: 2
+
+models:
+  - name: stg_shopify_orders
+    columns:
+      - name: id
+        data_tests: [unique, not_null]
+
+  - name: stg_shopify_order_lines
+    columns:
+      - name: id
+        data_tests: [unique, not_null]
+      - name: order_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_shopify_orders')
+                field: id
+
+  - name: stg_shopify_refunds
+    columns:
+      - name: id
+        data_tests: [unique, not_null]
+
+  - name: stg_meta_ads_daily
+    columns:
+      - name: commerce_date
+        data_tests: [unique, not_null]
+
+  - name: stg_google_ads_daily
+    columns:
+      - name: commerce_date
+        data_tests: [unique, not_null]
+
+  - name: stg_klaviyo_events
+    columns:
+      - name: id
+        data_tests: [unique, not_null]
+
+  - name: stg_stripe_charges
+    columns:
+      - name: id
+        data_tests: [unique, not_null]
+
+  - name: mart_shopify_orders
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+
+  - name: fct_daily_commerce
+    columns:
+      - name: commerce_date
+        data_tests: [unique, not_null]

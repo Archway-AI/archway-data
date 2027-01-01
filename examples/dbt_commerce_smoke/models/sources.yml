@@ -1,0 +1,37 @@
+version: 2
+
+sources:
+  - name: src_shopify
+    database: raw_shopify
+    tables:
+      - name: orders
+      - name: order_line_items
+      - name: refunds
+      - name: order_line_refunds
+
+  - name: shopify_fivetran
+    database: raw_shopify
+    tables:
+      - name: order
+        quoting:
+          identifier: true
+
+  - name: src_meta_ads
+    database: raw_meta_ads
+    tables:
+      - name: insights
+
+  - name: src_google_ads
+    database: raw_google_ads
+    tables:
+      - name: campaign_stats
+
+  - name: src_klaviyo
+    database: raw_klaviyo
+    tables:
+      - name: events
+
+  - name: src_stripe
+    database: raw_stripe
+    tables:
+      - name: charges
