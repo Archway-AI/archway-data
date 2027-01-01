@@ -609,6 +609,130 @@ async fn postgres_stale_compat_views_drop_deepest_first_and_only_in_their_schema
         .unwrap();
 }
 
+#[tokio::test]
+#[ignore = "requires ARCHWAY_COMPAT_TEST_PORT for an isolated local PostgreSQL server"]
+async fn postgres_kept_compat_view_is_dropped_after_its_removed_dependent() {
+    let port: u16 = std::env::var("ARCHWAY_COMPAT_TEST_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let dsn = format!("postgresql://lease_test@127.0.0.1:{port}/postgres?sslmode=disable");
+    let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let transport = LivePostgresTransport::connect(&dsn, Default::default()).unwrap();
+    let spec = DestinationSpec::Postgres {
+        dsn_env: "PG_DSN".into(),
+        schema_prefix: "raw".into(),
+    };
+    let mut dest = PostgresDestination::from_spec(
+        &spec,
+        &BTreeMap::from([("PG_DSN".into(), dsn)]),
+        Some(Box::new(transport)),
+    )
+    .unwrap();
+    let provider = format!("shop_{}", rand::random::<u64>());
+    let source = dest.target_schema(&provider).unwrap();
+    let schema = format!("{provider}_fivetran");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("source.duckdb");
+    let publish = |id: i64| {
+        duckdb::Connection::open(&path).unwrap().execute_batch(&format!(
+            "CREATE OR REPLACE TABLE inventory_levels AS SELECT {id}::BIGINT AS id, 'batch' AS _archway_extracted_at"
+        )).unwrap();
+        DestinationPublishRequest::new(&provider, &path).with_publish_id(format!("run-{id}"))
+    };
+    let view = |name: &str| format!(r#""{schema}"."{name}""#);
+    // `v_parent` reads the replaced table; each child reads `v_parent`.
+    let plan = |children: &[&str]| {
+        let mut drops = vec![format!("DROP VIEW IF EXISTS {}", view("v_parent"))];
+        let mut creates = vec![format!(
+            r#"CREATE VIEW {} AS SELECT "id" FROM "{source}"."inventory_levels""#,
+            view("v_parent")
+        )];
+        for child in children {
+            drops.insert(0, format!("DROP VIEW IF EXISTS {}", view(child)));
+            creates.push(format!(
+                r#"CREATE VIEW {} AS SELECT "id" FROM {}"#,
+                view(child),
+                view("v_parent")
+            ));
+        }
+        CompatViewsPlan {
+            view_schema: schema.clone(),
+            schema_statement: format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#),
+            view_count: creates.len(),
+            drop_statements: drops,
+            create_statements: creates,
+        }
+    };
+    let views = async || -> Vec<String> {
+        client
+            .query(
+                "SELECT viewname::text FROM pg_views WHERE schemaname = $1 ORDER BY 1",
+                &[&schema],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+    };
+    let read = async |name: &str| -> i64 {
+        client
+            .query_one(&format!("SELECT id FROM {}", view(name)), &[])
+            .await
+            .unwrap()
+            .get(0)
+    };
+
+    dest.publish(&publish(1)).unwrap();
+    let receipt = dest
+        .publish(&publish(2).with_compat_views(Some(plan(&["v_child"]))))
+        .unwrap();
+    assert_eq!(receipt.compat_views_applied, 2);
+    assert_eq!(views().await, ["v_child", "v_parent"]);
+    // (a) `v_child` leaves the plan while `v_parent` stays: the stale child is dropped
+    // before the plan drops `v_parent`, so PostgreSQL's RESTRICT never fires.
+    let receipt = dest
+        .publish(&publish(3).with_compat_views(Some(plan(&[]))))
+        .unwrap();
+    assert_eq!(receipt.compat_views_applied, 1);
+    assert_eq!(views().await, ["v_parent"]);
+    assert_eq!(read("v_parent").await, 3);
+    // (b) A renamed child: `v_kid` is removed and `v_child` is created over the kept parent.
+    dest.publish(&publish(4).with_compat_views(Some(plan(&["v_kid"]))))
+        .unwrap();
+    assert_eq!(views().await, ["v_kid", "v_parent"]);
+    dest.publish(&publish(5).with_compat_views(Some(plan(&["v_child"]))))
+        .unwrap();
+    assert_eq!(views().await, ["v_child", "v_parent"]);
+    assert_eq!(read("v_child").await, 5);
+    // (c) A stale chain longer than any hop limit is dropped to its last view.
+    let mut chain = String::new();
+    let mut below = view("v_parent");
+    for depth in 0..80 {
+        let name = view(&format!("chain_{depth:03}"));
+        chain.push_str(&format!(
+            r#"CREATE VIEW {name} AS SELECT "id" FROM {below};"#
+        ));
+        below = name;
+    }
+    client.batch_execute(&chain).await.unwrap();
+    assert_eq!(views().await.len(), 82);
+    dest.publish(&publish(6).with_compat_views(Some(plan(&["v_child"]))))
+        .unwrap();
+    assert_eq!(views().await, ["v_child", "v_parent"]);
+    assert_eq!(read("v_child").await, 6);
+    client
+        .batch_execute(&format!(
+            r#"DROP SCHEMA "{schema}" CASCADE; DROP SCHEMA "{source}" CASCADE"#
+        ))
+        .await
+        .unwrap();
+}
+
 #[test]
 fn tls_refusal_does_not_fall_back_to_password_startup() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();

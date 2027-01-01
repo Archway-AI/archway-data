@@ -155,9 +155,10 @@ impl Parents {
             if self.seen.contains(&key) {
                 continue;
             }
+            // Keep validating the rest of the page: a full set must still refuse `"01"`.
             if self.keys.len() == spec.max_parents.unwrap_or(1_000) {
                 self.truncated = true;
-                break;
+                continue;
             }
             self.seen.insert(key.clone());
             self.keys.push(key);
@@ -166,14 +167,32 @@ impl Parents {
     }
 }
 
-fn inject(records: &mut [Value], name: &str, key: &Value) -> Result<()> {
+/// Set `name` to the parent `key` on every child. A `replace_by_parent` child may already
+/// carry the key in another spelling (`1` for `"1"`); it is canonicalized and stored the
+/// same way, while a different or non-canonical value (`2`, `"01"`) is a collision.
+fn inject(
+    records: &mut [Value],
+    name: &str,
+    key: &Value,
+    canonical: Option<ColumnType>,
+) -> Result<()> {
+    const COLLISION: RestError = RestError::Response("parent field collision");
     for row in records {
         let fields = row
             .as_object_mut()
             .ok_or(RestError::Response("expected record object"))?;
-        if let Some((column, value)) = fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
-            if column != name || value != key {
-                return Err(RestError::Response("parent field collision"));
+        if let Some((column, value)) = fields
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        {
+            if column != name {
+                return Err(COLLISION);
+            }
+            if let Some(ty) = canonical {
+                *value = loader::canonical_parent_value(ty, value).map_err(|_| COLLISION)?;
+            }
+            if value != key {
+                return Err(COLLISION);
             }
         } else {
             fields.insert(name.to_owned(), key.clone());
@@ -264,7 +283,8 @@ impl<'a> Window<'a> {
             .as_ref()
             .and_then(|p| p.inject_field.as_deref());
         if let (Some(key), Some(name)) = (parent, inject_field) {
-            inject(rows, name, key)?;
+            let canonical = self.stream.replaced_parent_key().map(|(_, ty)| ty);
+            inject(rows, name, key, canonical)?;
         }
         if let Some(inc) = &self.stream.incremental {
             for row in rows {
@@ -1011,7 +1031,7 @@ mod tests {
         parents.collect(&spec, &rows).unwrap();
         assert_eq!(parents.keys, [json!("1"), json!("2")]);
         let mut records = [json!({"id": "a"})];
-        inject(&mut records, "product_id", &parents.keys[0]).unwrap();
+        inject(&mut records, "product_id", &parents.keys[0], None).unwrap();
         assert_eq!(records[0]["product_id"], "1");
 
         let mut padded = Parents {
@@ -1031,5 +1051,84 @@ mod tests {
         let mut plain = Parents::default();
         plain.collect(&spec, &rows).unwrap();
         assert_eq!(plain.keys, [json!(1), json!("1"), json!(2)]);
+    }
+
+    #[test]
+    fn child_parent_key_in_another_spelling_is_stored_canonically() {
+        let key = json!("1");
+        let mut records = [
+            json!({"product_id": 1, "id": "a"}),
+            json!({"product_id": "1", "id": "b"}),
+            json!({"id": "c"}),
+        ];
+        inject(&mut records, "product_id", &key, Some(ColumnType::Bigint)).unwrap();
+        for record in &records {
+            assert_eq!(record["product_id"], key, "{record}");
+        }
+        for value in [json!(2), json!("01"), json!("2"), json!(1.5), json!(true)] {
+            let mut records = [json!({"product_id": value, "id": "a"})];
+            let failed = inject(&mut records, "product_id", &key, Some(ColumnType::Bigint));
+            assert!(
+                matches!(failed, Err(RestError::Response("parent field collision"))),
+                "{value}: {failed:?}"
+            );
+        }
+        let mut records = [json!({"Product_ID": "1", "id": "a"})];
+        assert!(inject(&mut records, "product_id", &key, Some(ColumnType::Bigint)).is_err());
+        // Without a typed parent column the spellings stay distinct, as before.
+        let mut records = [json!({"product_id": 1, "id": "a"})];
+        assert!(inject(&mut records, "product_id", &key, None).is_err());
+    }
+
+    #[test]
+    fn a_full_parent_set_still_validates_the_rest_of_the_page() {
+        let spec = ParentStreamSpec {
+            stream: "products".into(),
+            parent_key: "id".into(),
+            placeholder: "product_id".into(),
+            inject_field: Some("product_id".into()),
+            max_parents: Some(1),
+        };
+        let mut parents = Parents {
+            canonical: Some(ColumnType::Bigint),
+            ..Parents::default()
+        };
+        let failed = parents.collect(
+            &spec,
+            &[json!({"id": 1}), json!({"id": 2}), json!({"id": "01"})],
+        );
+        assert!(
+            matches!(failed, Err(RestError::Response("non-canonical parent key"))),
+            "{failed:?}"
+        );
+        let mut parents = Parents {
+            canonical: Some(ColumnType::Bigint),
+            ..Parents::default()
+        };
+        let failed = parents.collect(&spec, &[json!({"id": 1}), json!({"id": 2}), json!({})]);
+        assert!(matches!(
+            failed,
+            Err(RestError::Response("missing or invalid parent key"))
+        ));
+        let mut parents = Parents {
+            canonical: Some(ColumnType::Bigint),
+            ..Parents::default()
+        };
+        parents
+            .collect(
+                &spec,
+                &[json!({"id": 1}), json!({"id": "1"}), json!({"id": 2})],
+            )
+            .unwrap();
+        assert_eq!(parents.keys, [json!("1")]);
+        assert!(parents.truncated);
+        let mut parents = Parents {
+            canonical: Some(ColumnType::Bigint),
+            ..Parents::default()
+        };
+        parents
+            .collect(&spec, &[json!({"id": 1}), json!({"id": "1"})])
+            .unwrap();
+        assert!(!parents.truncated);
     }
 }

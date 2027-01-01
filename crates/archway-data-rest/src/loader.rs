@@ -837,6 +837,35 @@ fn replace_parents(
     Ok(())
 }
 
+/// Rows written before parent keys were canonical may hold `[1, "a"]` or `["01", "a"]`
+/// for parent 1. A merge would duplicate them beside `["1", "a"]` and a refresh would
+/// delete `"01"` rows by their BIGINT value, so the load stops before touching either.
+fn refuse_legacy_parent_keys(tx: &Connection, target: &str, stream: &RestStreamSpec) -> Result<()> {
+    let Some((fk, _)) = stream.replaced_parent_key() else {
+        return Ok(());
+    };
+    let Some(index) = stream.primary_key.iter().position(|key| key == fk) else {
+        return Ok(());
+    };
+    let fk = quote(fk);
+    let element = format!("'$[{index}]'");
+    let legacy: i64 = tx.query_row(
+        &format!(
+            "SELECT count(*) FROM {target} WHERE {fk} IS NOT NULL AND (
+               coalesce(json_type(json_extract(_archway_pk, {element})), '') <> 'VARCHAR'
+               OR coalesce(json_extract_string(_archway_pk, {element}), '') <> CAST({fk} AS VARCHAR))"
+        ),
+        [],
+        |r| r.get(0),
+    )?;
+    if legacy > 0 {
+        return Err(RestError::Invalid(
+            "existing replace_by_parent rows store a non-canonical parent key",
+        ));
+    }
+    Ok(())
+}
+
 /// Return the key only when its SQL value cannot equal another parent's, so `"01"` and
 /// `"1"` never share a BIGINT and a number never poses as a VARCHAR.
 pub(crate) fn canonical_parent_key(ty: ColumnType, key: &Value) -> Option<String> {
@@ -891,6 +920,9 @@ fn write_table(
     }
     match disposition {
         WriteDisposition::Merge => {
+            if !child {
+                refuse_legacy_parent_keys(tx, target, stream)?;
+            }
             if let Some(window) = &stream.replace_window {
                 replace_window(tx, target, stream, window)?;
             }
@@ -1173,6 +1205,51 @@ mod tests {
             Err(RestError::Response("non-canonical parent key"))
         ));
         assert_eq!(stored(&conn), [r#"1|a|["1","a"]"#]);
+    }
+
+    #[test]
+    fn legacy_non_canonical_parent_keys_refuse_every_replace_by_parent_load() {
+        for legacy in [r#"[1,"a"]"#, r#"["01","a"]"#] {
+            let (_dir, mut conn) = database();
+            let stream = variants(ColumnType::Bigint);
+            let rows = vec![
+                json!({"product_id": "1", "id": "a"}),
+                json!({"product_id": "2", "id": "x"}),
+            ];
+            run(&mut conn, &stream, rows, None).unwrap();
+            conn.execute(
+                "UPDATE src.variants SET _archway_pk = ? WHERE id = 'a'",
+                [legacy],
+            )
+            .unwrap();
+            let before = stored(&conn);
+            for refreshed in [None, Some(vec![json!("1")])] {
+                let rows = vec![json!({"product_id": "1", "id": "a"})];
+                let failed = run(&mut conn, &stream, rows, refreshed.clone());
+                assert!(
+                    matches!(failed, Err(RestError::Invalid(m)) if m.contains("non-canonical parent key")),
+                    "{legacy} {refreshed:?}: {failed:?}"
+                );
+                assert_eq!(stored(&conn), before, "{legacy} {refreshed:?}");
+            }
+        }
+        // Canonical rows, including a NULL parent, load as before.
+        let (_dir, mut conn) = database();
+        let stream = variants(ColumnType::Bigint);
+        run(
+            &mut conn,
+            &stream,
+            vec![json!({"product_id": "1", "id": "a"})],
+            None,
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO src.variants (_archway_pk, id) VALUES ('[null,\"n\"]', 'n')",
+        )
+        .unwrap();
+        let rows = vec![json!({"product_id": 1, "id": "b"})];
+        run(&mut conn, &stream, rows, Some(vec![json!("1")])).unwrap();
+        assert_eq!(stored(&conn), [r#"1|b|["1","b"]"#, r#"n|[null,"n"]"#]);
     }
 
     #[test]

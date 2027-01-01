@@ -831,6 +831,7 @@ fn require_pg_identifier(field: &str, value: &str) -> Result<()> {
 /// `inventory_quantity` reading `inventory_level`). Every plain view in the dedicated
 /// `view_schema` that reads a replaced table, at any depth, is dropped deepest first and
 /// never with `CASCADE`. A user view elsewhere still blocks the swap rather than disappear.
+/// Each path carries the OIDs it visited, so any acyclic chain is followed to its end.
 pub fn plan_dependent_compat_view_drop(
     view_schema: &str,
     schema: &str,
@@ -849,23 +850,23 @@ pub fn plan_dependent_compat_view_drop(
     let rule_dep = "d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_class'::regclass";
     let sql = format!(
         "DO $archway$ DECLARE v record; BEGIN \
-         FOR v IN WITH RECURSIVE dependents(oid, depth) AS ( \
-         SELECT r.ev_class, 1 FROM pg_depend d \
+         FOR v IN WITH RECURSIVE dependents(oid, path) AS ( \
+         SELECT r.ev_class, ARRAY[r.ev_class] FROM pg_depend d \
          JOIN pg_rewrite r ON r.oid = d.objid \
          JOIN pg_class t ON t.oid = d.refobjid \
          JOIN pg_namespace tn ON tn.oid = t.relnamespace \
          WHERE {rule_dep} AND r.ev_class <> t.oid \
          AND tn.nspname = {} AND t.relname IN ({}) \
-         UNION \
-         SELECT r.ev_class, p.depth + 1 FROM dependents p \
+         UNION ALL \
+         SELECT r.ev_class, p.path || r.ev_class FROM dependents p \
          JOIN pg_depend d ON d.refobjid = p.oid \
          JOIN pg_rewrite r ON r.oid = d.objid \
-         WHERE {rule_dep} AND r.ev_class <> p.oid AND p.depth < 64) \
-         SELECT vc.relname, max(p.depth) AS depth FROM dependents p \
+         WHERE {rule_dep} AND r.ev_class <> p.oid AND NOT (r.ev_class = ANY(p.path))) \
+         SELECT vc.relname, max(array_length(p.path, 1)) AS depth FROM dependents p \
          JOIN pg_class vc ON vc.oid = p.oid \
          JOIN pg_namespace vn ON vn.oid = vc.relnamespace \
          WHERE vc.relkind = 'v' AND vn.nspname = {} \
-         GROUP BY vc.relname ORDER BY max(p.depth) DESC, vc.relname \
+         GROUP BY vc.relname ORDER BY max(array_length(p.path, 1)) DESC, vc.relname \
          LOOP EXECUTE format('DROP VIEW IF EXISTS %I.%I', {}, v.relname); END LOOP; \
          END $archway$",
         quote_literal(schema),
@@ -881,6 +882,130 @@ pub fn plan_dependent_compat_view_drop(
             tables: tables.to_vec(),
         },
     )))
+}
+
+/// Reads the object names from one compatibility statement.
+struct CompatSql<'a>(&'a str);
+
+impl CompatSql<'_> {
+    fn keyword(&mut self, word: &str) -> bool {
+        let rest = self.0.trim_start();
+        let matched = rest
+            .get(..word.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(word))
+            && !rest[word.len()..].starts_with(ident_char);
+        if matched {
+            self.0 = &rest[word.len()..];
+        }
+        matched
+    }
+
+    fn ident(&mut self) -> Option<String> {
+        let rest = self.0.trim_start();
+        if let Some(body) = rest.strip_prefix('"') {
+            let mut name = String::new();
+            let mut chars = body.char_indices();
+            while let Some((i, c)) = chars.next() {
+                if c != '"' {
+                    name.push(c);
+                } else if body[i + 1..].starts_with('"') {
+                    name.push('"');
+                    chars.next();
+                } else {
+                    self.0 = &body[i + 1..];
+                    return (!name.is_empty()).then_some(name);
+                }
+            }
+            return None;
+        }
+        let end = rest.find(|c| !ident_char(c)).unwrap_or(rest.len());
+        let word = &rest[..end];
+        if word.is_empty() || word.starts_with(|c: char| c.is_ascii_digit() || c == '$') {
+            return None;
+        }
+        self.0 = &rest[end..];
+        Some(word.to_owned())
+    }
+
+    /// A possibly qualified name, which must end the statement or be followed by
+    /// whitespace, `(`, `,` or `;` (so `U&"..."` escapes are refused, not misread).
+    fn name(&mut self) -> Option<Vec<String>> {
+        let mut parts = vec![self.ident()?];
+        while let Some(rest) = self.0.trim_start().strip_prefix('.') {
+            self.0 = rest;
+            parts.push(self.ident()?);
+        }
+        let ended = self
+            .0
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || "(,;".contains(c));
+        ended.then_some(parts)
+    }
+
+    /// Schemas and views named by `CREATE SCHEMA`, `DROP VIEW` or `CREATE [OR REPLACE] VIEW`.
+    fn targets(mut self) -> Option<Vec<String>> {
+        if self.keyword("DROP") {
+            if !self.keyword("VIEW") {
+                return None;
+            }
+            if self.keyword("IF") && !self.keyword("EXISTS") {
+                return None;
+            }
+            let mut names = self.name()?;
+            while let Some(rest) = self.0.trim_start().strip_prefix(',') {
+                self.0 = rest;
+                names.extend(self.name()?);
+            }
+            return Some(names);
+        }
+        if !self.keyword("CREATE") {
+            return None;
+        }
+        if self.keyword("SCHEMA") {
+            if self.keyword("IF") && !(self.keyword("NOT") && self.keyword("EXISTS")) {
+                return None;
+            }
+            return self.name();
+        }
+        if self.keyword("OR") && !self.keyword("REPLACE") {
+            return None;
+        }
+        let _ = self.keyword("TEMPORARY") || self.keyword("TEMP");
+        self.keyword("RECURSIVE");
+        if !self.keyword("VIEW") {
+            return None;
+        }
+        self.name()
+    }
+}
+
+fn ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// `CompatViewsPlan` is public and carries caller-written SQL. PostgreSQL truncates a
+/// name past `NAMEDATALEN - 1` bytes without error, so a 64-byte schema or view could
+/// create, replace or drop a different object. Every statement is checked before any SQL
+/// runs, and a statement that is not schema or view DDL is refused outright.
+fn require_compat_view_identifiers(plan: &CompatViewsPlan) -> Result<()> {
+    let statements = std::iter::once(&plan.schema_statement)
+        .chain(&plan.drop_statements)
+        .chain(&plan.create_statements);
+    for sql in statements.filter(|sql| !sql.trim().is_empty()) {
+        let names = CompatSql(sql).targets().ok_or_else(|| {
+            DestinationError::InvalidConfig(
+                "compat view statements must be CREATE SCHEMA, DROP VIEW or CREATE [OR REPLACE] VIEW"
+                    .into(),
+            )
+        })?;
+        if names.iter().any(|name| name.len() > MAX_IDENTIFIER_BYTES) {
+            return Err(DestinationError::InvalidConfig(
+                "compat view identifier exceeds Postgres' 63-byte identifier limit".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The plan's `CREATE SCHEMA`, skipped when no view remains to live in it.
@@ -1174,6 +1299,9 @@ impl PostgresDestination {
         if let Some(plan) = compat {
             require_pg_identifier("compat view schema", &plan.view_schema)?;
         }
+        if let Some(plan) = &req.compat_views {
+            require_compat_view_identifiers(plan)?;
+        }
         let run = |transport: &mut Box<dyn PostgresTransport>,
                    receipt: &mut DestinationPublishReceipt|
          -> Result<()> {
@@ -1288,13 +1416,9 @@ impl PostgresDestination {
                     .insert(format!("{schema}.{}", p.table.name), digest);
             }
             // PostgreSQL keeps views bound to the renamed backup until they are dropped.
+            // Stale views go first, deepest first: a removed `inventory_quantity` that reads
+            // the kept `inventory_level` would otherwise make the plan's own drop fail.
             if let Some(plan) = compat {
-                apply_compat_views(
-                    transport.as_mut(),
-                    &plan.view_schema,
-                    0,
-                    &plan.drop_statements,
-                )?;
                 let replaced: Vec<String> = plans
                     .iter()
                     .filter(|p| {
@@ -1309,6 +1433,12 @@ impl PostgresDestination {
                         .execute_batch(&[stmt])
                         .map_err(tx_err("drop_dependent_compat_views"))?;
                 }
+                apply_compat_views(
+                    transport.as_mut(),
+                    &plan.view_schema,
+                    0,
+                    &plan.drop_statements,
+                )?;
             }
             for p in &plans {
                 let names: Vec<String> = p.columns.iter().map(|c| c.name.clone()).collect();
@@ -1878,6 +2008,72 @@ impl PostgresTransport for InMemoryPostgresTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compat_view_statements_keep_every_name_within_63_bytes() {
+        let plan = |schema: &str, drop: &str, create: &str| CompatViewsPlan {
+            view_schema: "shop_fivetran".into(),
+            schema_statement: schema.into(),
+            drop_statements: vec![drop.into()],
+            create_statements: vec![create.into()],
+            view_count: 1,
+        };
+        let fits = "v".repeat(63);
+        let long = "v".repeat(64);
+        // Two-byte characters: 32 of them are 64 bytes even though only 32 characters.
+        let wide = "é".repeat(32);
+        let quoted_quote = format!("{}\"\"", "v".repeat(62));
+        for ok in [
+            plan(
+                "CREATE SCHEMA IF NOT EXISTS shop_fivetran",
+                "DROP VIEW IF EXISTS shop_fivetran.orders",
+                "CREATE VIEW shop_fivetran.orders AS SELECT 1",
+            ),
+            plan(
+                &format!(r#"create schema "{fits}""#),
+                &format!(r#"DROP VIEW "s"."{fits}", s.{fits}"#),
+                &format!(r#"CREATE OR REPLACE VIEW "s"."{quoted_quote}"(id) AS SELECT 1"#),
+            ),
+            plan("", "", "CREATE TEMP RECURSIVE VIEW v (n) AS SELECT 1"),
+        ] {
+            require_compat_view_identifiers(&ok).unwrap();
+        }
+        for name in [long.clone(), format!(r#""{long}""#), format!(r#""{wide}""#)] {
+            for bad in [
+                plan(&format!("CREATE SCHEMA {name}"), "", ""),
+                plan(&format!("CREATE SCHEMA IF NOT EXISTS {name}"), "", ""),
+                plan("", &format!("DROP VIEW IF EXISTS s.{name}"), ""),
+                plan("", &format!("DROP VIEW s.ok, {name}.v"), ""),
+                plan("", "", &format!("CREATE VIEW s.{name} AS SELECT 1")),
+                plan(
+                    "",
+                    "",
+                    &format!("CREATE OR REPLACE VIEW {name}.v AS SELECT 1"),
+                ),
+            ] {
+                let err = require_compat_view_identifiers(&bad).unwrap_err();
+                assert!(
+                    matches!(&err, DestinationError::InvalidConfig(m) if m.contains("63-byte")),
+                    "{name}: {err:?}"
+                );
+            }
+        }
+        for other in [
+            "DROP TABLE s.orders",
+            "DROP VIEW",
+            "CREATE TABLE s.t (id int)",
+            "CREATE OR VIEW s.v AS SELECT 1",
+            r#"CREATE VIEW U&"d\0061t" AS SELECT 1"#,
+            r#"CREATE VIEW "unterminated AS SELECT 1"#,
+            "GRANT SELECT ON s.v TO public",
+        ] {
+            let err = require_compat_view_identifiers(&plan("", "", other)).unwrap_err();
+            assert!(
+                matches!(&err, DestinationError::InvalidConfig(m) if m.contains("must be")),
+                "{other}: {err:?}"
+            );
+        }
+    }
 
     #[test]
     fn dsn_validation_and_secrets() {

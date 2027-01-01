@@ -1748,19 +1748,19 @@ fn postgres_repairs_views_on_replay_and_commits_replacement_in_one_transaction()
     let commits = verbs[before..].iter().filter(|v| *v == "COMMIT").count();
     assert_eq!(commits, 1);
     assert!(!pg.in_transaction());
-    // A view renamed since the last publish is found by dependency, after the plan's own
-    // drops and before the swap drops the backup tables.
+    // A view renamed since the last publish is found by dependency before the plan's own
+    // drops (a stale view may read a kept one) and before the swap drops the backups.
     let ddl = pg.committed_compat_views();
     let fresh = &ddl[ddl.len() - 4..];
-    assert_eq!(fresh[0].sql, plan.drop_statements[0]);
     assert_eq!(
-        fresh[1].op,
+        fresh[0].op,
         PostgresOp::DropDependentCompatViews {
             view_schema: "shop_fivetran".into(),
             schema: "analytics_shop".into(),
             tables: vec!["line_items".into(), "orders".into()],
         }
     );
+    assert_eq!(fresh[1].sql, plan.drop_statements[0]);
     assert_eq!(fresh[2].sql, plan.schema_statement);
     assert_eq!(fresh[3].sql, plan.create_statements[0]);
 }
@@ -1800,14 +1800,18 @@ fn postgres_dependent_view_cleanup_is_scoped_to_the_compat_schema() {
     ] {
         assert!(plan_dependent_compat_view_drop(views, schema, &[table.to_string()]).is_err());
     }
-    // A chain of compatibility views drops deepest first, never with CASCADE.
+    // A chain of compatibility views drops deepest first, never with CASCADE, at any
+    // depth: an OID path guards against cycles instead of a hop limit.
     for fragment in [
-        "WITH RECURSIVE dependents(oid, depth)",
+        "WITH RECURSIVE dependents(oid, path)",
+        "SELECT r.ev_class, ARRAY[r.ev_class] FROM pg_depend d",
         "JOIN pg_depend d ON d.refobjid = p.oid",
-        "GROUP BY vc.relname ORDER BY max(p.depth) DESC, vc.relname",
+        "NOT (r.ev_class = ANY(p.path))",
+        "GROUP BY vc.relname ORDER BY max(array_length(p.path, 1)) DESC, vc.relname",
     ] {
         assert!(sql.contains(fragment), "{fragment}");
     }
+    assert!(!sql.contains("depth <") && !sql.contains("64"), "{sql}");
     // PostgreSQL truncates a 64-byte name to another schema's 63-byte name.
     let long = "v".repeat(64);
     let limit = "v".repeat(63);
@@ -1854,6 +1858,63 @@ fn postgres_refuses_a_long_compat_schema_before_any_statement() {
     }
     assert!(pg.executed_verbs().is_empty());
     assert!(pg.committed_compat_views().is_empty());
+}
+
+#[test]
+fn postgres_refuses_a_long_compat_view_name_before_any_statement() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let pg = InMemoryPostgresTransport::new();
+    let mut dest = DestinationRouter::new(env1(PG_ENV, &pg_dsn()))
+        .with_postgres_transport(Box::new(pg.clone()))
+        .route(&pg_spec("Analytics"))
+        .unwrap();
+    let long = format!("orders_{}", "x".repeat(57));
+    assert_eq!(long.len(), 64);
+    let valid = CompatViewsPlan {
+        view_schema: "shop_fivetran".into(),
+        schema_statement: "CREATE SCHEMA IF NOT EXISTS shop_fivetran".into(),
+        drop_statements: vec!["DROP VIEW IF EXISTS shop_fivetran.orders".into()],
+        create_statements: vec![
+            "CREATE VIEW shop_fivetran.orders AS SELECT order_id FROM analytics_shop.orders".into(),
+        ],
+        view_count: 1,
+    };
+    let plans = [
+        CompatViewsPlan {
+            drop_statements: vec![format!(r#"DROP VIEW IF EXISTS "shop_fivetran"."{long}""#)],
+            ..valid.clone()
+        },
+        CompatViewsPlan {
+            create_statements: vec![format!(
+                "CREATE VIEW shop_fivetran.{long} AS SELECT order_id FROM analytics_shop.orders"
+            )],
+            ..valid.clone()
+        },
+        CompatViewsPlan {
+            create_statements: vec![format!(
+                r#"CREATE OR REPLACE VIEW "shop_fivetran"."{long}" AS SELECT 1"#
+            )],
+            ..valid.clone()
+        },
+        CompatViewsPlan {
+            schema_statement: format!("CREATE SCHEMA IF NOT EXISTS {long}"),
+            ..valid.clone()
+        },
+    ];
+    for plan in plans {
+        let req = DestinationPublishRequest::new("shop", &source).with_compat_views(Some(plan));
+        let err = dest.publish(&req).unwrap_err();
+        assert!(
+            matches!(&err, DestinationError::InvalidConfig(m) if m.contains("63-byte")),
+            "{err:?}"
+        );
+    }
+    assert!(pg.executed_verbs().is_empty());
+    assert!(pg.committed_compat_views().is_empty());
+    let req = DestinationPublishRequest::new("shop", &source).with_compat_views(Some(valid));
+    assert_eq!(dest.publish(&req).unwrap().compat_views_applied, 1);
 }
 
 #[test]
