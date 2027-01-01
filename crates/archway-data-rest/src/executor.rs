@@ -467,6 +467,7 @@ impl RestSourceExecutor {
             .await
             .map_err(|_| RestError::Database)??;
         let mut streams = Vec::new();
+        let mut saved_cursors = BTreeMap::new();
         for stream in &spec.streams {
             let requests = session.http.requests_made;
             let (tx, rx) = mpsc::channel(1);
@@ -480,9 +481,9 @@ impl RestSourceExecutor {
                 let stats = loader::load(&mut db, &dataset, &target, rx, v2)?;
                 Ok::<_, RestError>((db, stats))
             });
-            let result = session
-                .stream(stream, cursor.await.map_err(|_| RestError::Database)?, tx)
-                .await;
+            let saved = cursor.await.map_err(|_| RestError::Database)?;
+            saved_cursors.insert(stream.name.clone(), saved.clone());
+            let result = session.stream(stream, saved, tx).await;
             let loaded = writer.await.map_err(|_| RestError::Database)?;
             let (pages_fetched, truncated) = match result {
                 Err(RestError::Database) => {
@@ -501,6 +502,16 @@ impl RestSourceExecutor {
                 requests_made: session.http.requests_made - requests,
             });
         }
+        // Parents precede their children, so one reverse pass reaches every ancestor
+        // whose keys must be replayed for a truncated descendant.
+        let mut restore = HashSet::new();
+        for (stream, receipt) in spec.streams.iter().zip(&streams).rev() {
+            if let Some(parent) = &stream.parent_stream
+                && (receipt.truncated || restore.contains(&stream.name))
+            {
+                restore.insert(parent.stream.clone());
+            }
+        }
         for stream in &mut streams {
             stream.stream_name = session.auth.scrub(&stream.stream_name)
         }
@@ -509,10 +520,18 @@ impl RestSourceExecutor {
         let requests_made = session.http.requests_made;
         drop(session);
         let dataset = dataset_name.to_owned();
-        let compat_views_applied =
-            tokio::task::spawn_blocking(move || apply_compat_views(db, &source.spec, dataset))
-                .await
-                .map_err(|_| RestError::Database)??;
+        let compat_views_applied = tokio::task::spawn_blocking(move || {
+            if !restore.is_empty() {
+                let tx = db.transaction()?;
+                for name in restore {
+                    loader::set_cursor(&tx, &dataset, &name, saved_cursors[&name].as_deref())?;
+                }
+                tx.commit()?;
+            }
+            apply_compat_views(db, &source.spec, dataset)
+        })
+        .await
+        .map_err(|_| RestError::Database)??;
         Ok(RestSyncReceipt {
             schema: "archway.rest-sync/1",
             source_name,

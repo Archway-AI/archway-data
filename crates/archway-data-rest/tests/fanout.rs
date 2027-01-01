@@ -106,6 +106,52 @@ async fn paginates_each_parent_and_only_advances_after_a_complete_window() {
 }
 
 #[tokio::test]
+async fn truncated_grandchild_retains_both_ancestor_cursors_until_replay() {
+    let router = Router::new()
+        .route(
+            "/api/projects",
+            get(|Query(q): Query<Params>| async move {
+                let ts = q.get("since").map_or(0, |s| s.parse::<i64>().unwrap());
+                Json(json!([{"meta":{"id":7},"ts":ts+1}]))
+            }),
+        )
+        .route("/api/projects/{id}/tasks", post(tasks))
+        .route(
+            "/api/details",
+            get(|Query(q): Query<Params>| async move { Json(json!([{"id":q["task"]}])) }),
+        );
+    let mut spec = source(router).await;
+    spec.streams[0].incremental = spec.streams[1].incremental.clone();
+    spec.streams.push(
+        serde_json::from_value(json!({
+            "name":"details", "path":"details", "query_params":{"task":"{key}"},
+            "parent_stream":{"stream":"tasks","parent_key":"id","placeholder":"key"}
+        }))
+        .unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("tasks.duckdb");
+    for (pages, projects, tasks) in [(2, "1", "2"), (1, "1", "2"), (2, "2", "4")] {
+        spec.streams[2].max_pages = pages;
+        let receipt = RestSourceExecutor::sync(&spec, &Params::new(), &path, "raw", options())
+            .await
+            .unwrap();
+        assert_eq!(receipt.streams[2].truncated, pages == 1);
+        let db = Connection::open(&path).unwrap();
+        for (name, expected) in [("projects", projects), ("tasks", tasks)] {
+            let cursor: String = db
+                .query_row(
+                    "SELECT cursor_value FROM raw._archway_rest_state WHERE stream_name = ?",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(cursor, expected, "{name}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn empty_and_incomplete_parent_lists_do_not_advance_child_state() {
     for (rows, truncated) in [
         (json!([]), false),

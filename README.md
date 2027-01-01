@@ -126,7 +126,7 @@ One binary, `archway-data`. Results go to stdout as one sorted JSON line; errors
 | `healthcheck` | Native drop-in for `deploy/healthcheck.py`. |
 | `fleet` | Repeat `--manifest` to check multiple tenants. Override health thresholds with `--max-failures` and `--max-lag-seconds`. |
 | `cdc` | Applies one PostgreSQL logical replication cycle to DuckDB. Supply `--spec`, `--duckdb` and `--dataset`. |
-| `generate-source` | Use `--list` to compare 15 ERD packs. Write one with `--provider` and `--output-dir`. Add `--verify` for an offline replay. |
+| `generate-source` | Use `--list` to compare the available ERD packs. Write one with `--provider` and `--output-dir`. Add `--verify` for an offline replay. |
 | `connect` | Credential checks plus optional strictly read-only live probes. |
 | `sync` | Runs due connectors, then transforms, store views, receipts and alerts. `--no-skip-unchanged` rebuilds compiled DAGs even when their inputs are unchanged. |
 | `backfill` | Resumable chunked backfills. |

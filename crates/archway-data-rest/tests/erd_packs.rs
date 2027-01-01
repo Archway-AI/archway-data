@@ -16,8 +16,11 @@ const PACKS: &[(&str, &str)] = &[
     ),
     (
         "shopify",
-        "orders order_line_items customers products product_variants",
+        "orders order_line_items order_shipping_lines order_discount_codes transactions fulfillments \
+         refunds order_line_refunds order_adjustments customers products product_variants locations \
+         inventory_items inventory_levels collections abandoned_checkouts",
     ),
+    ("shopify_bulk", "orders order_line_items"),
     (
         "klaviyo",
         "metrics profiles campaigns sms_campaigns flows lists segments events",
@@ -103,42 +106,229 @@ fn all_packs_replay_and_query_every_view() {
     }
 }
 
+const SHOPIFY_PATH: &str = "/admin/api/2026-10/graphql.json";
+
 #[test]
-fn bulk_export_blueprint_replays_ndjson_into_its_compatibility_view() {
-    let mut blueprint = erd_blueprint("shopify").unwrap();
-    blueprint.provider = "shopify_bulk".into();
-    blueprint.auth = serde_json::from_value(json!({
-        "type":"oauth2_client_credentials","token_url":"https://shop.example.com/token",
-        "client_id_env":"SHOP_CLIENT_ID","client_secret_env":"SHOP_CLIENT_SECRET"
-    }))
-    .unwrap();
-    let mut customers = builder::stream(
-        "customers",
-        "",
-        "",
-        builder::entity("customer", "One row per customer", &["id"], &[("id", "id")]),
-        json!({"id":"bulk-job"}),
+fn shopify_bulk_replays_oauth_ndjson_into_typed_orders_and_lines() {
+    let pack = generate_erd_pack("shopify_bulk").unwrap();
+    assert_eq!(pack.spec.base_url, "https://{{var.shop_domain}}");
+    assert!(
+        matches!(&pack.spec.auth, AuthSpec::OAuth2ClientCredentials {
+        token_url, token_header, token_prefix, ..
+    } if token_url == "https://{{var.shop_domain}}/admin/oauth/access_token"
+        && token_header.as_deref() == Some("X-Shopify-Access-Token")
+        && token_prefix.as_deref() == Some(""))
     );
-    customers.spec.async_job = Some(
-        serde_json::from_value(json!({
-            "submit_method":"post", "submit_path":"jobs", "job_id_path":"id",
-            "poll_path":"jobs/{job_id}", "status_path":"status",
-            "done_values":["done"], "failed_values":["failed"],
-            "download_url_path":"result.url", "format":"ndjson",
-            "allowed_download_hosts":["exports.example.com"]
-        }))
-        .unwrap(),
-    );
-    customers.pages.extend([
-        json!({"status":"done","result":{"url":"{{mock_download_url}}"}}),
-        json!([{"id":"customer-1"},{"id":"customer-2"}]),
-    ]);
-    blueprint.streams = vec![customers];
-    let pack = generate_erd_pack_from_blueprint(&blueprint).unwrap();
+    let orders = &pack.spec.streams[0];
+    let job = orders.async_job.as_ref().unwrap();
+    assert_eq!(job.submit_path, SHOPIFY_PATH);
+    assert_eq!(job.poll_path, SHOPIFY_PATH);
+    assert_eq!(job.status_path, "data.node.status");
+    assert_eq!(job.download_url_path.as_deref(), Some("data.node.url"));
+    assert_eq!(job.format, AsyncDownloadFormat::Ndjson);
+    assert_eq!(job.allowed_download_hosts, ["storage.googleapis.com"]);
+    assert!(job.allow_empty_download);
+    assert_eq!(orders.column_types["subtotal_price"], ColumnType::Decimal);
+    let lines = &orders.child_tables[0];
+    assert_eq!(lines.column_types["order_id"], ColumnType::Bigint);
+    assert_eq!(lines.column_types["price"], ColumnType::Decimal);
     let report = verify_erd_pack_offline(&pack).unwrap();
-    assert_eq!(report.table_rows["customers"], 2);
-    assert_eq!(report.view_rows["customer"], 2);
-    assert_eq!(report.offline.second_sync.compat_views_applied, 1);
+    assert_eq!(report.view_rows["order"], 1);
+    assert_eq!(report.view_rows["order_line"], 1);
+    assert_eq!(report.offline.second_sync.compat_views_applied, 2);
+}
+
+#[tokio::test]
+async fn shopify_resumes_orders_and_preserves_net_sales_and_inventory_joins() {
+    use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
+    use std::{collections::BTreeMap, sync::Arc};
+
+    type Pages = Arc<BTreeMap<String, Value>>;
+    let pack = generate_erd_pack("shopify").unwrap();
+    let mut spec = pack.spec;
+    assert_eq!(spec.base_url, "https://{{var.shop_domain}}");
+    assert_eq!(spec.vars["shop_domain"].env, "SHOPIFY_SHOP_DOMAIN");
+    spec.auth = AuthSpec::None;
+    for stream in &mut spec.streams {
+        if stream.name == "inventory_items" {
+            assert!(stream.incremental.is_none());
+            assert_eq!(stream.column_types["updated_at"], ColumnType::Timestamptz);
+        }
+        stream
+            .headers
+            .insert("x-fixture-stream".into(), stream.name.clone());
+    }
+    let mut fixtures = Arc::new(pack.fixtures);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap().join("shop.duckdb");
+    let env = BTreeMap::from([(
+        "SHOPIFY_SHOP_DOMAIN".into(),
+        "example-shop.myshopify.com".into(),
+    )]);
+    for (sync, since) in ["1970-01-01T00:00:00Z", "2026-01-02T11:50:00Z"]
+        .into_iter()
+        .enumerate()
+    {
+        if sync == 1 {
+            // A stock movement changes the level without touching InventoryItem.updatedAt.
+            let page = Arc::make_mut(&mut fixtures)
+                .get_mut("inventory_items_page1.json")
+                .unwrap();
+            let level =
+                &mut page["data"]["inventoryItems"]["nodes"][0]["inventoryLevels"]["nodes"][0];
+            level["updatedAt"] = json!("2026-01-03T12:00:00Z");
+            level["quantities"][0]["quantity"] = json!(7);
+        }
+        let app = Router::new()
+            .route(
+                SHOPIFY_PATH,
+                post(
+                    move |State(pages): State<Pages>,
+                          headers: HeaderMap,
+                          Json(body): Json<Value>| async move {
+                        let stream = headers["x-fixture-stream"].to_str().unwrap();
+                        let query = body["query"].as_str().unwrap();
+                        match stream {
+                            "orders" => {
+                                assert!(
+                                    query.contains(&format!("status:any updated_at:>={since}"))
+                                );
+                                assert!(!query.contains("lineItems"));
+                            }
+                            "order_line_items" => {
+                                assert!(query.contains("lineItems(first: 50, after: $after)"));
+                                let vars = &body["variables"];
+                                assert_eq!(vars["order_id"], "gid://shopify/Order/101");
+                                if vars["after"].is_null() {
+                                    let lines: Vec<_> = (52..102).map(|id| {
+                                        json!({"id":format!("gid://shopify/LineItem/{id}")})
+                                    }).collect();
+                                    return Json(json!({"data":{"order":{"lineItems":{
+                                        "nodes": lines,
+                                        "pageInfo":{"hasNextPage":true,"endCursor":"next-lines"}
+                                    }}}}));
+                                }
+                                assert_eq!(vars["after"], "next-lines");
+                            }
+                            "refunds" => {
+                                assert_eq!(body["variables"]["order_id"], "gid://shopify/Order/101")
+                            }
+                            "locations" | "inventory_items" => {
+                                assert!(!query.contains("updated_at:"))
+                            }
+                            _ => assert!(query.contains(&format!("updated_at:>={since}"))),
+                        }
+                        assert!(!query.contains("abandonedCheckoutUrl"));
+                        Json(pages[&format!("{stream}_page1.json")].clone())
+                    },
+                ),
+            )
+            .with_state(fixtures.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        RestSourceExecutor::sync(
+            &spec,
+            &env,
+            &path,
+            "src_shopify",
+            ExecutionOptions {
+                allow_loopback_http: true,
+                max_retries: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        server.abort();
+    }
+
+    let db = duckdb::Connection::open(path).unwrap();
+    for table in ["src_shopify.orders", r#"shopify_fivetran."order""#] {
+        let types: [String; 5] = db
+            .query_row(
+                &format!(
+                    "SELECT typeof(id), typeof(subtotal_price), typeof(updated_at),
+                             typeof(test), typeof(tags) FROM {table}"
+                ),
+                [],
+                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]),
+            )
+            .unwrap();
+        assert_eq!(
+            types,
+            [
+                "BIGINT",
+                "DECIMAL(18,4)",
+                "TIMESTAMP WITH TIME ZONE",
+                "BOOLEAN",
+                "JSON"
+            ]
+        );
+    }
+    let net_sales: String = db
+        .query_row(
+            r#"SELECT (SUM(subtotal_price) - SUM(total_discounts) - SUM(total_refunded))::VARCHAR
+           FROM shopify_fivetran."order""#,
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(net_sales, "70.1250");
+
+    // The 51st line carries the refund, discount and tax. Replaying both pages must merge it once.
+    let lines: (i64, i64, i64) = db
+        .query_row(
+            r#"SELECT count(*), count(DISTINCT "index"), min("index")
+           FROM shopify_fivetran.order_line WHERE order_id = 101"#,
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(lines, (51, 51, 0));
+
+    // dbt_shopify casts the REST-style line ID to numeric and joins allocations separately.
+    let line: (String, i64, String, String) = db.query_row(
+        r#"SELECT raw.id, l.id::BIGINT, d.amount::VARCHAR, t.price::VARCHAR
+           FROM shopify_fivetran.order_line l
+           JOIN src_shopify.order_line_items raw ON raw.order_id = l.order_id AND raw.id = 'gid://shopify/LineItem/' || l.id
+           JOIN shopify_fivetran.discount_allocation d ON d.order_line_id = l.id
+           JOIN shopify_fivetran.tax_line t ON t.order_line_id = l.id
+           WHERE l."index" = 50 AND typeof(raw.order_id) = 'BIGINT'"#,
+        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
+    ).unwrap();
+    assert_eq!(
+        line,
+        (
+            "gid://shopify/LineItem/102".into(),
+            102,
+            "10.1250".into(),
+            "5.0000".into()
+        )
+    );
+
+    let cost: String = db.query_row(
+        r#"SELECT i.cost::VARCHAR
+           FROM shopify_fivetran."order" o
+           JOIN shopify_fivetran.order_line l ON l.order_id = o.id
+           JOIN shopify_fivetran.refund r ON r.order_id = o.id
+           JOIN shopify_fivetran.order_line_refund lr ON lr.refund_id = r.id AND lr.order_line_id = l.id
+           JOIN shopify_fivetran.order_adjustment a ON a.refund_id = r.id
+           JOIN shopify_fivetran.order_discount_code d ON d.order_id = o.id
+           JOIN shopify_fivetran.fulfillment f ON f.order_id = o.id
+           JOIN shopify_fivetran.product_variant v ON v.id = l.variant_id
+           JOIN shopify_fivetran.inventory_item i ON i.id = v.inventory_item_id
+           JOIN shopify_fivetran.inventory_level il ON il.inventory_item_id = i.id
+           JOIN shopify_fivetran.inventory_quantity q ON q.inventory_level_id = il.id
+           JOIN shopify_fivetran.location loc ON loc.id = il.location_id
+           JOIN shopify_fivetran."transaction" tx ON tx.order_id = o.id
+           WHERE o.id = 101 AND o.order_number = 1001 AND r.total_refunded = o.total_refunded
+             AND a.order_id = o.id AND a.kind = 'refund_discrepancy' AND d.code = 'SAVE'
+             AND tx.kind = 'sale' AND tx.status = 'success' AND f.tracking_number IS NOT NULL
+             AND q.name = 'available' AND q.quantity = 7 AND il.updated_at > i.updated_at"#,
+        [], |r| r.get(0)
+    ).unwrap();
+    assert_eq!(cost, "12.3400");
 }
 
 #[test]
@@ -246,14 +436,25 @@ fn rejects_inconsistent_contracts_and_unsafe_artifacts() {
 
 #[test]
 fn shopify_inline_limits_fail_closed_on_incomplete_children() {
-    for (stream, collection) in [("orders", "lineItems"), ("products", "variants")] {
+    for (stream, parent, collection, limit) in [
+        ("orders", "/data/orders/nodes/0", "shippingLines", 5),
+        ("products", "/data/products/nodes/0", "variants", 25),
+        (
+            "inventory_items",
+            "/data/inventoryItems/nodes/0",
+            "inventoryLevels",
+            8,
+        ),
+        ("refunds", "/data/order/refunds/0", "refundLineItems", 100),
+        ("refunds", "/data/order/refunds/0", "orderAdjustments", 50),
+    ] {
         let mut pack = generate_erd_pack("shopify").unwrap();
         let spec = pack.spec.streams.iter().find(|s| s.name == stream).unwrap();
         let query = spec.body.as_ref().unwrap()["query"].as_str().unwrap();
-        assert!(query.contains(&format!("{collection}(first: 250)")));
+        assert!(query.contains(&format!("{collection}(first: {limit})")));
         let filename = format!("{stream}_page1.json");
-        let child =
-            &mut pack.fixtures.get_mut(&filename).unwrap()["data"][stream]["nodes"][0][collection];
+        let fixture = pack.fixtures.get_mut(&filename).unwrap();
+        let child = &mut fixture.pointer_mut(parent).unwrap()[collection];
         child["pageInfo"]["hasNextPage"] = json!(true);
         assert!(matches!(
             verify_erd_pack_offline(&pack),

@@ -110,8 +110,8 @@ fn generate_source_lists_all_providers_with_counts_in_name_order() {
     let tmp = tempfile::tempdir().unwrap();
     let report = cli(tmp.path(), &["generate-source", "--list"], &[], 0);
     let providers = report["providers"].as_array().unwrap();
-    assert_eq!(providers.len(), 15);
     let mut expected = archway_data_rest::list_erd_packs().to_vec();
+    assert_eq!(providers.len(), expected.len());
     expected.sort_unstable();
     for (pack, name) in providers.iter().zip(expected) {
         assert_eq!(pack["provider"], name);

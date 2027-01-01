@@ -68,6 +68,20 @@ pub(crate) fn cursor(conn: &Connection, dataset: &str, stream: &str) -> Result<O
         .flatten())
 }
 
+pub(crate) fn set_cursor(
+    conn: &Connection,
+    dataset: &str,
+    stream: &str,
+    cursor: Option<&str>,
+) -> Result<()> {
+    let schema = schema(conn, dataset)?;
+    conn.execute(
+        &format!("UPDATE {schema}._archway_rest_state SET cursor_value = ? WHERE stream_name = ?"),
+        params![cursor, stream],
+    )?;
+    Ok(())
+}
+
 impl ColumnType {
     pub fn duckdb_ddl(self) -> &'static str {
         match self {
@@ -511,6 +525,9 @@ fn stage(
                 }
                 let fk = match parts.as_slice() {
                     [part] => (*part).clone(),
+                    [_, id] if stream.projection.is_some() && stream.child_fk_index() == 1 => {
+                        (*id).clone()
+                    }
                     _ => Value::String(
                         parent_pk
                             .clone()

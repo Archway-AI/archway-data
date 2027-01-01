@@ -1318,6 +1318,19 @@ impl ChildTableSpec {
 }
 
 impl RestStreamSpec {
+    // For a projected [injected parent key, id], children join on the local ID.
+    // The complete key still identifies the parent during merge and replacement.
+    pub(crate) fn child_fk_index(&self) -> usize {
+        let injected = self
+            .parent_stream
+            .as_ref()
+            .and_then(|p| p.inject_field.as_ref());
+        match self.primary_key.as_slice() {
+            [scope, id] if Some(scope) == injected && id == "id" => 1,
+            _ => 0,
+        }
+    }
+
     pub(crate) fn body_key(&self, name: &str) -> Result<String> {
         let body = self
             .body
