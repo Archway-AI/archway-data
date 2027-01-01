@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>archway-data Studio</title>
+<style>
+:root{--bg:#0b0d10;--panel:#12161b;--line:#232a33;--text:#e8edf2;--muted:#8b97a5;--accent:#4ade80;--ads:#f59e0b;--bad:#f87171;--info:#60a5fa;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{display:flex;align-items:center;gap:12px;padding:14px 24px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+header h1{font-size:16px;margin:0;font-weight:650;letter-spacing:.2px}
+.badge{display:inline-block;padding:2px 8px;border:1px solid var(--line);border-radius:999px;font:12px var(--mono);color:var(--muted)}
+.badge.ok{color:var(--accent);border-color:#1f5135}
+.badge.bad{color:var(--bad);border-color:#5b2626}
+.badge.warn{color:var(--ads);border-color:#5b4214}
+.spacer{flex:1}
+[hidden]{display:none!important}
+a{color:var(--info);text-decoration:none}
+a:hover{text-decoration:underline}
+main{padding:20px 24px;display:grid;gap:16px;max-width:1440px;margin:0 auto}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px}
+.card .label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.6px}
+.card .value{font:600 22px var(--mono);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row{display:grid;grid-template-columns:2fr 1fr;gap:16px}
+.row.wide{grid-template-columns:1fr 2fr}
+@media (max-width:980px){.row,.row.wide{grid-template-columns:1fr}}
+h2{font-size:13px;margin:0 0 10px;color:var(--muted);text-transform:uppercase;letter-spacing:.6px;font-weight:600}
+svg{display:block;width:100%;height:auto}
+.legend{display:flex;gap:16px;font-size:12px;color:var(--muted);margin-top:6px}
+.swatch{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+.swatch.sales{background:var(--accent)}
+.swatch.ads{background:var(--ads)}
+input[type=range]{width:100%;accent-color:var(--accent)}
+.big{font:700 30px var(--mono);color:var(--accent)}
+.muted{color:var(--muted)}
+.small{font-size:12px}
+.mono{font-family:var(--mono)}
+.tree{max-height:460px;overflow:auto;border-top:1px solid var(--line);margin-top:8px;padding-top:6px}
+.tree details{margin:2px 0}
+.tree summary{cursor:pointer;padding:3px 0;font-weight:600}
+.item{display:flex;width:100%;gap:8px;align-items:baseline;background:none;border:0;color:var(--text);padding:3px 6px;border-radius:4px;cursor:pointer;text-align:left;font:12px var(--mono)}
+.item:hover,.item:focus-visible{background:#1a2028;outline:none}
+.item .n{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kind{font-size:10px;color:var(--muted);border:1px solid var(--line);border-radius:3px;padding:0 4px}
+.kind.view{color:var(--info)}
+input[type=search],select,textarea{background:#0e1216;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:7px 9px;font:13px var(--mono)}
+input[type=search]{width:100%}
+textarea{width:100%;min-height:130px;resize:vertical}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
+button.btn{background:#1a2028;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:12px}
+button.btn:hover{border-color:var(--muted)}
+button.run{background:var(--accent);color:#04140a;border-color:var(--accent);font-weight:700}
+.grid{overflow:auto;max-height:420px;border:1px solid var(--line);border-radius:6px;margin-top:8px}
+table{border-collapse:collapse;width:100%;font:12px var(--mono)}
+th,td{padding:5px 9px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap;max-width:360px;overflow:hidden;text-overflow:ellipsis}
+th{position:sticky;top:0;background:#161b21;color:var(--muted);font-weight:600}
+th .t{display:block;font-size:10px;color:#5d6875;font-weight:400}
+td.null{color:#5d6875;font-style:italic}
+td.num{text-align:right}
+.error{color:var(--bad)}
+</style>
+</head>
+<body>
+<header>
+<h1>archway-data Studio</h1>
+<span class="badge" id="merchant">loading</span>
+<span class="badge" id="version">v?</span>
+<span class="badge" id="parity">parity ?</span>
+<span class="badge" id="backend">backend ?</span>
+<span class="spacer"></span>
+<a href="/">Ops overview</a>
+</header>
+<main>
+<section class="kpis" aria-label="Commerce KPIs">
+<div class="card"><div class="label">Net sales</div><div class="value" id="k-net">-</div></div>
+<div class="card"><div class="label">Orders</div><div class="value" id="k-orders">-</div></div>
+<div class="card"><div class="label">Refunds</div><div class="value" id="k-refunds">-</div></div>
+<div class="card"><div class="label">Ad spend</div><div class="value" id="k-spend">-</div></div>
+<div class="card"><div class="label">Blended ROAS</div><div class="value" id="k-roas">-</div></div>
+<div class="card"><div class="label">MER</div><div class="value" id="k-mer">-</div></div>
+<div class="card"><div class="label">Active connectors</div><div class="value" id="k-conn">-</div></div>
+</section>
+<section class="row">
+<div class="card">
+<h2>Daily net sales vs ad spend (last 30 days)</h2>
+<svg id="chart" viewBox="0 0 760 240" role="img" aria-label="Daily net sales and ad spend"></svg>
+<div class="legend"><span><span class="swatch sales"></span>Net sales</span><span><span class="swatch ads"></span>Ad spend</span><span id="chart-note"></span></div>
+</div>
+<div class="card">
+<h2>Fivetran vs Archway: MAR savings</h2>
+<label class="small muted" for="mar">Monthly active rows</label>
+<div class="mono" id="mar-value">-</div>
+<input id="mar" type="range" min="0" max="1000" step="1" value="500">
+<div class="small muted">Estimated annual savings vs Fivetran</div>
+<div class="big" id="savings">-</div>
+<div class="small muted" id="savings-detail"></div>
+<p class="small muted" id="savings-note">Estimate only, using editable illustrative rates. Not a quote.</p>
+</div>
+</section>
+<section class="row wide">
+<div class="card">
+<h2>Schema &amp; Fivetran-compatible views</h2>
+<input id="filter" type="search" placeholder="Filter tables and views" aria-label="Filter tables and views">
+<div class="tree" id="tree"><span class="muted small">Loading schema</span></div>
+</div>
+<div class="card">
+<h2>Read-only SQL explorer</h2>
+<div class="toolbar" id="presets"></div>
+<div class="toolbar">
+<label class="small muted" for="connector">Connector</label>
+<select id="connector" aria-label="Connector"></select>
+<label class="small muted" for="limit">Rows</label>
+<select id="limit" aria-label="Row limit"><option>25</option><option selected>100</option><option>500</option></select>
+<span class="spacer"></span>
+<button class="btn run" id="run" type="button">Run query</button>
+</div>
+<textarea id="sql" spellcheck="false" aria-label="SQL query">SELECT 1 AS ok</textarea>
+<div class="small muted" id="status">SELECT-only. DDL, DML, COPY, ATTACH, PRAGMA and file readers are refused.</div>
+<div class="grid" id="grid"></div>
+</div>
+</section>
+</main>
+<script>
+"use strict";
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var SVG = "http://www.w3.org/2000/svg";
+  var usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+  var usd0 = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
+  var int = new Intl.NumberFormat("en-US");
+  var PRESETS = [
+    { label: "Daily net sales", connector: "shopify", sql:
+      "SELECT CAST(left(CAST(created_at AS VARCHAR), 10) AS DATE) AS day,\n       count(*) AS orders,\n       sum(current_subtotal_price) AS net_sales\nFROM src_shopify.orders\nWHERE currency = 'USD'\nGROUP BY 1\nORDER BY 1" },
+    { label: "Top products", connector: "shopify", sql:
+      "SELECT title AS product,\n       sum(quantity) AS units,\n       sum(price * quantity) AS gross_revenue\nFROM src_shopify.order_line_items\nWHERE NOT coalesce(gift_card, false)\nGROUP BY 1\nORDER BY gross_revenue DESC\nLIMIT 10" },
+    { label: "Blended ROAS by channel", connector: "google_ads", sql:
+      "SELECT coalesce(ad_network_type, 'UNKNOWN') AS channel,\n       round(sum(cost_micros) / 1e6, 2) AS spend,\n       round(sum(CAST(conversions_value AS DOUBLE)), 2) AS conversion_value,\n       round(sum(CAST(conversions_value AS DOUBLE)) / nullif(sum(cost_micros) / 1e6, 0), 2) AS roas\nFROM src_google_ads.campaign_stats\nGROUP BY 1\nORDER BY spend DESC" },
+    { label: "shopify_fivetran.order", connector: "shopify", sql:
+      "SELECT id, name, created_at, currency, subtotal_price,\n       current_subtotal_price, financial_status\nFROM shopify_fivetran.\"order\"\nORDER BY created_at\nLIMIT 25" }
+  ];
+
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) { node.className = cls; }
+    if (text !== undefined && text !== null) { node.textContent = String(text); }
+    return node;
+  }
+  function svg(tag, attrs, text) {
+    var node = document.createElementNS(SVG, tag);
+    Object.keys(attrs).forEach(function (k) { node.setAttribute(k, String(attrs[k])); });
+    if (text !== undefined) { node.textContent = String(text); }
+    return node;
+  }
+  function clear(node) { while (node.firstChild) { node.removeChild(node.firstChild); } }
+  function num(v) { return typeof v === "number" && isFinite(v) ? v : null; }
+  function money(v) { return num(v) === null ? "-" : usd.format(v); }
+  function ratio(v) { return num(v) === null ? "-" : v.toFixed(2) + "x"; }
+  function badge(node, text, tone) { node.textContent = text; node.className = "badge" + (tone ? " " + tone : ""); }
+  function getJson(path) {
+    return fetch(path, { credentials: "same-origin", cache: "no-store" }).then(function (r) {
+      return r.json().then(function (body) { return { ok: r.ok, status: r.status, body: body }; });
+    });
+  }
+
+  function renderKpis(data) {
+    badge($("merchant"), data.merchant_id || "unknown store", "");
+    badge($("version"), "v" + (data.version || "?"), "");
+    var parity = (data.parity && data.parity.status) || "unknown";
+    badge($("parity"), "parity " + parity, parity === "ok" ? "ok" : parity === "unknown" ? "warn" : "bad");
+    badge($("backend"), data.status === "ok" ? "duckdb read-only" : "data unavailable", data.status === "ok" ? "ok" : "warn");
+    $("k-conn").textContent = int.format(data.active_connectors || 0);
+    var t = data.totals || {};
+    $("k-net").textContent = money(t.net_sales);
+    $("k-orders").textContent = num(t.orders) === null ? "-" : int.format(t.orders);
+    $("k-refunds").textContent = money(t.refunds);
+    $("k-spend").textContent = money(t.ad_spend);
+    $("k-roas").textContent = ratio(t.blended_roas);
+    $("k-mer").textContent = ratio(t.mer);
+    var connectors = Array.isArray(data.connectors) ? data.connectors : [];
+    var select = $("connector");
+    clear(select);
+    connectors.forEach(function (name) { var o = el("option", "", name); o.value = name; select.appendChild(o); });
+    renderChart(Array.isArray(data.daily) ? data.daily : [], data.reason);
+  }
+
+  function renderChart(days, reason) {
+    var chart = $("chart");
+    clear(chart);
+    var W = 760, H = 240, L = 64, R = 12, T = 12, B = 28;
+    var max = 0;
+    days.forEach(function (d) { max = Math.max(max, num(d.net_sales) || 0, num(d.ad_spend) || 0); });
+    if (!days.length || max <= 0) {
+      chart.appendChild(svg("text", { x: W / 2, y: H / 2, fill: "#8b97a5", "text-anchor": "middle", "font-size": 13 }, reason || "No daily data yet"));
+      return;
+    }
+    var step = days.length > 1 ? (W - L - R) / (days.length - 1) : 0;
+    var x = function (i) { return L + (days.length > 1 ? i * step : (W - L - R) / 2); };
+    var y = function (v) { return T + (H - T - B) * (1 - v / max); };
+    for (var g = 0; g <= 4; g++) {
+      var gv = max * g / 4, gy = y(gv);
+      chart.appendChild(svg("line", { x1: L, x2: W - R, y1: gy, y2: gy, stroke: "#232a33", "stroke-width": 1 }));
+      chart.appendChild(svg("text", { x: L - 8, y: gy + 4, fill: "#8b97a5", "text-anchor": "end", "font-size": 11 }, usd0.format(gv)));
+    }
+    [["net_sales", "#4ade80"], ["ad_spend", "#f59e0b"]].forEach(function (s) {
+      var pts = days.map(function (d, i) { return x(i).toFixed(1) + "," + y(num(d[s[0]]) || 0).toFixed(1); }).join(" ");
+      chart.appendChild(svg("polyline", { points: pts, fill: "none", stroke: s[1], "stroke-width": 2, "stroke-linejoin": "round" }));
+      days.forEach(function (d, i) {
+        var c = svg("circle", { cx: x(i), cy: y(num(d[s[0]]) || 0), r: 2.5, fill: s[1] });
+        c.appendChild(svg("title", {}, String(d.date) + " " + s[0].replace("_", " ") + " " + money(num(d[s[0]]) || 0)));
+        chart.appendChild(c);
+      });
+    });
+    [0, days.length - 1].forEach(function (i) {
+      chart.appendChild(svg("text", { x: x(i), y: H - 8, fill: "#8b97a5", "text-anchor": i ? "end" : "start", "font-size": 11 }, String(days[i].date)));
+    });
+    $("chart-note").textContent = days.length + " days";
+  }
+
+  var marTimer = null, marSeq = 0;
+  function marFromSlider(v) { return Math.round(500000 * Math.pow(100, v / 1000) / 10000) * 10000; }
+  function updateSavings() {
+    var mar = marFromSlider(Number($("mar").value));
+    $("mar-value").textContent = int.format(mar) + " MAR / month";
+    clearTimeout(marTimer);
+    marTimer = setTimeout(function () {
+      var seq = ++marSeq;
+      getJson("/api/studio/savings?mar=" + encodeURIComponent(String(mar))).then(function (res) {
+        if (seq !== marSeq) { return; }
+        if (!res.ok) { $("savings").textContent = "-"; $("savings-detail").textContent = (res.body && res.body.error) || "Unavailable"; return; }
+        var r = res.body;
+        $("savings").textContent = usd0.format(r.savings.vs_fivetran_annual_usd);
+        $("savings-detail").textContent = "Fivetran " + usd0.format(r.costs.fivetran.monthly_usd) + "/mo vs self-hosted " + usd0.format(r.costs.archway_self_hosted.monthly_usd) + "/mo";
+      }).catch(function () { $("savings-detail").textContent = "Savings request failed"; });
+    }, 120);
+  }
+
+  var schemaItems = [];
+  function quoteIdent(s) { return "\"" + String(s).replace(/"/g, "\"\"") + "\""; }
+  function renderSchema(res) {
+    var tree = $("tree");
+    clear(tree);
+    schemaItems = [];
+    if (!res.ok) { tree.appendChild(el("span", "muted small", (res.body && res.body.reason) || "Schema unavailable")); return; }
+    var connectors = Array.isArray(res.body.connectors) ? res.body.connectors : [];
+    connectors.forEach(function (c) {
+      var box = el("details");
+      box.open = true;
+      var summary = el("summary", "", c.connector);
+      if (c.status !== "ok") { summary.appendChild(el("span", "kind", c.status)); }
+      box.appendChild(summary);
+      (Array.isArray(c.objects) ? c.objects : []).forEach(function (o) {
+        var b = el("button", "item");
+        b.type = "button";
+        var full = o.schema + "." + o.name;
+        b.appendChild(el("span", "n", full));
+        b.appendChild(el("span", "kind" + (o.kind === "view" ? " view" : ""), o.kind));
+        if (num(o.row_count) !== null) { b.appendChild(el("span", "muted", int.format(o.row_count))); }
+        b.title = (Array.isArray(o.columns) ? o.columns : []).map(function (col) { return col.name + " " + col.type; }).join("\n");
+        b.addEventListener("click", function () {
+          $("connector").value = c.connector;
+          $("sql").value = "SELECT *\nFROM " + quoteIdent(o.schema) + "." + quoteIdent(o.name) + "\nLIMIT 50";
+          runQuery();
+        });
+        box.appendChild(b);
+        schemaItems.push({ node: b, key: (c.connector + " " + full).toLowerCase() });
+      });
+      tree.appendChild(box);
+    });
+    if (!connectors.length) { tree.appendChild(el("span", "muted small", "No connectors")); }
+  }
+
+  function renderGrid(body) {
+    var grid = $("grid");
+    clear(grid);
+    var table = el("table"), head = el("thead"), hr = el("tr"), tbody = el("tbody");
+    var columns = Array.isArray(body.columns) ? body.columns : [];
+    columns.forEach(function (c) { var th = el("th", "", c.name); th.appendChild(el("span", "t", c.type)); hr.appendChild(th); });
+    head.appendChild(hr);
+    (Array.isArray(body.rows) ? body.rows : []).forEach(function (row) {
+      var tr = el("tr");
+      row.forEach(function (v) {
+        var td;
+        if (v === null) { td = el("td", "null", "NULL"); }
+        else if (typeof v === "number") { td = el("td", "num", String(v)); }
+        else if (typeof v === "object") { td = el("td", "", JSON.stringify(v)); }
+        else { td = el("td", "", String(v)); }
+        td.title = td.textContent;
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(head);
+    table.appendChild(tbody);
+    grid.appendChild(table);
+  }
+
+  var running = false;
+  function runQuery() {
+    if (running) { return; }
+    running = true;
+    $("run").disabled = true;
+    var status = $("status");
+    status.className = "small muted";
+    status.textContent = "Running";
+    fetch("/api/studio/query", {
+      method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ connector: $("connector").value, sql: $("sql").value, limit: Number($("limit").value) })
+    }).then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+      .then(function (res) {
+        if (!res.ok) { status.className = "small error"; status.textContent = (res.body && (res.body.error || res.body.reason)) || "Query failed"; clear($("grid")); return; }
+        var b = res.body;
+        status.textContent = int.format(b.row_count) + " rows" + (b.truncated ? " (truncated at " + b.limit + ")" : "") + " in " + b.elapsed_ms + " ms on " + b.connector;
+        renderGrid(b);
+      })
+      .catch(function () { status.className = "small error"; status.textContent = "Query request failed"; })
+      .then(function () { running = false; $("run").disabled = false; });
+  }
+
+  PRESETS.forEach(function (p) {
+    var b = el("button", "btn", p.label);
+    b.type = "button";
+    b.addEventListener("click", function () { $("connector").value = p.connector; $("sql").value = p.sql; runQuery(); });
+    $("presets").appendChild(b);
+  });
+  $("run").addEventListener("click", runQuery);
+  $("sql").addEventListener("keydown", function (e) { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); runQuery(); } });
+  $("mar").addEventListener("input", updateSavings);
+  $("filter").addEventListener("input", function () {
+    var q = $("filter").value.trim().toLowerCase();
+    schemaItems.forEach(function (i) { i.node.hidden = q !== "" && i.key.indexOf(q) < 0; });
+  });
+
+  getJson("/api/studio/kpis").then(function (res) {
+    var data = res.body || {};
+    renderKpis(data);
+    var preview = PRESETS[PRESETS.length - 1];
+    if (data.status === "ok" && Array.isArray(data.connectors) && data.connectors.indexOf(preview.connector) >= 0) {
+      $("connector").value = preview.connector;
+      $("sql").value = preview.sql;
+      runQuery();
+    }
+  })
+    .catch(function () { badge($("backend"), "kpis failed", "bad"); });
+  getJson("/api/studio/schema").then(renderSchema)
+    .catch(function () { renderSchema({ ok: false, body: { reason: "Schema request failed" } }); });
+  updateSavings();
+})();
+</script>
+</body>
+</html>

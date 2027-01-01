@@ -496,6 +496,8 @@ fn demo_serves_live_dashboard_until_sigterm() {
         .unwrap()
         .strip_prefix("http://")
         .unwrap();
+    assert_eq!(summary["studio_url"], format!("http://{addr}/studio"));
+    assert!(summary.get("browser").is_none());
     assert_eq!(get(addr, "/healthz")["status"], "healthy");
     let overview = get(addr, "/api/overview");
     assert_eq!(overview["status"], "healthy");
@@ -542,4 +544,404 @@ fn demo_serves_live_dashboard_until_sigterm() {
     );
     assert!(server.0.wait().unwrap().success());
     assert!(lines.next().is_none());
+}
+
+struct Reply {
+    code: u16,
+    headers: String,
+    body: String,
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("{e}: {}", self.body))
+    }
+}
+
+fn http(addr: &str, method: &str, path: &str, extra: &[(&str, &str)], body: &str) -> Reply {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut request = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
+    if !extra
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+    {
+        request.push_str(&format!("Host: {addr}\r\n"));
+    }
+    for (name, value) in extra {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+    // A server may answer an oversized body before reading all of it.
+    let _ = stream.write_all(request.as_bytes());
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let raw = String::from_utf8(raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    Reply {
+        code: head[9..12].parse().unwrap(),
+        headers: head.to_owned(),
+        body: body.to_owned(),
+    }
+}
+
+fn studio_query(addr: &str, connector: &str, sql: &str) -> Reply {
+    let body = serde_json::json!({"connector": connector, "sql": sql}).to_string();
+    http(
+        addr,
+        "POST",
+        "/api/studio/query",
+        &[("Content-Type", "application/json")],
+        &body,
+    )
+}
+
+fn header_digest(page: &str, tag: &str) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    let inner = page
+        .split_once(&format!("<{tag}>"))
+        .unwrap()
+        .1
+        .split_once(&format!("</{tag}>"))
+        .unwrap()
+        .0;
+    base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(inner))
+}
+
+fn stop(mut server: Dashboard) {
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &server.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(server.0.wait().unwrap().success());
+}
+
+fn db_files(root: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
+    let mut files: Vec<_> = fs::read_dir(root.join("archway-demo/work/duckdb"))
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let meta = e.metadata().unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                meta.len(),
+                meta.modified().unwrap(),
+            )
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn demo_open_serves_the_studio_cockpit_read_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut server = Dashboard(
+        cli(&root)
+            .args(["demo", "--open", "--addr", "127.0.0.1:0"])
+            .env("ARCHWAY_NO_BROWSER", "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(server.0.stdout.take().unwrap()).lines();
+    let summary: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    let mut sorted = summary.clone();
+    sorted.sort_all_objects();
+    assert_eq!(summary.to_string(), sorted.to_string());
+    assert_eq!(summary["browser"], "disabled");
+    let studio_url = summary["studio_url"].as_str().unwrap();
+    let addr = studio_url
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.strip_suffix("/studio"))
+        .map(|port| format!("127.0.0.1:{port}"))
+        .unwrap();
+    assert_eq!(summary["ui_url"], format!("http://{addr}"));
+    let before = db_files(&root);
+    let work = root.join("archway-demo/work");
+    let work = work.to_str().unwrap();
+
+    // Page: self-contained, pinned by exact script and style digests.
+    let page = http(&addr, "GET", "/studio", &[], "");
+    assert_eq!(page.code, 200);
+    assert!(
+        page.header("content-type")
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert_eq!(page.header("x-frame-options"), Some("DENY"));
+    assert_eq!(page.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(page.header("referrer-policy"), Some("no-referrer"));
+    let csp = page.header("content-security-policy").unwrap();
+    for tag in ["script", "style"] {
+        let digest = header_digest(&page.body, tag);
+        assert!(
+            csp.contains(&format!("{tag}-src 'sha256-{digest}'")),
+            "{tag} digest missing from {csp}"
+        );
+    }
+    assert!(csp.contains("default-src 'none'"));
+    assert!(!page.body.contains("https://"));
+
+    // KPIs: the same totals the demo printed, a 30-day series and parity.
+    let kpis = http(&addr, "GET", "/api/studio/kpis", &[], "").json();
+    assert_eq!(kpis["status"], "ok");
+    assert_eq!(kpis["merchant_id"], "northwind-goods");
+    assert_eq!(kpis["active_connectors"], 5);
+    assert_eq!(kpis["parity"]["status"], "ok");
+    let t = &kpis["totals"];
+    assert_eq!(t["orders"], 24);
+    assert_eq!(t["net_sales"], 1639.0);
+    assert_eq!(t["refunds"], 162.0);
+    assert_eq!(t["ad_spend"], 350.31);
+    assert_eq!(t["blended_roas"], 3.86);
+    assert_eq!(t["mer"], 4.68);
+    assert_eq!(t["net_sales"], summary["kpis"]["net_sales"]);
+    let daily = kpis["daily"].as_array().unwrap();
+    assert_eq!(daily.len(), 30);
+    let spend: f64 = daily.iter().map(|d| d["ad_spend"].as_f64().unwrap()).sum();
+    assert!((spend - 350.31).abs() < 0.005, "{spend}");
+    assert_eq!(
+        daily
+            .iter()
+            .map(|d| d["orders"].as_i64().unwrap())
+            .sum::<i64>(),
+        24
+    );
+
+    // Schema: raw tables and Fivetran-compatible views for every connector.
+    let schema = http(&addr, "GET", "/api/studio/schema", &[], "").json();
+    let connectors = schema["connectors"].as_array().unwrap();
+    assert_eq!(connectors.len(), 5);
+    for c in connectors {
+        assert_eq!(c["status"], "ok", "{c}");
+        let objects = c["objects"].as_array().unwrap();
+        let name = c["connector"].as_str().unwrap();
+        assert!(objects.iter().any(|o| o["kind"] == "table"));
+        assert!(objects.iter().any(|o| o["kind"] == "view"
+            && o["schema"] == format!("{name}_fivetran")
+            && o["compat_view"] == true));
+    }
+    let shopify = &connectors
+        .iter()
+        .find(|c| c["connector"] == "shopify")
+        .unwrap()["objects"];
+    let order = shopify
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["schema"] == "shopify_fivetran" && o["name"] == "order")
+        .unwrap();
+    assert!(
+        order["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "current_subtotal_price" && c["type"] == "DECIMAL(18,4)")
+    );
+
+    // Savings: live what-if pricing with a bounded MAR.
+    let savings = http(&addr, "GET", "/api/studio/savings?mar=5000000", &[], "");
+    assert_eq!(savings.code, 200);
+    assert_eq!(savings.json()["savings"]["vs_fivetran_annual_usd"], 29856.0);
+    assert_eq!(
+        http(&addr, "GET", "/api/studio/savings?mar=1000000001", &[], "").code,
+        400
+    );
+
+    // Query: a valid SELECT, the four presets and the row cap.
+    let count = studio_query(
+        &addr,
+        "shopify",
+        r#"SELECT count(*) AS n FROM shopify_fivetran."order";"#,
+    );
+    assert_eq!(count.code, 200, "{}", count.body);
+    let count = count.json();
+    assert_eq!(count["rows"], serde_json::json!([[24]]));
+    assert_eq!(
+        count["columns"][0],
+        serde_json::json!({"name": "n", "type": "BIGINT"})
+    );
+    assert_eq!(count["truncated"], false);
+    assert!(count["elapsed_ms"].is_u64());
+    for (connector, sql) in [
+        (
+            "shopify",
+            "SELECT CAST(left(CAST(created_at AS VARCHAR), 10) AS DATE) AS day, count(*) AS orders, sum(current_subtotal_price) AS net_sales FROM src_shopify.orders WHERE currency = 'USD' GROUP BY 1 ORDER BY 1",
+        ),
+        (
+            "shopify",
+            "SELECT title AS product, sum(quantity) AS units, sum(price * quantity) AS gross_revenue FROM src_shopify.order_line_items WHERE NOT coalesce(gift_card, false) GROUP BY 1 ORDER BY gross_revenue DESC LIMIT 10",
+        ),
+        (
+            "google_ads",
+            "SELECT coalesce(ad_network_type, 'UNKNOWN') AS channel, round(sum(cost_micros) / 1e6, 2) AS spend, round(sum(CAST(conversions_value AS DOUBLE)), 2) AS conversion_value, round(sum(CAST(conversions_value AS DOUBLE)) / nullif(sum(cost_micros) / 1e6, 0), 2) AS roas FROM src_google_ads.campaign_stats GROUP BY 1 ORDER BY spend DESC",
+        ),
+        (
+            "shopify",
+            "SELECT id, name, created_at, currency, subtotal_price, current_subtotal_price, financial_status FROM shopify_fivetran.\"order\" ORDER BY created_at LIMIT 25 -- preview",
+        ),
+    ] {
+        let reply = studio_query(&addr, connector, sql);
+        assert_eq!(reply.code, 200, "{sql}: {}", reply.body);
+        assert!(reply.json()["row_count"].as_u64().unwrap() > 0, "{sql}");
+    }
+    let capped = http(
+        &addr,
+        "POST",
+        "/api/studio/query",
+        &[("Content-Type", "application/json")],
+        r#"{"connector":"shopify","sql":"SELECT * FROM src_shopify.orders","limit":5}"#,
+    )
+    .json();
+    assert_eq!(capped["row_count"], 5);
+    assert_eq!(capped["truncated"], true);
+
+    // Refusals: writes, file readers, unknown connectors and malformed requests.
+    for sql in [
+        "DROP TABLE src_shopify.orders",
+        "DELETE FROM src_shopify.orders",
+        "UPDATE src_shopify.orders SET subtotal_price = 0",
+        "CREATE TABLE src_shopify.x AS SELECT 1",
+        "COPY src_shopify.orders TO 'leak.csv'",
+        "EXPORT DATABASE 'leak'",
+        "ATTACH 'other.duckdb' AS other",
+        "PRAGMA database_list",
+        "SET enable_external_access = true",
+        "SELECT * FROM read_csv_auto('/etc/passwd')",
+        "SELECT * FROM '/etc/passwd.csv'",
+        "SELECT getenv('HOME')",
+        "SELECT * FROM duckdb_secrets()",
+        "SELECT 1; DROP TABLE src_shopify.orders",
+    ] {
+        let reply = studio_query(&addr, "shopify", sql);
+        assert_eq!(reply.code, 400, "{sql}: {}", reply.body);
+        assert_eq!(reply.json()["status"], "rejected", "{sql}");
+    }
+    assert_eq!(studio_query(&addr, "nope", "SELECT 1").code, 400);
+    let missing = studio_query(&addr, "shopify", "SELECT * FROM src_shopify.no_such_table");
+    assert_eq!(missing.code, 400);
+    assert!(!missing.body.contains(work), "{}", missing.body);
+    let big = format!(
+        r#"{{"connector":"shopify","sql":"SELECT 1 {}"}}"#,
+        " ".repeat(40 * 1024)
+    );
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/studio/query",
+            &[("Content-Type", "application/json")],
+            &big
+        )
+        .code,
+        413
+    );
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/studio/query",
+            &[("Content-Type", "text/plain")],
+            r#"{"connector":"shopify","sql":"SELECT 1"}"#
+        )
+        .code,
+        415
+    );
+    for path in ["/studio", "/api/studio/kpis"] {
+        assert_eq!(
+            http(&addr, "GET", path, &[("Host", "evil.example")], "").code,
+            421
+        );
+    }
+    assert_eq!(
+        http(
+            &addr,
+            "POST",
+            "/api/studio/query",
+            &[
+                ("Content-Type", "application/json"),
+                ("Origin", "http://evil.example")
+            ],
+            r#"{"connector":"shopify","sql":"SELECT 1"}"#
+        )
+        .code,
+        403
+    );
+
+    // Nothing was written: same files, sizes and modification times, same data.
+    assert_eq!(db_files(&root), before);
+    stop(server);
+    assert!(lines.next().is_none());
+    let manifest = load_manifest(&root.join("archway-demo").join(MANIFEST)).unwrap();
+    let shop = connector_db_path(&manifest, manifest.connector("shopify").unwrap()).unwrap();
+    let db = Connection::open_with_flags(
+        shop,
+        Config::default().access_mode(AccessMode::ReadOnly).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(query(&db, "SELECT count(*) FROM src_shopify.orders"), 24);
+    drop(db);
+
+    // `archway-data ui` serves the same cockpit and scrubs manifest secrets from results.
+    const SECRET: &str = "northwind-studio-secret-value";
+    let path = root.join("archway-demo").join(MANIFEST);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    doc["connectors"][0]["required_env"] = serde_json::json!(["STUDIO_DEMO_TOKEN"]);
+    fs::write(&path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+    let mut ui = Dashboard(
+        cli(&root)
+            .args(["ui", "--manifest"])
+            .arg(&path)
+            .args(["--addr", "127.0.0.1:0"])
+            .env("STUDIO_DEMO_TOKEN", SECRET)
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(ui.0.stderr.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let started: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(started["event"], "ui_listening");
+    let addr = started["addr"].as_str().unwrap().to_owned();
+    assert_eq!(started["studio_url"], format!("http://{addr}/studio"));
+    assert_eq!(http(&addr, "GET", "/studio", &[], "").code, 200);
+    let leaked = studio_query(
+        &addr,
+        "shopify",
+        &format!("SELECT '{SECRET}' AS token, count(*) AS n FROM src_shopify.orders"),
+    );
+    assert_eq!(leaked.code, 200, "{}", leaked.body);
+    assert!(!leaked.body.contains(SECRET));
+    assert_eq!(leaked.json()["rows"][0][0], "[REDACTED]");
+    let failed = studio_query(
+        &addr,
+        "shopify",
+        &format!("SELECT CAST('{SECRET}' AS INTEGER)"),
+    );
+    assert_eq!(failed.code, 400);
+    assert!(!failed.body.contains(SECRET), "{}", failed.body);
+    for path in ["/api/studio/kpis", "/api/studio/schema"] {
+        let reply = http(&addr, "GET", path, &[], "");
+        assert_eq!(reply.code, 200, "{path}");
+        assert!(!reply.body.contains(SECRET));
+    }
+    stop(ui);
 }

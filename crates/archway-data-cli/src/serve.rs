@@ -56,6 +56,17 @@ fn listening(event: &str, addr: SocketAddr) {
     );
 }
 
+/// Browser-facing base URL of a dashboard: an unspecified bind is reached via loopback.
+pub(crate) fn dashboard_url(addr: SocketAddr) -> String {
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
+            format!("http://127.0.0.1:{}", addr.port())
+        }
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => format!("http://[::1]:{}", addr.port()),
+        _ => format!("http://{addr}"),
+    }
+}
+
 /// Printed only after the server drained cleanly (every failure exits non-zero instead).
 fn stopped(command: &str, signal: &str) {
     println!(
@@ -75,7 +86,13 @@ pub fn ui(
 ) -> Result<i32, CliError> {
     let options = HealthOptions::from_env(env).map_err(CliError::failure)?;
     let signal = dashboard(manifest, options, addr, allow_non_loopback, |local| {
-        listening("ui_listening", local);
+        eprintln!(
+            "{}",
+            json_line(&json!({
+                "event": "ui_listening", "addr": local.to_string(), "url": format!("http://{local}/"),
+                "studio_url": format!("{}/studio", dashboard_url(local))
+            }))
+        );
     })?;
     stopped("ui", signal);
     Ok(0)
@@ -89,7 +106,14 @@ pub(super) fn dashboard(
     ready: impl FnOnce(SocketAddr),
 ) -> Result<&'static str, CliError> {
     http_server(addr, allow_non_loopback, ready, |local| {
-        Ok(archway_data_ui::router_at(manifest, options, local))
+        let studio: std::sync::Arc<dyn archway_data_ui::StudioBackend> =
+            std::sync::Arc::new(DuckDbStudioBackend);
+        Ok(archway_data_ui::router_at_with_studio(
+            manifest,
+            options,
+            local,
+            Some(studio),
+        ))
     })
 }
 
@@ -177,6 +201,628 @@ async fn supervise<E: std::fmt::Display>(
             )))
         }
     }
+}
+
+// ------------------------------------------------------------ studio backend
+
+/// Longest a cockpit query may run before DuckDB is interrupted.
+const STUDIO_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SCHEMA_OBJECTS: usize = 2000;
+const MAX_SCHEMA_COLUMNS: usize = 500;
+const MAX_CELL_CHARS: usize = 4096;
+const REJECTED_SQL: &str = "sql must be one read-only SELECT query. DDL, DML, COPY, ATTACH, \
+    EXPORT, PRAGMA, SET and file, network or catalog-secret functions are refused";
+
+/// `/studio` data from the connectors' raw DuckDB files, opened strictly read-only.
+///
+/// A database must be a regular file below `work_root` with no symlink in its path. It is
+/// opened with `AccessMode::ReadOnly`, external access and extension autoloading disabled
+/// and a locked configuration, so no query can create, attach, modify or read other files.
+/// All SQL, fixed or operator-supplied, passes `archway_data_engine::sql_guard` first.
+pub(crate) struct DuckDbStudioBackend;
+
+#[derive(Debug, PartialEq, Eq)]
+enum StudioDbError {
+    NotSynced,
+    Refused(&'static str),
+}
+
+impl StudioDbError {
+    fn status(&self) -> &'static str {
+        match self {
+            StudioDbError::NotSynced => "not_synced",
+            StudioDbError::Refused(_) => "unavailable",
+        }
+    }
+
+    fn message(&self) -> &'static str {
+        match self {
+            StudioDbError::NotSynced => "connector database has not been synced yet",
+            StudioDbError::Refused(reason) => reason,
+        }
+    }
+}
+
+fn studio_connector<'a>(
+    manifest: &'a StoreManifest,
+    name: &str,
+) -> Option<&'a archway_data_manifest::ConnectorSpec> {
+    manifest.enabled_connectors().find(|c| c.name == name)
+}
+
+fn file_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| (m.dev(), m.ino()))
+}
+
+fn open_studio_db(
+    manifest: &StoreManifest,
+    connector: &archway_data_manifest::ConnectorSpec,
+) -> Result<duckdb::Connection, StudioDbError> {
+    use std::path::Component;
+    let path = archway_data_manifest::connector_db_path(manifest, connector)
+        .map_err(|_| StudioDbError::Refused("connector has no local DuckDB database"))?;
+    let outside = StudioDbError::Refused("connector database must be inside work_root");
+    let relative = path
+        .strip_prefix(&manifest.work_root)
+        .map_err(|_| outside)?;
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(StudioDbError::Refused(
+            "connector database must be inside work_root",
+        ));
+    }
+    archway_data_core::refuse_symlink_components(&path)
+        .map_err(|_| StudioDbError::Refused("connector database path contains a symlink"))?;
+    let before = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StudioDbError::NotSynced);
+        }
+        Err(_) => return Err(StudioDbError::Refused("cannot inspect connector database")),
+        Ok(_) => file_identity(&path).ok_or(StudioDbError::Refused(
+            "connector database must be a regular file",
+        ))?,
+    };
+    let failed = || StudioDbError::Refused("cannot open connector database read-only");
+    let config = duckdb::Config::default()
+        .access_mode(duckdb::AccessMode::ReadOnly)
+        .and_then(|c| c.enable_external_access(false))
+        .and_then(|c| c.enable_autoload_extension(false))
+        .and_then(|c| c.threads(2))
+        .and_then(|c| c.max_memory("512MB"))
+        .and_then(|c| c.with("autoinstall_known_extensions", "false"))
+        .and_then(|c| c.with("allow_persistent_secrets", "false"))
+        .and_then(|c| c.with("allow_community_extensions", "false"))
+        .and_then(|c| c.with("lock_configuration", "true"))
+        .map_err(|_| failed())?;
+    let db = duckdb::Connection::open_with_flags(&path, config).map_err(|_| failed())?;
+    // Refuse a file swapped between the checks and the open.
+    if file_identity(&path) != Some(before) {
+        return Err(StudioDbError::Refused(
+            "connector database changed while opening",
+        ));
+    }
+    Ok(db)
+}
+
+/// Interrupts a running statement after [`STUDIO_QUERY_TIMEOUT`].
+struct StudioWatchdog {
+    done: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<bool>>,
+}
+
+impl StudioWatchdog {
+    fn start(db: &duckdb::Connection, timeout: Duration) -> Self {
+        let handle = db.interrupt_handle();
+        let (done, rx) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let fired = matches!(
+                rx.recv_timeout(timeout),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+            if fired {
+                handle.interrupt();
+            }
+            fired
+        });
+        StudioWatchdog {
+            done: Some(done),
+            thread: Some(thread),
+        }
+    }
+
+    fn finish(mut self) -> bool {
+        drop(self.done.take());
+        self.thread
+            .take()
+            .is_some_and(|t| t.join().unwrap_or(false))
+    }
+}
+
+impl Drop for StudioWatchdog {
+    fn drop(&mut self) {
+        drop(self.done.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+type StudioRows = (Vec<(String, String)>, Vec<Vec<duckdb::types::Value>>);
+
+/// Run one guarded SELECT and keep at most `max_rows` rows.
+fn studio_rows(db: &duckdb::Connection, sql: &str, max_rows: usize) -> Result<StudioRows, String> {
+    use archway_data_engine::sql_guard::{Dialect, validate_readonly_query};
+    validate_readonly_query(sql, Dialect::DuckDb).map_err(|_| REJECTED_SQL.to_owned())?;
+    let watchdog = StudioWatchdog::start(db, STUDIO_QUERY_TIMEOUT);
+    let result = (|| {
+        let mut stmt = db.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        let columns = rows.as_ref().map_or_else(Vec::new, |stmt| {
+            stmt.column_names()
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| (name, duck_type_name(&stmt.column_type(i))))
+                .collect()
+        });
+        let mut out = Vec::new();
+        while out.len() < max_rows {
+            let Some(row) = rows.next()? else { break };
+            out.push(
+                (0..columns.len())
+                    .map(|i| row.get::<_, duckdb::types::Value>(i))
+                    .collect::<duckdb::Result<Vec<_>>>()?,
+            );
+        }
+        Ok::<_, duckdb::Error>((columns, out))
+    })();
+    let timed_out = watchdog.finish();
+    match result {
+        Ok(rows) => Ok(rows),
+        Err(_) if timed_out => Err("query exceeded the 15 second time limit".to_owned()),
+        // Only the first line, bounded. The router scrubs manifest secrets from it.
+        Err(e) => {
+            let text = e.to_string();
+            let first: String = text
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(240)
+                .collect();
+            Err(format!("query failed: {first}"))
+        }
+    }
+}
+
+fn duck_type_name(t: &duckdb::arrow::datatypes::DataType) -> String {
+    use duckdb::arrow::datatypes::DataType as T;
+    match t {
+        T::Boolean => "BOOLEAN".into(),
+        T::Int8 => "TINYINT".into(),
+        T::Int16 => "SMALLINT".into(),
+        T::Int32 => "INTEGER".into(),
+        T::Int64 => "BIGINT".into(),
+        T::UInt8 => "UTINYINT".into(),
+        T::UInt16 => "USMALLINT".into(),
+        T::UInt32 => "UINTEGER".into(),
+        T::UInt64 => "UBIGINT".into(),
+        T::Float16 | T::Float32 => "FLOAT".into(),
+        T::Float64 => "DOUBLE".into(),
+        T::Decimal128(p, s) | T::Decimal256(p, s) => format!("DECIMAL({p},{s})"),
+        T::Utf8 | T::LargeUtf8 | T::Utf8View => "VARCHAR".into(),
+        T::Binary | T::LargeBinary | T::BinaryView | T::FixedSizeBinary(_) => "BLOB".into(),
+        T::Date32 | T::Date64 => "DATE".into(),
+        T::Time32(_) | T::Time64(_) => "TIME".into(),
+        T::Timestamp(_, Some(_)) => "TIMESTAMP WITH TIME ZONE".into(),
+        T::Timestamp(_, None) => "TIMESTAMP".into(),
+        T::Interval(_) | T::Duration(_) => "INTERVAL".into(),
+        T::List(_) | T::LargeList(_) | T::FixedSizeList(..) => "LIST".into(),
+        T::Struct(_) => "STRUCT".into(),
+        T::Map(..) => "MAP".into(),
+        T::Union(..) => "UNION".into(),
+        T::Dictionary(..) => "ENUM".into(),
+        T::Null => "NULL".into(),
+        _ => "OTHER".into(),
+    }
+}
+
+fn studio_cell(value: duckdb::types::Value) -> Value {
+    use chrono::{DateTime, NaiveDate, NaiveTime};
+    use duckdb::types::Value as D;
+    let float = |v: f64| {
+        if v.is_finite() {
+            json!(v)
+        } else {
+            json!(v.to_string())
+        }
+    };
+    match value {
+        D::Null => Value::Null,
+        D::Boolean(b) => json!(b),
+        D::TinyInt(v) => json!(v),
+        D::SmallInt(v) => json!(v),
+        D::Int(v) => json!(v),
+        D::BigInt(v) => json!(v),
+        D::UTinyInt(v) => json!(v),
+        D::USmallInt(v) => json!(v),
+        D::UInt(v) => json!(v),
+        D::UBigInt(v) => json!(v),
+        D::HugeInt(v) => i64::try_from(v).map_or_else(|_| json!(v.to_string()), |n| json!(n)),
+        D::UHugeInt(v) => u64::try_from(v).map_or_else(|_| json!(v.to_string()), |n| json!(n)),
+        D::Float(v) => float(f64::from(v)),
+        D::Double(v) => float(v),
+        // Exact decimal text: never round money through f64.
+        D::Decimal(d) => json!(d.to_string()),
+        D::Timestamp(unit, v) => DateTime::from_timestamp_micros(unit.to_micros(v))
+            .map_or(Value::Null, |t| {
+                json!(t.naive_utc().format("%Y-%m-%d %H:%M:%S%.f").to_string())
+            }),
+        D::Date32(days) => NaiveDate::from_ymd_opt(1970, 1, 1)
+            .and_then(|epoch| epoch.checked_add_signed(chrono::TimeDelta::days(i64::from(days))))
+            .map_or(Value::Null, |d| json!(d.to_string())),
+        D::Time64(unit, v) => {
+            let micros = unit.to_micros(v);
+            u32::try_from(micros.div_euclid(1_000_000))
+                .ok()
+                .and_then(|secs| {
+                    NaiveTime::from_num_seconds_from_midnight_opt(
+                        secs,
+                        u32::try_from(micros.rem_euclid(1_000_000) * 1000).unwrap_or(0),
+                    )
+                })
+                .map_or(Value::Null, |t| json!(t.format("%H:%M:%S%.f").to_string()))
+        }
+        D::Interval {
+            months,
+            days,
+            nanos,
+        } => json!({"months": months, "days": days, "nanos": nanos}),
+        D::Text(s) | D::Enum(s) => {
+            if s.chars().count() > MAX_CELL_CHARS {
+                json!(format!(
+                    "{}…",
+                    s.chars().take(MAX_CELL_CHARS).collect::<String>()
+                ))
+            } else {
+                json!(s)
+            }
+        }
+        D::Blob(b) | D::Geometry(b) => json!({"blob_bytes": b.len()}),
+        D::List(items) | D::Array(items) => {
+            Value::Array(items.into_iter().take(1000).map(studio_cell).collect())
+        }
+        D::Struct(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(k, v)| (k.clone(), studio_cell(v.clone())))
+                .collect(),
+        ),
+        D::Map(entries) => Value::Array(
+            entries
+                .iter()
+                .take(1000)
+                .map(|(k, v)| json!([studio_cell(k.clone()), studio_cell(v.clone())]))
+                .collect(),
+        ),
+        D::Union(inner) => studio_cell(*inner),
+        _ => json!("<unsupported type>"),
+    }
+}
+
+fn duck_int(value: &duckdb::types::Value) -> Option<i64> {
+    use duckdb::types::Value as D;
+    match *value {
+        D::TinyInt(v) => Some(v.into()),
+        D::SmallInt(v) => Some(v.into()),
+        D::Int(v) => Some(v.into()),
+        D::BigInt(v) => Some(v),
+        D::UTinyInt(v) => Some(v.into()),
+        D::USmallInt(v) => Some(v.into()),
+        D::UInt(v) => Some(v.into()),
+        D::UBigInt(v) => i64::try_from(v).ok(),
+        D::HugeInt(v) => i64::try_from(v).ok(),
+        _ => None,
+    }
+}
+
+fn duck_text(value: &duckdb::types::Value) -> Option<String> {
+    match value {
+        duckdb::types::Value::Text(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct StudioDay {
+    orders: i64,
+    net_units: i64,
+    refund_units: i64,
+    ad_cents: i64,
+}
+
+/// Outcome of the fixed KPI queries against one connector.
+fn kpi_source(
+    manifest: &StoreManifest,
+    dataset: &str,
+    queries: &[&str],
+) -> (&'static str, Vec<Vec<Vec<duckdb::types::Value>>>) {
+    let Some(connector) = manifest
+        .enabled_connectors()
+        .find(|c| c.dataset_name == dataset)
+    else {
+        return ("not_configured", Vec::new());
+    };
+    let db = match open_studio_db(manifest, connector) {
+        Ok(db) => db,
+        Err(e) => return (e.status(), Vec::new()),
+    };
+    let mut results = Vec::new();
+    for sql in queries {
+        match studio_rows(&db, sql, 100_000) {
+            Ok((_, rows)) => results.push(rows),
+            Err(_) => return ("error", Vec::new()),
+        }
+    }
+    ("ok", results)
+}
+
+impl archway_data_ui::StudioBackend for DuckDbStudioBackend {
+    fn kpis(&self, manifest: &StoreManifest) -> Result<Value, String> {
+        let sales = format!(
+            "SELECT orders, CAST(gross_sales * 10000 AS BIGINT), CAST(total_refunded * 10000 AS BIGINT),
+                    CAST(net_sales * 10000 AS BIGINT)
+             FROM ({}) AS sales",
+            archway_data_rest::shopify_demo_sales_sql()
+        );
+        const SHOPIFY_DAILY: &str = "SELECT left(CAST(created_at AS VARCHAR), 10) AS day, count(*),
+                CAST(coalesce(sum(CAST(current_subtotal_price AS DECIMAL(18,4))), 0) * 10000 AS BIGINT),
+                CAST(coalesce(sum(CAST(subtotal_price AS DECIMAL(18,4))
+                    - CAST(current_subtotal_price AS DECIMAL(18,4))), 0) * 10000 AS BIGINT)
+             FROM src_shopify.orders
+             WHERE currency = 'USD' AND created_at IS NOT NULL
+             GROUP BY 1 ORDER BY 1";
+        const META_TOTALS: &str = "SELECT (SELECT CAST(sum(spend) * 100 AS BIGINT) FROM src_meta_ads.insights),
+                CAST(sum(CAST(json_extract_string(a.value, 'value') AS DECIMAL(18,2))) * 100 AS BIGINT)
+             FROM src_meta_ads.insights i CROSS JOIN json_each(i.action_values) AS a
+             WHERE json_extract_string(a.value, 'action_type') = 'purchase'";
+        const META_DAILY: &str =
+            "SELECT left(CAST(date AS VARCHAR), 10), CAST(sum(spend) * 100 AS BIGINT)
+             FROM src_meta_ads.insights WHERE date IS NOT NULL GROUP BY 1 ORDER BY 1";
+        const GOOGLE_TOTALS: &str = "SELECT CAST(sum(cost_micros) / 10000 AS BIGINT),
+                CAST(sum(CAST(conversions_value AS DECIMAL(18,2))) * 100 AS BIGINT)
+             FROM src_google_ads.campaign_stats";
+        const GOOGLE_DAILY: &str =
+            "SELECT left(CAST(date AS VARCHAR), 10), CAST(sum(cost_micros) / 10000 AS BIGINT)
+             FROM src_google_ads.campaign_stats WHERE date IS NOT NULL GROUP BY 1 ORDER BY 1";
+
+        let (shop_status, shop) = kpi_source(manifest, "src_shopify", &[&sales, SHOPIFY_DAILY]);
+        let (meta_status, meta) = kpi_source(manifest, "src_meta_ads", &[META_TOTALS, META_DAILY]);
+        let (google_status, google) =
+            kpi_source(manifest, "src_google_ads", &[GOOGLE_TOTALS, GOOGLE_DAILY]);
+
+        let first = |results: &[Vec<Vec<duckdb::types::Value>>], col: usize| {
+            results
+                .first()
+                .and_then(|rows| rows.first())
+                .and_then(|row| row.get(col))
+                .and_then(duck_int)
+        };
+        let mut days: std::collections::BTreeMap<String, StudioDay> = Default::default();
+        if let Some(rows) = shop.get(1) {
+            for row in rows {
+                if let (Some(day), Some(orders)) = (
+                    row.first().and_then(duck_text),
+                    row.get(1).and_then(duck_int),
+                ) {
+                    let entry = days.entry(day).or_default();
+                    entry.orders += orders;
+                    entry.net_units += row.get(2).and_then(duck_int).unwrap_or(0);
+                    entry.refund_units += row.get(3).and_then(duck_int).unwrap_or(0);
+                }
+            }
+        }
+        for source in [&meta, &google] {
+            for row in source.get(1).into_iter().flatten() {
+                if let Some(day) = row.first().and_then(duck_text) {
+                    days.entry(day).or_default().ad_cents +=
+                        row.get(1).and_then(duck_int).unwrap_or(0);
+                }
+            }
+        }
+        let skip = days.len().saturating_sub(30);
+        let shop_money = |units: i64| units as f64 / 10_000.0;
+        let dollars = |cents: i64| cents as f64 / 100.0;
+        let daily: Vec<Value> = days
+            .into_iter()
+            .skip(skip)
+            .map(|(date, d)| {
+                json!({
+                    "date": date, "orders": d.orders, "net_sales": shop_money(d.net_units),
+                    "refunds": shop_money(d.refund_units), "ad_spend": dollars(d.ad_cents)
+                })
+            })
+            .collect();
+
+        let net = first(&shop, 3);
+        let meta_spend = first(&meta, 0);
+        let google_spend = first(&google, 0);
+        let meta_rev = first(&meta, 1);
+        let google_rev = first(&google, 1);
+        let spend = (meta_spend.is_some() || google_spend.is_some())
+            .then(|| meta_spend.unwrap_or(0) + google_spend.unwrap_or(0));
+        let revenue = (meta_rev.is_some() || google_rev.is_some())
+            .then(|| meta_rev.unwrap_or(0) + google_rev.unwrap_or(0));
+        let ratio = |num: Option<f64>, den: Option<i64>| match (num, den) {
+            (Some(n), Some(d)) if d > 0 => json!(crate::round_to(n / dollars(d), 2)),
+            _ => Value::Null,
+        };
+        let channel = |name: &str, spend: Option<i64>, rev: Option<i64>, status: &str| {
+            json!({
+                "channel": name, "status": status,
+                "spend": spend.map(dollars), "attributed_revenue": rev.map(dollars),
+                "roas": ratio(rev.map(dollars), spend)
+            })
+        };
+        let any_ok = [shop_status, meta_status, google_status].contains(&"ok");
+        let mut body = json!({
+            "currency": "USD",
+            "totals": {
+                "orders": first(&shop, 0),
+                "gross_sales": first(&shop, 1).map(shop_money),
+                "refunds": first(&shop, 2).map(shop_money),
+                "net_sales": net.map(shop_money),
+                "ad_spend": spend.map(dollars),
+                "meta_ads_spend": meta_spend.map(dollars),
+                "google_ads_spend": google_spend.map(dollars),
+                "attributed_revenue": revenue.map(dollars),
+                "blended_roas": ratio(revenue.map(dollars), spend),
+                "mer": ratio(net.map(shop_money), spend),
+            },
+            "channels": [
+                channel("meta_ads", meta_spend, meta_rev, meta_status),
+                channel("google_ads", google_spend, google_rev, google_status),
+            ],
+            "daily": daily,
+            "sources": {"shopify": shop_status, "meta_ads": meta_status, "google_ads": google_status},
+        });
+        if !any_ok {
+            body["status"] = json!("empty");
+            body["reason"] = json!("No synced Shopify, Meta Ads or Google Ads database yet");
+        }
+        Ok(body)
+    }
+
+    fn schema(&self, manifest: &StoreManifest) -> Result<Value, String> {
+        const OBJECTS: &str =
+            "SELECT schema_name, table_name, 'table', CAST(estimated_size AS BIGINT)
+             FROM duckdb_tables()
+             WHERE NOT internal AND NOT temporary AND database_name = current_database()
+               AND schema_name NOT IN ('information_schema', 'pg_catalog')
+             UNION ALL
+             SELECT schema_name, view_name, 'view', CAST(NULL AS BIGINT)
+             FROM duckdb_views()
+             WHERE NOT internal AND NOT temporary AND database_name = current_database()
+               AND schema_name NOT IN ('information_schema', 'pg_catalog')
+             ORDER BY 1, 2";
+        const COLUMNS: &str = "SELECT schema_name, table_name, column_name, data_type
+             FROM duckdb_columns()
+             WHERE NOT internal AND database_name = current_database()
+               AND schema_name NOT IN ('information_schema', 'pg_catalog')
+             ORDER BY schema_name, table_name, column_index";
+        let mut connectors = Vec::new();
+        for connector in manifest.enabled_connectors() {
+            let db = match open_studio_db(manifest, connector) {
+                Ok(db) => db,
+                Err(e) => {
+                    connectors.push(json!({
+                        "connector": connector.name, "status": e.status(),
+                        "reason": e.message(), "objects": []
+                    }));
+                    continue;
+                }
+            };
+            let (objects, columns) = match (
+                studio_rows(&db, OBJECTS, MAX_SCHEMA_OBJECTS + 1),
+                studio_rows(&db, COLUMNS, MAX_SCHEMA_OBJECTS * 64),
+            ) {
+                (Ok((_, objects)), Ok((_, columns))) => (objects, columns),
+                _ => {
+                    connectors.push(json!({
+                        "connector": connector.name, "status": "error",
+                        "reason": "cannot read the DuckDB catalog", "objects": []
+                    }));
+                    continue;
+                }
+            };
+            let mut by_object: HashMap<(String, String), Vec<Value>> = HashMap::new();
+            for row in &columns {
+                if let [schema, table, name, kind] = row.as_slice() {
+                    let list = by_object
+                        .entry((
+                            duck_text(schema).unwrap_or_default(),
+                            duck_text(table).unwrap_or_default(),
+                        ))
+                        .or_default();
+                    if list.len() < MAX_SCHEMA_COLUMNS {
+                        list.push(json!({"name": duck_text(name), "type": duck_text(kind)}));
+                    }
+                }
+            }
+            let truncated = objects.len() > MAX_SCHEMA_OBJECTS;
+            let objects: Vec<Value> = objects
+                .iter()
+                .take(MAX_SCHEMA_OBJECTS)
+                .filter_map(|row| {
+                    let [schema, name, kind, rows] = row.as_slice() else {
+                        return None;
+                    };
+                    let (schema, name) = (duck_text(schema)?, duck_text(name)?);
+                    let columns = by_object
+                        .remove(&(schema.clone(), name.clone()))
+                        .unwrap_or_default();
+                    Some(json!({
+                        "schema": schema, "name": name, "kind": duck_text(kind),
+                        "row_count": duck_int(rows), "row_count_exact": false,
+                        "compat_view": name_is_compat(&schema),
+                        "columns": columns
+                    }))
+                })
+                .collect();
+            connectors.push(json!({
+                "connector": connector.name, "status": "ok", "truncated": truncated,
+                "objects": objects
+            }));
+        }
+        Ok(json!({"schema": "archway.studio-schema/1", "connectors": connectors}))
+    }
+
+    fn query(
+        &self,
+        manifest: &StoreManifest,
+        connector: &str,
+        sql: &str,
+        limit: usize,
+    ) -> Result<Value, String> {
+        use archway_data_engine::sql_guard::{Dialect, validate_readonly_query};
+        let spec = studio_connector(manifest, connector)
+            .ok_or("connector must name an enabled connector in this manifest")?;
+        let limit = limit.clamp(1, 500);
+        validate_readonly_query(sql, Dialect::DuckDb).map_err(|_| REJECTED_SQL)?;
+        let body = sql.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
+        // The newlines keep a trailing line comment from swallowing the wrapper.
+        let wrapped = format!(
+            "SELECT * FROM (\n{body}\n) AS archway_studio_query LIMIT {}",
+            limit + 1
+        );
+        let db = open_studio_db(manifest, spec).map_err(|e| e.message().to_owned())?;
+        let (columns, mut rows) = studio_rows(&db, &wrapped, limit + 1)?;
+        let truncated = rows.len() > limit;
+        rows.truncate(limit);
+        let rows: Vec<Value> = rows
+            .into_iter()
+            .map(|row| Value::Array(row.into_iter().map(studio_cell).collect()))
+            .collect();
+        Ok(json!({
+            "columns": columns
+                .into_iter()
+                .map(|(name, kind)| json!({"name": name, "type": kind}))
+                .collect::<Vec<_>>(),
+            "row_count": rows.len(),
+            "rows": rows,
+            "truncated": truncated,
+        }))
+    }
+}
+
+fn name_is_compat(schema: &str) -> bool {
+    schema.ends_with("_fivetran")
 }
 
 /// `mcp` transport.

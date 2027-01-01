@@ -29,6 +29,10 @@ pub struct Args {
     /// Keep the read-only dashboard running until SIGINT or SIGTERM.
     #[arg(long)]
     serve: bool,
+    /// Serve the dashboard and open the Studio cockpit in the default browser (implies
+    /// --serve). Set ARCHWAY_NO_BROWSER=1 to skip launching a browser.
+    #[arg(long)]
+    open: bool,
     #[arg(long, default_value = archway_data_ui::DEFAULT_UI_ADDR)]
     addr: SocketAddr,
     /// Permit the dashboard to listen on a non-loopback interface.
@@ -276,8 +280,65 @@ fn commerce(manifest: &StoreManifest) -> Result<Value, CliError> {
     }))
 }
 
+/// Loopback URL of the Studio page that is safe to hand to a browser opener, if any.
+fn browser_url(addr: SocketAddr) -> Option<String> {
+    let port = addr.port();
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_loopback() || ip.is_unspecified() => {
+            Some(format!("http://127.0.0.1:{port}/studio"))
+        }
+        std::net::IpAddr::V6(ip) if ip.is_loopback() || ip.is_unspecified() => {
+            Some(format!("http://[::1]:{port}/studio"))
+        }
+        _ => None,
+    }
+}
+
+fn browser_opener() -> Option<&'static str> {
+    if cfg!(target_os = "macos") {
+        Some("open")
+    } else if cfg!(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )) {
+        Some("xdg-open")
+    } else {
+        None
+    }
+}
+
+/// Launch the platform opener without waiting for it. A missing opener or GUI never fails
+/// the server; the outcome is reported in the summary instead.
+fn open_browser(addr: SocketAddr, disabled: bool) -> &'static str {
+    if disabled {
+        return "disabled";
+    }
+    let (Some(url), Some(opener)) = (browser_url(addr), browser_opener()) else {
+        return "unsupported";
+    };
+    match std::process::Command::new(opener)
+        .arg(&url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            // Reap the opener in the background so it never becomes a zombie.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            "launched"
+        }
+        Err(_) => "unavailable",
+    }
+}
+
 pub fn run(args: Args) -> Result<i32, CliError> {
-    if args.serve && !args.addr.ip().is_loopback() && !args.allow_non_loopback {
+    let serve_dashboard = args.serve || args.open;
+    if serve_dashboard && !args.addr.ip().is_loopback() && !args.allow_non_loopback {
         return Err(CliError::failure(
             "non-loopback dashboard requires --allow-non-loopback",
         ));
@@ -345,20 +406,24 @@ pub fn run(args: Args) -> Result<i32, CliError> {
         "{} connectors synced, {} parity checks passed, doctor {}",
         kpis["connectors_ok"], kpis["reconcile_checks_passed"], doctor.status
     );
-    if args.serve {
+    if serve_dashboard {
+        let open = args.open;
+        let no_browser = std::env::var_os("ARCHWAY_NO_BROWSER").is_some_and(|v| v == "1");
         serve::dashboard(
             manifest,
             HealthOptions::default(),
             args.addr,
             args.allow_non_loopback,
             |addr| {
-                let url = if addr.ip().is_unspecified() {
-                    format!("http://127.0.0.1:{}", addr.port())
-                } else {
-                    format!("http://{addr}")
-                };
+                let url = serve::dashboard_url(addr);
+                let studio = format!("{url}/studio");
                 eprintln!("Dashboard  {url}");
+                eprintln!("Studio     {studio}");
                 summary["ui_url"] = json!(url);
+                summary["studio_url"] = json!(studio);
+                if open {
+                    summary["browser"] = json!(open_browser(addr, no_browser));
+                }
                 print(&summary);
             },
         )?;
