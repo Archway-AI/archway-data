@@ -1,0 +1,6 @@
+name: dbt_upstream_klaviyo
+version: "1.0.0"
+profile: dbt_upstream_klaviyo
+
+vars:
+  klaviyo_schema: klaviyo_fivetran
