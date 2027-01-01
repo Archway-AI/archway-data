@@ -19,7 +19,9 @@ python3 "$DBT_PROJECT_DIR/check_views.py"
 ```
 
 The profile attaches five raw files read-only. The daily mart assigns refunds to the
-original order date. ROAS divides attributed ad revenue by spend. MER divides net
+original order date. Each demo refund's `total_refunded` includes an order
+adjustment that subtracts a $2 restocking fee.
+ROAS divides attributed ad revenue by spend. MER divides net
 sales by spend. The 30 days total $1,639 in net sales, with ROAS of 3.86 and MER of 4.68.
 The demo charges no tax. The view check tests the two empty Shopify tax views
 with a tax line in a temporary copy.
@@ -42,5 +44,5 @@ archway-data transform --no-skip-unchanged --connector shopify --manifest archwa
 The exporter keeps dbt's SQL intact. Select all dependencies and use `source()`
 for raw tables in one catalog. The manifest copy attaches Shopify as `raw_shopify`
 and writes `work/analytics/commerce.duckdb`. Its filename matches dbt's target so
-`ref()` resolves to the same catalog in each run. Expect zero missing and extra
-rows for all four models.
+`ref()` resolves to the same catalog in each run. All four models must match on
+column names, types, column order, and rows, including duplicate rows.

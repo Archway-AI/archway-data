@@ -5,6 +5,11 @@ dbt_commerce_smoke:
       type: duckdb
       path: "{{ env_var('DBT_TARGET_DUCKDB') }}"
       threads: 1
+      # dbt opens the file before applying its per-cursor settings.
+      config_options:
+        storage_compatibility_version: 'v1.4.0'
+      settings:
+        storage_compatibility_version: 'v1.4.0'
       attach:
         - path: "{{ env_var('DEMO_WORK_DIR') }}/duckdb/shopify_raw.duckdb"
           alias: raw_shopify

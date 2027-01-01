@@ -39,6 +39,9 @@ daily as (
 select
     *,
     meta_ads_spend + google_ads_spend as total_ad_spend,
-    (attributed_ad_revenue / nullif(total_ad_spend, 0))::decimal(18,2) as blended_roas,
-    (net_sales / nullif(total_ad_spend, 0))::decimal(18,2) as blended_mer
+    -- decimal_division rounds the exact ratio to two places, with ties to even.
+    decimal_division(attributed_ad_revenue::decimal(36,4), nullif(total_ad_spend, 0), 2)
+        ::decimal(18,2) as blended_roas,
+    decimal_division(net_sales::decimal(36,4), nullif(total_ad_spend, 0), 2)
+        ::decimal(18,2) as blended_mer
 from daily

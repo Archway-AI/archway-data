@@ -15,3 +15,11 @@ __pycache__/
 
 /examples/dbt_commerce_smoke/target/
 /examples/dbt_commerce_smoke/logs/
+/examples/dbt_commerce_smoke/dbt_packages/
+/examples/dbt_commerce_smoke/package-lock.yml
+/examples/dbt_commerce_smoke/.user.yml
+/examples/dbt_upstream_shopify/**/target/
+/examples/dbt_upstream_shopify/**/logs/
+/examples/dbt_upstream_shopify/**/dbt_packages/
+/examples/dbt_upstream_shopify/**/.user.yml
+/examples/dbt_upstream_shopify/**/*.duckdb*

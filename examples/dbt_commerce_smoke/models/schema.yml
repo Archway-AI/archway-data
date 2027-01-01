@@ -22,6 +22,12 @@ models:
     columns:
       - name: id
         data_tests: [unique, not_null]
+      - name: order_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('stg_shopify_orders')
+                field: id
 
   - name: stg_meta_ads_daily
     columns:
@@ -46,7 +52,13 @@ models:
   - name: mart_shopify_orders
     columns:
       - name: order_id
-        data_tests: [unique, not_null]
+        data_tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_shopify_orders')
+                field: id
 
   - name: fct_daily_commerce
     columns:

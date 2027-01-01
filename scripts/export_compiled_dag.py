@@ -3,6 +3,8 @@
 
 import argparse
 import json
+import os
+from contextlib import suppress
 from graphlib import TopologicalSorter
 from hashlib import sha256
 from pathlib import Path
@@ -83,7 +85,7 @@ def main():
     parser.add_argument("--dbt-package", required=True)
     parser.add_argument("--output", type=Path, required=True, help="<cache-key>/compiled-dag.json")
     parser.add_argument("--select-tag")
-    parser.add_argument("--duckdb-version", default="1.4.4")
+    parser.add_argument("--duckdb-version", required=True)
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_bytes())
     alias, nodes = compile_nodes(manifest, args.dbt_package, args.select_tag)
@@ -95,9 +97,22 @@ def main():
         "standalone_analytics_db": True, "nodes": nodes,
     }
     output.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile("w", dir=output.parent, delete=False) as temp:
-        json.dump(dag, temp, indent=2)
-    Path(temp.name).replace(output)
+    temp = NamedTemporaryFile("w", dir=output.parent, delete=False)
+    try:
+        with temp:
+            json.dump(dag, temp, indent=2)
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp.name, output)
+    except BaseException:
+        Path(temp.name).unlink(missing_ok=True)
+        raise
+    with suppress(OSError):  # Some platforms cannot open or fsync directories.
+        directory_fd = os.open(output.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
 
 
 if __name__ == "__main__":
