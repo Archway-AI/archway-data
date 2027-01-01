@@ -188,7 +188,7 @@ async fn guard(
             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
         let mut tokens = headers.get_all("x-archway-csrf").iter();
-        if !tokens.next().is_some_and(|h| h == app.csrf.as_str()) || tokens.next().is_some() {
+        if tokens.next().is_none_or(|h| h != app.csrf.as_str()) || tokens.next().is_some() {
             return Err(StatusCode::FORBIDDEN);
         }
     }
