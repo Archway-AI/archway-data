@@ -215,7 +215,8 @@ bytes for the JSON run. That bounds the sampled figures from above.
 The explicit `CHECKPOINT` takes about 0.1 ms because the WAL is already empty.
 Every run reported `wal_bytes_before_checkpoint: 0`: DuckDB's automatic
 checkpoint had already folded each batch into the main file, so checkpoint
-work is inside the load time. Parquet bytes vary by a few bytes between
+work is inside the load time. A missing `.wal` file is recorded as 0 bytes;
+any other error reading its metadata fails the run instead of reporting 0. Parquet bytes vary by a few bytes between
 runs because `_archway_extracted_at` records the actual load time.
 
 ## Compare operating costs
@@ -238,9 +239,27 @@ where applicable. Avoid counting costs already included in a bundled rate.
 `archway-data estimate-savings` turns monthly active rows (MAR) into an
 editable cost comparison. It reads each connector's raw DuckDB file
 read-only. For each table, it counts distinct `_archway_pk` values
-extracted in the trailing 30 days, then sums the tables per connector. A
-table without `_archway_extracted_at` counts every row and is labeled
-`table_row_count_upper_bound`. When the ledger has
+extracted in the trailing 30 days, then sums the tables per connector. With
+`--manifest`, it counts the same tables as sync telemetry for each
+connector's source kind and `dataset_name`, so a declared dataset such as
+`store_staging` is included. A bare `--database` has no source kind, so it
+skips every `_archway_*` and `_dlt_*` table and every `*_staging` schema.
+The same file is counted once, even when `--manifest` and repeated
+`--database` flags name it more than once.
+
+A table without `_archway_extracted_at` counts every row and is labeled
+`table_row_count_upper_bound`. That count can exceed the rows synced
+recently. Rows whose `_archway_extracted_at` is NULL or cannot be parsed are
+excluded from a trailing-window count. The table reports them as
+`unparseable_timestamp_rows`, and the report sets
+`incomplete_timestamp_coverage` and adds a warning. Window boundaries and
+`--as-of` keep fractional seconds.
+
+Only a connector whose database file does not exist is listed as
+`no_local_database` with zero MAR. A symlinked path or sidecar
+(`.wal`, `.wal.checkpoint`), an unreadable file or an invalid path is an
+error. The database is opened read-only with spilling to a temporary
+directory disabled, so the estimate never writes next to it. When the ledger has
 `connector_telemetry`, each connector is cross-checked against its latest
 observation. The ledger itself is opened read-only.
 
@@ -251,13 +270,21 @@ archway-data estimate-savings --database shopify_raw.duckdb --format table
 ```
 
 Every rate is an assumption you can change with a flag. The JSON output
-lists each one with its source.
+lists each one with its source. Both vendor defaults are illustrative
+editable inputs, not published prices.
 
 | Flag | Default | Basis |
 | --- | ---: | --- |
-| `--fivetran-usd-per-million-mar` | 500.0 | Illustrative Standard-tier midpoint; [usage-based pricing](https://fivetran.com/docs/core-concepts/usage-based-pricing) |
-| `--airbyte-usd-per-million-rows` | 15.0 | Illustrative Cloud volume rate applied to MAR, a lower bound on rows synced; [pricing](https://airbyte.com/pricing) |
+| `--fivetran-usd-per-million-mar` | 500.0 | Illustrative editable input. See [usage-based pricing](https://fivetran.com/docs/core-concepts/usage-based-pricing). |
+| `--airbyte-usd-per-million-rows` | 15.0 | Illustrative editable input, applied to measured MAR. See [pricing](https://airbyte.com/pricing). |
 | `--host-monthly-usd` | 12.0 | A 2 vCPU / 4 GiB self-hosted VPS |
+
+The rolling 30-day window approximates Fivetran's calendar-month MAR
+([usage-based pricing](https://fivetran.com/docs/core-concepts/usage-based-pricing)).
+Airbyte billing units vary by source and plan
+([manage credits](https://docs.airbyte.com/platform/cloud/managing-airbyte-cloud/manage-credits)),
+and rows synced more than once are billed again. The JSON `assumptions`
+and `disclaimer` fields and the table output state the same caveats.
 
 The report sets `"estimates_only": true`. Vendor quotes vary by plan, tier,
 volume, connector type, minimums and contract. Self-hosting costs exclude

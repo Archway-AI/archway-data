@@ -40,18 +40,33 @@ pub enum SnapshotError {
     Read,
 }
 
-const COLUMNS: &str = "
-    SELECT table_schema, table_name, column_name, data_type, is_nullable = 'YES'
-    FROM information_schema.columns
-    JOIN information_schema.tables USING (table_catalog, table_schema, table_name)
-    WHERE table_catalog = current_database() AND table_type = 'BASE TABLE'
+/// Source-aware filter over `information_schema.columns` joined with `tables`: base tables
+/// of the current catalog, minus the bookkeeping tables and schemas of the source engine.
+/// Binds the connector kind (`ConnectorKind::as_str`) and then its `dataset_name`. Shared
+/// with [`crate::savings`] so MAR and telemetry always count the same tables.
+macro_rules! source_tables_filter {
+    () => {
+        "table_catalog = current_database() AND table_type = 'BASE TABLE'
       AND CASE ?
         WHEN 'rest_source' THEN lower(table_name) <> '_archway_rest_state'
         WHEN 'sql_source' THEN lower(table_name) NOT IN ('_archway_sql_state', '_archway_cdc_checkpoints')
         ELSE NOT starts_with(lower(table_name), '_dlt_')
              AND (lower(table_schema) = lower(?) OR NOT ends_with(lower(table_schema), '_staging'))
-      END
-    ORDER BY table_schema, table_name, ordinal_position";
+      END"
+    };
+}
+pub(crate) use source_tables_filter;
+
+const COLUMNS: &str = concat!(
+    "
+    SELECT table_schema, table_name, column_name, data_type, is_nullable = 'YES'
+    FROM information_schema.columns
+    JOIN information_schema.tables USING (table_catalog, table_schema, table_name)
+    WHERE ",
+    source_tables_filter!(),
+    "
+    ORDER BY table_schema, table_name, ordinal_position"
+);
 
 fn identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))

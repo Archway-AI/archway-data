@@ -8,10 +8,10 @@ use archway_data_ledger::SyncLedger;
 use archway_data_manifest::{connector_db_path, load_manifest};
 use archway_data_ops::savings::{
     self, MarMethod, Pricing, SavingsError, estimate, measure_database, measure_duckdb_mar,
-    measure_manifest, render_table, what_if,
+    measure_manifest, open_read_only, render_table, what_if,
 };
 use chrono::{DateTime, TimeDelta, Utc};
-use common::{shopify, stripe, temp_root, write_manifest};
+use common::{dlt_source, shopify, stripe, temp_root, write_manifest};
 use duckdb::Connection;
 use serde_json::json;
 
@@ -143,6 +143,175 @@ fn unparseable_timestamps_fall_back_to_the_labeled_upper_bound() {
     let tables = measure_duckdb_mar(&path, as_of()).unwrap();
     assert_eq!(tables[0].method, MarMethod::TableRowCountUpperBound);
     assert_eq!(tables[0].mar, 2);
+    assert_eq!(tables[0].unparseable_timestamp_rows, 2);
+    // A full-table upper bound already counts every row: coverage is not incomplete.
+    assert!(!tables[0].incomplete_timestamp_coverage());
+}
+
+#[test]
+fn mixed_valid_and_unparseable_timestamps_are_surfaced() {
+    let (_tmp, root) = temp_root();
+    let path = root.join("mixed.duckdb");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE t (_archway_pk VARCHAR, _archway_extracted_at VARCHAR);
+             INSERT INTO t VALUES ('1', '2026-12-30T00:00:00Z'), ('2', 'garbage'), ('3', NULL);",
+        )
+        .unwrap();
+    let connector = measure_database("mixed", &path, as_of()).unwrap();
+    let t = &connector.tables[0];
+    assert_eq!(
+        (t.method, t.mar, t.table_rows, t.unparseable_timestamp_rows),
+        (MarMethod::DistinctPkTrailing30d, 1, 3, 2)
+    );
+    assert!(t.incomplete_timestamp_coverage());
+    let report = estimate(
+        "measured",
+        vec![connector],
+        Pricing::default(),
+        as_of(),
+        Vec::new(),
+    )
+    .unwrap();
+    assert!(report.incomplete_timestamp_coverage);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("main.t has 2 rows with an unparseable _archway_extracted_at")),
+        "{:?}",
+        report.warnings
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["incomplete_timestamp_coverage"], true);
+    assert_eq!(
+        json["connectors"][0]["tables"][0]["unparseable_timestamp_rows"],
+        2
+    );
+    assert!(render_table(&report).contains("incomplete coverage"));
+}
+
+#[test]
+fn sub_second_window_boundaries_are_exact() {
+    let (_tmp, root) = temp_root();
+    let path = root.join("subsec.duckdb");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE t (_archway_pk VARCHAR, _archway_extracted_at VARCHAR);
+             INSERT INTO t VALUES
+               ('start_at', '2026-12-01T00:00:00.250Z'),
+               ('end_at', '2026-12-31T00:00:00.250Z'),
+               ('end_after', '2026-12-31T00:00:00.251Z');",
+        )
+        .unwrap();
+    let as_of = DateTime::parse_from_rfc3339("2026-12-31T00:00:00.250Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let tables = measure_duckdb_mar(&path, as_of).unwrap();
+    // Both inclusive bounds keep their milliseconds; whole seconds would drop `end_at`.
+    assert_eq!(tables[0].mar, 2);
+    let report = what_if(1, Pricing::default(), as_of).unwrap();
+    assert_eq!(report.as_of_utc, "2026-12-31T00:00:00.250Z");
+}
+
+#[test]
+fn read_only_connection_disables_temp_spills() {
+    let (_tmp, root) = temp_root();
+    let path = root.join("spill.duckdb");
+    raw_db(&path);
+    let before = files_under(&root);
+    let db = open_read_only(&path).unwrap();
+    let setting = |name: &str| -> String {
+        db.query_row(
+            &format!("SELECT current_setting('{name}')::VARCHAR"),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(setting("temp_directory"), "");
+    assert_eq!(setting("enable_external_access"), "false");
+    assert_eq!(setting("access_mode"), "read_only");
+    // The configuration is locked: a query cannot re-enable spilling.
+    assert!(db.execute_batch("SET temp_directory = '/tmp/x'").is_err());
+    drop(db);
+    assert_eq!(files_under(&root), before);
+}
+
+#[test]
+fn declared_staging_dataset_is_counted_like_telemetry() {
+    let (_tmp, root) = temp_root();
+    let mut connector = dlt_source("custom", &root.join("opt/python"), 60);
+    connector["dataset_name"] = json!("store_staging");
+    let manifest_path = write_manifest(&root, vec![connector], json!({}));
+    let manifest = load_manifest(&manifest_path).unwrap();
+    let db = connector_db_path(&manifest, &manifest.connectors[0]).unwrap();
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE SCHEMA store_staging; CREATE SCHEMA other_staging;
+             CREATE TABLE store_staging.orders (_archway_pk VARCHAR, _archway_extracted_at VARCHAR);
+             INSERT INTO store_staging.orders VALUES ('1', '2026-12-30T00:00:00Z'),
+               ('1', '2026-12-30T01:00:00Z'), ('2', '2026-12-29T00:00:00Z');
+             CREATE TABLE other_staging.orders (_archway_pk VARCHAR, _archway_extracted_at VARCHAR);
+             INSERT INTO other_staging.orders VALUES ('9', '2026-12-30T00:00:00Z');
+             CREATE TABLE store_staging._dlt_loads (load_id VARCHAR);
+             INSERT INTO store_staging._dlt_loads VALUES ('x');",
+        )
+        .unwrap();
+    let mut warnings = Vec::new();
+    let connectors = measure_manifest(&manifest, as_of(), &mut warnings).unwrap();
+    let c = &connectors[0];
+    assert_eq!(c.status, "measured");
+    assert_eq!(
+        c.tables
+            .iter()
+            .map(|t| (t.schema.as_str(), t.table.as_str(), t.mar))
+            .collect::<Vec<_>>(),
+        [("store_staging", "orders", 2)]
+    );
+    assert_eq!(c.mar, 2);
+    // Telemetry counts exactly the same tables for this source.
+    let snapshot = archway_data_ops::DuckDbTableSnapshot::capture_for_source(
+        &db,
+        manifest.connectors[0].kind,
+        &manifest.connectors[0].dataset_name,
+    )
+    .unwrap();
+    assert_eq!(
+        snapshot.table_rows.keys().cloned().collect::<Vec<_>>(),
+        [("store_staging".to_owned(), "orders".to_owned())]
+    );
+}
+
+#[test]
+fn symlinked_manifest_database_is_an_error_not_missing() {
+    let (_tmp, root) = temp_root();
+    let manifest_path = write_manifest(
+        &root,
+        vec![shopify("shopify", "https://example-shop.myshopify.com")],
+        json!({}),
+    );
+    let manifest = load_manifest(&manifest_path).unwrap();
+    let db = connector_db_path(&manifest, &manifest.connectors[0]).unwrap();
+    let real = root.join("elsewhere/real.duckdb");
+    raw_db(&real);
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    symlink(&real, &db).unwrap();
+    let mut warnings = Vec::new();
+    assert_eq!(
+        measure_manifest(&manifest, as_of(), &mut warnings).unwrap_err(),
+        SavingsError::InvalidFile
+    );
+    // A dangling symlink is refused too, never mistaken for a missing database.
+    fs::remove_file(&real).unwrap();
+    assert_eq!(
+        measure_manifest(&manifest, as_of(), &mut warnings).unwrap_err(),
+        SavingsError::InvalidFile
+    );
 }
 
 #[test]
@@ -181,7 +350,8 @@ fn manifest_measurement_cross_checks_ledger_telemetry() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(connectors.len(), 2);
     let shop = &connectors[0];
-    assert_eq!((shop.status, shop.mar), ("measured", 14));
+    // Same tables as REST telemetry: `main._dlt_loads` (1 row) counts for a REST source.
+    assert_eq!((shop.status, shop.mar), ("measured", 15));
     let check = shop.ledger_cross_check.as_ref().unwrap();
     assert_eq!(check.source, "connector_telemetry.latest");
     assert!(check.within_window);
@@ -201,7 +371,7 @@ fn manifest_measurement_cross_checks_ledger_telemetry() {
         warnings,
     )
     .unwrap();
-    assert_eq!(report.total_mar, 14);
+    assert_eq!(report.total_mar, 15);
     let table = render_table(&report);
     assert!(table.contains("no local database"), "{table}");
 }
@@ -281,8 +451,17 @@ fn refuses_symlinks_and_never_creates_missing_files() {
         measure_duckdb_mar(&root.join("dirlink/copy.duckdb"), as_of()).unwrap_err(),
         SavingsError::InvalidFile
     );
-    // A symlinked WAL sidecar is refused too.
-    symlink(root.join("elsewhere"), root.join("real.duckdb.wal")).unwrap();
+    // Symlinked `.wal` and `.wal.checkpoint` sidecars are refused too.
+    for suffix in ["wal", "wal.checkpoint"] {
+        let sidecar = root.join(format!("real.duckdb.{suffix}"));
+        symlink(root.join("elsewhere"), &sidecar).unwrap();
+        assert_eq!(
+            measure_duckdb_mar(&real, as_of()).unwrap_err(),
+            SavingsError::InvalidFile
+        );
+        fs::remove_file(&sidecar).unwrap();
+    }
+    fs::create_dir(root.join("real.duckdb.wal.checkpoint")).unwrap();
     assert_eq!(
         measure_duckdb_mar(&real, as_of()).unwrap_err(),
         SavingsError::InvalidFile
@@ -290,7 +469,7 @@ fn refuses_symlinks_and_never_creates_missing_files() {
     let missing = root.join("missing.duckdb");
     assert_eq!(
         measure_duckdb_mar(&missing, as_of()).unwrap_err(),
-        SavingsError::InvalidFile
+        SavingsError::Missing
     );
     assert!(!missing.exists());
     // Errors never echo paths or SQL.

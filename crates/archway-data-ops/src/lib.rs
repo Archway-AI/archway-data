@@ -43,8 +43,9 @@ pub use metrics::{
 pub use native::{NativeSpec, rest_options, source_and_manifest_secrets, sync_pg_cdc_to_path};
 pub use probes::{ConnectOptions, ConnectReport, collect_secret_values, connect_check};
 pub use savings::{
-    MarMethod, Pricing, SAVINGS_SCHEMA, SavingsError, SavingsReport, measure_database,
-    measure_duckdb_mar, measure_manifest, render_table as render_savings_table, what_if,
+    MarMethod, Pricing, SAVINGS_SCHEMA, SavingsError, SavingsReport, TableScope, measure_database,
+    measure_duckdb_mar, measure_duckdb_mar_in, measure_manifest,
+    render_table as render_savings_table, what_if,
 };
 pub use scaffold::{ScaffoldReport, scaffold_new_source, scaffold_new_source_with};
 pub use telemetry::{DuckDbTableSnapshot, SnapshotError, SyncTelemetryDelta, compute_sync_delta};

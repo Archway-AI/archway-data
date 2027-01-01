@@ -5,6 +5,7 @@
 //! `EstimateSavings(savings::EstimateSavingsArgs)` subcommand variant and
 //! `Command::EstimateSavings(args) => savings::run_estimate_savings(&args)`.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use archway_data_manifest::load_manifest;
@@ -30,7 +31,8 @@ pub struct EstimateSavingsArgs {
     /// Measure every connector's raw DuckDB file in this manifest (read-only).
     #[arg(long, conflicts_with = "mar")]
     pub manifest: Option<PathBuf>,
-    /// Measure this raw DuckDB file (repeatable; the connector name is the file stem).
+    /// Measure this raw DuckDB file (repeatable; the connector name is the file stem). A file
+    /// already measured through `--manifest` or an earlier `--database` is counted once.
     #[arg(long = "database", conflicts_with = "mar")]
     pub databases: Vec<PathBuf>,
     /// What-if mode: price this many monthly active rows without any local data.
@@ -95,13 +97,26 @@ pub fn estimate_savings(args: &EstimateSavingsArgs) -> Result<SavingsReport, Cli
         connectors
             .extend(savings::measure_manifest(&manifest, as_of, &mut warnings).map_err(failure)?);
     }
+    let mut seen: BTreeSet<PathBuf> = connectors
+        .iter()
+        .filter_map(|c| c.database.clone())
+        .collect();
     for path in &args.databases {
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| CliError::failure("--database expects a UTF-8 file name"))?;
-        connectors.push(savings::measure_database(name, path, as_of).map_err(failure)?);
+        let measured = savings::measure_database(name, path, as_of).map_err(failure)?;
+        if let Some(db) = &measured.database
+            && !seen.insert(db.clone())
+        {
+            warnings.push(format!(
+                "{name}: --database names a file already measured; not counted twice"
+            ));
+            continue;
+        }
+        connectors.push(measured);
     }
     savings::estimate("measured", connectors, pricing, as_of, warnings).map_err(failure)
 }
@@ -246,5 +261,24 @@ mod tests {
         assert_eq!(v["connectors"][0]["method"], "distinct_pk_trailing_30d");
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+
+        // The same file named twice (once through `.`) is measured once.
+        let again = root.join(".").join("shopify_raw.duckdb");
+        let v = json(&[
+            "--database",
+            db,
+            "--database",
+            again.to_str().unwrap(),
+            "--as-of",
+            "2026-12-31T00:00:00Z",
+        ]);
+        assert_eq!(v["total_mar"], 1);
+        assert_eq!(v["connectors"].as_array().unwrap().len(), 1);
+        assert!(
+            v["warnings"][0]
+                .as_str()
+                .unwrap()
+                .contains("not counted twice")
+        );
     }
 }

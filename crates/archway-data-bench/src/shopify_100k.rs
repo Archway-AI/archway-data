@@ -867,7 +867,12 @@ fn one_run(run: usize, orders: usize) -> Result<RunOutcome, String> {
     let load_ms = ms_since(t0);
     let mut wal = db.as_os_str().to_owned();
     wal.push(".wal");
-    let wal_bytes_before_checkpoint = std::fs::metadata(&wal).map_or(0, |m| m.len());
+    // No WAL means nothing to checkpoint; any other metadata failure fails the run.
+    let wal_bytes_before_checkpoint = match std::fs::metadata(&wal) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(err(e)),
+    };
     let t1 = Instant::now();
     con.execute_batch("CHECKPOINT").map_err(err)?;
     let checkpoint_ms = ms_since(t1);
