@@ -882,6 +882,51 @@ async fn sync_checkpoints_a_standalone_duckdb_1_4_file() {
 }
 
 #[tokio::test]
+async fn east_of_utc_report_preserves_unqueried_day_and_removes_omitted_zero() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("report.duckdb");
+    let window = archway_data_rest::generate_erd_pack("ga4")
+        .unwrap()
+        .spec
+        .streams
+        .into_iter()
+        .find(|stream| stream.name == "property_daily_metrics")
+        .unwrap()
+        .replace_window
+        .unwrap();
+    let today = chrono::Utc::now().date_naive();
+    let date = |age| (today - chrono::Days::new(age)).to_string();
+    let record = |age, sessions| json!({"date":date(age), "sessions":sessions});
+    let previous = vec![record(30, 42), record(7, 9)];
+    let refreshed = (0..=29)
+        .filter(|&age| age != 7)
+        .map(|age| record(age, 1))
+        .collect();
+    for rows in [previous, refreshed] {
+        let endpoint = serve(move |_| json!({"rows":rows})).await;
+        let spec = serde_json::from_value(json!({
+            "schema":"archway.rest-source/2","name":"ga4","base_url":endpoint,
+            "streams":[{"name":"daily","path":"/rows","records_path":"rows",
+                "write_disposition":"merge","primary_key":["date"],
+                "column_types":{"date":"date","sessions":"bigint"},"replace_window":window}]
+        }))
+        .unwrap();
+        sync(&spec, &path).await.unwrap();
+    }
+    let result: (i64, i64, i64) = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FILTER (WHERE date = CAST(? AS DATE) AND sessions = 42),
+                    count(*) FILTER (WHERE date = CAST(? AS DATE)), count(*)
+             FROM warehouse.daily",
+            [date(30), date(7)],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(result, (1, 0, 30));
+}
+
+#[tokio::test]
 async fn window_replacement_commits_all_pages_together_and_preserves_other_partitions() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().canonicalize().unwrap().join("report.duckdb");
