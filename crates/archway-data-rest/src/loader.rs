@@ -798,9 +798,8 @@ fn replace_parents(
         let mut appender =
             tx.appender_to_catalog_and_db("_archway_refreshed_parents", "temp", "main")?;
         for key in keys {
-            let key = ty
-                .encode(key)?
-                .ok_or(RestError::Response("missing or invalid parent key"))?;
+            let key = canonical_parent_key(ty, key)
+                .ok_or(RestError::Response("non-canonical parent key"))?;
             appender.append_row([key])?;
         }
         appender.flush()?;
@@ -813,6 +812,21 @@ fn replace_parents(
         ty.duckdb_ddl()
     ))?;
     Ok(())
+}
+
+/// Return the key only when its SQL value cannot equal another parent's, so `"01"` and
+/// `"1"` never share a BIGINT and a number never poses as a VARCHAR.
+fn canonical_parent_key(ty: ColumnType, key: &Value) -> Option<String> {
+    match (ty, key) {
+        (ColumnType::Bigint, Value::Number(n)) => n.as_i64().map(|n| n.to_string()),
+        (ColumnType::Bigint, Value::String(s)) => s
+            .parse::<i64>()
+            .ok()
+            .map(|n| n.to_string())
+            .filter(|n| n == s),
+        (ColumnType::Varchar, Value::String(s)) => Some(s.clone()),
+        _ => None,
+    }
 }
 
 fn write_table(
@@ -980,6 +994,34 @@ pub(crate) fn load(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn parent_keys_must_be_canonical_so_distinct_parents_never_collide() {
+        use ColumnType::{Bigint, Varchar};
+        for (ty, key, expected) in [
+            (Bigint, json!(1), "1"),
+            (Bigint, json!("1"), "1"),
+            (Bigint, json!("-7"), "-7"),
+            (Varchar, json!("01"), "01"),
+        ] {
+            assert_eq!(canonical_parent_key(ty, &key).as_deref(), Some(expected));
+        }
+        for (ty, key) in [
+            (Bigint, json!("01")),
+            (Bigint, json!("+1")),
+            (Bigint, json!(" 1")),
+            (Bigint, json!("-0")),
+            (Bigint, json!(1.5)),
+            (Bigint, json!(u64::MAX)),
+            (Bigint, json!(true)),
+            (Varchar, json!(1)),
+            (Varchar, json!(true)),
+            (ColumnType::Double, json!(1)),
+            (ColumnType::Decimal, json!("1.00001")),
+        ] {
+            assert_eq!(canonical_parent_key(ty, &key), None, "{ty:?} {key}");
+        }
+    }
 
     #[test]
     fn timestamps_assume_utc_only_when_the_offset_is_missing() {

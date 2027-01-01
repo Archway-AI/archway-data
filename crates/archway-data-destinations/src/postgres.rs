@@ -23,7 +23,8 @@
 //! 4. Swap in (replace: rename old → backup, stage → table, drop backup) or append with
 //!    explicit quoted column lists on both sides after verifying the destination's column
 //!    types. Before replacing existing tables, release the requested views' dependencies
-//!    using only the plan's explicit `DROP VIEW IF EXISTS` statements.
+//!    with the plan's explicit `DROP VIEW IF EXISTS` statements, then drop any view left in
+//!    the dedicated compatibility schema that still reads a replaced table.
 //! 5. Create the requested views, record the table outcome in the journal and `COMMIT`.
 //!    A transport error on `COMMIT` is [`DestinationError::CommitUncertain`]: retry with
 //!    the same `publish_id`.
@@ -121,6 +122,16 @@ pub enum PostgresOp {
         schema: String,
         /// Views in the plan, or zero for dependency removal before a swap.
         count: usize,
+    },
+    /// Drop every view in `view_schema` that still reads one of `tables` in `schema`,
+    /// such as a compatibility view renamed or removed since the last publish.
+    DropDependentCompatViews {
+        /// Compatibility schema, the only schema whose views are dropped.
+        view_schema: String,
+        /// Target schema.
+        schema: String,
+        /// Tables about to be replaced.
+        tables: Vec<String>,
     },
     /// `CREATE TABLE IF NOT EXISTS` of the publish journal.
     CreateJournal {
@@ -800,6 +811,41 @@ fn journal_ddl(schema: &str) -> PostgresStatement {
     )
 }
 
+/// A view left from an earlier compatibility plan would pin the renamed backup table and
+/// make its `DROP TABLE` fail. Only views inside a dedicated `view_schema` are dropped; a
+/// user view elsewhere still blocks the swap rather than disappear.
+pub fn plan_dependent_compat_view_drop(
+    view_schema: &str,
+    schema: &str,
+    tables: &[String],
+) -> Result<Option<PostgresStatement>> {
+    require_identifier("compat view schema", view_schema)?;
+    require_identifier("schema", schema)?;
+    if view_schema == schema || tables.is_empty() {
+        return Ok(None);
+    }
+    let mut names = Vec::with_capacity(tables.len());
+    for table in tables {
+        require_identifier("table name", table)?;
+        names.push(quote_literal(table));
+    }
+    let sql = format!(
+        "DO $archway$ DECLARE v record; BEGIN          FOR v IN SELECT DISTINCT vc.relname FROM pg_depend d          JOIN pg_rewrite r ON r.oid = d.objid          JOIN pg_class vc ON vc.oid = r.ev_class          JOIN pg_namespace vn ON vn.oid = vc.relnamespace          JOIN pg_class t ON t.oid = d.refobjid          JOIN pg_namespace tn ON tn.oid = t.relnamespace          WHERE d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_class'::regclass          AND vc.relkind = 'v' AND vc.oid <> t.oid          AND vn.nspname = {} AND tn.nspname = {} AND t.relname IN ({})          LOOP EXECUTE format('DROP VIEW IF EXISTS %I.%I', {}, v.relname); END LOOP;          END $archway$",
+        quote_literal(view_schema),
+        quote_literal(schema),
+        names.join(", "),
+        quote_literal(view_schema),
+    );
+    Ok(Some(PostgresStatement::new(
+        sql,
+        PostgresOp::DropDependentCompatViews {
+            view_schema: view_schema.into(),
+            schema: schema.into(),
+            tables: tables.to_vec(),
+        },
+    )))
+}
+
 fn apply_compat_views<'a>(
     transport: &mut dyn PostgresTransport,
     schema: &str,
@@ -1195,6 +1241,20 @@ impl PostgresDestination {
                     0,
                     &plan.drop_statements,
                 )?;
+                let replaced: Vec<String> = plans
+                    .iter()
+                    .filter(|p| {
+                        req.write_mode == WriteMode::Replace && existing.contains(&p.names.table)
+                    })
+                    .map(|p| p.names.table.clone())
+                    .collect();
+                if let Some(stmt) =
+                    plan_dependent_compat_view_drop(&plan.view_schema, &schema, &replaced)?
+                {
+                    transport
+                        .execute_batch(&[stmt])
+                        .map_err(tx_err("drop_dependent_compat_views"))?;
+                }
             }
             for p in &plans {
                 let names: Vec<String> = p.columns.iter().map(|c| c.name.clone()).collect();
@@ -1499,6 +1559,10 @@ fn apply(db: &mut MemoryDb, stmt: &PostgresStatement, created: &mut Vec<String>)
             if *count > 0 {
                 db.schemas.insert(schema.clone());
             }
+            db.compat_views.push(stmt.clone());
+            Ok(())
+        }
+        PostgresOp::DropDependentCompatViews { .. } => {
             db.compat_views.push(stmt.clone());
             Ok(())
         }

@@ -406,12 +406,28 @@ async fn postgres_compat_views_survive_replacement() {
     assert_eq!(old.get::<_, i64>(0), 1);
     check_view(1).await;
 
+    // A view published under an earlier name still reads the table being replaced.
+    let renamed = format!(r#""{schema}"."order_renamed""#);
+    client
+        .batch_execute(&format!(
+            r#"CREATE VIEW {renamed} AS SELECT "id" FROM "{source}"."orders""#
+        ))
+        .await
+        .unwrap();
     let receipt = dest
         .publish(&replace.with_compat_views(Some(plan)))
         .unwrap();
     assert!(!receipt.replayed);
     assert_eq!(receipt.compat_views_applied, 1);
     check_view(2).await;
+    let stale = client
+        .query_one(
+            "SELECT count(*) FROM pg_views WHERE schemaname = $1 AND viewname = 'order_renamed'",
+            &[&schema],
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale.get::<_, i64>(0), 0);
     client.batch_execute(&format!(
         "DROP VIEW {view}; DROP SCHEMA {schema}; DROP TABLE {source}.orders, {source}._archway_publish_journal; DROP SCHEMA {source}"
     )).await.unwrap();

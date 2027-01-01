@@ -656,9 +656,18 @@ fn replace_by_parent_requires_a_typed_v2_merge_child() {
     let mut v1 = source.clone();
     v1["schema"] = json!("archway.rest-source/1");
     assert!(rejected(v1));
-    let mut legacy = valid();
-    legacy["streams"][0]["replace_by_parent"] = json!(true);
-    assert!(rejected(legacy));
+    for value in [json!(true), json!(false), Value::Null] {
+        let mut legacy = valid();
+        legacy["streams"][0]["replace_by_parent"] = value.clone();
+        assert!(rejected(legacy), "v1 replace_by_parent {value}");
+    }
+    let mut varchar = source.clone();
+    varchar["streams"][1]["column_types"] = json!({"product_id":"varchar"});
+    assert!(!rejected(varchar), "varchar parent key");
+    let mut disabled = source.clone();
+    disabled["streams"][1]["replace_by_parent"] = json!(false);
+    disabled["streams"][1]["primary_key"] = json!(["id"]);
+    assert!(!rejected(disabled), "explicit false on v2");
     let mut root = source.clone();
     root["streams"][0]["replace_by_parent"] = json!(true);
     assert!(rejected(root), "root stream");
@@ -668,7 +677,13 @@ fn replace_by_parent_requires_a_typed_v2_merge_child() {
         ("write_disposition", json!("insert_only")),
         ("column_types", json!({})),
         ("column_types", json!({"product_id":"json"})),
+        ("column_types", json!({"product_id":"double"})),
+        ("column_types", json!({"product_id":"decimal"})),
+        ("column_types", json!({"product_id":"boolean"})),
+        ("column_types", json!({"product_id":"date"})),
+        ("column_types", json!({"product_id":"timestamptz"})),
         ("column_types", json!({"id":"bigint"})),
+        ("primary_key", json!(["id"])),
         ("max_records", json!(5)),
         (
             "incremental",

@@ -9,13 +9,14 @@ use archway_data_destinations::bigquery::{
     CredentialSource, MAX_CREDENTIAL_BYTES, is_valid_location, is_valid_project_id,
 };
 use archway_data_destinations::postgres::{
-    plan_columns, plan_staging_ddl, plan_swap, validate_postgres_dsn,
+    plan_columns, plan_dependent_compat_view_drop, plan_staging_ddl, plan_swap,
+    validate_postgres_dsn,
 };
 use archway_data_destinations::{
     BigQueryDestination, CompatViewsPlan, DestinationBackend, DestinationCapability,
     DestinationError, DestinationPublishReceipt, DestinationPublishRequest, DestinationRouter,
     InMemoryBigQueryTransport, InMemoryPostgresTransport, InMemorySnowflakeTransport,
-    PostgresDestination, PostgresTableNames, TransportErrorCode, TransportFailure,
+    PostgresDestination, PostgresOp, PostgresTableNames, TransportErrorCode, TransportFailure,
     WriteDisposition, WriteMode, inspect_source,
 };
 use archway_data_manifest::DestinationSpec;
@@ -1740,12 +1741,65 @@ fn postgres_repairs_views_on_replay_and_commits_replacement_in_one_transaction()
         .repeat(2)
     );
     let before = pg.executed_verbs().len();
-    let replace = DestinationPublishRequest::new("shop", &source).with_compat_views(Some(plan));
+    let replace =
+        DestinationPublishRequest::new("shop", &source).with_compat_views(Some(plan.clone()));
     assert_eq!(dest.publish(&replace).unwrap().compat_views_applied, 1);
     let verbs = pg.executed_verbs();
     let commits = verbs[before..].iter().filter(|v| *v == "COMMIT").count();
     assert_eq!(commits, 1);
     assert!(!pg.in_transaction());
+    // A view renamed since the last publish is found by dependency, after the plan's own
+    // drops and before the swap drops the backup tables.
+    let ddl = pg.committed_compat_views();
+    let fresh = &ddl[ddl.len() - 4..];
+    assert_eq!(fresh[0].sql, plan.drop_statements[0]);
+    assert_eq!(
+        fresh[1].op,
+        PostgresOp::DropDependentCompatViews {
+            view_schema: "shop_fivetran".into(),
+            schema: "analytics_shop".into(),
+            tables: vec!["line_items".into(), "orders".into()],
+        }
+    );
+    assert_eq!(fresh[2].sql, plan.schema_statement);
+    assert_eq!(fresh[3].sql, plan.create_statements[0]);
+}
+
+#[test]
+fn postgres_dependent_view_cleanup_is_scoped_to_the_compat_schema() {
+    let tables = vec!["orders".to_string(), "line_items".to_string()];
+    let sql = plan_dependent_compat_view_drop("shop_fivetran", "analytics_shop", &tables)
+        .unwrap()
+        .unwrap()
+        .sql;
+    for fragment in [
+        "vn.nspname = 'shop_fivetran'",
+        "tn.nspname = 'analytics_shop'",
+        "t.relname IN ('orders', 'line_items')",
+        "vc.relkind = 'v'",
+        "format('DROP VIEW IF EXISTS %I.%I', 'shop_fivetran', v.relname)",
+    ] {
+        assert!(sql.contains(fragment), "{fragment}");
+    }
+    assert!(!sql.contains("CASCADE"));
+    // Views beside the data tables may be the user's own, so they are never swept.
+    for (views, schema, tables) in [
+        ("analytics_shop", "analytics_shop", tables.clone()),
+        ("shop_fivetran", "analytics_shop", vec![]),
+    ] {
+        assert!(
+            plan_dependent_compat_view_drop(views, schema, &tables)
+                .unwrap()
+                .is_none()
+        );
+    }
+    for (views, schema, table) in [
+        ("shop'; --", "analytics_shop", "orders"),
+        ("shop_fivetran", "analytics shop", "orders"),
+        ("shop_fivetran", "analytics_shop", "orders$archway$"),
+    ] {
+        assert!(plan_dependent_compat_view_drop(views, schema, &[table.to_string()]).is_err());
+    }
 }
 
 #[test]

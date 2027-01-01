@@ -1,7 +1,9 @@
 # Deploy the Shopify webhook receiver
 
-Run the receiver with `archway-data webhook-serve`. Build from the repository
-root with the supplied Dockerfile.
+Run the receiver with
+`archway-data webhook-serve --manifest /var/lib/archway-data/shop/store-manifest.json`.
+`--manifest` is required to serve; `archway-data webhook-serve --help` lists the
+other options. Build from the repository root with the supplied Dockerfile.
 
 ## Prepare one receiver per shop
 

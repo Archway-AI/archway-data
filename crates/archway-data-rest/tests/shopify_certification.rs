@@ -516,10 +516,18 @@ async fn failed_child_keeps_cursor_and_retry_and_duplicate_pages_match_clean_syn
 enum Removal {
     /// Products 10 and 20, inventory items 30 and 31 and orders 1 and 2, two children each.
     Initial,
-    /// Product 10 lost a variant, item 30 left a location, order 1 lost both shipping lines.
+    /// Product 10 lost a variant, item 30 left a location, order 1 lost a line item and both
+    /// shipping lines.
     Edited,
     /// `Edited`, but the second page of product 10's variants fails.
     EditedFailingVariants,
+    /// `Edited`, but product 10 keeps both variants and its first page promises more with a
+    /// `null` cursor.
+    EditedNullCursor,
+    /// `Edited`, but with an empty cursor.
+    EditedEmptyCursor,
+    /// `Edited`, but product 10 is listed as `"010"`, which a BIGINT column reads as 10.
+    EditedPaddedProductId,
 }
 
 impl Removal {
@@ -565,10 +573,15 @@ impl Removal {
             json!({"orders":connection(rows)})
         } else if query.contains("lineItems(") {
             let id = parent("order_id", "Order");
-            let line = json!({"id":format!("gid://shopify/LineItem/{id}"),"quantity":1,
-                "originalUnitPriceSet":money(1000),"totalDiscountSet":money(0),
-                "discountAllocations":[],"taxLines":[]});
-            json!({"order":{"lineItems":connection(vec![line])}})
+            let count = if id == 1 && !initial { 1 } else { 2 };
+            let rows = (1..=count)
+                .map(|i| {
+                    json!({"id":format!("gid://shopify/LineItem/{id}{i}"),"quantity":1,
+                        "originalUnitPriceSet":money(1000),"totalDiscountSet":money(0),
+                        "discountAllocations":[],"taxLines":[]})
+                })
+                .collect();
+            json!({"order":{"lineItems":connection(rows)}})
         } else if query.contains("shippingLines(") {
             let id = parent("order_id", "Order");
             let count = if id == 1 && !initial { 0 } else { 2 };
@@ -584,7 +597,14 @@ impl Removal {
         } else if query.contains("products(") {
             let rows = roots(10, 20)
                 .into_iter()
-                .map(|id| json!({"id":id.to_string(),"legacyResourceId":id.to_string(),"updatedAt":SOLD}))
+                .map(|id| {
+                    let id = if self == Removal::EditedPaddedProductId {
+                        format!("{id:03}")
+                    } else {
+                        id.to_string()
+                    };
+                    json!({"id":id,"legacyResourceId":id,"updatedAt":SOLD})
+                })
                 .collect();
             json!({"products":connection(rows)})
         } else if query.contains("variants(") {
@@ -592,7 +612,13 @@ impl Removal {
             if self == Removal::EditedFailingVariants && page == 1 {
                 return Err(StatusCode::INTERNAL_SERVER_ERROR);
             }
-            let kept = if id == 10 && !initial {
+            let cursor = match self {
+                Removal::EditedNullCursor => Some(Value::Null),
+                Removal::EditedEmptyCursor => Some(json!("")),
+                _ => None,
+            };
+            // With a broken cursor both variants remain, so page one promises another page.
+            let kept = if id == 10 && !initial && cursor.is_none() {
                 [1].as_slice()
             } else {
                 &[1, 2]
@@ -605,7 +631,12 @@ impl Removal {
                 // A new variant arrives on the page before the failure.
                 rows.insert(0, json!({"legacyResourceId":"10003","position":3}));
             }
-            json!({"product":{"variants":connection(rows)}})
+            let mut variants = connection(rows);
+            if let Some(cursor) = cursor {
+                assert_eq!(variants["pageInfo"]["hasNextPage"], true);
+                variants["pageInfo"]["endCursor"] = cursor;
+            }
+            json!({"product":{"variants":variants}})
         } else if query.contains("inventoryItems(") {
             let rows = roots(30, 31)
                 .into_iter()
@@ -678,13 +709,15 @@ fn available(path: &Path) -> Vec<String> {
     )
 }
 
-const INITIAL_CHILDREN: [&str; 14] = [
+const INITIAL_CHILDREN: [&str; 16] = [
     "level|30|1",
     "level|30|2",
     "level|31|1",
     "level|31|2",
-    "line|1|gid://shopify/LineItem/1",
-    "line|2|gid://shopify/LineItem/2",
+    "line|1|gid://shopify/LineItem/11",
+    "line|1|gid://shopify/LineItem/12",
+    "line|2|gid://shopify/LineItem/21",
+    "line|2|gid://shopify/LineItem/22",
     "shipping|1|gid://shopify/ShippingLine/11",
     "shipping|1|gid://shopify/ShippingLine/12",
     "shipping|2|gid://shopify/ShippingLine/21",
@@ -696,12 +729,13 @@ const INITIAL_CHILDREN: [&str; 14] = [
 ];
 
 // Product 20, item 31 and order 2 were not refreshed, so they keep every child.
-const EDITED_CHILDREN: [&str; 10] = [
+const EDITED_CHILDREN: [&str; 11] = [
     "level|30|1",
     "level|31|1",
     "level|31|2",
-    "line|1|gid://shopify/LineItem/1",
-    "line|2|gid://shopify/LineItem/2",
+    "line|1|gid://shopify/LineItem/11",
+    "line|2|gid://shopify/LineItem/21",
+    "line|2|gid://shopify/LineItem/22",
     "shipping|2|gid://shopify/ShippingLine/21",
     "shipping|2|gid://shopify/ShippingLine/22",
     "variant|10|10001",
@@ -729,26 +763,56 @@ async fn failed_child_page_keeps_every_previous_child_and_retry_converges() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("shop.duckdb");
     Removal::Initial.sync(&path).await.unwrap();
-    let variants = |path: &Path| -> Vec<String> {
-        children(path)
-            .into_iter()
-            .filter(|row| row.starts_with("variant|"))
-            .collect()
-    };
-
     // Checkpoints run after every page, yet neither the first page nor a delete commits.
     let failed = Removal::EditedFailingVariants.sync(&path).await;
     assert!(matches!(failed, Err(RestError::Http(500))));
-    assert_eq!(
-        variants(&path),
-        [
-            "variant|10|10001",
-            "variant|10|10002",
-            "variant|20|20001",
-            "variant|20|20002"
-        ]
-    );
+    assert_eq!(variants(&path), INITIAL_VARIANTS);
 
     Removal::Edited.sync(&path).await.unwrap();
     assert_eq!(children(&path), EDITED_CHILDREN);
+}
+
+fn variants(path: &Path) -> Vec<String> {
+    children(path)
+        .into_iter()
+        .filter(|row| row.starts_with("variant|"))
+        .collect()
+}
+
+const INITIAL_VARIANTS: [&str; 4] = [
+    "variant|10|10001",
+    "variant|10|10002",
+    "variant|20|20001",
+    "variant|20|20002",
+];
+
+#[tokio::test]
+async fn next_page_without_a_cursor_fails_and_deletes_no_child() {
+    for store in [Removal::EditedNullCursor, Removal::EditedEmptyCursor] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("shop.duckdb");
+        Removal::Initial.sync(&path).await.unwrap();
+
+        let failed = store.sync(&path).await;
+        assert!(
+            matches!(failed, Err(RestError::Response(m)) if m.contains("cursor")),
+            "{failed:?}"
+        );
+        assert_eq!(variants(&path), INITIAL_VARIANTS);
+    }
+}
+
+#[tokio::test]
+async fn non_canonical_bigint_parent_key_fails_and_deletes_no_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("shop.duckdb");
+    Removal::Initial.sync(&path).await.unwrap();
+
+    // "010" and "10" would delete the same BIGINT parent's rows.
+    let failed = Removal::EditedPaddedProductId.sync(&path).await;
+    assert!(
+        matches!(failed, Err(RestError::Response("non-canonical parent key"))),
+        "{failed:?}"
+    );
+    assert_eq!(variants(&path), INITIAL_VARIANTS);
 }

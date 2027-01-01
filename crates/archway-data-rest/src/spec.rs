@@ -151,6 +151,8 @@ struct StreamWire {
     column_map: Option<Params>,
     #[serde(default, deserialize_with = "present")]
     child_tables: Option<Vec<ChildTableSpec>>,
+    #[serde(default, deserialize_with = "present")]
+    replace_by_parent: Option<bool>,
     #[serde(flatten)]
     common: RestStreamSpec,
 }
@@ -197,7 +199,7 @@ impl TryFrom<SourceWire> for RestSourceSpec {
                     || wire.compat_column_aliases.is_some()
                     || wire.column_map.is_some()
                     || wire.child_tables.is_some()
-                    || wire.common.replace_by_parent)
+                    || wire.replace_by_parent.is_some())
             {
                 return Err("v2 stream field on v1 source");
             }
@@ -215,6 +217,7 @@ impl TryFrom<SourceWire> for RestSourceSpec {
                 compat_column_aliases: wire.compat_column_aliases.unwrap_or_default(),
                 column_map: wire.column_map.unwrap_or_default(),
                 child_tables: wire.child_tables.unwrap_or_default(),
+                replace_by_parent: wire.replace_by_parent.unwrap_or_default(),
                 ..wire.common
             });
         }
@@ -1469,18 +1472,22 @@ impl RestStreamSpec {
                 .parent_stream
                 .as_ref()
                 .and_then(|p| p.inject_field.as_ref());
+            // Only discrete scalars compare losslessly, so no two parents share a key.
             let typed = fk
                 .and_then(|fk| self.column_types.get(fk))
-                .is_some_and(|ty| *ty != ColumnType::Json);
+                .is_some_and(|ty| matches!(ty, ColumnType::Bigint | ColumnType::Varchar));
+            // A primary key without the parent field lets one parent's merge delete another's row.
+            let scoped = fk.is_some_and(|fk| self.primary_key.contains(fk));
             if self.write_disposition != WriteDisposition::Merge
                 || !typed
+                || !scoped
                 || self.incremental.is_some()
                 || self.async_job.is_some()
                 || self.max_records.is_some()
                 || !self.child_tables.is_empty()
             {
                 return Err(Invalid(
-                    "replace_by_parent needs a complete merge child stream with a typed scalar parent key column",
+                    "replace_by_parent needs a complete merge child stream keyed by a bigint or varchar parent column",
                 ));
             }
         }
