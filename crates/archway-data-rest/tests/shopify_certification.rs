@@ -56,6 +56,7 @@ fn lines(order: i64, edited: bool) -> Vec<Value> {
         amount["shopMoney"]["currencyCode"] = json!(if order == 3 { "EUR" } else { "USD" });
         json!({
             "id":format!("gid://shopify/LineItem/{id}"), "quantity":qty,
+            "currentQuantity":if matches!(id, 49 | 50 | 101) { 0 } else { qty },
             "originalUnitPriceSet":money(price), "totalDiscountSet":money(discount),
             "discountAllocations":[{"discountApplication":{"index":0},"allocatedAmountSet":amount}],
             "taxLines":[{"title":"Sales tax", "priceSet":money(tax)}]
@@ -129,6 +130,7 @@ impl Store {
             json!({"orders":connection(orders(self.edited), 4)})
         } else if query.contains("lineItems(") {
             assert!(query.contains("lineItems(first: 50, after: $after)"));
+            assert!(query.contains("currentQuantity"));
             assert!(query.contains("discountAllocations") && query.contains("taxLines"));
             let id = parent("order_id", "Order");
             if self.delivery == Delivery::FailSecondLinePage && id == 1 && page == 1 {
@@ -384,6 +386,14 @@ async fn paginated_catalog_and_sales_reconcile_by_currency() {
         FROM src_shopify.order_shipping_lines WHERE order_id = 1"
         ),
         ["8|8.0000"]
+    );
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT concat_ws('|', sum(quantity), sum(current_quantity))
+             FROM src_shopify.order_line_items WHERE order_id = 1"
+        ),
+        ["101|98"]
     );
     // Every line i has a discount of i cents and tax of twice that, including the third page.
     assert_eq!(
@@ -937,8 +947,11 @@ fn sales_and_returns_follow_separate_periods_and_currencies() {
             "2026-02-02|USD|-40.0000|-40.0000",
             "2026-02-03|USD|0.0000|-5.0000",
             "2026-02-04|USD|0.0000|-2.0000",
+            "2026-02-10|CAD|-80.0000|-80.0000",
             "2026-03-01|USD|45.0000|45.0000",
             "2026-03-03|USD|-18.0000|-18.0000",
+            "2026-03-04|USD|0.0000|-5.0000",
+            "2026-03-05|USD|0.0000|-1.2500",
         ]
     );
     assert_eq!(
@@ -962,7 +975,7 @@ fn sales_and_returns_follow_separate_periods_and_currencies() {
         [
             "1|60.0000|0.0000",
             "3|0.0000|50.0000",
-            "4|80.0000|0.0000",
+            "4|0.0000|0.0000",
             "5|50.0000|0.0000",
             "6|27.0000|0.0000"
         ]
@@ -975,17 +988,48 @@ fn sales_and_returns_follow_separate_periods_and_currencies() {
         ),
         ["-2.0000|-1.0000|1.0000"]
     );
-    // An edit replaces the CAD line. No second sale or extra return is created.
-    db.execute_batch(
-        "UPDATE src_shopify.order_line_items SET quantity=2 WHERE id='d';
-        UPDATE src_shopify.orders SET subtotal_price=160,current_subtotal_price=160 WHERE id=4",
-    )
-    .unwrap();
+}
+
+#[test]
+fn signed_refund_adjustments_reconcile_without_changing_merchandise_sales() {
+    let db = financial_ledger();
     assert_eq!(
         strings(
             &db,
-            "SELECT concat_ws('|',event_date,net_sales) FROM fct_daily_commerce WHERE currency='CAD'"
+            "SELECT concat_ws('|', r.id, e.net_sales, e.total_sales, -r.total_refunded)
+             FROM src_shopify.refunds r JOIN fct_shopify_financial_events e ON e.refund_id = r.id
+             WHERE r.id IN ('r6', 'r7') ORDER BY r.id"
         ),
-        ["2026-01-31|160.0000"]
+        ["r6|0.0000|-5.0000|-5.0000", "r7|0.0000|-1.2500|-1.2500"]
+    );
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT count(*) FROM fct_shopify_financial_events
+             WHERE event_type = 'refund' AND total_sales = -refunds"
+        ),
+        ["7"]
+    );
+}
+
+#[test]
+fn only_non_refunded_quantity_changes_create_edit_events() {
+    let db = financial_ledger();
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT concat_ws('|', quantity, current_quantity, edited_quantity_delta)
+             FROM stg_shopify_order_lines WHERE id = 'd'"
+        ),
+        ["1|0|-1"]
+    );
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT concat_ws('|', order_id, order_edit_adjustment, net_sales, total_sales,
+                                    event_at = TIMESTAMPTZ '2026-02-10 14:23:00+00')
+             FROM fct_shopify_financial_events WHERE event_type = 'order_edit'"
+        ),
+        ["4|-80.0000|-80.0000|-80.0000|true"]
     );
 }

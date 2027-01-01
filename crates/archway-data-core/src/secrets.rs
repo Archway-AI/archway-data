@@ -625,6 +625,19 @@ mod tests {
     }
 
     #[test]
+    fn protocol_scrub_preserves_unverified_reconcile_statuses() {
+        let mut receipt = json!({
+            "status": "unverified",
+            "checks": [{"status": "unverified_empty"}],
+            "error": "unverified",
+        });
+        scrub_protocol_json(&mut receipt, &["unverified".into()]);
+        assert_eq!(receipt["status"], "unverified");
+        assert_eq!(receipt["checks"][0]["status"], "unverified_empty");
+        assert_eq!(receipt["error"], "[REDACTED]");
+    }
+
+    #[test]
     fn worker_result_scrub_keeps_classification_fields() {
         let secrets: Vec<String> = ["status", "native", "tok-1234"]
             .iter()

@@ -678,3 +678,43 @@ impl AlertManager {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unverified_reconcile_alert_opens_once_and_resolves() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let hook = axum::Router::new().route(
+            "/",
+            axum::routing::post(async move |body: String| {
+                tx.send(serde_json::from_str::<Value>(&body).unwrap())
+                    .unwrap();
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, hook).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let manager = Arc::new(AlertManager::new(root.path(), "store", &url, &[], 5.0).unwrap());
+        let dispatch = async |status: &str, check: &str| {
+            let report = json!({
+                "status": status,
+                "checks": [{"connector": "shop", "status": check}]
+            });
+            manager.clone().dispatch_async(report, None).await.unwrap()
+        };
+        for check in ["unverified_empty", "unverified"] {
+            assert!(dispatch("unverified", check).await.sent);
+            let payload = rx.try_recv().unwrap();
+            assert_eq!(payload["alert_kind"], "parity_unverified");
+            assert_eq!(payload["connector_name"], "shop");
+            assert_eq!(payload["status"], "open");
+
+            assert!(dispatch("unverified", check).await.deliveries.is_empty());
+            assert!(dispatch("ok", "ok").await.sent);
+            assert_eq!(rx.try_recv().unwrap()["status"], "resolved");
+        }
+    }
+}

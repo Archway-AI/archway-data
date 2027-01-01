@@ -330,8 +330,11 @@ async fn bulk_source(url: Option<String>, failure: Option<&'static str>) -> Rest
             bulkOperation { id } userErrors { message }
         }
     }"#;
-    const POLL: &str =
-        "query Status($id: ID!) { node(id: $id) { ... on BulkOperation { status url } } }";
+    let poll = if failure == Some("missing_count") {
+        "query Status($id: ID!) { node(id: $id) { ... on BulkOperation { status objectCount rootObjectCount url } } }"
+    } else {
+        "query Status($id: ID!) { node(id: $id) { ... on BulkOperation { status url } } }"
+    };
     const ID: &str = "gid://shopify/BulkOperation/1";
     let calls = Arc::new(AtomicUsize::new(0));
     let handler = post(move |headers: HeaderMap, Json(body): Json<Value>| {
@@ -359,7 +362,7 @@ async fn bulk_source(url: Option<String>, failure: Option<&'static str>) -> Rest
                 }
                 return Ok(Json(response));
             }
-            if body != json!({"query":POLL,"variables":{"id":ID}}) {
+            if body != json!({"query":poll,"variables":{"id":ID}}) {
                 return Err(StatusCode::BAD_REQUEST);
             }
             if failure == Some("poll") {
@@ -376,11 +379,16 @@ async fn bulk_source(url: Option<String>, failure: Option<&'static str>) -> Rest
             let mut node = json!({"status":status,"url":url});
             if url.is_none() {
                 node["objectCount"] = json!("0");
+            } else if failure == Some("missing_count") {
+                node["rootObjectCount"] = json!("1");
             }
             Ok(Json(json!({"data":{"node":node}})))
         }
     });
-    let mut spec = source(Router::new().route("/api/graphql", handler), "ndjson").await;
+    let router = Router::new()
+        .route("/api/graphql", handler)
+        .route("/download", get(|| async { r#"{"id":"o1"}"# }));
+    let mut spec = source(router, "ndjson").await;
     spec.default_headers
         .insert("X-Scope".into(), "orders".into());
     spec.auth = serde_json::from_value(
@@ -393,7 +401,7 @@ async fn bulk_source(url: Option<String>, failure: Option<&'static str>) -> Rest
         "submit_path":"/graphql","submit_method":"POST","submit_body":{"query":START},
         "job_id_path":"data.bulkOperationRunQuery.bulkOperation.id",
         "submit_errors_path":"data.bulkOperationRunQuery.userErrors",
-        "poll_path":"/graphql","poll_method":"POST","poll_body":{"query":POLL,"variables":{"id":"{{job_id}}"}},
+        "poll_path":"/graphql","poll_method":"POST","poll_body":{"query":poll,"variables":{"id":"{{job_id}}"}},
         "status_path":"data.node.status","done_values":["COMPLETED"],"failed_values":["FAILED"],
         "download_url_path":"data.node.url","allowed_download_hosts":["127.0.0.1"],
         "allow_empty_download":true,"format":"ndjson","ndjson_parent_id_field":"__parentId",
@@ -412,6 +420,16 @@ async fn bulk_source(url: Option<String>, failure: Option<&'static str>) -> Rest
 
 fn bulk_env() -> BTreeMap<String, String> {
     BTreeMap::from([("ACCESS".into(), "test_placeholder".into())])
+}
+
+#[tokio::test]
+async fn bulk_rejects_missing_requested_object_count_even_with_matching_root_count() {
+    let spec = bulk_source(Some("/download".into()), Some("missing_count")).await;
+    let result = RestSourceExecutor::probe(&spec, &bulk_env(), options()).await;
+    assert!(matches!(
+        result,
+        Err(RestError::Response("bulk object count mismatch"))
+    ));
 }
 
 #[tokio::test]
