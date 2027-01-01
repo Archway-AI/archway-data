@@ -157,13 +157,8 @@ fn generate_source_writes_and_verifies_stripe_and_requires_force_to_overwrite() 
     ];
     let report = cli(tmp.path(), &args, &[], 0);
     assert_eq!(report["verification"]["offline"]["passed"], true);
-    assert_eq!(
-        report["verification"]["view_rows"]
-            .as_object()
-            .unwrap()
-            .len(),
-        6
-    );
+    let views = report["verification"]["view_rows"].as_object().unwrap();
+    assert_eq!(views.len(), 15);
     let dir = tmp.path().join("pack");
     let read = |name: &str| fs::read(dir.join(name)).unwrap();
     let spec: archway_data_rest::RestSourceSpec =
@@ -172,7 +167,10 @@ fn generate_source_writes_and_verifies_stripe_and_requires_force_to_overwrite() 
     let audit: archway_data_rest::ErdPackAudit =
         serde_json::from_slice(&read("erd-audit.json")).unwrap();
     assert_eq!(audit.provider, "stripe");
-    assert_eq!(audit.entities.len(), 6);
+    assert_eq!(audit.entities.len(), views.len());
+    for entity in &audit.entities {
+        assert!(views.contains_key(&entity.compat_view));
+    }
     let sql = String::from_utf8(read("compat_views.sql")).unwrap();
     assert!(sql.contains(r#"FROM "src_stripe"."customers""#));
     assert!(fs::read_dir(dir.join("fixtures")).unwrap().count() > 0);

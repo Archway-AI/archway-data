@@ -66,6 +66,7 @@ pub(super) fn cursor(path: &str, param: &str) -> PaginationSpec {
         next_path: path.into(),
         param: param.into(),
         location: CursorLocation::QueryParam,
+        omit_incremental_on_next_page: false,
     }
 }
 
@@ -74,6 +75,7 @@ pub(super) fn body_cursor(path: &str, param: &str) -> PaginationSpec {
         next_path: path.into(),
         param: param.into(),
         location: CursorLocation::JsonBodyPlaceholder,
+        omit_incremental_on_next_page: false,
     }
 }
 

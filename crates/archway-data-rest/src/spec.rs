@@ -184,6 +184,7 @@ impl TryFrom<SourceWire> for RestSourceSpec {
                     .incremental
                     .as_ref()
                     .is_some_and(|inc| inc.cursor_template.is_some())
+                    || wire.common.pagination.omit_incremental_on_next_page()
                     || wire.projection.is_some()
                     || wire.parent_stream.is_some()
                     || wire.async_job.is_some()
@@ -527,6 +528,8 @@ pub enum PaginationSpec {
         param: String,
         #[serde(default)]
         location: CursorLocation,
+        #[serde(default, skip_serializing_if = "is_false")]
+        omit_incremental_on_next_page: bool,
     },
     Stripe,
     NextLink {
@@ -548,6 +551,18 @@ pub enum PaginationSpec {
         page_size: u32,
         start_page: u32,
     },
+}
+
+impl PaginationSpec {
+    pub(crate) fn omit_incremental_on_next_page(&self) -> bool {
+        matches!(
+            self,
+            Self::Cursor {
+                omit_incremental_on_next_page: true,
+                ..
+            }
+        )
+    }
 }
 
 pub(crate) fn field<'a>(record: &'a Value, path: &str, v2: bool) -> Option<&'a Value> {
@@ -1005,6 +1020,7 @@ impl RestSourceSpec {
                     .incremental
                     .as_ref()
                     .is_some_and(|inc| inc.cursor_template.is_some())
+                    || s.pagination.omit_incremental_on_next_page()
                     || s.projection.is_some()
                     || s.write_disposition == WriteDisposition::InsertOnly
                     || matches!(s.pagination, PaginationSpec::Stripe)
@@ -1434,6 +1450,7 @@ impl RestStreamSpec {
                 next_path,
                 param: name,
                 location,
+                ..
             } => {
                 dotted(next_path)?;
                 param(name, *location)?;
@@ -1480,11 +1497,20 @@ pub(crate) enum Cursor {
     Text(String),
 }
 
+pub(crate) fn parse_iso_timestamp(
+    text: &str,
+) -> chrono::ParseResult<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(text).or_else(|_| {
+        chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f")
+            .map(|dt| dt.and_utc().fixed_offset())
+    })
+}
+
 impl IncrementalSpec {
     pub(crate) fn parse(&self, s: &str) -> Result<Cursor> {
         let err = crate::RestError::Response("invalid cursor value");
         match self.cursor_format {
-            CursorFormat::Iso8601 => chrono::DateTime::parse_from_rfc3339(s)
+            CursorFormat::Iso8601 => parse_iso_timestamp(s)
                 .map(Cursor::Timestamp)
                 .map_err(|_| err),
             CursorFormat::EpochSeconds | CursorFormat::EpochMillis => {

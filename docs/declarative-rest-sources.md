@@ -88,7 +88,7 @@ The OAuth2 cache lasts for one execution. It uses `expires_in` as the token life
 | Pagination type | Fields |
 | --- | --- |
 | `none` | One response by default |
-| `cursor` | `next_path`, `param`, optional `location` |
+| `cursor` | `next_path`, `param`, optional `location` and `omit_incremental_on_next_page` (v2 only) |
 | `next_link` | `link_path` for a relative or absolute URL |
 | `link_header` | `rel`, typically `next` |
 | `offset` | `offset_param`, `limit_param`, `page_size`, optional `start_offset` |
@@ -96,7 +96,9 @@ The OAuth2 cache lasts for one execution. It uses `expires_in` as the token life
 
 Pagination `location` and incremental `cursor_location` default to `query_param`. For `json_body_placeholder`, use the parameter name in braces, such as `"variables":{"after":"{{after}}","since":"{{since}}"}`. A single cursor can use `{{cursor}}`. An absent cursor becomes JSON null. Numeric pagination also fills `{{page}}` or `{{offset}}` and `{{limit}}` in a POST body.
 
-The incremental cursor starts at optional `initial_value`. The engine compares RFC 3339 timestamps for `iso8601`, integers for `epoch_seconds` and `epoch_millis`, and lexical values for `string`. Lookback applies only to persisted time values. In v2, set `cursor_template` to wrap the outgoing incremental value. For example, `"cursor_param": "filter"` with `"cursor_template": "greater-or-equal(datetime,{{cursor}})"` binds a date filter while preserving the raw stored cursor.
+By default, cursor pagination sends the incremental query parameter on every page. In v2, set `pagination.omit_incremental_on_next_page` to `true` when the page cursor already includes the filter. Recharge uses this option to send `updated_at_min` only on the first request. Later requests send `limit` and `cursor`.
+
+The incremental cursor starts at optional `initial_value`. The engine compares RFC 3339 timestamps for `iso8601`, integers for `epoch_seconds` and `epoch_millis`, and lexical values for `string`. For `iso8601` cursors and `timestamptz` columns, the engine treats timestamps such as `2026-01-01T12:00:00` without an offset as UTC. A `date` column keeps the calendar date as written. Lookback applies only to persisted time values. In v2, set `cursor_template` to wrap the outgoing incremental value. For example, `"cursor_param": "filter"` with `"cursor_template": "greater-or-equal(datetime,{{cursor}})"` binds a date filter while preserving the raw stored cursor.
 
 ### Stream limits and recovery
 

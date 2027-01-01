@@ -24,6 +24,7 @@ mod commerce;
 mod google_ga4;
 mod klaviyo_meta;
 mod reporting;
+mod stripe_recharge;
 use builder::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -159,7 +160,7 @@ macro_rules! registry {
 }
 
 registry!(
-    commerce::stripe,
+    stripe_recharge::stripe,
     commerce::shopify,
     klaviyo_meta::klaviyo,
     business::salesforce,
@@ -171,7 +172,7 @@ registry!(
     klaviyo_meta::meta_ads,
     google_ga4::google_ads,
     google_ga4::ga4,
-    commerce::recharge,
+    stripe_recharge::recharge,
     commerce::braze,
     reporting::gong,
 );

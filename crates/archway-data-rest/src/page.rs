@@ -146,7 +146,11 @@ impl Page {
         } else {
             endpoint(base, path)?
         };
-        if let Some(i) = &stream.incremental {
+        if let Some(i) = &stream.incremental
+            && !(cursor.is_some()
+                && stream.pagination.omit_incremental_on_next_page()
+                && i.cursor_location == CursorLocation::QueryParam)
+        {
             let formatted = i
                 .cursor_template
                 .as_ref()

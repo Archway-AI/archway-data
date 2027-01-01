@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 const PACKS: &[(&str, &str)] = &[
     (
         "stripe",
-        "customers charges invoices invoice_line_items subscriptions subscription_items",
+        "customers products prices balance_transactions balance_transaction_fees payment_intents \
+         charges refunds payouts disputes subscriptions subscription_items invoices invoice_line_items \
+         credit_notes",
     ),
     (
         "shopify",
@@ -43,7 +45,8 @@ const PACKS: &[(&str, &str)] = &[
     ),
     (
         "recharge",
-        "customers subscriptions charges charge_line_items",
+        "customers addresses subscriptions charges charge_line_items orders order_line_items \
+         discounts one_times",
     ),
     ("braze", "campaigns canvases segments campaign_analytics"),
     ("gong", "calls call_parties users workspaces"),
@@ -382,7 +385,8 @@ async fn multi_page_stripe_uses_last_id_and_normalizes_only_the_projection() {
     let router = Router::new().route(
         "/v1/customers",
         get(|Query(q): Query<BTreeMap<String, String>>| async move {
-            let first = q.is_empty();
+            assert_eq!(q["limit"], "100");
+            let first = !q.contains_key("starting_after");
             if !first {
                 assert_eq!(q["starting_after"], "first");
             }
@@ -417,11 +421,17 @@ async fn multi_page_stripe_uses_last_id_and_normalizes_only_the_projection() {
     task.abort();
     assert_eq!(receipt.rows_loaded, 2);
     let db = duckdb::Connection::open(path).unwrap();
-    let (cursor, created, raw): (String,String,String) = db.query_row(
-        "SELECT _archway_cursor, created_at, _archway_raw_json FROM raw.customers WHERE id='second'", [],
-        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
-    assert_eq!(created, "2025-01-01T00:00:00Z");
-    assert_eq!(cursor, created);
+    let (cursor, created, raw): (String, i64, String) = db
+        .query_row(
+            "SELECT _archway_cursor, epoch(created_at)::BIGINT, _archway_raw_json
+             FROM raw.customers WHERE id='second' AND typeof(created_at)='TIMESTAMP WITH TIME ZONE'
+             AND typeof(metadata)='JSON' AND typeof(delinquent)='BOOLEAN' AND typeof(balance)='BIGINT'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(created, 1735689600);
+    assert_eq!(cursor, "2025-01-01T00:00:00Z");
     let raw: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(raw["created"], 1735689600);
     assert_eq!(raw["custom_599"], 599);
@@ -434,6 +444,146 @@ async fn multi_page_stripe_uses_last_id_and_normalizes_only_the_projection() {
         .unwrap();
     assert_eq!(names.len(), spec.streams[0].column_map.len() + 4);
     assert!(names.contains("email") && !names.contains("custom_0"));
+}
+
+#[test]
+fn commerce_lists_use_provider_limits_and_incremental_fields() {
+    let stripe = generate_erd_pack("stripe").unwrap();
+    for stream in &stripe.spec.streams {
+        assert_eq!(stream.query_params["limit"], "100");
+        assert!(matches!(stream.pagination, PaginationSpec::Stripe));
+        if stream.name == "subscriptions" {
+            assert_eq!(stream.query_params["status"], "all");
+        }
+        match stream.name.as_str() {
+            "balance_transactions" | "refunds" | "credit_notes" => {
+                let inc = stream.incremental.as_ref().unwrap();
+                assert_eq!(inc.cursor_field, "created");
+                assert_eq!(inc.cursor_param, "created[gte]");
+                assert_eq!(inc.cursor_location, CursorLocation::QueryParam);
+                assert_eq!(inc.cursor_format, CursorFormat::EpochSeconds);
+                assert_eq!(inc.lookback_seconds, 300);
+            }
+            _ => assert!(stream.incremental.is_none(), "{}", stream.name),
+        }
+    }
+    let recharge = generate_erd_pack("recharge").unwrap();
+    for stream in &recharge.spec.streams {
+        assert_eq!(stream.query_params["limit"], "250");
+        match stream.name.as_str() {
+            "subscriptions" | "one_times" => {
+                assert_eq!(
+                    stream.column_types["next_charge_scheduled_at"],
+                    ColumnType::Date
+                );
+            }
+            "charges" | "orders" => {
+                assert_eq!(stream.column_types["scheduled_at"], ColumnType::Date)
+            }
+            _ => {}
+        }
+        if stream.name == "one_times" {
+            assert_eq!(stream.path, "/onetimes");
+            assert_eq!(stream.records_path, "onetimes");
+        }
+        assert!(matches!(
+            &stream.pagination,
+            PaginationSpec::Cursor {
+                next_path, param, location: CursorLocation::QueryParam, omit_incremental_on_next_page: true,
+            }
+                if next_path == "next_cursor" && param == "cursor"
+        ));
+        let inc = stream.incremental.as_ref().unwrap();
+        assert_eq!(inc.cursor_field, "updated_at");
+        assert_eq!(inc.cursor_param, "updated_at_min");
+        assert_eq!(inc.cursor_location, CursorLocation::QueryParam);
+        assert_eq!(inc.cursor_format, CursorFormat::Iso8601);
+        assert_eq!(inc.lookback_seconds, 300);
+    }
+}
+
+#[tokio::test]
+async fn commerce_replays_send_lookbacks_and_join_typed_child_views() {
+    use axum::{Json, Router, extract::Query, routing::get};
+    use std::collections::BTreeMap;
+    for (provider, stream, endpoint, param, resume, sql) in [
+        (
+            "stripe",
+            "balance_transactions",
+            "/v1/balance_transactions",
+            "created[gte]",
+            "1736121300",
+            r#"SELECT count(*) FROM raw.balance_transactions t
+               JOIN stripe_fivetran.fee f ON t.id=f.balance_transaction_id
+               JOIN stripe_fivetran.balance_transaction b ON t.id=b.id
+               WHERE t.amount=900 AND t.net=844 AND t.fee=f.amount AND f.amount=56
+                 AND typeof(t.amount)='BIGINT' AND typeof(f.amount)='BIGINT'
+                 AND f."type"=f.fee_type AND b."type"=t.txn_type"#,
+        ),
+        (
+            "recharge",
+            "orders",
+            "/orders",
+            "updated_at_min",
+            "2026-01-15T23:55:00Z",
+            r#"SELECT count(*) FROM raw.orders o
+               JOIN raw.order_line_items i ON i.order_id=o.id
+               JOIN recharge_fivetran."order" v ON o.id=v.id
+               JOIN recharge_fivetran.order_line_item l ON o.id=l.order_id
+               WHERE v."type"=o.order_type AND o.charge_id=403 AND o.customer_id=401
+                 AND typeof(o.scheduled_at)='DATE' AND o.scheduled_at=DATE '2026-01-15'
+                 AND o.processed_at=TIMESTAMPTZ '2026-01-15 01:00:00+00'
+                 AND typeof(o.updated_at)='TIMESTAMP WITH TIME ZONE'
+                 AND typeof(i.order_id)='BIGINT' AND typeof(i.properties)='JSON'
+                 AND typeof(i.unit_price)='DECIMAL(18,4)' AND l.unit_price=9.00
+                 AND l.purchase_item_id=402 AND l.total_price=o.total_price"#,
+        ),
+    ] {
+        let pack = generate_erd_pack(provider).unwrap();
+        let page = pack.fixtures[&format!("{stream}_page1.json")].clone();
+        let (send, queries) = std::sync::mpsc::channel();
+        let router = Router::new().route(
+            endpoint,
+            get(
+                move |Query(q): Query<BTreeMap<String, String>>| async move {
+                    send.send(q).unwrap();
+                    Json(page)
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut spec = pack.spec;
+        spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+        spec.auth = AuthSpec::None;
+        spec.streams.retain(|s| s.name == stream);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap().join("commerce.duckdb");
+        for expected in [None, Some(resume)] {
+            RestSourceExecutor::sync(
+                &spec,
+                &BTreeMap::new(),
+                &path,
+                "raw",
+                ExecutionOptions {
+                    allow_loopback_http: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let query = queries.try_recv().unwrap();
+            assert_eq!(
+                query["limit"],
+                if provider == "stripe" { "100" } else { "250" }
+            );
+            assert_eq!(query.get(param).map(String::as_str), expected);
+        }
+        server.abort();
+        let db = duckdb::Connection::open(path).unwrap();
+        let matches: i64 = db.query_row(sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(matches, 1, "{provider}");
+    }
 }
 
 #[tokio::test]
@@ -629,15 +779,8 @@ fn compatibility_views_quote_and_cast_for_each_dialect() {
     pack.spec.streams.truncate(1);
     pack.erd_audit.entities.truncate(1);
     pack.spec.streams[0]
-        .column_map
-        .insert("metadata".into(), "metadata".into());
-    pack.spec.streams[0].column_types.extend([
-        ("created_at".into(), ColumnType::Timestamptz),
-        ("balance".into(), ColumnType::Decimal),
-        ("delinquent".into(), ColumnType::Boolean),
-        ("email".into(), ColumnType::Varchar),
-        ("metadata".into(), ColumnType::Json),
-    ]);
+        .column_types
+        .insert("balance".into(), ColumnType::Decimal);
     for (dialect, view, source, decimal, timestamp, text, boolean, json_expr) in [
         (
             SqlDialect::DuckDb,
@@ -704,8 +847,12 @@ fn compatibility_views_quote_and_cast_for_each_dialect() {
             {create} {view} AS\n  SELECT {q}_archway_extracted_at{q} AS {q}_fivetran_synced{q}, \
             CAST({q}balance{q} AS {decimal}) AS {q}balance{q}, \
             CAST({q}created_at{q} AS {timestamp}) AS {q}created_at{q}, \
-            CAST({q}delinquent{q} AS {boolean}) AS {q}delinquent{q}, CAST({q}email{q} AS {text}) AS {q}email{q}, \
-            {q}id{q}, {json_expr} AS {q}metadata{q}, {q}name{q}, CAST({q}created_at{q} AS {timestamp}) AS {q}created{q}\n  FROM {source};\n"
+            CAST({q}currency{q} AS {text}) AS {q}currency{q}, \
+            CAST({q}delinquent{q} AS {boolean}) AS {q}delinquent{q}, \
+            CAST({q}description{q} AS {text}) AS {q}description{q}, \
+            CAST({q}email{q} AS {text}) AS {q}email{q}, CAST({q}id{q} AS {text}) AS {q}id{q}, \
+            {json_expr} AS {q}metadata{q}, CAST({q}name{q} AS {text}) AS {q}name{q}, \
+            CAST({q}created_at{q} AS {timestamp}) AS {q}created{q}\n  FROM {source};\n"
             )
         );
     }
