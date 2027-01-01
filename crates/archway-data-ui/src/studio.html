@@ -140,15 +140,16 @@ td.num{text-align:right}
   var int = new Intl.NumberFormat("en-US");
   var fmt = { code: "", cur: null, cur0: null };
   var NUMERIC = /^(TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT|UHUGEINT|FLOAT|DOUBLE|DECIMAL)/;
-  // The Daily net sales SQL is the server's canonical KPI query, delivered in data.presets.
+  // /api/studio/kpis returns data.presets built from the manifest's own connector names
+  // and datasets. These fallbacks for the default demo names only show until it answers.
+  // Money presets group by currency: no preset ever sums across currencies.
   var PRESETS = [
     { id: "daily_net_sales", label: "Daily net sales", connector: null, sql: null },
-    // Money presets group by currency: no preset ever sums across currencies.
-    { label: "Top products", connector: "shopify", sql:
+    { id: "top_products", label: "Top products", connector: "shopify", sql:
       "SELECT l.title AS product_title,\n       o.currency,\n       sum(l.quantity) AS units,\n       sum(l.price * l.quantity) AS gross_revenue\nFROM src_shopify.order_line_items AS l\nJOIN src_shopify.orders AS o ON o.id = l.order_id\nWHERE NOT coalesce(l.gift_card, false)\n  AND NOT coalesce(o.test, false)\nGROUP BY l.title, o.currency\nORDER BY o.currency, gross_revenue DESC\nLIMIT 10" },
-    { label: "Channel performance", connector: "google_ads", sql:
-      "-- Only accounts with exactly one non-blank currency: unmatched accounts are left out,\n-- never grouped under a NULL currency, and conflicting rows never duplicate spend.\nWITH accounts AS (\n  SELECT id, min(upper(trim(currency_code))) AS currency_code\n  FROM src_google_ads.accounts\n  GROUP BY id\n  HAVING count(DISTINCT upper(trim(currency_code))) = 1\n     AND min(upper(trim(currency_code))) <> ''\n)\nSELECT coalesce(s.ad_network_type, 'UNKNOWN') AS channel,\n       a.currency_code,\n       round(sum(s.cost_micros) / 1e6, 2) AS spend,\n       round(sum(CAST(s.conversions_value AS DOUBLE)), 2) AS conversion_value,\n       round(sum(CAST(s.conversions_value AS DOUBLE)) / nullif(sum(s.cost_micros) / 1e6, 0), 2) AS roas\nFROM src_google_ads.campaign_stats AS s\nINNER JOIN accounts AS a ON s.customer_id = a.id\nGROUP BY s.ad_network_type, a.currency_code\nORDER BY a.currency_code, spend DESC" },
-    { label: "shopify_fivetran.order", connector: "shopify", sql:
+    { id: "channel_performance", label: "Channel performance", connector: "google_ads", sql:
+      "-- Only accounts whose every row has the same valid three-letter currency: unmatched,\n-- blank, malformed, conflicting or partly missing accounts are left out, never grouped\n-- under a NULL currency, and never duplicate spend.\nWITH accounts AS (\n  SELECT id, min(upper(trim(currency_code))) AS currency_code\n  FROM src_google_ads.accounts\n  GROUP BY id\n  HAVING count(*) = count(currency_code)\n     AND count(DISTINCT upper(trim(currency_code))) = 1\n     AND regexp_matches(min(upper(trim(currency_code))), '^[A-Z]{3}$')\n)\nSELECT coalesce(s.ad_network_type, 'UNKNOWN') AS channel,\n       a.currency_code,\n       round(sum(s.cost_micros) / 1e6, 2) AS spend,\n       round(sum(CAST(s.conversions_value AS DOUBLE)), 2) AS conversion_value,\n       round(sum(CAST(s.conversions_value AS DOUBLE)) / nullif(sum(s.cost_micros) / 1e6, 0), 2) AS roas\nFROM src_google_ads.campaign_stats AS s\nINNER JOIN accounts AS a ON s.customer_id = a.id\nGROUP BY s.ad_network_type, a.currency_code\nORDER BY a.currency_code, spend DESC" },
+    { id: "fivetran_orders", label: "shopify_fivetran.order", connector: "shopify", sql:
       "SELECT id, name, created_at, currency, subtotal_price,\n       current_subtotal_price, financial_status\nFROM shopify_fivetran.\"order\"\nORDER BY created_at\nLIMIT 25" }
   ];
 
@@ -205,15 +206,13 @@ td.num{text-align:right}
     var select = $("connector");
     clear(select);
     connectors.forEach(function (name) { var o = el("option", "", name); o.value = name; select.appendChild(o); });
-    (Array.isArray(data.presets) ? data.presets : []).forEach(function (p) {
-      PRESETS.forEach(function (q) {
-        if (q.id && p && q.id === p.id && typeof p.sql === "string" && typeof p.connector === "string") {
-          q.sql = p.sql;
-          q.connector = p.connector;
-          if (q.button) { q.button.hidden = false; }
-        }
+    // Once the server answers, its presets replace every fallback.
+    if (Array.isArray(data.presets)) {
+      PRESETS = data.presets.filter(function (p) {
+        return p && typeof p.id === "string" && typeof p.label === "string" && typeof p.connector === "string" && typeof p.sql === "string";
       });
-    });
+      renderPresets();
+    }
     renderChart(Array.isArray(data.daily) ? data.daily : [], data.reason, data.daily_window);
   }
 
@@ -418,14 +417,18 @@ td.num{text-align:right}
       .then(function () { running = false; $("run").disabled = false; });
   }
 
-  PRESETS.forEach(function (p) {
-    var b = el("button", "btn", p.label);
-    b.type = "button";
-    b.hidden = p.sql === null;
-    b.addEventListener("click", function () { if (p.sql === null) { return; } $("connector").value = p.connector; $("sql").value = p.sql; runQuery(); });
-    p.button = b;
-    $("presets").appendChild(b);
-  });
+  function renderPresets() {
+    var bar = $("presets");
+    clear(bar);
+    PRESETS.forEach(function (p) {
+      var b = el("button", "btn", p.label);
+      b.type = "button";
+      b.hidden = p.sql === null;
+      b.addEventListener("click", function () { if (p.sql === null) { return; } $("connector").value = p.connector; $("sql").value = p.sql; runQuery(); });
+      bar.appendChild(b);
+    });
+  }
+  renderPresets();
   $("run").addEventListener("click", runQuery);
   $("sql").addEventListener("keydown", function (e) { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); runQuery(); } });
   $("mar").addEventListener("input", updateSavings);
@@ -437,8 +440,8 @@ td.num{text-align:right}
   getJson("/api/studio/kpis").then(function (res) {
     var data = res.body || {};
     renderKpis(data);
-    var preview = PRESETS[PRESETS.length - 1];
-    if ((data.status === "ok" || data.status === "partial") && Array.isArray(data.connectors) && data.connectors.indexOf(preview.connector) >= 0) {
+    var preview = PRESETS.filter(function (p) { return p.id === "fivetran_orders" && p.sql !== null; })[0];
+    if (preview && (data.status === "ok" || data.status === "partial") && Array.isArray(data.connectors) && data.connectors.indexOf(preview.connector) >= 0) {
       $("connector").value = preview.connector;
       $("sql").value = preview.sql;
       runQuery();

@@ -1193,11 +1193,14 @@ fn studio_kpis_use_event_dated_accounting_per_currency() {
     stop(ui);
 }
 
-/// The page's own Channel performance preset, unescaped from its JavaScript string literal.
-fn channel_performance_preset() -> String {
+/// The page's fallback preset `id`, unescaped from its JavaScript string literal.
+fn fallback_preset(id: &str) -> String {
     let page = archway_data_ui::studio::STUDIO_HTML;
     let literal = page
-        .split_once("{ label: \"Channel performance\", connector: \"google_ads\", sql:")
+        .split_once(&format!("{{ id: \"{id}\", label: "))
+        .unwrap()
+        .1
+        .split_once(" sql:")
         .unwrap()
         .1
         .trim_start()
@@ -1207,10 +1210,28 @@ fn channel_performance_preset() -> String {
         .unwrap()
         .0;
     assert!(
-        !literal.replace("\\n", "").contains('\\'),
+        !literal
+            .replace("\\n", "")
+            .replace("\\\"", "")
+            .contains('\\'),
         "unexpected escape"
     );
-    literal.replace("\\n", "\n")
+    literal.replace("\\n", "\n").replace("\\\"", "\"")
+}
+
+/// The page's own Channel performance fallback preset.
+fn channel_performance_preset() -> String {
+    fallback_preset("channel_performance")
+}
+
+/// The server's preset `id` from a KPI document.
+fn server_preset<'a>(k: &'a Value, id: &str) -> &'a Value {
+    k["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id)
+        .unwrap_or_else(|| panic!("no preset {id}: {}", k["presets"]))
 }
 
 fn channel<'a>(k: &'a Value, connector: &str) -> &'a Value {
@@ -1459,22 +1480,137 @@ fn studio_reads_a_commerce_connector_by_provider_from_its_own_dataset_name() {
     assert_eq!(k["totals"]["ad_spend"], 668.43);
 }
 
+/// Rename a connector: a copy under `name` reading `dataset`, the original disabled.
+fn rename_connector(root: &Path, from: &str, name: &str, dataset: &str) {
+    let manifest = root.join(MANIFEST);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let connectors = doc["connectors"].as_array_mut().unwrap();
+    let original = connectors.iter_mut().find(|c| c["name"] == from).unwrap();
+    let mut copy = original.clone();
+    original["enabled"] = Value::Bool(false);
+    copy["name"] = Value::String(name.to_owned());
+    copy["dataset_name"] = Value::String(dataset.to_owned());
+    copy["database_filename"] = Value::String(format!("{name}_raw.duckdb"));
+    connectors.push(copy);
+    fs::write(&manifest, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+    // The renamed connector's database holds only its own dataset: no src_* or default
+    // Fivetran schema is left for a hard-coded preset to fall back on.
+    let target = demo_db(root, name);
+    fs::copy(demo_db(root, from), &target).unwrap();
+    let db = Connection::open(&target).unwrap();
+    let tables: Vec<String> = db
+        .prepare(&format!(
+            "SELECT table_name FROM duckdb_tables() WHERE schema_name = 'src_{from}'"
+        ))
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut sql = format!("CREATE SCHEMA {dataset};");
+    for table in tables {
+        sql.push_str(&format!(
+            "CREATE TABLE {dataset}.\"{table}\" AS SELECT * FROM src_{from}.\"{table}\";"
+        ));
+    }
+    if from == "shopify" {
+        sql.push_str(&format!(
+            "CREATE TABLE {dataset}.fivetran_order AS SELECT * FROM shopify_fivetran.\"order\";
+             DROP SCHEMA shopify_fivetran CASCADE;
+             CREATE SCHEMA custom_fivetran;
+             CREATE VIEW custom_fivetran.\"order\" AS SELECT * FROM {dataset}.fivetran_order;"
+        ));
+    }
+    sql.push_str(&format!("DROP SCHEMA src_{from} CASCADE;"));
+    db.execute_batch(&sql).unwrap();
+}
+
+#[test]
+fn studio_presets_follow_custom_connector_names_and_datasets() {
+    let (_tmp, root) = demo_project();
+    // The default demo names first: every server preset matches the page's fallback.
+    let (ui, addr) = serve_ui(&root, &root.join(MANIFEST));
+    let k = kpis(&addr);
+    stop(ui);
+    for (id, dataset) in [
+        ("top_products", "src_shopify"),
+        ("channel_performance", "src_google_ads"),
+        ("fivetran_orders", "shopify_fivetran"),
+    ] {
+        let sql = server_preset(&k, id)["sql"].as_str().unwrap();
+        let unquoted = sql.replace(&format!("\"{dataset}\""), dataset);
+        assert_eq!(unquoted, fallback_preset(id), "{id}");
+    }
+
+    rename_connector(&root, "shopify", "custom_shopify", "custom_shop");
+    rename_connector(&root, "google_ads", "custom_google_ads", "custom_gads");
+    let (ui, addr) = serve_ui(&root, &root.join(MANIFEST));
+    let k = kpis(&addr);
+    assert_eq!(k["sources"]["custom_shopify"]["status"], "ok", "{k}");
+    assert_eq!(k["sources"]["custom_google_ads"]["status"], "ok", "{k}");
+    let presets = k["presets"].as_array().unwrap();
+    let ids: Vec<&str> = presets.iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        [
+            "daily_net_sales",
+            "top_products",
+            "channel_performance",
+            "fivetran_orders"
+        ]
+    );
+    for preset in presets {
+        let (id, sql) = (
+            preset["id"].as_str().unwrap(),
+            preset["sql"].as_str().unwrap(),
+        );
+        let (connector, schema) = match id {
+            "channel_performance" => ("custom_google_ads", "\"custom_gads\"."),
+            "fivetran_orders" => ("custom_shopify", "\"custom_fivetran\".\"order\""),
+            _ => ("custom_shopify", "\"custom_shop\"."),
+        };
+        assert_eq!(preset["connector"], connector, "{id}");
+        assert!(sql.contains(schema), "{id}: {sql}");
+        assert!(
+            !sql.contains("src_") && !sql.contains("shopify_fivetran"),
+            "{id}"
+        );
+        let reply = studio_query(&addr, connector, sql);
+        assert_eq!(reply.code, 200, "{id}: {}", reply.body);
+        assert!(reply.json()["row_count"].as_u64().unwrap() > 0, "{id}");
+    }
+    assert_eq!(
+        server_preset(&k, "fivetran_orders")["label"],
+        "custom_fivetran.order"
+    );
+    // The page's hard-coded fallbacks would not run here: only the server's presets work.
+    let fallback = studio_query(&addr, "custom_shopify", &fallback_preset("top_products"));
+    assert_ne!(fallback.code, 200, "{}", fallback.body);
+    stop(ui);
+}
+
 #[test]
 fn channel_performance_preset_joins_only_single_currency_accounts() {
     let (_tmp, root) = demo_project();
     // Account 2 has conflicting currency rows, account 3 only a blank one and 999 none.
+    // Account 5's 'EURO' is not a three-letter code and account 6 has both 'USD' and NULL.
     edit_db(
         &root,
         "google_ads",
         "INSERT INTO src_google_ads.accounts (_archway_pk, id, currency_code) VALUES
-             ('2a', 2, 'USD'), ('2b', 2, 'EUR'), ('3', 3, '  '), ('4a', 4, 'gbp'), ('4b', 4, ' GBP ');
+             ('2a', 2, 'USD'), ('2b', 2, 'EUR'), ('3', 3, '  '), ('4a', 4, 'gbp'), ('4b', 4, ' GBP '),
+             ('5', 5, 'EURO'), ('6a', 6, 'USD'), ('6b', 6, NULL);
          UPDATE src_google_ads.campaign_stats SET customer_id = 2 WHERE date <= DATE '2026-01-05';
          UPDATE src_google_ads.campaign_stats SET customer_id = 3
              WHERE date > DATE '2026-01-05' AND date <= DATE '2026-01-10';
          UPDATE src_google_ads.campaign_stats SET customer_id = 999
              WHERE date > DATE '2026-01-10' AND date <= DATE '2026-01-15';
          UPDATE src_google_ads.campaign_stats SET customer_id = 4
-             WHERE date > DATE '2026-01-15' AND date <= DATE '2026-01-20';",
+             WHERE date > DATE '2026-01-15' AND date <= DATE '2026-01-20';
+         UPDATE src_google_ads.campaign_stats SET customer_id = 5
+             WHERE date > DATE '2026-01-20' AND date <= DATE '2026-01-23';
+         UPDATE src_google_ads.campaign_stats SET customer_id = 6
+             WHERE date > DATE '2026-01-23' AND date <= DATE '2026-01-26';",
     );
     let expected = |filter: &str| -> Vec<Value> {
         let db = Connection::open(demo_db(&root, "google_ads")).unwrap();
@@ -1491,16 +1627,25 @@ fn channel_performance_preset_joins_only_single_currency_accounts() {
     };
     let usd = expected("customer_id = 1234567890");
     let gbp = expected("customer_id = 4");
+    let excluded = expected("customer_id IN (5, 6)");
     let (ui, addr) = serve_ui(&root, &root.join(MANIFEST));
     let reply = studio_query(&addr, "google_ads", &channel_performance_preset());
+    // The server's preset enforces the very same rule and returns the very same rows.
+    let server = server_preset(&kpis(&addr), "channel_performance").clone();
+    let server_reply = studio_query(&addr, "google_ads", server["sql"].as_str().unwrap());
     stop(ui);
     assert_eq!(reply.code, 200, "{}", reply.body);
+    assert_eq!(server_reply.code, 200, "{}", server_reply.body);
+    assert_eq!(server["connector"], "google_ads");
     let rows = reply.json()["rows"].as_array().unwrap().clone();
+    assert_eq!(server_reply.json()["rows"].as_array().unwrap(), &rows);
     assert!(!rows.is_empty());
-    // Never a NULL currency group, never the conflicting account's EUR or duplicated spend.
+    // Never a NULL currency group, never the conflicting account's EUR or duplicated spend,
+    // never 'EURO', and never the partly NULL account 6's spend under USD.
     let currencies: std::collections::BTreeSet<&str> =
         rows.iter().map(|r| r[1].as_str().unwrap()).collect();
     assert_eq!(currencies, ["GBP", "USD"].into_iter().collect(), "{rows:?}");
+    assert!(!currencies.contains("EURO"));
     let total = |code: &str| -> f64 {
         rows.iter()
             .filter(|r| r[1] == code)
@@ -1508,6 +1653,10 @@ fn channel_performance_preset_joins_only_single_currency_accounts() {
             .sum()
     };
     let parse = |v: &[Value]| v[0].as_str().unwrap().parse::<f64>().unwrap();
+    assert!(
+        parse(&excluded) > 0.0,
+        "accounts 5 and 6 have spend that could leak"
+    );
     assert!(
         (total("USD") - parse(&usd)).abs() < 0.05,
         "{rows:?} vs {usd:?}"

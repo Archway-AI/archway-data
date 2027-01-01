@@ -497,6 +497,25 @@ async fn kpis_keep_a_partial_backend_status_and_refuse_unknown_ones() {
     }
 }
 
+#[tokio::test]
+async fn kpis_carry_the_backend_presets_for_custom_connector_names() {
+    let presets = json!([
+        {"id": "top_products", "label": "Top products", "connector": "custom_shopify",
+         "sql": "SELECT 1 FROM \"custom_shop\".orders"},
+        {"id": "channel_performance", "label": "Channel performance",
+         "connector": "custom_google_ads", "sql": "SELECT 1 FROM \"custom_gads\".accounts"},
+    ]);
+    let fake = Fake {
+        kpis: Some(json!({"status": "ok", "presets": presets})),
+        ..Fake::default()
+    };
+    let (_tmp, app) = app(Some(Arc::new(fake)));
+    assert_eq!(
+        get(&app, "/api/studio/kpis").await.json()["presets"],
+        presets
+    );
+}
+
 #[test]
 fn studio_page_surfaces_partial_data_currency_estimates_and_exact_integers() {
     // The banner names failed sources and explains suppressed ad metrics.
@@ -552,15 +571,30 @@ fn studio_page_surfaces_partial_data_currency_estimates_and_exact_integers() {
     ] {
         assert!(STUDIO_HTML.contains(needle), "page lacks {needle}");
     }
-    // Channel performance joins only accounts with one non-blank currency, so an unmatched
-    // account is never grouped under NULL and a conflicting account never duplicates spend.
+    // The Channel performance fallback joins only accounts whose every row has one valid
+    // three-letter currency: unmatched, blank, malformed, conflicting or partly NULL accounts
+    // are never grouped under NULL and never duplicate spend.
     for needle in [
-        "SELECT id, min(upper(trim(currency_code))) AS currency_code\\n  FROM src_google_ads.accounts\\n  GROUP BY id\\n  HAVING count(DISTINCT upper(trim(currency_code))) = 1\\n     AND min(upper(trim(currency_code))) <> ''",
+        "SELECT id, min(upper(trim(currency_code))) AS currency_code\\n  FROM src_google_ads.accounts\\n  GROUP BY id\\n  HAVING count(*) = count(currency_code)\\n     AND count(DISTINCT upper(trim(currency_code))) = 1\\n     AND regexp_matches(min(upper(trim(currency_code))), '^[A-Z]{3}$')",
         "INNER JOIN accounts AS a ON s.customer_id = a.id",
     ] {
         assert!(STUDIO_HTML.contains(needle), "page lacks {needle}");
     }
     assert!(!STUDIO_HTML.contains("LEFT JOIN (SELECT DISTINCT id, currency_code"));
+    assert!(!STUDIO_HTML.contains("<> ''"));
+    // Server presets, built from the manifest's connector names and datasets, replace every
+    // fallback; the fallbacks carry the same ids.
+    for needle in [
+        "PRESETS = data.presets.filter(",
+        "renderPresets();",
+        "id: \"daily_net_sales\"",
+        "id: \"top_products\"",
+        "id: \"channel_performance\"",
+        "id: \"fivetran_orders\"",
+        "p.id === \"fivetran_orders\"",
+    ] {
+        assert!(STUDIO_HTML.contains(needle), "page lacks {needle}");
+    }
     // No client-side copy of an order-dated net sales query remains.
     assert!(!STUDIO_HTML.contains("sum(current_subtotal_price)"));
     assert!(!STUDIO_HTML.contains("WHERE currency = 'USD'"));

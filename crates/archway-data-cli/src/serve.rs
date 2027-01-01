@@ -698,14 +698,19 @@ const KPI_ROW_LIMIT: usize = 100_000;
 const ROW_LIMIT_EXCEEDED: &str = "row_limit_exceeded";
 
 /// Meta Ads spend per `(day, account currency)`. Every insight row is matched to its
-/// account on `account_id`. An unmatched row, or an account without exactly one currency,
-/// yields a NULL currency that Rust treats as unverified.
+/// account on `account_id`. Only accounts whose every row carries the same three-letter
+/// code are verified: an unmatched row, or one whose account has a NULL, blank, malformed
+/// or conflicting currency, lands in the NULL-currency bucket. That bucket carries only its
+/// row count: its money is NULL, never a sum across unknown currencies. Rust re-checks every
+/// code with [`iso_currency`].
 const META_SPEND: &str = "WITH accounts AS (
     SELECT coalesce(CAST(account_id AS VARCHAR), replace(CAST(id AS VARCHAR), 'act_', '')) AS account_id,
-           CASE WHEN count(*) = count(currency) AND count(DISTINCT currency) = 1
-                THEN min(currency) END AS currency
+           min(upper(trim(currency))) AS currency
     FROM {dataset}.accounts
     GROUP BY 1
+    HAVING count(*) = count(currency)
+       AND count(DISTINCT upper(trim(currency))) = 1
+       AND regexp_matches(min(upper(trim(currency))), '^[A-Z]{3}$')
 ), spend AS (
     SELECT CAST(i.date AS VARCHAR) AS day, CAST(i.account_id AS VARCHAR) AS account_id, i.spend,
            (SELECT sum(CAST(json_extract_string(v.value, 'value') AS DECIMAL(18,4)))
@@ -713,25 +718,80 @@ const META_SPEND: &str = "WITH accounts AS (
             WHERE json_extract_string(v.value, 'action_type') = 'purchase') AS revenue
     FROM {dataset}.insights AS i
 )
-SELECT s.day, a.currency, CAST(sum(s.spend) * 10000 AS BIGINT),
-       CAST(sum(s.revenue) * 10000 AS BIGINT), count(*)
+SELECT s.day, a.currency,
+       CASE WHEN a.currency IS NOT NULL THEN CAST(sum(s.spend) * 10000 AS BIGINT) END,
+       CASE WHEN a.currency IS NOT NULL THEN CAST(sum(s.revenue) * 10000 AS BIGINT) END,
+       count(*)
 FROM spend AS s LEFT JOIN accounts AS a ON a.account_id = s.account_id
 GROUP BY 1, 2
 ORDER BY 1 NULLS FIRST, 2 NULLS FIRST";
-/// Google Ads spend per `(day, account currency)`, matched on `customer_id = accounts.id`.
+/// Google Ads spend per `(day, account currency)`, matched on `customer_id = accounts.id`,
+/// with the same verified-account rule and NULL-money unverified bucket as [`META_SPEND`].
 const GOOGLE_SPEND: &str = "WITH accounts AS (
-    SELECT CAST(id AS VARCHAR) AS customer_id,
-           CASE WHEN count(*) = count(currency_code) AND count(DISTINCT currency_code) = 1
-                THEN min(currency_code) END AS currency
+    SELECT CAST(id AS VARCHAR) AS customer_id, min(upper(trim(currency_code))) AS currency
     FROM {dataset}.accounts
     GROUP BY 1
+    HAVING count(*) = count(currency_code)
+       AND count(DISTINCT upper(trim(currency_code))) = 1
+       AND regexp_matches(min(upper(trim(currency_code))), '^[A-Z]{3}$')
 )
-SELECT CAST(s.date AS VARCHAR), a.currency, CAST(round(sum(s.cost_micros) / 100.0) AS BIGINT),
-       CAST(sum(CAST(s.conversions_value AS DECIMAL(18,4))) * 10000 AS BIGINT), count(*)
+SELECT CAST(s.date AS VARCHAR), a.currency,
+       CASE WHEN a.currency IS NOT NULL THEN CAST(round(sum(s.cost_micros) / 100.0) AS BIGINT) END,
+       CASE WHEN a.currency IS NOT NULL
+            THEN CAST(sum(CAST(s.conversions_value AS DECIMAL(18,4))) * 10000 AS BIGINT) END,
+       count(*)
 FROM {dataset}.campaign_stats AS s
 LEFT JOIN accounts AS a ON a.customer_id = CAST(s.customer_id AS VARCHAR)
 GROUP BY 1, 2
 ORDER BY 1 NULLS FIRST, 2 NULLS FIRST";
+
+/// "Top products" preset: merchandise lines of non-test orders, per currency.
+const TOP_PRODUCTS_SQL: &str = "SELECT l.title AS product_title,
+       o.currency,
+       sum(l.quantity) AS units,
+       sum(l.price * l.quantity) AS gross_revenue
+FROM {dataset}.order_line_items AS l
+JOIN {dataset}.orders AS o ON o.id = l.order_id
+WHERE NOT coalesce(l.gift_card, false)
+  AND NOT coalesce(o.test, false)
+GROUP BY l.title, o.currency
+ORDER BY o.currency, gross_revenue DESC
+LIMIT 10";
+/// "Channel performance" preset. Accounts pass the same verified-currency rule as the KPI
+/// queries, so unmatched, blank, malformed (`'EURO'`), conflicting or partly NULL accounts
+/// are left out: never grouped under a NULL currency, never duplicating spend.
+const CHANNEL_PERFORMANCE_SQL: &str = "-- Only accounts whose every row has the same valid three-letter currency: unmatched,
+-- blank, malformed, conflicting or partly missing accounts are left out, never grouped
+-- under a NULL currency, and never duplicate spend.
+WITH accounts AS (
+  SELECT id, min(upper(trim(currency_code))) AS currency_code
+  FROM {dataset}.accounts
+  GROUP BY id
+  HAVING count(*) = count(currency_code)
+     AND count(DISTINCT upper(trim(currency_code))) = 1
+     AND regexp_matches(min(upper(trim(currency_code))), '^[A-Z]{3}$')
+)
+SELECT coalesce(s.ad_network_type, 'UNKNOWN') AS channel,
+       a.currency_code,
+       round(sum(s.cost_micros) / 1e6, 2) AS spend,
+       round(sum(CAST(s.conversions_value AS DOUBLE)), 2) AS conversion_value,
+       round(sum(CAST(s.conversions_value AS DOUBLE)) / nullif(sum(s.cost_micros) / 1e6, 0), 2) AS roas
+FROM {dataset}.campaign_stats AS s
+INNER JOIN accounts AS a ON s.customer_id = a.id
+GROUP BY s.ad_network_type, a.currency_code
+ORDER BY a.currency_code, spend DESC";
+/// Fivetran-compatible orders preset; `{dataset}` is the quoted compat view schema.
+const FIVETRAN_ORDERS_SQL: &str = "SELECT id, name, created_at, currency, subtotal_price,
+       current_subtotal_price, financial_status
+FROM {dataset}.\"order\"
+ORDER BY created_at
+LIMIT 25";
+/// The Fivetran-compatible view schema that exposes `"order"` in a Shopify database.
+const FIVETRAN_ORDER_SCHEMA_SQL: &str = "SELECT schema_name FROM duckdb_views()
+WHERE NOT internal AND NOT temporary AND database_name = current_database()
+  AND view_name = 'order' AND suffix(schema_name, '_fivetran')
+ORDER BY schema_name
+LIMIT 1";
 
 /// The commerce connector kinds the cockpit reads.
 const KPI_KINDS: [&str; 3] = ["shopify", "meta_ads", "google_ads"];
@@ -746,8 +806,9 @@ fn kpi_kind(provider: &str) -> Option<&'static str> {
     }
 }
 
-/// Fill `{dataset}` in a KPI template with the connector's double-quoted `dataset_name`.
-/// Anything but a plain ASCII SQL identifier is refused, never spliced into SQL.
+/// Fill `{dataset}` in a KPI template with the connector's double-quoted `dataset_name`
+/// (or another schema name). Anything but a plain ASCII SQL identifier is refused, never
+/// spliced into SQL.
 fn dataset_sql(template: &str, dataset: &str) -> Result<String, String> {
     let mut bytes = dataset.bytes();
     let valid = dataset.len() <= 128
@@ -759,6 +820,57 @@ fn dataset_sql(template: &str, dataset: &str) -> Result<String, String> {
         return Err("connector dataset_name is not a valid SQL identifier".to_owned());
     }
     Ok(template.replace("{dataset}", &format!("\"{dataset}\"")))
+}
+
+/// One cockpit preset query, bound to the connector it runs against.
+fn preset(id: &str, label: &str, connector: &str, template: &str, schema: &str) -> Option<Value> {
+    let sql = dataset_sql(template, schema).ok()?;
+    Some(json!({"id": id, "label": label, "connector": connector, "sql": sql}))
+}
+
+/// The four cockpit presets, generated from the first readable Shopify and Google Ads
+/// connectors' own names, quoted datasets and discovered Fivetran view schema. A preset is
+/// only offered against a dataset that was read as the KPIs were.
+fn studio_presets(
+    shopify: Option<&(String, String, Option<String>)>,
+    google: Option<&(String, String)>,
+) -> Vec<Value> {
+    let mut presets = Vec::new();
+    if let Some((connector, dataset, _)) = shopify {
+        presets.extend(preset(
+            "daily_net_sales",
+            "Daily net sales",
+            connector,
+            SHOPIFY_DAILY_SALES_SQL,
+            dataset,
+        ));
+        presets.extend(preset(
+            "top_products",
+            "Top products",
+            connector,
+            TOP_PRODUCTS_SQL,
+            dataset,
+        ));
+    }
+    if let Some((connector, dataset)) = google {
+        presets.extend(preset(
+            "channel_performance",
+            "Channel performance",
+            connector,
+            CHANNEL_PERFORMANCE_SQL,
+            dataset,
+        ));
+    }
+    if let Some((connector, _, Some(schema))) = shopify {
+        presets.extend(preset(
+            "fivetran_orders",
+            &format!("{schema}.order"),
+            connector,
+            FIVETRAN_ORDERS_SQL,
+            schema,
+        ));
+    }
+    presets
 }
 
 type StudioResult = Vec<Vec<duckdb::types::Value>>;
@@ -1085,12 +1197,16 @@ fn shopify_kpi_template() -> String {
     )
 }
 
-/// The KPI query of one connector kind, against that connector's own dataset.
-fn kpi_sql(kind: &str, dataset: &str) -> Result<String, String> {
+/// The KPI queries of one connector kind, against that connector's own dataset. Shopify
+/// also looks up its Fivetran-compatible view schema for the orders preset.
+fn kpi_sql(kind: &str, dataset: &str) -> Result<Vec<String>, String> {
     match kind {
-        "shopify" => dataset_sql(&shopify_kpi_template(), dataset),
-        "meta_ads" => dataset_sql(META_SPEND, dataset),
-        _ => dataset_sql(GOOGLE_SPEND, dataset),
+        "shopify" => Ok(vec![
+            dataset_sql(&shopify_kpi_template(), dataset)?,
+            FIVETRAN_ORDER_SCHEMA_SQL.to_owned(),
+        ]),
+        "meta_ads" => Ok(vec![dataset_sql(META_SPEND, dataset)?]),
+        _ => Ok(vec![dataset_sql(GOOGLE_SPEND, dataset)?]),
     }
 }
 
@@ -1105,7 +1221,10 @@ fn studio_kpis(manifest: &StoreManifest) -> Value {
             .iter()
             .map(|&(kind, connector)| {
                 let handle = scope.spawn(move || match kpi_sql(kind, &connector.dataset_name) {
-                    Ok(sql) => kpi_source(manifest, connector, &[sql.as_str()]),
+                    Ok(sql) => {
+                        let sql: Vec<&str> = sql.iter().map(String::as_str).collect();
+                        kpi_source(manifest, connector, &sql)
+                    }
                     Err(reason) => KpiSource::Failed(reason),
                 });
                 (kind, connector, handle)
@@ -1136,7 +1255,8 @@ fn assemble_kpis(outcomes: Vec<KpiOutcome>) -> Value {
     let mut sales = ShopifySales::default();
     let mut shop_configured = false;
     let mut shop_failed = false;
-    let mut preset_connector = None;
+    let mut preset_shopify: Option<(String, String, Option<String>)> = None;
+    let mut preset_google: Option<(String, String)> = None;
     let mut ads = Vec::new();
     for outcome in outcomes {
         let KpiOutcome {
@@ -1150,11 +1270,13 @@ fn assemble_kpis(outcomes: Vec<KpiOutcome>) -> Value {
         }
         let (status, reason) = if kind == "shopify" {
             shop_configured = true;
-            if !matches!(source, KpiSource::Failed(_)) && preset_connector.is_none() {
-                // A preset is only offered against a dataset that was read as the KPIs were.
-                preset_connector = dataset_sql(SHOPIFY_DAILY_SALES_SQL, &dataset)
-                    .ok()
-                    .map(|sql| (connector.clone(), sql));
+            if let (KpiSource::Loaded(results), None) = (&source, &preset_shopify) {
+                let views = results
+                    .get(1)
+                    .and_then(|rows| rows.first())
+                    .and_then(|row| row.first())
+                    .and_then(duck_text);
+                preset_shopify = Some((connector.clone(), dataset.clone(), views));
             }
             match &source {
                 KpiSource::Failed(reason) => {
@@ -1168,6 +1290,12 @@ fn assemble_kpis(outcomes: Vec<KpiOutcome>) -> Value {
                 }
             }
         } else {
+            if kind == "google_ads"
+                && preset_google.is_none()
+                && matches!(source, KpiSource::Loaded(_))
+            {
+                preset_google = Some((connector.clone(), dataset.clone()));
+            }
             let ad = AdChannel::new(kind, connector.clone(), source);
             let status = (ad.status, ad.reason.clone());
             ads.push(ad);
@@ -1358,15 +1486,7 @@ fn assemble_kpis(outcomes: Vec<KpiOutcome>) -> Value {
         ("ok", None)
     };
 
-    let presets: Vec<Value> = preset_connector
-        .map(|(connector, sql)| {
-            json!({
-                "id": "daily_net_sales", "label": "Daily net sales",
-                "connector": connector, "sql": sql,
-            })
-        })
-        .into_iter()
-        .collect();
+    let presets = studio_presets(preset_shopify.as_ref(), preset_google.as_ref());
     let totals = primary_sales.unwrap_or_default();
     let shop_total = |units: i64| primary_sales.map(|_| money(units));
     let mut body = json!({
@@ -2069,7 +2189,7 @@ mod tests {
             ("meta_ads", "\"shopify_raw\".insights"),
             ("google_ads", "\"shopify_raw\".campaign_stats"),
         ] {
-            let sql = kpi_sql(kind, "shopify_raw").unwrap();
+            let sql = kpi_sql(kind, "shopify_raw").unwrap()[0].clone();
             assert!(sql.contains(table), "{kind}: {sql}");
             assert!(
                 !sql.contains("{dataset}") && !sql.contains("src_"),
@@ -2106,6 +2226,120 @@ mod tests {
         assert_eq!(k["sources"]["gads"]["status"], "failed");
         assert_eq!(k["totals"]["net_sales"], 100.0);
         assert_eq!(k["totals"]["ad_spend"], Value::Null);
+    }
+
+    /// Run one raw KPI template against an in-memory fixture, rows as debug strings.
+    fn raw_kpi_rows(fixture: &str, template: &str) -> Vec<Vec<duckdb::types::Value>> {
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        db.execute_batch(fixture).unwrap();
+        let sql = dataset_sql(template, "ads").unwrap();
+        let mut stmt = db.prepare(&sql).unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().unwrap() {
+            out.push(
+                (0..5)
+                    .map(|i| row.get::<_, duckdb::types::Value>(i).unwrap())
+                    .collect(),
+            );
+        }
+        out
+    }
+
+    /// Account 1 is a clean `usd`, 2 has both `USD` and NULL, 3 `EURO`, 4 blank, 5 both
+    /// `USD` and `EUR`; spend on account 9 matches no account at all.
+    fn assert_unverified_money_is_null(rows: &[Vec<duckdb::types::Value>]) {
+        use duckdb::types::Value::{BigInt, Null};
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        // The NULL-currency bucket only counts rows: accounts 2, 3, 4, 5 and 9.
+        assert_eq!(rows[0][1], Null, "{rows:?}");
+        assert_eq!(rows[0][2], Null, "spend of unverified rows is never summed");
+        assert_eq!(
+            rows[0][3], Null,
+            "revenue of unverified rows is never summed"
+        );
+        assert_eq!(duck_int(&rows[0][4]), Some(5));
+        // Only the clean account is verified, upper-cased and trimmed.
+        assert_eq!(rows[1][1], text("USD"));
+        assert_eq!(duck_int(&rows[1][2]), Some(100_000));
+        assert_eq!(duck_int(&rows[1][3]), Some(200_000));
+        assert_eq!(duck_int(&rows[1][4]), Some(1));
+        assert!(!rows.iter().any(|r| r[2] == BigInt(1_500_000)));
+    }
+
+    #[test]
+    fn ad_kpi_sql_returns_null_money_for_unverified_account_currencies() {
+        let meta = "CREATE SCHEMA ads;
+            CREATE TABLE ads.accounts (id VARCHAR, account_id VARCHAR, currency VARCHAR);
+            INSERT INTO ads.accounts VALUES
+                ('act_1', '1', ' usd '), ('act_2', '2', 'USD'), ('act_2', '2', NULL),
+                ('act_3', '3', 'EURO'), ('act_4', '4', '  '), ('act_5', '5', 'USD'),
+                ('act_5', '5', 'EUR');
+            CREATE TABLE ads.insights (date DATE, account_id VARCHAR, spend DECIMAL(18,4),
+                                       action_values JSON);
+            INSERT INTO ads.insights VALUES
+                ('2026-01-01', '1', 10, '[{\"action_type\": \"purchase\", \"value\": \"20\"}]'),
+                ('2026-01-01', '2', 20, '[{\"action_type\": \"purchase\", \"value\": \"40\"}]'),
+                ('2026-01-01', '3', 30, '[{\"action_type\": \"purchase\", \"value\": \"60\"}]'),
+                ('2026-01-01', '4', 40, '[{\"action_type\": \"purchase\", \"value\": \"80\"}]'),
+                ('2026-01-01', '5', 50, '[{\"action_type\": \"purchase\", \"value\": \"90\"}]'),
+                ('2026-01-01', '9', 10, '[{\"action_type\": \"purchase\", \"value\": \"10\"}]');";
+        assert_unverified_money_is_null(&raw_kpi_rows(meta, META_SPEND));
+
+        let google = "CREATE SCHEMA ads;
+            CREATE TABLE ads.accounts (id BIGINT, currency_code VARCHAR);
+            INSERT INTO ads.accounts VALUES
+                (1, ' usd '), (2, 'USD'), (2, NULL), (3, 'EURO'), (4, '  '), (5, 'USD'), (5, 'EUR');
+            CREATE TABLE ads.campaign_stats (date DATE, customer_id BIGINT, cost_micros BIGINT,
+                                             conversions_value DOUBLE);
+            INSERT INTO ads.campaign_stats VALUES
+                ('2026-01-01', 1, 10000000, 20), ('2026-01-01', 2, 20000000, 40),
+                ('2026-01-01', 3, 30000000, 60), ('2026-01-01', 4, 40000000, 80),
+                ('2026-01-01', 5, 50000000, 90), ('2026-01-01', 9, 10000000, 10);";
+        assert_unverified_money_is_null(&raw_kpi_rows(google, GOOGLE_SPEND));
+    }
+
+    #[test]
+    fn presets_use_each_connectors_own_name_dataset_and_view_schema() {
+        let shop = (
+            "custom_shopify".to_owned(),
+            "custom_shop".to_owned(),
+            Some("custom_fivetran".to_owned()),
+        );
+        let google = ("custom_google_ads".to_owned(), "custom_gads".to_owned());
+        let presets = studio_presets(Some(&shop), Some(&google));
+        let ids: Vec<&str> = presets.iter().map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            [
+                "daily_net_sales",
+                "top_products",
+                "channel_performance",
+                "fivetran_orders"
+            ]
+        );
+        for p in &presets {
+            let sql = p["sql"].as_str().unwrap();
+            assert!(!sql.contains("{dataset}"), "{sql}");
+            assert!(!sql.contains("src_shopify") && !sql.contains("src_google_ads"));
+            let (connector, schema) = match p["id"].as_str().unwrap() {
+                "channel_performance" => ("custom_google_ads", "\"custom_gads\"."),
+                "fivetran_orders" => ("custom_shopify", "\"custom_fivetran\".\"order\""),
+                _ => ("custom_shopify", "\"custom_shop\"."),
+            };
+            assert_eq!(p["connector"], connector);
+            assert!(sql.contains(schema), "{sql}");
+        }
+        assert_eq!(presets[3]["label"], "custom_fivetran.order");
+
+        // No readable connector, or an unquotable name, means no preset, never raw SQL.
+        assert!(studio_presets(None, None).is_empty());
+        let bad = (
+            "s".to_owned(),
+            "x\"; DROP".to_owned(),
+            Some("y z".to_owned()),
+        );
+        assert!(studio_presets(Some(&bad), None).is_empty());
     }
 
     #[test]
