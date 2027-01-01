@@ -52,7 +52,7 @@ For Docker, start the same demo from the repository root.
 docker compose -f docker-compose.quickstart.yml up
 ```
 
-The demo reads 30 days of synthetic responses over loopback. It needs no provider credentials or internet connection after installation. Five connectors load 502 rows. Four parity checks pass and the Parquet Lake export writes 54 files.
+The demo reads 30 days of synthetic responses over loopback. It needs no provider credentials or internet connection after installation. Five connectors load 557 rows. Four parity checks pass and the Parquet Lake export writes 55 files.
 
 Check the four tabs in [the dashboard](http://127.0.0.1:4120).
 
@@ -112,21 +112,15 @@ archway-data sync --manifest store-manifest.json
 
 Resolve any missing credential names or failed probes before syncing. Each successful connector writes a file in `work/duckdb/`. Shopify writes `shopify_raw.duckdb` with the physical `src_shopify` tables and `shopify_fivetran` views.
 
-A new project has no reconciliation rules. Add a top-level `reconcile` object to `store-manifest.json` to check that the view exposes every order.
+Shopify projects include three reconciliation checks. To compare the order counts in the raw table and the view, append this object to `reconcile.checks` in `store-manifest.json`.
 
 ```json
 {
-  "reconcile": {
-    "enabled": true,
-    "reference_kind": "duckdb",
-    "checks": [{
-      "name": "shopify_view_order_count",
-      "connector": "shopify",
-      "kind": "row_count_parity",
-      "duckdb_sql": "SELECT count(*) FROM src_shopify.orders",
-      "reference_sql": "SELECT count(*) FROM shopify_fivetran.\"order\""
-    }]
-  }
+  "name": "shopify_view_order_count",
+  "connector": "shopify",
+  "kind": "row_count_parity",
+  "duckdb_sql": "SELECT count(*) FROM src_shopify.orders",
+  "reference_sql": "SELECT count(*) FROM shopify_fivetran.\"order\""
 }
 ```
 

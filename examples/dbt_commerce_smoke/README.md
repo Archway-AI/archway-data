@@ -19,8 +19,8 @@ python3 "$DBT_PROJECT_DIR/check_views.py"
 ```
 
 The profile attaches five raw files read-only. The daily mart assigns refunds to the
-original order date. Each demo refund's `total_refunded` includes an order
-adjustment that subtracts a $2 restocking fee.
+original order date. The demo refund lines already exclude the $2 retained per return.
+The mart deducts merchandise returns from sales and reports shipping and tax refunds separately.
 ROAS divides attributed ad revenue by spend. MER divides net
 sales by spend. The 30 days total $1,639 in net sales, with ROAS of 3.86 and MER of 4.68.
 The demo charges no tax. The view check tests the two empty Shopify tax views

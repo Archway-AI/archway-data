@@ -3,7 +3,7 @@
   <title id="title">archway-data demo | Northwind Goods</title>
   <desc id="description">
     Formatted results of the offline demo using 30 days of synthetic data.
-    Five connectors synced 503 rows into DuckDB and published 55 Parquet files.
+    Five connectors synced 557 rows into DuckDB and published 55 Parquet files.
     Net sales were $1,639.00. The store spent $350.31 on ads across Meta and
     Google. Return on ad spend was 3.86 based on $1,350.75 of attributed revenue.
     The marketing efficiency ratio was 4.68 based on net sales.
@@ -71,7 +71,7 @@
     <path d="M36 373H424" stroke="#34465d" stroke-width="1.5"/>
     <g role="group" aria-label="Total rows loaded to DuckDB and files published to local Parquet storage">
       <text x="36" y="399" fill="#8cc9ff">DuckDB</text>
-      <text x="424" y="399" text-anchor="end">503 rows</text>
+      <text x="424" y="399" text-anchor="end">557 rows</text>
       <text x="36" y="431" fill="#8cc9ff">Parquet</text>
       <text x="424" y="431" text-anchor="end">55 files</text>
     </g>

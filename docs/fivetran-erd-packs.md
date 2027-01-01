@@ -94,7 +94,7 @@ The 18 canonical tables keep legacy IDs as `BIGINT` and GraphQL IDs as strings. 
 
 Join order lines to product variants on `variant_id`, then to inventory items on `inventory_item_id`. The unit cost is the current value, so it can differ from the cost at the time of sale.
 
-Group amounts by shop currency. Gross sales equal the sum of unit price times quantity. [Shopify's subtotal](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/Order#field-Order.fields.subtotalPriceSet) already reflects discounts. To compute merchandise net sales, subtract `order_line_refunds.subtotal` from the order subtotal. Track shipping refunds and taxes separately. Aggregate each refund component by refund ID before joining so that multiple lines cannot multiply the amounts.
+Group amounts by shop currency. Gross sales equal the sum of unit price times quantity. [Shopify's subtotal](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/Order#field-Order.fields.subtotalPriceSet) already reflects discounts. The per-order checks subtract `order_line_refunds.subtotal` from the order subtotal. The [demo and commerce mart](shopify-guide.md#reconcile-shopify-net-sales) also account for signed merchandise adjustments. Track shipping refunds and taxes separately. Aggregate each refund component by refund ID before joining so that multiple lines cannot multiply the amounts.
 
 Projects initialized with `shopify` enable three DuckDB reconciliation checks. The first checks that every order has a line. The next two compare gross line sales with subtotal plus discounts, and merchandise net sales with the current subtotal. Each monetary check expects the largest absolute difference per order to be zero. Differences in separate currencies cannot cancel.
 
