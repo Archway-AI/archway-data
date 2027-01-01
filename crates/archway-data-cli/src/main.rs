@@ -313,6 +313,9 @@ enum Command {
         /// Parquet Lake and PostgreSQL-backed DuckLake.
         #[arg(long)]
         live: bool,
+        /// Apply enabled Fivetran views for raw REST packs on PostgreSQL, BigQuery or Snowflake.
+        #[arg(long)]
+        apply_compat_views: bool,
     },
     /// Run only the native compiled-DAG transform for one connector (no ledger writes).
     #[command(hide = true)]
@@ -650,6 +653,7 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
             source_db,
             publish_id,
             live,
+            apply_compat_views,
         } => publish::publish(
             &load(&manifest)?,
             env,
@@ -658,6 +662,7 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
                 source_db,
                 publish_id,
                 live,
+                apply_compat_views,
             },
         ),
         Command::Transform {

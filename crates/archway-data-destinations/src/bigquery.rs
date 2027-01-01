@@ -26,7 +26,7 @@
 //!    rows / checksum / bytes). A record whose target differs from the requested one, or
 //!    whose fingerprint differs from this request's, fails the publish closed before any
 //!    write. When every table already has a succeeded copy job the publish is a replay:
-//!    nothing is written and the receipt reports the *original* committed metrics.
+//!    skip table writes, apply any requested views and report the original table metrics.
 //! 2. `ensure_dataset(project, location, dataset)` where `dataset = connector_name`.
 //! 3. Run-scoped staging tables `<table>__archway_stage_<token>` are created create-only;
 //!    BigQuery assigns each a unique generation. A live staging table is reused only when
@@ -41,6 +41,7 @@
 //!    included); otherwise the publish reports [`DestinationError::CommitUncertain`].
 //! 6. Delete this run's staging tables, conditional on their generation. Cleanup failures
 //!    after the commit are receipt warnings, never publish failures.
+//! 7. If requested, create the view dataset in the source location and run the view DDL.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -249,6 +250,8 @@ pub struct BigQueryCopyJob {
 pub trait BigQueryTransport: Send {
     /// Create the dataset if it does not exist.
     fn ensure_dataset(&mut self, project: &str, location: &str, dataset: &str) -> TResult<()>;
+    /// Run a standard SQL DDL job and wait for successful completion.
+    fn run_ddl_query(&mut self, project: &str, location: &str, sql: &str) -> TResult<()>;
     /// The job recorded under `job_id`, or `None` when no such job exists.
     fn job(
         &mut self,
@@ -693,6 +696,46 @@ struct Plan<'a> {
 }
 
 impl Plan<'_> {
+    fn finish(
+        &self,
+        transport: &mut dyn BigQueryTransport,
+        req: &DestinationPublishRequest,
+        mut receipt: DestinationPublishReceipt,
+        runs: &[TableRun<'_>],
+        started: Instant,
+    ) -> Result<DestinationPublishReceipt> {
+        if let Some(views) = req.compat_views_plan() {
+            transport
+                .ensure_dataset(self.project, self.location, &views.view_schema)
+                .map_err(tx_err("ensure_view_dataset"))?;
+            for sql in views.statements() {
+                transport
+                    .run_ddl_query(self.project, self.location, sql)
+                    .map_err(tx_err("apply_compat_views"))?;
+            }
+            receipt.compat_views_applied = views.view_count;
+        }
+        for run in runs {
+            let Some(journal) = &run.committed else {
+                continue;
+            };
+            if receipt.replayed {
+                receipt
+                    .table_outcomes
+                    .insert(run.file.table.clone(), "already_committed".into());
+            }
+            receipt.tables_published.push(run.file.table.clone());
+            receipt.rows_exported += journal.committed_rows;
+            receipt.bytes_written += journal.source_bytes;
+            receipt.checksums.insert(
+                format!("{}.{}", self.dataset, run.file.table),
+                journal.content_sha256.clone(),
+            );
+        }
+        receipt.wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(receipt)
+    }
+
     fn job_id(&self, table: &str, phase: BigQueryJobPhase, attempt: u32) -> String {
         BigQueryDestination::job_id(
             self.project,
@@ -780,6 +823,12 @@ impl Plan<'_> {
             phase.as_str()
         )))
     }
+}
+
+/// BigQuery publishes tables to a dataset named after the connector.
+pub fn target_dataset(connector_name: &str) -> Result<String> {
+    require_identifier("connector_name", connector_name)?;
+    Ok(connector_name.to_owned())
 }
 
 impl BigQueryDestination {
@@ -941,7 +990,7 @@ impl BigQueryDestination {
         req: &DestinationPublishRequest,
     ) -> Result<DestinationPublishReceipt> {
         let started = Instant::now();
-        let dataset = req.connector_name.clone();
+        let dataset = target_dataset(&req.connector_name)?;
         let pinned = req.pin_source()?;
         let tables = inspect_source(pinned.path(), &req.source_schema, req.tables.as_deref())?;
         let staging_root = match &self.staging_root {
@@ -1094,8 +1143,7 @@ impl BigQueryDestination {
             DestinationPublishReceipt::new("bigquery", req, format!("bq-{}", req.publish_id));
         if runs.iter().all(|r| r.committed.is_some()) {
             receipt.replayed = true;
-            finish_receipt(&mut receipt, &runs, &dataset, started);
-            return Ok(receipt);
+            return plan.finish(transport, req, receipt, &runs, started);
         }
 
         transport
@@ -1283,8 +1331,7 @@ impl BigQueryDestination {
         // Post-commit, best-effort cleanup: failures are warnings, not publish failures.
         let mut warnings = cleanup(transport, &project, &dataset, &owned);
         receipt.warnings.append(&mut warnings);
-        finish_receipt(&mut receipt, &runs, &dataset, started);
-        Ok(receipt)
+        plan.finish(transport, req, receipt, &runs, started)
     }
 }
 
@@ -1317,34 +1364,6 @@ fn cleanup(
                 })
         })
         .collect()
-}
-
-/// Fill table metrics from each table's committed journal (the original commit's numbers
-/// for tables an earlier attempt committed).
-fn finish_receipt(
-    receipt: &mut DestinationPublishReceipt,
-    runs: &[TableRun<'_>],
-    dataset: &str,
-    started: Instant,
-) {
-    for run in runs {
-        let Some(journal) = &run.committed else {
-            continue;
-        };
-        if receipt.replayed {
-            receipt
-                .table_outcomes
-                .insert(run.file.table.clone(), "already_committed".into());
-        }
-        receipt.tables_published.push(run.file.table.clone());
-        receipt.rows_exported += journal.committed_rows;
-        receipt.bytes_written += journal.source_bytes;
-        receipt.checksums.insert(
-            format!("{dataset}.{}", run.file.table),
-            journal.content_sha256.clone(),
-        );
-    }
-    receipt.wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 }
 
 impl DestinationBackend for BigQueryDestination {
@@ -1401,6 +1420,7 @@ struct SimTable {
 #[derive(Debug, Default)]
 struct BqState {
     datasets: BTreeMap<String, String>,
+    ddl_queries: Vec<(String, String, String)>,
     tables: BTreeMap<(String, String), SimTable>,
     next_generation: u64,
     jobs: BTreeMap<String, BigQueryJobRecord>,
@@ -1560,6 +1580,11 @@ impl InMemoryBigQueryTransport {
         self.lock().datasets.clone()
     }
 
+    /// DDL jobs in submission order, as (project, location, SQL).
+    pub fn ddl_queries(&self) -> Vec<(String, String, String)> {
+        self.lock().ddl_queries.clone()
+    }
+
     /// Successful load jobs so far.
     pub fn jobs(&self) -> Vec<BigQueryLoadJob> {
         self.lock().load_jobs.clone()
@@ -1572,6 +1597,13 @@ impl InMemoryBigQueryTransport {
 }
 
 impl BigQueryTransport for InMemoryBigQueryTransport {
+    fn run_ddl_query(&mut self, project: &str, location: &str, sql: &str) -> TResult<()> {
+        self.lock()
+            .ddl_queries
+            .push((project.into(), location.into(), sql.into()));
+        Ok(())
+    }
+
     fn ensure_dataset(&mut self, _project: &str, location: &str, dataset: &str) -> TResult<()> {
         let mut s = self.lock();
         match s.datasets.get(dataset) {

@@ -17,15 +17,21 @@ use std::path::{Path, PathBuf};
 use archway_data_core::secrets::scrub_protocol_json;
 use archway_data_core::{refuse_symlink, scrub_str, secret_variants};
 use archway_data_destinations::{
-    AutoPublishReport, DestinationBackend, DestinationError, DestinationPublishReceipt,
-    DestinationPublishRequest, DestinationRouter, DuckLakeDestination, PublishTarget,
-    TransportError, TransportFailure, auto_publish::TargetPublisher, is_valid_publish_id,
-    postgres::validate_postgres_dsn, publish_to_targets,
+    AutoPublishReport, CompatViewsPlan, DestinationBackend, DestinationError,
+    DestinationPublishReceipt, DestinationPublishRequest, DestinationRouter, DuckLakeDestination,
+    PublishTarget, TransportError, TransportFailure,
+    auto_publish::TargetPublisher,
+    bigquery::target_dataset,
+    is_valid_publish_id,
+    postgres::{self, validate_postgres_dsn},
+    publish_to_targets, snowflake,
 };
 use archway_data_lakehouse::{
     HttpOptions, PublishJournal, RemoteIcebergBackend, RemoteIcebergCredentials,
 };
-use archway_data_manifest::{ConnectorSpec, DestinationSpec, StoreManifest};
+use archway_data_manifest::{ConnectorKind, ConnectorSpec, DestinationSpec, StoreManifest};
+use archway_data_ops::NativeSpec;
+use archway_data_rest::{CompatViewOptions, SqlDialect};
 use archway_data_transports::{
     LiveClickHouseTransport, LiveParquetObjectTransport, LivePostgresDuckLakeCatalog,
     LivePostgresTransport, LiveSnowflakeTransport, PostgresLiveConfig,
@@ -44,6 +50,7 @@ pub struct PublishArgs {
     pub publish_id: Option<String>,
     /// Attach the network transports for remote destinations.
     pub live: bool,
+    pub apply_compat_views: bool,
 }
 
 /// Test-only endpoint overrides so the live paths can run against loopback mock servers.
@@ -225,6 +232,118 @@ pub fn publish(
     Ok(outcome.code)
 }
 
+fn build_compat_views_plan(
+    connector: &ConnectorSpec,
+    destination: &DestinationSpec,
+) -> Result<Option<CompatViewsPlan>, CliError> {
+    if connector.kind != ConnectorKind::RestSource || connector.transform.is_some() {
+        return Ok(None);
+    }
+    let (dialect, source_schema, catalog) = match destination {
+        DestinationSpec::Postgres { schema_prefix, .. } => (
+            SqlDialect::Postgres,
+            postgres::target_schema(schema_prefix, &connector.name)
+                .map_err(|e| CliError::failure(e.to_string()))?,
+            None,
+        ),
+        DestinationSpec::BigQuery { project, .. } => (
+            SqlDialect::BigQuery,
+            target_dataset(&connector.name).map_err(|e| CliError::failure(e.to_string()))?,
+            Some(project.clone()),
+        ),
+        DestinationSpec::Snowflake(config) => {
+            let (database, schema) = snowflake::target_schema(config);
+            (SqlDialect::Snowflake, schema, Some(database))
+        }
+        _ => return Ok(None),
+    };
+    let Some(NativeSpec::Rest(spec)) = NativeSpec::load(connector)
+        .map_err(|_| CliError::failure("invalid REST source for compatibility views"))?
+    else {
+        return Ok(None);
+    };
+    let Some(views) = spec.compat_views.as_ref().filter(|v| v.enabled) else {
+        return Ok(None);
+    };
+    let options = CompatViewOptions {
+        dialect,
+        source_schema,
+        catalog,
+        view_schema: views
+            .view_schema
+            .clone()
+            .unwrap_or_else(|| format!("{}_fivetran", connector.provider)),
+    };
+    compile_plan_sql(&connector.provider, options)
+}
+
+// Only ERD packs expose a public warehouse SQL renderer today.
+fn compile_plan_sql(
+    provider: &str,
+    options: CompatViewOptions,
+) -> Result<Option<CompatViewsPlan>, CliError> {
+    if !archway_data_rest::list_erd_packs().contains(&provider) {
+        return Ok(None);
+    }
+    let pack = archway_data_rest::erd_blueprint(provider)
+        .and_then(|blueprint| archway_data_rest::generate_with_view_options(&blueprint, options))
+        .map_err(|_| CliError::failure("cannot compile warehouse compatibility views"))?;
+    split_view_ddl(pack.compat_view_options.view_schema, &pack.compat_views_sql).map(Some)
+}
+
+// The renderer emits a leading attribution, then terminated DDL. Doubled quote
+// characters close and reopen the same quote without exposing a delimiter.
+fn split_view_ddl(view_schema: String, sql: &str) -> Result<CompatViewsPlan, CliError> {
+    let invalid = || CliError::failure("unexpected compatibility view SQL");
+    let sql = sql.trim_start();
+    let sql = if sql.starts_with("--") {
+        sql.split_once('\n').ok_or_else(invalid)?.1
+    } else {
+        sql
+    };
+    let mut quote = None;
+    let mut start = 0;
+    let mut schema_statement = None;
+    let mut drop_statements = Vec::new();
+    let mut create_statements = Vec::new();
+    for (i, ch) in sql.char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+        } else if matches!(ch, '\'' | '"' | '`') {
+            quote = Some(ch);
+        } else if ch == ';' {
+            let stmt = sql[start..i].trim();
+            start = i + 1;
+            if schema_statement.is_none() {
+                if !stmt.starts_with("CREATE SCHEMA IF NOT EXISTS ") {
+                    return Err(invalid());
+                }
+                schema_statement = Some(stmt.into());
+                continue;
+            }
+            if stmt.starts_with("CREATE VIEW ") || stmt.starts_with("CREATE OR REPLACE VIEW ") {
+                create_statements.push(stmt.into());
+            } else if stmt.starts_with("DROP VIEW IF EXISTS ") {
+                drop_statements.push(stmt.into());
+            } else {
+                return Err(invalid());
+            }
+        }
+    }
+    if !sql[start..].trim().is_empty() {
+        return Err(invalid());
+    }
+    Ok(CompatViewsPlan {
+        view_schema,
+        schema_statement: schema_statement.ok_or_else(invalid)?,
+        view_count: create_statements.len(),
+        drop_statements,
+        create_statements,
+    })
+}
+
 fn run_publish(
     manifest: &StoreManifest,
     env: &HashMap<String, String>,
@@ -248,7 +367,7 @@ fn run_publish(
         ));
     }
     let spec = &connector.destination;
-    let destination = ScopedDestination::new(spec, env, args.live);
+    let destination = ScopedDestination::new(spec, env, args.live, args.apply_compat_views);
     let mut secrets = collect_secrets(manifest, env);
     secrets.extend(destination.secrets());
     secrets.sort_by_key(|s| std::cmp::Reverse(s.chars().count()));
@@ -268,7 +387,7 @@ fn run_publish(
     {
         request.source_schema.clone_from(&connector.dataset_name);
     }
-    let result = destination.publish(manifest, request, seams);
+    let result = destination.publish(manifest, connector, request, seams);
     match result {
         Ok(receipt) => {
             let mut value =
@@ -304,16 +423,27 @@ struct ScopedDestination<'a> {
     spec: &'a DestinationSpec,
     env: BTreeMap<String, String>,
     live: bool,
+    apply_compat_views: bool,
 }
 
 impl<'a> ScopedDestination<'a> {
-    fn new(spec: &'a DestinationSpec, env: &HashMap<String, String>, live: bool) -> Self {
+    fn new(
+        spec: &'a DestinationSpec,
+        env: &HashMap<String, String>,
+        live: bool,
+        apply_compat_views: bool,
+    ) -> Self {
         let env = spec
             .env_names()
             .into_iter()
             .filter_map(|name| env.get(name).map(|v| (name.to_owned(), v.clone())))
             .collect();
-        Self { spec, env, live }
+        Self {
+            spec,
+            env,
+            live,
+            apply_compat_views,
+        }
     }
 
     fn secrets(&self) -> Vec<String> {
@@ -325,9 +455,15 @@ impl<'a> ScopedDestination<'a> {
     fn publish(
         &self,
         manifest: &StoreManifest,
-        request: DestinationPublishRequest,
+        connector: &ConnectorSpec,
+        mut request: DestinationPublishRequest,
         seams: Seams<'_>,
     ) -> Result<DestinationPublishReceipt, DestinationError> {
+        if self.apply_compat_views {
+            let plan = build_compat_views_plan(connector, self.spec)
+                .map_err(|e| DestinationError::InvalidConfig(e.message))?;
+            request = request.with_compat_views(plan);
+        }
         let router = DestinationRouter::new(self.env.clone());
         if self.live {
             publish_live(manifest, self.spec, &self.env, router, &request, seams)
@@ -363,7 +499,7 @@ impl<'a> TargetPublisher for AutoPublisher<'a> {
                 .source_schema
                 .clone_from(&self.connector.dataset_name);
         }
-        spec.publish(self.manifest, request, seams)
+        spec.publish(self.manifest, self.connector, request, seams)
     }
 }
 
@@ -381,7 +517,12 @@ pub(crate) fn auto_publish(
         .iter()
         .map(|target| PublishTarget {
             name: target.name.clone(),
-            spec: ScopedDestination::new(&target.destination, env, target.live),
+            spec: ScopedDestination::new(
+                &target.destination,
+                env,
+                target.live,
+                target.apply_compat_views,
+            ),
             write_mode: target.write_mode,
             tables: target.tables.clone(),
             required: target.required,
@@ -745,6 +886,7 @@ mod tests {
             source_db: Some(source.to_path_buf()),
             publish_id: Some("m3-live-0001".into()),
             live: true,
+            apply_compat_views: false,
         }
     }
 
@@ -759,6 +901,142 @@ mod tests {
         ] {
             assert!(!text.contains(secret), "secret leaked: {text}");
         }
+    }
+
+    #[test]
+    fn view_ddl_keeps_quoted_delimiters_and_rejects_unexpected_sql() {
+        let schema = "CREATE SCHEMA IF NOT EXISTS views";
+        let view = "CREATE VIEW views.items AS SELECT 'a'';b' AS \"a;b\", `x;y` FROM src.items";
+        let plan =
+            super::split_view_ddl("views".into(), &format!("-- heading\n{schema};\n{view};"))
+                .unwrap();
+        assert_eq!(plan.schema_statement, schema);
+        assert!(plan.drop_statements.is_empty());
+        assert_eq!(plan.create_statements, [view]);
+        assert_eq!(plan.view_count, 1);
+        for bad in [
+            "DROP TABLE items;",
+            "CREATE VIEW x AS SELECT 'broken;",
+            "CREATE VIEW x AS SELECT 1",
+        ] {
+            assert!(super::split_view_ddl("views".into(), &format!("{schema};{bad}")).is_err());
+        }
+    }
+
+    #[test]
+    fn compatibility_views_use_published_names_for_each_warehouse() {
+        use super::build_compat_views_plan;
+        let mut t = Tenant::new();
+        let connector = &mut t.manifest.connectors[0];
+        let pg = DestinationSpec::Postgres {
+            schema_prefix: "Raw".into(),
+            dsn_env: "PG_DSN".into(),
+        };
+        assert!(build_compat_views_plan(connector, &pg).unwrap().is_none());
+        connector.kind = archway_data_manifest::ConnectorKind::RestSource;
+        connector.provider = "notion".into();
+        let path = t.root.join("sources/notion.json");
+        connector.spec_path = Some(path.clone());
+        let mut spec = archway_data_rest::generate_erd_pack("notion").unwrap().spec;
+        fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
+
+        let plan = build_compat_views_plan(connector, &pg).unwrap().unwrap();
+        assert_eq!(plan.view_schema, "notion_fivetran");
+        assert_eq!(plan.view_count, 3);
+        assert_eq!(plan.drop_statements.len(), 3);
+        assert_eq!(plan.create_statements.len(), 3);
+        assert_eq!(
+            plan.drop_statements[0],
+            r#"DROP VIEW IF EXISTS "notion_fivetran"."database""#
+        );
+        assert!(plan.create_statements[0].contains(r#"FROM "raw_bq_live"."databases""#));
+
+        let oversized = DestinationSpec::Postgres {
+            schema_prefix: "x".repeat(63 - connector.name.len()),
+            dsn_env: "PG_DSN".into(),
+        };
+        let err = build_compat_views_plan(connector, &oversized).unwrap_err();
+        assert!(err.message.contains("63-byte"));
+
+        let snow = DestinationSpec::Snowflake(
+            serde_json::from_value(json!({
+                "account":"org-account", "warehouse":"WH", "database":"Shop", "schema":"Raw",
+                "user_env":"SF_USER","oauth_token_env":"SF_BEARER"
+            }))
+            .unwrap(),
+        );
+        spec.compat_views.as_mut().unwrap().view_schema = Some("custom_views".into());
+        fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
+        let plan = build_compat_views_plan(connector, &snow).unwrap().unwrap();
+        assert_eq!(
+            plan.schema_statement,
+            r#"CREATE SCHEMA IF NOT EXISTS "SHOP"."custom_views""#
+        );
+        assert_eq!(plan.view_count, 3);
+        assert!(plan.create_statements[0].contains(r#"FROM "SHOP"."RAW"."databases""#));
+
+        connector.provider = "custom_source".into();
+        assert!(build_compat_views_plan(connector, &pg).unwrap().is_none());
+        connector.provider = "notion".into();
+        spec.compat_views.as_mut().unwrap().enabled = false;
+        fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
+        assert!(build_compat_views_plan(connector, &pg).unwrap().is_none());
+        connector.spec_path = None;
+        assert!(
+            build_compat_views_plan(connector, &t.manifest.destination)
+                .unwrap()
+                .is_none()
+        );
+        connector.transform = Some(archway_data_manifest::TransformSpec {
+            dbt_package: "analytics".into(),
+            analytics_database_filename: "analytics.duckdb".into(),
+            dbt_select: None,
+            dbt_vars: Default::default(),
+            use_compiled_dag: false,
+            raw_attach_alias: "raw_db".into(),
+        });
+        assert!(build_compat_views_plan(connector, &pg).unwrap().is_none());
+    }
+
+    #[test]
+    fn auto_publish_only_loads_view_specs_for_opted_in_targets() {
+        use archway_data_manifest::{ConnectorKind, PublishTargetSpec};
+
+        let mut t = Tenant::new();
+        let connector = &mut t.manifest.connectors[0];
+        connector.kind = ConnectorKind::RestSource;
+        connector.spec_path = None;
+        let target = |name: &str, apply_compat_views| PublishTargetSpec {
+            name: name.into(),
+            destination: connector.destination.clone(),
+            write_mode: Default::default(),
+            tables: None,
+            required: true,
+            live: true,
+            apply_compat_views,
+        };
+        connector.publish_targets = vec![target("tables", false), target("views", true)];
+        let report = super::auto_publish(
+            &t.manifest,
+            &t.manifest.connectors[0],
+            &HashMap::new(),
+            "run",
+        );
+        let spec_error = "invalid REST source for compatibility views";
+        assert!(
+            !report.results[0]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains(spec_error)
+        );
+        assert!(
+            report.results[1]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains(spec_error)
+        );
     }
 
     #[test]
@@ -788,6 +1066,7 @@ mod tests {
             name: name.into(),
             live,
             required: live,
+            apply_compat_views: false,
             destination: destination.clone(),
             write_mode: Default::default(),
             tables: Some(vec!["orders".into()]),
@@ -905,7 +1184,7 @@ mod tests {
     #[derive(Default)]
     struct Warehouse {
         tokens: usize,
-        dataset: Option<Value>,
+        datasets: BTreeMap<String, Value>,
         jobs: BTreeMap<String, Value>,
         tables: BTreeMap<String, Value>,
         uploads: usize,
@@ -1004,13 +1283,15 @@ mod tests {
         match (method, tail) {
             (Method::GET, ["jobs", id]) => found(mock.jobs.get(*id)),
             (Method::POST, ["jobs"]) => bq_submit(&mut mock, json_body(), false),
-            (Method::GET, ["datasets", _]) => found(mock.dataset.as_ref()),
+            (Method::GET, ["datasets", id]) => found(mock.datasets.get(*id)),
             (Method::POST, ["datasets"]) => {
-                if mock.dataset.is_some() {
+                let dataset = json_body();
+                let id = dataset["datasetReference"]["datasetId"].as_str().unwrap();
+                if mock.datasets.contains_key(id) {
                     return resp(409, "");
                 }
-                mock.dataset = Some(json_body());
-                found(mock.dataset.as_ref())
+                mock.datasets.insert(id.to_owned(), dataset.clone());
+                json_resp(200, &dataset)
             }
             (Method::POST, ["datasets", _, "tables"]) => {
                 let mut table = json_body();
@@ -1074,17 +1355,87 @@ mod tests {
             .collect()
     }
 
+    fn bigquery_env() -> HashMap<String, String> {
+        let credentials = json!({
+            "type": "authorized_user", "client_id": "synthetic-client.apps.example",
+            "client_secret": BQ_CLIENT_SECRET, "refresh_token": BQ_REFRESH_TOKEN,
+        });
+        HashMap::from([("M3_BQ_CREDENTIALS".to_string(), credentials.to_string())])
+    }
+
+    #[test]
+    fn live_bigquery_applies_the_raw_pack_only_when_requested() {
+        let state: SharedWarehouse = Arc::default();
+        let origin = serve(Router::new().fallback(bq_route).with_state(state.clone()));
+        let mut t = Tenant::new();
+        let connector = &mut t.manifest.connectors[0];
+        connector.kind = archway_data_manifest::ConnectorKind::RestSource;
+        connector.provider = "notion".into();
+        let path = t.root.join("sources/notion.json");
+        let pack = archway_data_rest::generate_erd_pack("notion").unwrap();
+        fs::write(&path, serde_json::to_vec(&pack.spec).unwrap()).unwrap();
+        connector.spec_path = Some(path);
+        let source = t.root.join("source.duckdb");
+        let db = duckdb::Connection::open(&source).unwrap();
+        db.execute_batch("CREATE SCHEMA src_m3").unwrap();
+        for stream in pack.spec.streams {
+            db.execute_batch(&format!(
+                "CREATE TABLE src_m3.{} AS SELECT * FROM range(2)",
+                stream.name
+            ))
+            .unwrap();
+        }
+        drop(db);
+        let env = bigquery_env();
+        let seams = LiveTestOverrides {
+            bigquery_api_base: Some(origin.clone()),
+            bigquery_token_uri: Some(format!("{origin}/token")),
+            allow_insecure_loopback_for_tests: true,
+        };
+        let mut opts = args("bq_live", &source);
+        let out = run_publish(&t.manifest, &env, opts, &seams).unwrap();
+        assert_eq!(out.code, 0, "{:?}", out.error);
+        let original = out.receipt.unwrap();
+        assert!(original.get("compat_views_applied").is_none());
+        assert_eq!(state.lock().unwrap().datasets.len(), 1);
+        let uploads = state.lock().unwrap().uploads;
+
+        opts = args("bq_live", &source);
+        opts.apply_compat_views = true;
+        let out = run_publish(&t.manifest, &env, opts, &seams).unwrap();
+        assert_eq!(out.code, 0, "{:?}", out.error);
+        let replay = out.receipt.unwrap();
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["compat_views_applied"], 3);
+        for key in [
+            "tables_published",
+            "rows_exported",
+            "bytes_written",
+            "checksums",
+        ] {
+            assert_eq!(replay[key], original[key]);
+        }
+        let mock = state.lock().unwrap();
+        assert_eq!(mock.uploads, uploads);
+        assert_eq!(mock.datasets["notion_fivetran"]["location"], "US");
+        assert!(mock.jobs.values().any(|job| {
+            job["configuration"]["query"]["query"]
+                .as_str()
+                .is_some_and(|sql| {
+                    sql.starts_with(
+                        "CREATE OR REPLACE VIEW `synthetic-proj.notion_fivetran.database`",
+                    ) && sql.contains("FROM `synthetic-proj.bq_live.databases`")
+                })
+        }));
+    }
+
     #[test]
     fn live_bigquery_publish_against_loopback_mock() {
         let state: SharedWarehouse = Arc::default();
         let origin = serve(Router::new().fallback(bq_route).with_state(state.clone()));
         let t = Tenant::new();
         let source = t.source_db();
-        let credentials = json!({
-            "type": "authorized_user", "client_id": "synthetic-client.apps.example",
-            "client_secret": BQ_CLIENT_SECRET, "refresh_token": BQ_REFRESH_TOKEN,
-        });
-        let env = HashMap::from([("M3_BQ_CREDENTIALS".to_string(), credentials.to_string())]);
+        let env = bigquery_env();
         let seams = LiveTestOverrides {
             bigquery_api_base: Some(origin.clone()),
             bigquery_token_uri: Some(format!("{origin}/token")),

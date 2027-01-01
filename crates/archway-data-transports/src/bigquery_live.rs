@@ -12,6 +12,7 @@ use archway_data_destinations::{
 use data_encoding::BASE32_NOPAD;
 use futures_util::{StreamExt, stream};
 use reqwest::{Body, Client, header};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::Path, time::Duration};
@@ -225,13 +226,6 @@ fn resource(
 }
 
 fn record(job: &Value, p: &str, l: &str, id: &str) -> Result<BigQueryJobRecord> {
-    let reference = &job["jobReference"];
-    if reference["projectId"] != p
-        || reference["jobId"] != id
-        || !string(&reference["location"])?.eq_ignore_ascii_case(l)
-    {
-        return Err(invalid());
-    }
     let config = &job["configuration"];
     let labels = &config["labels"];
     let dataset = decode(labels, "dataset")?;
@@ -362,7 +356,7 @@ impl LiveBigQueryTransport {
         }
         Ok(())
     }
-    fn poll(&mut self, p: &str, l: &str, id: &str) -> Result<(BigQueryJobRecord, Value)> {
+    fn poll(&mut self, p: &str, l: &str, id: &str) -> Result<Value> {
         let path = format!("jobs/{}?location={}", component(id)?, component(l)?);
         let mut delay = Duration::from_millis(100);
         block_on(async {
@@ -370,7 +364,16 @@ impl LiveBigQueryTransport {
                 loop {
                     let job = self.request_async(p, &path, Request::Get).await?;
                     match string(&job["status"]["state"])? {
-                        "DONE" => return Ok((record(&job, p, l, id)?, job)),
+                        "DONE" => {
+                            let reference = &job["jobReference"];
+                            if reference["projectId"] != p
+                                || reference["jobId"] != id
+                                || !string(&reference["location"])?.eq_ignore_ascii_case(l)
+                            {
+                                return Err(invalid());
+                            }
+                            return Ok(job);
+                        }
                         "RUNNING" | "PENDING" => {
                             tokio::time::sleep(delay).await;
                             delay = (delay * 2).min(Duration::from_secs(4));
@@ -385,12 +388,20 @@ impl LiveBigQueryTransport {
     }
     fn completed(&mut self, expected: &Value) -> Result<Value> {
         let r = &expected["jobReference"];
-        let (actual, job) = self.poll(
+        let (p, l, id) = (
             string(&r["projectId"])?,
             string(&r["location"])?,
             string(&r["jobId"])?,
-        )?;
+        );
+        let job = self.poll(p, l, id)?;
         let config = &job["configuration"];
+        // Only table publish jobs carry a replay journal. View DDL is independent.
+        if let Some(labels) = expected["configuration"].get("labels") {
+            record(&job, p, l, id)?;
+            if config["labels"] != *labels {
+                return Err(invalid());
+            }
+        }
         for kind in ["query", "load", "copy"] {
             if let Some(op) = expected["configuration"].get(kind) {
                 for (key, value) in op.as_object().ok_or_else(invalid)? {
@@ -400,10 +411,7 @@ impl LiveBigQueryTransport {
                 }
             }
         }
-        if config["labels"] != expected["configuration"]["labels"] {
-            return Err(invalid());
-        }
-        if actual.outcome == BigQueryJobOutcome::Failed {
+        if !job["status"]["errorResult"].is_null() {
             return Err(Error::new(
                 match job["status"]["errorResult"]["reason"].as_str() {
                     Some("accessDenied") => PermissionDenied,
@@ -439,7 +447,31 @@ impl BigQueryTransport for LiveBigQueryTransport {
         Ok(())
     }
     fn job(&mut self, p: &str, l: &str, id: &str) -> Result<Option<BigQueryJobRecord>> {
-        Ok(optional(self.poll(p, l, id))?.map(|(r, _)| r))
+        optional(self.poll(p, l, id))?
+            .map(|job| record(&job, p, l, id))
+            .transpose()
+    }
+    fn run_ddl_query(&mut self, p: &str, l: &str, sql: &str) -> Result<()> {
+        // Reuse this ID on HTTP retries, but never reuse a prior publish's DDL job.
+        let mut nonce = [0; 16];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| Error::new(IoFailed))?;
+        let job = json!({
+            "jobReference": {
+                "projectId": component(p)?,
+                "location": component(l)?,
+                "jobId": format!("archway_ddl_{}", BASE32_NOPAD.encode(&nonce))
+            },
+            "configuration": {"query": {"query": sql, "useLegacySql": false}}
+        });
+        if let Err(e) = self.request(p, "jobs", Request::Post(&job))
+            && e.code != ConstraintViolation
+        {
+            return Err(e);
+        }
+        self.completed(&job)?;
+        Ok(())
     }
     fn register_publish(
         &mut self,

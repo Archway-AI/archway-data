@@ -3,7 +3,7 @@
 //! and therefore commits independently in Snowflake.
 
 use crate::error::transport;
-use crate::export::for_each_text_batch;
+use crate::export::{TextRow, for_each_text_batch};
 use crate::util::{derive_uuid, publish_token, quote_ident, require_env, require_identifier};
 use crate::{
     DestinationBackend, DestinationCapability, DestinationError, DestinationPublishReceipt,
@@ -20,6 +20,14 @@ const STAGE_PREFIX: &str = "_ARCHWAY_STAGE_";
 const BATCH_ROWS: usize = 500;
 
 pub use archway_data_manifest::SnowflakeConfig;
+
+/// Database and schema used for fully qualified Snowflake table names.
+pub fn target_schema(config: &SnowflakeConfig) -> (String, String) {
+    (
+        config.database.to_ascii_uppercase(),
+        config.schema.to_ascii_uppercase(),
+    )
+}
 
 /// The authenticated identity and the SQL request deliberately omit Debug.
 pub enum SnowflakeAuth<'a> {
@@ -44,6 +52,7 @@ enum Operation<'a> {
         stages: &'a [Stage<'a>],
         mode: WriteMode,
     },
+    CompatView,
     Cleanup(&'a str),
 }
 
@@ -116,6 +125,31 @@ struct Stage<'a> {
     columns: String,
     ddl: String,
     checksum: String,
+    bytes: u64,
+}
+
+fn for_each_insert(
+    path: &std::path::Path,
+    schema: &str,
+    table: &SourceTable,
+    name: &str,
+    columns: &str,
+    mut sink: impl FnMut(&str, &[TextRow]) -> Result<()>,
+) -> Result<()> {
+    let width = table.columns.len();
+    let row = format!("({})", vec!["?"; width].join(","));
+    let batch_size = BATCH_ROWS.min((16000 / width).max(1));
+    let rows = for_each_text_batch(path, schema, table, batch_size, |batch| {
+        let values = vec![row.as_str(); batch.len()].join(",");
+        let sql = format!("INSERT INTO {name} ({columns}) VALUES {values}");
+        sink(&sql, &batch)
+    })?;
+    if rows != table.row_count {
+        return Err(DestinationError::Parity(
+            "Snowflake stage row count mismatch".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl<'a> Stage<'a> {
@@ -141,23 +175,29 @@ impl<'a> Stage<'a> {
             fields.push(format!("{name} {ty}{constraint}"));
             names.push(name);
         }
+        let id = publish_token(&derive_uuid(&table.name));
+        let name = format!("{scope}.{STAGE_PREFIX}{id}");
+        let columns = names.join(", ");
         let mut digest = Sha256::new();
-        for_each_text_batch(path, schema, table, BATCH_ROWS, |batch| {
+        let mut bytes = 0;
+        for_each_insert(path, schema, table, &name, &columns, |sql, batch| {
+            bytes += sql.len() as u64;
             for row in batch {
-                serde_json::to_writer(&mut digest, &row)
+                bytes += row.iter().flatten().map(|s| s.len() as u64).sum::<u64>();
+                serde_json::to_writer(&mut digest, row)
                     .map_err(|_| DestinationError::Io("cannot hash Snowflake row".into()))?;
                 digest.update(b"\n");
             }
             Ok(())
         })?;
-        let id = publish_token(&derive_uuid(&table.name));
         Ok(Self {
             table,
             target: format!("{scope}.{}", quote_ident(&table.name)),
-            name: format!("{scope}.{STAGE_PREFIX}{id}"),
-            columns: names.join(", "),
+            name,
+            columns,
             ddl: fields.join(", "),
             checksum: format!("{:x}", digest.finalize()),
+            bytes,
         })
     }
 
@@ -181,43 +221,22 @@ impl<'a> Stage<'a> {
         transport_client: &mut dyn SnowflakeTransport,
         path: &std::path::Path,
         schema: &str,
-    ) -> Result<u64> {
-        let width = self.table.columns.len();
-        let row = format!("({})", vec!["?"; width].join(","));
-        let mut bytes = 0;
-        let rows = for_each_text_batch(
+    ) -> Result<()> {
+        for_each_insert(
             path,
             schema,
             self.table,
-            BATCH_ROWS.min((16000 / width).max(1)),
-            |batch| {
-                let sql = format!(
-                    "INSERT INTO {} ({}) VALUES {}",
-                    self.name,
-                    self.columns,
-                    vec![row.as_str(); batch.len()].join(",")
-                );
-                bytes += sql.len() as u64
-                    + batch
-                        .iter()
-                        .flatten()
-                        .flatten()
-                        .map(|s| s.len() as u64)
-                        .sum::<u64>();
-                let mut request = SnowflakeStatement::new(&sql, Operation::Insert(&self.name));
-                request.bindings = &batch;
+            &self.name,
+            &self.columns,
+            |sql, batch| {
+                let mut request = SnowflakeStatement::new(sql, Operation::Insert(&self.name));
+                request.bindings = batch;
                 transport_client
                     .execute(request)
                     .map_err(transport("insert_batch"))?;
                 Ok(())
             },
-        )?;
-        if rows != self.table.row_count {
-            return Err(DestinationError::Parity(
-                "Snowflake stage row count mismatch".into(),
-            ));
-        }
-        Ok(bytes)
+        )
     }
 }
 
@@ -294,11 +313,8 @@ impl SnowflakeDestination {
             .ok_or_else(|| DestinationError::TransportUnavailable(self.kind().into()))?;
         let pinned = req.pin_source()?;
         let tables = inspect_source(pinned.path(), &req.source_schema, req.tables.as_deref())?;
-        let scope = format!(
-            "{}.{}",
-            quote_ident(&self.config.database.to_ascii_uppercase()),
-            quote_ident(&self.config.schema.to_ascii_uppercase())
-        );
+        let (database, schema) = target_schema(&self.config);
+        let scope = format!("{}.{}", quote_ident(&database), quote_ident(&schema));
         let stages = tables
             .iter()
             .map(|t| Stage::plan(t, &scope, pinned.path(), &req.source_schema))
@@ -351,8 +367,7 @@ impl SnowflakeDestination {
                 for stage in &stages {
                     stage.prepare(client.as_mut())?;
                     created.push(&stage.name);
-                    receipt.bytes_written +=
-                        stage.load(client.as_mut(), pinned.path(), &req.source_schema)?;
+                    stage.load(client.as_mut(), pinned.path(), &req.source_schema)?;
                 }
                 // SQL API transactions must fit one HTTP request. Bind variables
                 // are exclusive to single statements, so values stay in stages.
@@ -422,11 +437,20 @@ impl SnowflakeDestination {
             }
             load?;
         }
+        if let Some(plan) = req.compat_views_plan() {
+            for sql in plan.statements() {
+                client
+                    .execute(SnowflakeStatement::new(sql, Operation::CompatView))
+                    .map_err(transport("apply_compat_views"))?;
+            }
+            receipt.compat_views_applied = plan.view_count;
+        }
         for stage in stages {
             let table = stage.table;
             receipt.checksums.insert(table.name.clone(), stage.checksum);
             receipt.tables_published.push(table.name.clone());
             receipt.rows_exported += table.row_count;
+            receipt.bytes_written += stage.bytes;
             receipt.table_outcomes.insert(
                 table.name.clone(),
                 if receipt.replayed {
@@ -472,6 +496,7 @@ struct Memory {
     journal: BTreeMap<String, String>,
     stages: BTreeMap<String, u64>,
     tables: BTreeMap<String, u64>,
+    compat_view_statements: Vec<String>,
     batches: usize,
     fail_next: Option<TransportError>,
 }
@@ -484,6 +509,10 @@ impl InMemorySnowflakeTransport {
     }
     pub fn tables(&self) -> BTreeMap<String, u64> {
         self.0.lock().unwrap().tables.clone()
+    }
+    /// Schema and view DDL in execution order.
+    pub fn compat_view_statements(&self) -> Vec<String> {
+        self.0.lock().unwrap().compat_view_statements.clone()
     }
     pub fn batches(&self) -> usize {
         self.0.lock().unwrap().batches
@@ -530,6 +559,7 @@ impl SnowflakeTransport for InMemorySnowflakeTransport {
                     state.journal.insert(journal_key.into(), fingerprint.into());
                 }
             }
+            Operation::CompatView => state.compat_view_statements.push(statement.sql.into()),
             Operation::Cleanup(name) => {
                 state.stages.remove(name);
             }
