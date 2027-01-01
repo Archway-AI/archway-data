@@ -1,6 +1,6 @@
 # Fivetran-informed REST packs
 
-Each pack compiles a published Fivetran entity relationship diagram (ERD) into a bounded set of Archway tables. The generator builds sources for `archway.rest-source/2`. The existing `hubspot`, `github`, `linear`, `tiktok_ads`, and `posthog` packs stay in the v1 registry.
+Each pack compiles a published Fivetran entity relationship diagram (ERD) into a bounded set of Archway tables. The generator builds sources for `archway.rest-source/2`. The existing `hubspot`, `github`, `linear`, `tiktok_ads`, and `posthog` packs use `archway.rest-source/1` and share the same registry. `list_erd_packs()` returns only the 16 ERD packs.
 
 Fivetran is a trademark of Fivetran Inc. Archway Data is an independent open-source project. Its canonical tables use normalized Archway schemas and `_archway_*` metadata. Each generated pack installs compatibility views after all streams sync successfully. Set `compat_views.enabled` to `false` in the source to disable installation.
 

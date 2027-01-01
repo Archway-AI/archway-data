@@ -174,11 +174,21 @@ fn render(
     let mut sql = format!(
         "-- Archway Data is independent. Fivetran is a trademark of Fivetran Inc.\nCREATE SCHEMA IF NOT EXISTS {schema};\n"
     );
-    let shopify = matches!(spec.name.as_str(), "shopify" | "shopify_bulk")
-        && spec
-            .vars
-            .get("shop_domain")
-            .is_some_and(|v| v.env == "SHOPIFY_SHOP_DOMAIN");
+    // Connector names and tenant variables can change during scaffolding or offline replay.
+    // Recognize the Shopify order projection shared by the incremental and bulk packs.
+    let shopify_orders = spec.streams.iter().find(|stream| {
+        stream.name == "orders"
+            && stream.compat_view.as_deref() == Some("order")
+            && stream
+                .column_map
+                .get("legacyResourceId")
+                .is_some_and(|v| v == "id")
+            && stream
+                .column_map
+                .contains_key("currentSubtotalPriceSet.shopMoney.amount")
+    });
+    let shopify = shopify_orders.is_some();
+    let incremental_shopify = shopify_orders.is_some_and(|stream| stream.async_job.is_none());
     let mut names = BTreeSet::new();
     let mut entities = audit.map(|a| a.entities.iter());
     for stream in &spec.streams {
@@ -254,7 +264,7 @@ fn render(
                 query = shopify::dbt_query(view, query, &schema);
             }
             sql.push_str(&format!(" {dest} AS\n  {query};\n"));
-            if shopify && dialect == SqlDialect::DuckDb && spec.name == "shopify" {
+            if incremental_shopify && dialect == SqlDialect::DuckDb {
                 for (name, query) in shopify::dbt_arrays(view, &dest) {
                     if !names.insert(name.to_owned()) {
                         return Err(Invalid("duplicate compatibility view"));

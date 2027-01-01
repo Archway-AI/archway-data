@@ -20,18 +20,29 @@ const RESUMED: &str = "2025-01-01T00:05:00Z";
 #[test]
 fn packs_round_trip_and_expose_scoped_credentials() {
     let summaries = list_builtin_packs();
-    assert_eq!(summaries.len(), 5);
+    let names: std::collections::BTreeSet<_> = summaries.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names.len(), 21);
+    assert_eq!(summaries.len(), names.len());
+    for name in ["hubspot", "github", "linear", "tiktok_ads", "posthog"]
+        .into_iter()
+        .chain(archway_data_rest::list_erd_packs().iter().copied())
+    {
+        assert!(names.contains(name));
+    }
     for summary in summaries {
         let spec = builtin_pack(&summary.name).unwrap();
         let decoded: RestSourceSpec =
             serde_json::from_value(serde_json::to_value(spec).unwrap()).unwrap();
         decoded.validate().unwrap();
         assert_eq!(summary.base_url, decoded.base_url);
-        assert_eq!(summary.secret_env_names, decoded.secret_env_names());
-        assert_eq!(
-            summary.streams.len(),
-            if summary.name == "posthog" { 3 } else { 4 }
-        );
+        assert_eq!(summary.secret_env_names, decoded.all_env_names());
+        assert_eq!(summary.streams.len(), decoded.streams.len());
+        if decoded.schema == archway_data_rest::SOURCE_SCHEMA {
+            assert_eq!(
+                summary.streams.len(),
+                if summary.name == "posthog" { 3 } else { 4 }
+            );
+        }
         for (name, stream) in summary.streams.iter().zip(decoded.streams) {
             assert_eq!(*name, stream.name);
             assert_eq!(stream.write_disposition, WriteDisposition::Merge);

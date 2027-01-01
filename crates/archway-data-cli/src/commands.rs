@@ -6,8 +6,9 @@ use std::time::Duration;
 use archway_data_core::{OperationLock, read_regular_file_bounded, refuse_symlink_components};
 use archway_data_ops::{HealthOptions, aggregate_fleet_health, sync_pg_cdc_to_path};
 use archway_data_rest::{
-    CompatViewOptions, GeneratedPack, SqlDialect, erd_blueprint, generate_erd_pack,
-    generate_with_view_options, list_erd_packs, verify_erd_pack_offline, write_generated_pack,
+    CompatViewOptions, GeneratedPack, SqlDialect, builtin_pack, builtin_pack_names, erd_blueprint,
+    generate_erd_pack, generate_with_view_options, list_erd_packs, scaffold_rest_source_at,
+    test_rest_source_offline, verify_erd_pack_offline, write_generated_pack,
 };
 use archway_data_sql_source::{CdcSnapshotMode, PgCdcSpec};
 use clap::Subcommand;
@@ -36,7 +37,7 @@ pub(super) enum Commands {
         #[arg(long)]
         max_wal_lag_bytes: Option<u64>,
     },
-    /// List built-in ERD packs or generate a REST source and its review files.
+    /// List native REST packs or generate a source with offline fixtures.
     GenerateSource {
         #[arg(long, conflicts_with_all = ["provider", "output_dir", "force", "verify", "dialect", "source_schema", "view_schema"])]
         list: bool,
@@ -114,6 +115,44 @@ fn summary(pack: &GeneratedPack) -> Value {
     })
 }
 
+fn v1_summary(name: &str) -> Result<Value, CliError> {
+    let spec = builtin_pack(name).ok_or_else(|| CliError::failure("unknown REST pack"))?;
+    Ok(json!({
+        "provider": name, "streams": spec.streams.len(),
+        "entities": spec.streams.len(), "improvements": 0,
+    }))
+}
+
+fn generate_v1(
+    name: &str,
+    dir: &std::path::Path,
+    verify: bool,
+    force: bool,
+) -> Result<Value, CliError> {
+    let mut report = v1_summary(name)?;
+    refuse_symlink_components(dir).map_err(cli_error)?;
+    if !force && dir.exists() && std::fs::read_dir(dir).map_err(cli_error)?.next().is_some() {
+        return Err(cli_error(archway_data_rest::RestError::Exists));
+    }
+    if verify {
+        let tmp = tempfile::tempdir().map_err(cli_error)?;
+        let root = tmp.path().canonicalize().map_err(cli_error)?;
+        scaffold_rest_source_at(name, Some(name), &root, false).map_err(cli_error)?;
+        let offline = runtime()?
+            .block_on(test_rest_source_offline(
+                &root.join("source.rest.json"),
+                &root.join("fixtures"),
+            ))
+            .map_err(cli_error)?;
+        if !offline.passed {
+            return Err(CliError::failure("REST fixture replay failed"));
+        }
+        report["verification"] = json!({"provider":name, "offline":offline});
+    }
+    scaffold_rest_source_at(name, Some(name), dir, force).map_err(cli_error)?;
+    Ok(report)
+}
+
 pub(super) fn run(command: Commands, env: &HashMap<String, String>) -> Result<i32, CliError> {
     match command {
         Commands::Cdc {
@@ -182,34 +221,49 @@ pub(super) fn run(command: Commands, env: &HashMap<String, String>) -> Result<i3
             verify,
         } => {
             let mut report = if list {
-                let mut names = list_erd_packs().to_vec();
+                let mut names: Vec<_> = builtin_pack_names().collect();
                 names.sort_unstable();
                 let mut providers = Vec::with_capacity(names.len());
                 for name in names {
-                    providers.push(summary(&generate_erd_pack(name).map_err(cli_error)?));
+                    providers.push(if list_erd_packs().contains(&name) {
+                        summary(&generate_erd_pack(name).map_err(cli_error)?)
+                    } else {
+                        v1_summary(name)?
+                    });
                 }
                 json!({"providers":providers})
             } else {
                 let (Some(name), Some(dir)) = (provider, output_dir) else {
                     return Err(CliError::failure("provide --provider and --output-dir"));
                 };
-                let defaults = CompatViewOptions::for_provider(&name);
-                let options = CompatViewOptions {
-                    dialect: dialect.unwrap_or_default(),
-                    source_schema: source_schema.unwrap_or(defaults.source_schema),
-                    view_schema: view_schema.unwrap_or(defaults.view_schema),
-                    catalog: None,
-                };
-                let pack =
-                    generate_with_view_options(&erd_blueprint(&name).map_err(cli_error)?, options)
-                        .map_err(cli_error)?;
-                let mut report = summary(&pack);
-                if verify {
-                    let result = verify_erd_pack_offline(&pack).map_err(cli_error)?;
-                    report["verification"] = json!(result);
+                if !list_erd_packs().contains(&name.as_str()) {
+                    if dialect.is_some() || source_schema.is_some() || view_schema.is_some() {
+                        return Err(CliError::failure(
+                            "compatibility view options require an ERD pack",
+                        ));
+                    }
+                    generate_v1(&name, &dir, verify, force)?
+                } else {
+                    let defaults = CompatViewOptions::for_provider(&name);
+                    let options = CompatViewOptions {
+                        dialect: dialect.unwrap_or_default(),
+                        source_schema: source_schema.unwrap_or(defaults.source_schema),
+                        view_schema: view_schema.unwrap_or(defaults.view_schema),
+                        catalog: None,
+                    };
+                    let pack = generate_with_view_options(
+                        &erd_blueprint(&name).map_err(cli_error)?,
+                        options,
+                    )
+                    .map_err(cli_error)?;
+                    let mut report = summary(&pack);
+                    if verify {
+                        let result = verify_erd_pack_offline(&pack).map_err(cli_error)?;
+                        report["verification"] = json!(result);
+                    }
+                    write_generated_pack(&pack, &dir, force).map_err(cli_error)?;
+                    report
                 }
-                write_generated_pack(&pack, &dir, force).map_err(cli_error)?;
-                report
             };
             report["command"] = json!("generate-source");
             report["status"] = json!("ok");

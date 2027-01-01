@@ -35,7 +35,8 @@ use archway_data_ops::{
     connect_check, healthcheck_from_env, scaffold_new_source_with,
 };
 use archway_data_rest::{
-    init_project, scaffold_destination_plugin, scaffold_rest_source, test_rest_source_offline,
+    builtin_pack_names, init_project, list_bundles, resolve_bundle, scaffold_destination_plugin,
+    scaffold_rest_source, test_rest_source_offline,
 };
 use archway_data_worker::{WorkerExecutor, WorkerMode, WorkerPoolConfig};
 use clap::{ArgGroup, Args, Parser, Subcommand};
@@ -190,8 +191,11 @@ enum Command {
         dir: PathBuf,
         #[arg(long, default_value = "demo")]
         merchant_id: String,
-        #[arg(long, default_value = "hubspot")]
+        /// Repeat to select multiple packs. Defaults to hubspot without a bundle.
+        #[arg(long, conflicts_with = "bundle", value_parser = clap::builder::PossibleValuesParser::new(builtin_pack_names()))]
         pack: Vec<String>,
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(list_bundles()))]
+        bundle: Option<String>,
         #[arg(long)]
         force: bool,
     },
@@ -220,7 +224,7 @@ enum Command {
         name: String,
         #[arg(long)]
         output_dir: PathBuf,
-        #[arg(long, default_value = "dlt", value_parser = ["dlt","rest","hubspot","github","linear","tiktok_ads","posthog"])]
+        #[arg(long, default_value = "dlt", value_parser = clap::builder::PossibleValuesParser::new(["dlt", "rest"].into_iter().chain(builtin_pack_names())))]
         template: String,
         /// Overwrite an existing scaffold.
         #[arg(long)]
@@ -503,10 +507,18 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
             dir,
             merchant_id,
             pack,
+            bundle,
             force,
         } => {
-            let packs: Vec<_> = pack.iter().map(String::as_str).collect();
-            let report = init_project(&dir, &merchant_id, &packs, force).map_err(cli_error)?;
+            let selected: Vec<_> = pack.iter().map(String::as_str).collect();
+            let packs = match bundle {
+                Some(name) => {
+                    resolve_bundle(&name).ok_or_else(|| CliError::failure("unknown bundle"))?
+                }
+                None if selected.is_empty() => &["hubspot"],
+                None => &selected,
+            };
+            let report = init_project(&dir, &merchant_id, packs, force).map_err(cli_error)?;
             SyncLedger::open(dir.join("state")).map_err(cli_error)?;
             print(&json!(report));
             Ok(0)
@@ -547,8 +559,10 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
             let mut v = if template == "dlt" {
                 json!(scaffold_new_source_with(&name, &output_dir, force).map_err(cli_error)?)
             } else {
-                let pack = (template != "rest").then_some(template.as_str());
-                json!(scaffold_rest_source(&name, pack, &output_dir, force).map_err(cli_error)?)
+                json!(
+                    scaffold_rest_source(&name, Some(&template), &output_dir, force)
+                        .map_err(cli_error)?
+                )
             };
             v["command"] = json!("new-source");
             v["status"] = json!("ok");

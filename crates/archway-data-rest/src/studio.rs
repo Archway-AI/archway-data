@@ -20,9 +20,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    AsyncDownloadFormat, AsyncJobSpec, AuthSpec, ExecutionOptions, PaginationSpec, RestError,
-    RestProbeReport, RestSourceExecutor, RestSourceSpec, RestSyncReceipt, Result, SOURCE_SCHEMA,
-    WriteDisposition, builtin_pack, loader, private_dir, spec::source_name,
+    AsyncDownloadFormat, AsyncJobSpec, AuthSpec, CompatViewOptions, ExecutionOptions,
+    PaginationSpec, RestError, RestProbeReport, RestSourceExecutor, RestSourceSpec,
+    RestSyncReceipt, Result, SOURCE_SCHEMA, WriteDisposition, builtin_pack, erd_blueprint,
+    erd_generator::fixture_files, generate_with_view_options, list_erd_packs, loader, private_dir,
+    spec::source_name,
 };
 
 #[derive(Debug, Serialize)]
@@ -91,36 +93,127 @@ fn connector(spec: &RestSourceSpec, path: &str) -> Value {
 
 const SETUP: &str = "Use a read-only credential for each source. Replace OWNER and REPO for GitHub, ADVERTISER_ID for TikTok Ads, and PROJECT_ID for PostHog where present. Check the API region and base URL. Pass credentials through the scoped environment map. Keep credentials out of JSON and version control.\n";
 
+/// A named project source and its ERD review files, relative to the source directory.
+pub struct ProjectPack {
+    pub spec: RestSourceSpec,
+    pub files: Vec<(String, String)>,
+    fixtures: BTreeMap<String, Value>,
+}
+
+pub fn project_pack(provider: &str, name: &str) -> Result<ProjectPack> {
+    source_name(name)?;
+    let (mut spec, files, fixtures) = if list_erd_packs().contains(&provider) {
+        let pack = generate_with_view_options(
+            &erd_blueprint(provider)?,
+            CompatViewOptions::for_provider(name),
+        )?;
+        let files = pack.review_files()?;
+        (pack.spec, files, pack.fixtures)
+    } else {
+        let spec = builtin_pack(provider).ok_or(RestError::Invalid("unknown pack"))?;
+        (spec, Vec::new(), BTreeMap::new())
+    };
+    spec.name = name.into();
+    spec.validate()?;
+    Ok(ProjectPack {
+        spec,
+        files,
+        fixtures,
+    })
+}
+
+pub fn env_example(all: &BTreeSet<String>, required: &BTreeSet<String>) -> String {
+    all.union(required)
+        .map(|name| {
+            let note = if required.contains(name) {
+                ""
+            } else {
+                " # optional"
+            };
+            format!("{name}={note}\n")
+        })
+        .collect()
+}
+
 pub fn scaffold_rest_source(
     name: &str,
     template: Option<&str>,
     output_dir: &Path,
     force: bool,
 ) -> Result<RestScaffoldReport> {
-    source_name(name)?;
-    let mut spec = match template {
-        Some(key) => builtin_pack(key).ok_or(RestError::Invalid("unknown template"))?,
-        None => serde_json::from_value(json!({
-            "schema": SOURCE_SCHEMA,
-            "name": name,
-            "base_url": "https://api.example.com",
-            "auth": {"type": "bearer", "env": format!("{}_ACCESS_TOKEN", name.to_ascii_uppercase())},
-            "streams": [{
-                "name": "items",
-                "path": "/items",
-                "records_path": "results",
-                "primary_key": ["id"],
-                "write_disposition": "merge",
-                "incremental": {"cursor_field":"updatedAt", "cursor_param":"since", "cursor_format":"iso8601"},
-                "pagination": {"type":"cursor", "next_path":"next", "param":"after"}
-            }]
-        })).map_err(|_| RestError::Invalid("generic template"))?,
+    scaffold_rest_source_at(name, template, &output_dir.join(name), force)
+}
+
+/// Write a scaffold directly into the requested directory, as used by generate-source.
+pub fn scaffold_rest_source_at(
+    name: &str,
+    template: Option<&str>,
+    directory: &Path,
+    force: bool,
+) -> Result<RestScaffoldReport> {
+    let ProjectPack {
+        spec,
+        mut files,
+        fixtures,
+    } = match template {
+        Some(key) if key != "rest" => project_pack(key, name)?,
+        _ => ProjectPack {
+            spec: generic_source(name)?,
+            files: Vec::new(),
+            fixtures: BTreeMap::new(),
+        },
     };
-    spec.name = name.into();
-    spec.validate()?;
     let manifest_snippet = connector(&spec, "source.rest.json");
+    if fixtures.is_empty() {
+        files.push((
+            "fixtures/page1.json".into(),
+            pretty(&sample_page(template, &spec))?,
+        ));
+    } else {
+        files.extend(fixture_files(&fixtures)?);
+    }
+    let readme = format!(
+        "# {name}\n\nRun `archway-data test-connector --spec source.rest.json --fixtures fixtures`. \
+         Use `<stream>_page1.json` and subsequent pages for each stream.\n\n{SETUP}\n\
+         Use `archway-data connect --manifest store-manifest.json --live-probe` before sync.\n"
+    );
+    files.extend([
+        ("source.rest.json".into(), pretty(&spec)?),
+        ("manifest-snippet.json".into(), pretty(&manifest_snippet)?),
+        ("README.md".into(), readme),
+    ]);
+    let files = write_all(directory, files, force)?;
+    Ok(RestScaffoldReport {
+        directory: directory.to_owned(),
+        files,
+        manifest_snippet,
+    })
+}
+
+fn generic_source(name: &str) -> Result<RestSourceSpec> {
+    source_name(name)?;
+    let spec: RestSourceSpec = serde_json::from_value(json!({
+        "schema": SOURCE_SCHEMA,
+        "name": name,
+        "base_url": "https://api.example.com",
+        "auth": {"type": "bearer", "env": format!("{}_ACCESS_TOKEN", name.to_ascii_uppercase())},
+        "streams": [{
+            "name": "items",
+            "path": "/items",
+            "records_path": "results",
+            "primary_key": ["id"],
+            "write_disposition": "merge",
+            "incremental": {"cursor_field":"updatedAt", "cursor_param":"since", "cursor_format":"iso8601"},
+            "pagination": {"type":"cursor", "next_path":"next", "param":"after"}
+        }]
+    })).map_err(|_| RestError::Invalid("generic template"))?;
+    spec.validate()?;
+    Ok(spec)
+}
+
+fn sample_page(template: Option<&str>, spec: &RestSourceSpec) -> Value {
     let stamp = "2025-01-01T00:00:00Z";
-    let fixture = match template {
+    match template {
         Some("github") => {
             json!([{"id":1,"sha":"example","updated_at":stamp,"commit":{"committer":{"date":stamp}}}])
         }
@@ -138,28 +231,7 @@ pub fn scaffold_rest_source(
             json!({"results":[{"id":1,"uuid":"example","timestamp":stamp}],"next":null})
         }
         _ => json!({"results":[{"id":1,"updatedAt":stamp}]}),
-    };
-    let directory = output_dir.join(name);
-    let files = write_all(
-        &directory,
-        vec![
-            ("source.rest.json".into(), pretty(&spec)?),
-            ("fixtures/page1.json".into(), pretty(&fixture)?),
-            ("manifest-snippet.json".into(), pretty(&manifest_snippet)?),
-            (
-                "README.md".into(),
-                format!(
-                    "# {name}\n\nRun `archway-data test-connector --spec source.rest.json --fixtures fixtures`. Add `<stream>_page1.json` and subsequent pages to override the shared fixture.\n\n{SETUP}\nUse `archway-data connect --manifest store-manifest.json --live-probe` before sync.\n"
-                ),
-            ),
-        ],
-        force,
-    )?;
-    Ok(RestScaffoldReport {
-        directory,
-        files,
-        manifest_snippet,
-    })
+    }
 }
 
 pub fn scaffold_destination_plugin(
@@ -210,28 +282,33 @@ pub fn init_project(
         return Err(RestError::Invalid("merchant ID or empty pack list"));
     }
     let mut files = Vec::new();
-    let mut env = BTreeSet::new();
+    let mut all = BTreeSet::new();
+    let mut required = BTreeSet::new();
     let mut connectors = Vec::new();
     let mut names = BTreeSet::new();
     for name in pack_names {
         if !names.insert(name) {
             return Err(RestError::Invalid("duplicate pack"));
         }
-        let spec = builtin_pack(name).ok_or(RestError::Invalid("unknown pack"))?;
-        spec.validate()?;
-        let path = format!("sources/{name}.rest.json");
+        let pack = project_pack(name, name)?;
+        let spec = pack.spec;
+        let path = format!("sources/{name}/source.rest.json");
         connectors.push(connector(&spec, &path));
         files.push((path, pretty(&spec)?));
-        for key in spec.required_env_names() {
-            env.insert(format!("{key}=\n"));
-        }
+        files.extend(
+            pack.files
+                .into_iter()
+                .map(|(file, data)| (format!("sources/{name}/{file}"), data)),
+        );
+        all.extend(spec.all_env_names().into_iter().map(str::to_owned));
+        required.extend(spec.required_env_names().into_iter().map(str::to_owned));
     }
     let root = std::path::absolute(dir)?;
     let manifest = json!({"schema":"archway.sync-manifest/2","merchant_id":merchant_id,"store_timezone":"UTC",
         "work_root":root.join("work"),"state_root":root.join("state"),"receipt_dir":root.join("receipts"),
         "destination":{"kind":"duckdb","raw_subdir":"duckdb","analytics_subdir":"analytics"},"connectors":connectors});
     files.push(("store-manifest.json".into(), pretty(&manifest)?));
-    files.push((".env.example".into(), env.into_iter().collect()));
+    files.push((".env.example".into(), env_example(&all, &required)));
     files.push(("README.md".into(),format!("# {merchant_id}\n\n{SETUP}\nUse the keys in `.env.example` with the Rust executor. The paths in `store-manifest.json` are relative to this file unless absolute. Run `archway-data doctor --manifest store-manifest.json` before sync.\n")));
     let files = write_all(dir, files, force)?;
     for name in ["work", "state", "receipts"] {
