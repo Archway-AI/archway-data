@@ -1055,14 +1055,15 @@ mod tests {
     #[test]
     fn dry_run_is_reported_from_the_requested_mode() {
         let dir = tempfile::tempdir().unwrap();
-        let dry = install(&opts(dir.path(), false)).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let dry = install(&opts(&root, false)).unwrap();
         assert!(dry.dry_run && dry.changed && !dry.written);
-        let wrote = install(&opts(dir.path(), true)).unwrap();
+        let wrote = install(&opts(&root, true)).unwrap();
         assert!(!wrote.dry_run && wrote.written);
-        let unchanged_dry = install(&opts(dir.path(), false)).unwrap();
+        let unchanged_dry = install(&opts(&root, false)).unwrap();
         assert!(!unchanged_dry.changed);
         assert_eq!(unchanged_dry.to_value()["dry_run"], true);
-        let unchanged_write = install(&opts(dir.path(), true)).unwrap();
+        let unchanged_write = install(&opts(&root, true)).unwrap();
         assert_eq!(unchanged_write.to_value()["dry_run"], false);
     }
 
