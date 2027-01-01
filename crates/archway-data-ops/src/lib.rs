@@ -9,6 +9,8 @@
 //!   webhook alerter (`alert-state.json`), parity with Python `archway_sync.receipts`.
 //! * [`metrics`] — loopback-only `/healthz`, `/readyz` and Prometheus `/metrics` server.
 //! * [`scaffold`] — `new-source` starter kit for a `dlt_source` connector.
+//! * [`savings`] — read-only MAR measurement and the editable Fivetran / Airbyte cost
+//!   estimate (`archway.savings/1`).
 #![forbid(unsafe_code)]
 
 pub mod alerts;
@@ -22,6 +24,7 @@ mod native;
 mod postgres_probe;
 pub mod probes;
 mod pyjson;
+pub mod savings;
 pub mod scaffold;
 pub mod telemetry;
 
@@ -39,5 +42,9 @@ pub use metrics::{
 };
 pub use native::{NativeSpec, rest_options, source_and_manifest_secrets, sync_pg_cdc_to_path};
 pub use probes::{ConnectOptions, ConnectReport, collect_secret_values, connect_check};
+pub use savings::{
+    MarMethod, Pricing, SAVINGS_SCHEMA, SavingsError, SavingsReport, measure_database,
+    measure_duckdb_mar, measure_manifest, render_table as render_savings_table, what_if,
+};
 pub use scaffold::{ScaffoldReport, scaffold_new_source, scaffold_new_source_with};
 pub use telemetry::{DuckDbTableSnapshot, SnapshotError, SyncTelemetryDelta, compute_sync_delta};

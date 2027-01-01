@@ -118,6 +118,106 @@ other processes.
 | `simulated_import_250ms` | `lazy_warm_pool` | 12,636 | 12,628 | 12,684 |
 | `simulated_import_250ms` | `prewarmed_pool` | 12,716 | 12,628 | 12,748 |
 
+## Shopify-scale load benchmark
+
+This benchmark loads 100,000 synthetic Shopify orders, 200,000 line items
+and 15,000 refunds, 315,000 rows in total. It then publishes them to a
+local Parquet lake and checks exact-decimal parity. Run it from the
+workspace root:
+
+```sh
+cargo run --release --locked -p archway-data-bench -- --shopify-100k --markdown
+cargo run --release --locked -p archway-data-bench -- --shopify-100k --json
+```
+
+`--orders <N>` changes the order count. Line items are always `2N` and
+refunds are 3 in every 20 orders. `--runs <N>` changes the run count,
+which defaults to 3. `--quick` uses 10,000 orders and 2 runs for a smoke
+test. The command needs no network access, accounts or credentials. A
+parity failure still prints the full report, then exits with code 3.
+
+### What it measures
+
+- [The generator](../crates/archway-data-bench/src/shopify_100k.rs) derives
+  every order deterministically from its index. Money is `DECIMAL(18,4)`.
+  Each order carries line prices, quantities and discounts, plus shipping,
+  tax and total price. Merchandise returns, shipping refunds and tax
+  refunds are separate columns on each refund.
+- The load follows the REST typed loader. It appends Shopify-shaped JSON
+  records to temp stage tables as text, with `_archway_pk`,
+  `_archway_cursor`, `_archway_extracted_at` and `_archway_raw_json`. It
+  then casts them into typed tables, committing once per 10,000-order
+  batch. The DuckDB file opens with the loader's settings: one thread,
+  external access disabled, no extension autoload and
+  `storage_compatibility_version = 'v1.4.0'`. HTTP, pagination and response
+  parsing are not part of this benchmark.
+- `wall_ms` is the end-to-end time of one run: generating and loading the
+  data, an explicit `CHECKPOINT`, and a ZSTD publish of the three tables
+  through the `parquet_lake` destination. Every run starts in a fresh
+  directory and is kept in the report, including the first, cold run.
+- Parity runs after each timed run. It compares row counts and exact sums
+  across three copies: the Rust generator's running totals, the DuckDB
+  tables and the re-read Parquet parts. The sums are gross sales,
+  discounts, merchandise, shipping and tax refunds, net sales and total
+  price. Net sales follows Shopify's definition: gross sales minus
+  discounts minus merchandise returns. Shipping and tax are excluded.
+- `peak_rss_bytes` covers the whole benchmark process. On Linux it reads
+  `VmHWM` from `/proc/self/status`. On macOS it samples `ps -o rss=` every
+  100 ms, so it can miss a shorter spike.
+
+### Measured results
+
+On 2026-12-31 the benchmark ran twice at commit `759e698` plus this change,
+once with `--markdown` and once with `--json`. Both exited with code 0 and
+passed every parity check. The host was an Apple M6 Mac mini with 12 logical
+CPUs and 32 GiB of RAM, running macOS 27.3 (26C62) on arm64, with a local
+SSD. The build used `rustc 1.100.1`, the release profile and the bundled
+`duckdb` crate 1.20001.0. Other jobs shared the host, and its 1-minute load
+average was 4.5 to 4.6 during the runs. Expect lower wall times on an idle
+machine.
+
+This is the Markdown run's output:
+
+| Metric | Value |
+| --- | ---: |
+| Orders | 100000 |
+| Line items | 200000 |
+| Refunds | 15000 |
+| Total rows | 315000 |
+| Wall time p50 / min / max (ms) | 1639.2 / 1621.9 / 1686.0 |
+| Load / CHECKPOINT / Parquet p50 (ms) | 1232.2 / 0.1 / 406.1 |
+| Rows per second (p50 wall) | 192166 |
+| Peak RSS (`ps_rss_sampled`) | 389.4 MiB |
+| DuckDB file after CHECKPOINT | 54.0 MiB |
+| Parquet lake (ZSTD) | 15.1 MiB in 3 files |
+| Parity | ok |
+
+| Exact total | Amount |
+| --- | ---: |
+| Gross sales | 38625519.2900 |
+| Discounts | 769278.0600 |
+| Merchandise refunds (returns) | 1117014.6400 |
+| Shipping refunds | 35986.9700 |
+| Tax refunds | 92154.0700 |
+| Net sales (gross - discounts - returns) | 36739226.5900 |
+| Shipping | 662634.9200 |
+| Tax | 3123140.0500 |
+| Total price | 41642016.2000 |
+
+The JSON run measured a p50 of 1654.6 ms, with a minimum of 1631.2 ms and a
+maximum of 1693.2 ms. That is 190,375 rows per second, with a sampled peak RSS
+of 415,744,000 bytes. It wrote a 56,635,392-byte DuckDB file and
+15,797,440 bytes of Parquet, and its exact totals matched the Markdown
+run. Wrapped in `/usr/bin/time -l`, the two runs reported a maximum
+resident set of 408,616,960 bytes for the Markdown run and 415,924,224
+bytes for the JSON run. That bounds the sampled figures from above.
+
+The explicit `CHECKPOINT` takes about 0.1 ms because the WAL is already empty.
+Every run reported `wal_bytes_before_checkpoint: 0`: DuckDB's automatic
+checkpoint had already folded each batch into the main file, so checkpoint
+work is inside the load time. Parquet bytes vary by a few bytes between
+runs because `_archway_extracted_at` records the actual load time.
+
 ## Compare operating costs
 
 Use the same sources, sync frequency, concurrency, and retention period for
@@ -132,6 +232,37 @@ does not measure another service, a monthly bill, or total process group memory.
 
 Add destination compute, network transfer, and operator time to each estimate
 where applicable. Avoid counting costs already included in a bundled rate.
+
+### Estimate savings for your own store
+
+`archway-data estimate-savings` turns monthly active rows (MAR) into an
+editable cost comparison. It reads each connector's raw DuckDB file
+read-only. For each table, it counts distinct `_archway_pk` values
+extracted in the trailing 30 days, then sums the tables per connector. A
+table without `_archway_extracted_at` counts every row and is labeled
+`table_row_count_upper_bound`. When the ledger has
+`connector_telemetry`, each connector is cross-checked against its latest
+observation. The ledger itself is opened read-only.
+
+```sh
+archway-data estimate-savings --mar 5000000 --format table      # what-if, no local data
+archway-data estimate-savings --manifest store-manifest.json     # measured, archway.savings/1 JSON
+archway-data estimate-savings --database shopify_raw.duckdb --format table
+```
+
+Every rate is an assumption you can change with a flag. The JSON output
+lists each one with its source.
+
+| Flag | Default | Basis |
+| --- | ---: | --- |
+| `--fivetran-usd-per-million-mar` | 500.0 | Illustrative Standard-tier midpoint; [usage-based pricing](https://fivetran.com/docs/core-concepts/usage-based-pricing) |
+| `--airbyte-usd-per-million-rows` | 15.0 | Illustrative Cloud volume rate applied to MAR, a lower bound on rows synced; [pricing](https://airbyte.com/pricing) |
+| `--host-monthly-usd` | 12.0 | A 2 vCPU / 4 GiB self-hosted VPS |
+
+The report sets `"estimates_only": true`. Vendor quotes vary by plan, tier,
+volume, connector type, minimums and contract. Self-hosting costs exclude
+engineering time. A negative savings figure means self-hosting costs
+more at that volume, and the report shows it as is.
 
 ## M1 interoperability workload (historical)
 
