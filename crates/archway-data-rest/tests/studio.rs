@@ -305,7 +305,8 @@ async fn offline_replays_tenant_variables_with_examples_defaults_and_format_samp
 #[test]
 fn shopify_projects_enable_three_working_reconcile_checks() {
     let tmp = tempfile::tempdir().unwrap();
-    let project = init_project(tmp.path(), "store", &["shopify", "stripe"], false).unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let project = init_project(&root, "store", &["shopify", "stripe"], false).unwrap();
     let manifest: Value =
         serde_json::from_slice(&fs::read(project.manifest_path).unwrap()).unwrap();
     let reconcile = &manifest["reconcile"];
