@@ -1607,7 +1607,7 @@ fn a_fully_mapped_inventory_without_history_tables_is_ready() {
                 "table_mapping_coverage": "complete",
                 "historical_coverage": "not_required",
                 "deletion_compatibility": "divergent",
-                "transformation_compatibility": "verified",
+                "transformation_compatibility": "compat_views_available",
                 "cutover_readiness": "ready",
             })
         );
@@ -1631,7 +1631,10 @@ fn conclusions_stay_orthogonal_when_tables_are_missing_or_inventories_incomplete
     assert_eq!(conclusions["cutover_readiness"], "blocked_missing_tables");
     assert_eq!(conclusions["table_mapping_coverage"], "partial");
     assert_eq!(conclusions["historical_coverage"], "unsupported_blocked");
-    assert_eq!(conclusions["transformation_compatibility"], "partial");
+    assert_eq!(
+        conclusions["transformation_compatibility"],
+        "partial_compat_views"
+    );
 
     let report = assess_with(
         &json!({"data": {"items": [{"service": "shopify"}]}}).to_string(),
@@ -1686,7 +1689,8 @@ fn text_assessment_shows_the_split_conclusions_and_history_blockers() {
         "  table mapping coverage: complete",
         "  historical coverage: prospective_only_blocked",
         "  deletion compatibility: divergent",
-        "  transformation compatibility: verified",
+        "  transformation compatibility: compat_views_available",
+        "downstream models still require execution",
         "  cutover readiness: blocked_history_gaps",
         "History blockers: stripe:stripe.subscription_history (prospective_only)",
         "rerun with --accept-prospective-history",
@@ -1728,4 +1732,103 @@ fn an_adapter_history_table_is_never_ready_even_when_its_name_cannot_be_mapped()
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Wave 8B R2: honest transformation conclusions; conflicting inventory locations.
+
+#[test]
+fn transformation_compatibility_never_claims_models_were_verified() {
+    // Every mapped table has a compatibility view, but no model ever ran.
+    let report = assess_with(
+        &shopify_export(&[("order", "SOFT_DELETE"), ("product", "LIVE")]),
+        &[],
+    );
+    let conclusion = &report["conclusions"]["transformation_compatibility"];
+    assert_eq!(conclusion, "compat_views_available", "{report}");
+    assert_ne!(conclusion, "verified");
+    // A mapped SQL table has no compatibility view at all.
+    let sql = json!({"data": {"items": [{"service": "postgres", "schemas": {"public": {
+        "tables": {"orders": {"sync_mode": "SOFT_DELETE"}}}}}]}})
+    .to_string();
+    let report = assess_with(&sql, &[]);
+    assert_eq!(
+        report["conclusions"]["transformation_compatibility"], "none",
+        "{report}"
+    );
+}
+
+/// A Stripe export declaring `subscription_history` in two recognized inventory
+/// locations, `/schemas` with `first` and `/schema_config/schemas` with `second`.
+fn conflicting_export(first: &str, second: &str) -> String {
+    let schema = |mode: &str| {
+        json!({"stripe": {"enabled": true, "tables": {
+            "subscription_history": {"enabled": true, "sync_mode": mode},
+            "charge": {"enabled": true, "sync_mode": "SOFT_DELETE"},
+        }}})
+    };
+    json!({"data": {"items": [{"service": "stripe", "schema": "stripe",
+        "schemas": schema(first), "schema_config": {"schemas": schema(second)}}]}})
+    .to_string()
+}
+
+#[test]
+fn conflicting_sync_modes_across_inventory_locations_block_and_keep_history() {
+    let gap = "stripe:sync_mode_conflict:stripe.subscription_history(history|soft_delete)";
+    for (first, second) in [("SOFT_DELETE", "HISTORY"), ("HISTORY", "SOFT_DELETE")] {
+        for extra in [&[][..], ACCEPT] {
+            let report = assess_with(&conflicting_export(first, second), extra);
+            let context = format!("{first} then {second} {extra:?}: {report}");
+            assert_eq!(
+                report["inventory_gaps"],
+                json!(["stripe:inventory_conflicting", gap]),
+                "{context}"
+            );
+            assert_eq!(
+                report["conclusions"]["inventory_completeness"], "incomplete",
+                "{context}"
+            );
+            assert_eq!(
+                report["readiness"], "blocked_incomplete_inventory",
+                "{context}"
+            );
+            assert_eq!(
+                report["conclusions"]["cutover_readiness"], "blocked_incomplete_inventory",
+                "{context}"
+            );
+            let shop = &report["connectors"][0];
+            assert_eq!(shop["inventory"]["status"], "conflicting", "{context}");
+            // The history requirement survives whichever location came first.
+            assert_eq!(
+                shop["table_status"]["stripe.subscription_history"]["fivetran_sync_mode"],
+                "history",
+                "{context}"
+            );
+            assert_eq!(report["summary"]["history_mode_tables"], 1, "{context}");
+            assert_eq!(report["summary"]["history_mode_gaps"], 1, "{context}");
+            assert_eq!(shop["fivetran_sync_modes"]["history"], 1, "{context}");
+            assert_eq!(shop["fivetran_sync_modes"]["soft_delete"], 1, "{context}");
+            if extra.is_empty() {
+                assert_eq!(
+                    report["history_blockers"],
+                    json!(["stripe:stripe.subscription_history (prospective_only)"]),
+                    "{context}"
+                );
+                assert_eq!(
+                    report["conclusions"]["historical_coverage"], "prospective_only_blocked",
+                    "{context}"
+                );
+            } else {
+                assert_eq!(
+                    report["conclusions"]["historical_coverage"], "prospective_only_accepted",
+                    "{context}"
+                );
+                assert_eq!(report["accepted_history_loss"], true, "{context}");
+            }
+        }
+    }
+    // Agreeing locations are not a conflict.
+    let report = assess_with(&conflicting_export("HISTORY", "HISTORY"), ACCEPT);
+    assert_eq!(report["inventory_gaps"], json!([]), "{report}");
+    assert_eq!(report["readiness"], "ready", "{report}");
 }

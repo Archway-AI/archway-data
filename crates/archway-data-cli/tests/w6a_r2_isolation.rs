@@ -1276,3 +1276,150 @@ fn every_entry_point_keeps_a_duplicate_key_promotion_intent_and_fails() {
     cli(&root, &sync, 0);
     assert!(!intent.exists());
 }
+
+// ---------------------------------------------------------------------------------------
+// Wave 8B round 2: mandatory erasure-stage cleanup on every publish; strict removal of
+// staging copies before their tokens.
+
+/// Replace `path` with a non-empty directory, which no file unlink can remove.
+fn unremovable(path: &Path) {
+    let _ = fs::remove_file(path);
+    fs::create_dir(path).unwrap();
+    fs::write(path.join("keep"), b"keep").unwrap();
+}
+
+/// Every file under `path`, sorted (empty when it does not exist).
+fn files_under(path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(entry.path());
+            } else {
+                out.push(entry.path());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn every_publish_removes_a_pre_intent_erasure_stage_or_fails_closed_on_it() {
+    let api = Api::new(30);
+    let url = api.serve();
+    let (_tmp, root) = project(&url, "duckdb");
+    cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    set_destination(&root, lake(&root));
+    let dir = root.join("work/duckdb");
+    let prod = dir.join("sales.duckdb");
+    let stage = dir.join("sales.erasure-stage.duckdb");
+    let stage_wal = dir.join("sales.erasure-stage.duckdb.wal");
+    let intent = dir.join("sales.promote-intent.json");
+    let generation = sha256(&prod);
+    let before = raw_generation(&root);
+    // A full private copy of the raw data (and a WAL) left by an erasure verification
+    // killed before it wrote its intent.
+    let plant = || {
+        fs::copy(&prod, &stage).unwrap();
+        fs::write(&stage_wal, b"orphan").unwrap();
+    };
+    for extra in [&[][..], &["--allow-unverified-generation"][..]] {
+        for blocked in [&stage, &stage_wal] {
+            let label = format!("{extra:?}, unremovable {}", blocked.display());
+            plant();
+            unremovable(blocked);
+            let published = files_under(&root.join("lake"));
+            let refused = publish(&root, extra, 2);
+            assert!(
+                refused["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cannot remove a staged raw database"),
+                "{label}: {refused}"
+            );
+            assert!(blocked.is_dir(), "{label}: the blocker was removed");
+            assert_eq!(
+                files_under(&root.join("lake")),
+                published,
+                "{label}: published beside the stage"
+            );
+            assert!(!intent.exists(), "{label}");
+            assert_eq!(sha256(&prod), generation, "{label}");
+            assert_eq!(raw_generation(&root), before, "{label}");
+            fs::remove_dir_all(blocked).unwrap();
+        }
+        // Removable: the publish sweeps the stage and its WAL, then publishes.
+        plant();
+        publish(&root, extra, 0);
+        assert!(!stage.exists(), "{extra:?}: the erasure stage survived");
+        assert!(
+            !stage_wal.exists(),
+            "{extra:?}: the erasure stage WAL survived"
+        );
+        assert!(!intent.exists(), "{extra:?}");
+        assert_eq!(sha256(&prod), generation, "{extra:?}");
+        assert_eq!(raw_generation(&root), before, "{extra:?}: wrote the ledger");
+    }
+    assert_eq!(snapshots_left(&root), 0);
+}
+
+#[test]
+fn an_unremovable_stale_resume_or_backfill_copy_fails_closed_and_keeps_its_token() {
+    let api = Api::new(30);
+    let url = api.serve();
+    let (_tmp, root) = project(&url, "duckdb");
+    let sync = ["sync", "--manifest", MANIFEST, "--force"];
+    cli(&root, &sync, 0);
+    let dir = root.join("work/duckdb");
+    let prod = dir.join("sales.duckdb");
+    const STALE: &[u8] = b"{\"stale\": true}";
+    let fails_closed = |token: &Path, blocked: &Path, label: &str| {
+        let generation = sha256(&prod);
+        let failed = cli(&root, &sync, 1);
+        let row = &failed["connectors"][0];
+        assert_eq!(row["status"], "failed", "{label}: {failed}");
+        assert!(
+            row["error"].as_str().unwrap().contains("cannot remove"),
+            "{label}: {failed}"
+        );
+        assert_eq!(fs::read(token).unwrap(), STALE, "{label}: token not kept");
+        assert!(blocked.is_dir(), "{label}: the blocker was removed");
+        assert_eq!(sha256(&prod), generation, "{label}: production changed");
+    };
+
+    // 1. A stale resume checkpoint (its token names another production state).
+    let token = dir.join("sales.resume.json");
+    let db = dir.join("sales.resume.duckdb");
+    for blocked in [db.clone(), dir.join("sales.resume.duckdb.wal")] {
+        fs::write(&token, STALE).unwrap();
+        unremovable(&blocked);
+        fails_closed(&token, &blocked, &format!("resume, {}", blocked.display()));
+        fs::remove_dir_all(&blocked).unwrap();
+    }
+    cli(&root, &sync, 0);
+    assert!(!token.exists() && !db.exists());
+
+    // 2. An account rebind discards the backfill staging copy before its token.
+    edit_manifest(&root, |doc| {
+        doc["connectors"][0]["account_id"] = json!("other-shop")
+    });
+    let token = dir.join("sales.backfill.json");
+    let db = dir.join("sales.backfill.duckdb");
+    for blocked in [db.clone(), dir.join("sales.backfill.duckdb.wal")] {
+        fs::write(&token, STALE).unwrap();
+        unremovable(&blocked);
+        fails_closed(
+            &token,
+            &blocked,
+            &format!("backfill, {}", blocked.display()),
+        );
+        fs::remove_dir_all(&blocked).unwrap();
+    }
+    cli(&root, &sync, 0);
+    assert!(!token.exists() && !db.exists());
+}

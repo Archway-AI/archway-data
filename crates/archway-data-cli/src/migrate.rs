@@ -657,7 +657,20 @@ mod assess {
         schemas_enabled: Vec<String>,
         schemas_excluded: Vec<String>,
         modes: BTreeMap<&'static str, usize>,
+        /// Enabled tables that two recognized inventory locations declare with different
+        /// sync modes, by qualified name. Any makes the inventory incomplete.
+        conflicts: BTreeMap<String, BTreeSet<&'static str>>,
         inventory: Inventory,
+    }
+
+    /// How much a sync mode demands of the destination: history keeps every row version,
+    /// soft delete keeps deleted rows, live keeps neither. A conflict keeps the highest.
+    fn mode_rank(mode: &str) -> u8 {
+        match mode {
+            "history" => 2,
+            "live" => 0,
+            _ => 1,
+        }
     }
 
     /// Fivetran `sync_mode` to its bucket.
@@ -707,15 +720,30 @@ mod assess {
             };
             match (qualified, enabled) {
                 (Some(q), true) => {
-                    if !self
-                        .enabled_pairs
-                        .insert((schema.to_owned(), name.to_owned()))
-                    {
+                    let pair = (schema.to_owned(), name.to_owned());
+                    if !self.enabled_pairs.insert(pair.clone()) {
+                        // Declared again by another location. Equal modes agree; unequal
+                        // ones are never resolved by declaration order: the inventory is
+                        // conflicting, and the most demanding mode (history over soft
+                        // delete over live) stays, so no requirement is suppressed.
+                        let recorded = self.enabled_modes.get(&pair).copied().unwrap_or(mode);
+                        if recorded != mode {
+                            self.conflicts
+                                .entry(q)
+                                .or_default()
+                                .extend([recorded, mode]);
+                            if mode_rank(mode) > mode_rank(recorded) {
+                                self.enabled_modes.insert(pair, mode);
+                                if let Some(n) = self.modes.get_mut(recorded) {
+                                    *n -= 1;
+                                }
+                                *self.modes.entry(mode).or_default() += 1;
+                            }
+                        }
                         return;
                     }
                     self.enabled.push(q);
-                    self.enabled_modes
-                        .insert((schema.to_owned(), name.to_owned()), mode);
+                    self.enabled_modes.insert(pair, mode);
                 }
                 (Some(q), false) => {
                     if !self
@@ -922,14 +950,17 @@ mod assess {
             }
         }
 
-        /// `missing`, `empty` and `malformed` are incomplete. A well-formed inventory that
-        /// disables every table is `verified_no_enabled_tables`.
+        /// `missing`, `empty`, `malformed` and `conflicting` (one table declared with two
+        /// sync modes) are incomplete. A well-formed inventory that disables every table is
+        /// `verified_no_enabled_tables`.
         fn inventory_status(&self) -> &'static str {
             let inv = &self.inventory;
             if inv.sources == 0 {
                 "missing"
             } else if inv.malformed > 0 {
                 "malformed"
+            } else if !self.conflicts.is_empty() {
+                "conflicting"
             } else if inv.entries == 0 {
                 "empty"
             } else if self.enabled_count() == 0 {
@@ -1347,6 +1378,11 @@ mod assess {
             let inventory = tables.inventory_status();
             if !tables.inventory_complete() {
                 inventory_gaps.push(format!("{name}:inventory_{inventory}"));
+                // Each conflict names its table and every mode declared for it.
+                inventory_gaps.extend(tables.conflicts.iter().map(|(table, modes)| {
+                    let modes: Vec<&str> = modes.iter().copied().collect();
+                    format!("{name}:sync_mode_conflict:{table}({})", modes.join("|"))
+                }));
                 *totals.entry("incomplete_inventories").or_default() += 1;
             } else if tables.enabled_count() == 0 {
                 *totals
@@ -1481,15 +1517,18 @@ mod assess {
         } else {
             "compatible"
         };
-        // Verified means every enabled table has a DuckDB-verified compatibility view that
-        // existing models can read unchanged. Models themselves are never inspected.
+        // Only compatibility-view availability is checked: no downstream model is ever
+        // executed, so this never claims the transformations are verified. Every mapped
+        // table having a view still leaves the models to be run against them.
         let views = count("compat_views");
-        let transformation_compatibility = if views == 0 {
+        let transformation_compatibility = if mapped == 0 {
             "unknown"
+        } else if views == 0 {
+            "none"
         } else if views == mapped && count("tables_unsupported") == 0 {
-            "verified"
+            "compat_views_available"
         } else {
-            "partial"
+            "partial_compat_views"
         };
         let conclusions = json!({
             "inventory_completeness": if inventory_gaps.is_empty() { "complete" } else { "incomplete" },
@@ -1606,6 +1645,9 @@ mod assess {
             ("cutover readiness", "cutover_readiness"),
         ] {
             out.push(format!("  {label}: {}", s(&report["conclusions"][key])));
+        }
+        if report["conclusions"]["transformation_compatibility"] != "unknown" {
+            out.push("  (transformation compatibility checks compatibility views only; downstream models still require execution)".to_owned());
         }
         out.push(String::new());
         for c in report["connectors"].as_array().into_iter().flatten() {

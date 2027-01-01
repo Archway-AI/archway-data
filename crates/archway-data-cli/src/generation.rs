@@ -326,6 +326,18 @@ pub(crate) fn remove_db_files_strict(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Remove the single file `path` (a staging token, a promotion intent), tolerating only
+/// absence. A symlink is unlinked, never followed. Any other failure is returned with
+/// `what` and the error kind, so the state that depends on the file is kept.
+pub(crate) fn remove_file_strict(path: &Path, what: &str) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            Err(format!("cannot remove the {what} ({})", e.kind()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// What reading a durable token (staging token, promotion intent) found. Only `Absent`
 /// means "no token"; a token that exists but cannot be read or parsed is never mistaken
 /// for a missing one.
@@ -618,8 +630,11 @@ pub(crate) fn promote(staged: &Path, prod: &Path, intent: &Intent<'_>) -> Result
 }
 
 /// Record the installed generation in the ledger, then remove the run's `token` (if it
-/// has one) and the intent (in that order: until the ledger write succeeded, the intent
-/// is what lets a restart record it).
+/// has one) and the intent, strictly and in that order: until the ledger write succeeded
+/// the intent is what lets a restart record it, and until the token is gone the intent is
+/// what lets a restart remove it. A removal that fails (anything but absence) fails the
+/// caller with the intent still on disk, so the next writer's recovery re-records the
+/// same generation and retries both removals.
 pub(crate) fn record_promotion(
     ledger: &SyncLedger,
     prod: &Path,
@@ -637,11 +652,12 @@ pub(crate) fn record_promotion(
         intent.provenance,
     )?;
     if let Some(token) = token {
-        let _ = fs::remove_file(token);
+        remove_file_strict(
+            token,
+            "promoted run's staging token; the promotion intent was kept for recovery",
+        )?;
     }
-    // A leftover intent only ever re-records this same generation.
-    let _ = fs::remove_file(intent_path(prod)?);
-    Ok(())
+    remove_file_strict(&intent_path(prod)?, "promotion intent")
 }
 
 /// The ledger a recovery records into: one the run already holds, or the state root to
@@ -723,8 +739,7 @@ fn reconcile_promotion(
             .with(|ledger| record_promotion(ledger, prod, &intent, doc.sha256, token.as_deref()));
     }
     // Production is not the generation the intent names: its rename never happened.
-    fs::remove_file(&path).map_err(|_| "cannot clear the promotion intent")?;
-    Ok(())
+    remove_file_strict(&path, "promotion intent")
 }
 
 /// The one recovery every writer of `prod` runs, under its write lock, before it reads
