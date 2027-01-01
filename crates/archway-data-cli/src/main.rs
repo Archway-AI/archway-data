@@ -97,6 +97,9 @@ enum Command {
     EstimateSavings(savings::EstimateSavingsArgs),
     /// Receive HMAC-verified Shopify webhooks and merge them into the raw database.
     WebhookServe(webhooks::WebhookServeArgs),
+    /// Maintain the customer erasure registry.
+    #[command(subcommand)]
+    Erasure(webhooks::ErasureCommand),
     /// Open the local setup wizard for a native REST project.
     Setup {
         #[arg(long)]
@@ -461,6 +464,19 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
                 .block_on(webhooks::run_webhook_serve(args))
                 .map_err(CliError::failure)?;
             print(&json!({"command": "webhook-serve", "once": once, "status": "ok"}));
+            Ok(0)
+        }
+        Command::Erasure(webhooks::ErasureCommand::VerifyLegacyKey(args)) => {
+            let secret = env.get(&args.secret_env).cloned();
+            let receipt = webhooks::run_verify_legacy_key(&args, secret).map_err(|e| {
+                let code = if e == webhooks::LEGACY_KEY_MISMATCH {
+                    1
+                } else {
+                    2
+                };
+                CliError { code, message: e }
+            })?;
+            print(&receipt);
             Ok(0)
         }
         Command::Migrate(args) => {
@@ -986,6 +1002,16 @@ fn prewarm_workers(
 }
 
 fn tick_summary(tick: u64, mode: &str, res: &Value) -> Value {
+    // Why each skipped connector was skipped (`not_due`, `backfill_in_progress`,
+    // `backfill_staging_unreadable`, ...), so a deferred or blocked sync is visible.
+    let skipped: Vec<Value> = res
+        .get("connectors")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|row| row.get("status").and_then(Value::as_str) == Some("skipped"))
+        .map(|row| json!({"name": row.get("name"), "reason": row.get("reason")}))
+        .collect();
     json!({
         "tick": tick,
         "mode": mode,
@@ -994,12 +1020,18 @@ fn tick_summary(tick: u64, mode: &str, res: &Value) -> Value {
         "connectors_failed": res.get("connectors_failed").cloned().unwrap_or(json!(0)),
         "connectors_incomplete": res.get("connectors_incomplete").cloned().unwrap_or(json!(0)),
         "connectors_skipped": res.get("connectors_skipped").cloned().unwrap_or(json!(0)),
+        "skipped": skipped,
     })
 }
 
 /// Scheduler loop: each tick runs due live syncs first, then (unless a stop was requested)
-/// at most one bounded backfill pass for connectors that are not due. Backfills also yield
-/// to any concurrent sync through the per-connector live marker.
+/// at most one bounded backfill pass for connectors that are not due. A connector with
+/// pending backfill work (never seeded, chunks outstanding, or a staged backfill awaiting
+/// promotion) defers its live sync from the first tick and drains its backfill instead,
+/// one chunk per tick unless the manifest's `max_chunks_per_tick` says otherwise, so its
+/// schedule never runs an oversized first live sync nor invalidates the staging
+/// database; the live sync resumes when next due after the backfill promotes. Backfills also yield to any concurrent sync through the
+/// per-connector live marker.
 fn daemon(
     manifest: &StoreManifest,
     env: &HashMap<String, String>,

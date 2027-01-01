@@ -24,14 +24,16 @@
 //!
 //! Before any rename, committed frames of production's own WAL are merged into its file
 //! with `FORCE CHECKPOINT`; if that fails, promotion aborts with production intact. No
-//! WAL is ever set aside, renamed or deleted. Syncs and backfills then promote the same
-//! way: a durable `<stem>.promote-intent.json` (staged digest, connector, account, spec,
+//! WAL is ever set aside, renamed or deleted. Syncs, backfills and `erasure
+//! verify-legacy-key` (intent source `erasure`) then promote the same way: a durable `<stem>.promote-intent.json` (staged digest, connector, account, spec,
 //! verification) is written and fsynced and its directory fsynced (strictly: a failure
 //! aborts), the stage is renamed over production and the directory fsynced, the
 //! generation is recorded in the ledger, and only then are the intent and the run's token
 //! removed. A run (sync, backfill) or standalone `publish` that finds an intent whose
 //! digest is production's records that generation first; an intent production does not
-//! match (a crash before the rename) is dropped. An intent that cannot be read or is not
+//! match (a crash before the rename) is dropped, an `erasure` one only after its
+//! `<stem>.erasure-stage.duckdb` and WAL are removed (a failed unlink keeps the intent
+//! and fails the run). An intent that cannot be read or is not
 //! a complete, exactly typed intent (every key present, no unknown key, 64-digit
 //! lowercase hex digests, a non-empty run id) is kept on disk untouched and fails the run.
 //!
@@ -270,6 +272,22 @@ fn remove_db(path: &Path) {
     }
 }
 
+/// Remove `<stem>.erasure-stage.duckdb` and its WAL, tolerating only absence. A symlink
+/// is unlinked, never followed. Any other failure is returned, so whoever removes the
+/// stage before clearing the state that names it keeps that state on failure.
+fn remove_erasure_stage_strict(prod: &Path) -> Result<(), String> {
+    let stage = erasure_stage(prod)?;
+    for file in [wal(&stage), stage] {
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("cannot remove the erasure stage ({})", e.kind()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn private_parent(path: &Path) -> Result<(), String> {
     refuse_symlink_components(path).map_err(|_| "unsafe raw database path")?;
     fs::DirBuilder::new()
@@ -447,15 +465,15 @@ fn install(staged: &Path, prod: &Path, intent: &Intent<'_>, sha: &str) -> Result
         .map_err(|_| "cannot flush raw directory".into())
 }
 
-/// Record the installed generation in the ledger, then remove the run's `token` and the
-/// intent (in that order: until the ledger write succeeded, the intent is what lets a
-/// restart record it).
+/// Record the installed generation in the ledger, then remove the run's `token` (if it
+/// has one) and the intent (in that order: until the ledger write succeeded, the intent
+/// is what lets a restart record it).
 fn record_promotion(
     ledger: &SyncLedger,
     prod: &Path,
     intent: &Intent<'_>,
     sha: String,
-    token: &Path,
+    token: Option<&Path>,
 ) -> Result<(), String> {
     record_generation(
         ledger,
@@ -466,7 +484,9 @@ fn record_promotion(
         Some(sha),
         intent.provenance,
     )?;
-    let _ = fs::remove_file(token);
+    if let Some(token) = token {
+        let _ = fs::remove_file(token);
+    }
     // A leftover intent only ever re-records this same generation.
     let _ = fs::remove_file(intent_path(prod)?);
     Ok(())
@@ -509,9 +529,11 @@ fn reconcile_promotion(ledger: &SyncLedger, connector: &str, prod: &Path) -> Res
             "{MALFORMED_INTENT} (not a complete promotion intent)"
         ));
     };
+    // `erasure`: `erasure verify-legacy-key` installs a staged copy without a run token.
     let token = match doc.source.as_str() {
-        "sync" => resume_paths(prod)?.1,
-        "backfill" => backfill_paths(prod)?.1,
+        "sync" => Some(resume_paths(prod)?.1),
+        "backfill" => Some(backfill_paths(prod)?.1),
+        "erasure" => None,
         _ => return Err(MALFORMED_INTENT.into()),
     };
     if doc.connector != connector {
@@ -531,10 +553,23 @@ fn reconcile_promotion(ledger: &SyncLedger, connector: &str, prod: &Path) -> Res
             run_id: &doc.run_id,
             provenance: &provenance,
         };
-        return record_promotion(ledger, prod, &intent, doc.sha256, &token);
+        return record_promotion(ledger, prod, &intent, doc.sha256, token.as_deref());
     }
-    // Production is not the generation the intent names: its rename never happened.
-    fs::remove_file(&path).map_err(|_| "cannot clear the promotion intent".into())
+    // Production is not the generation the intent names: its rename never happened. An
+    // erasure's stage is a full private copy of the raw data: never leave it behind.
+    // Drop the stage first: if it cannot be removed, the intent stays and every later
+    // `publish`, `sync` and `backfill` fails closed here instead of leaving it behind.
+    if doc.source == "erasure" {
+        remove_erasure_stage_strict(prod)?;
+    }
+    fs::remove_file(&path).map_err(|_| "cannot clear the promotion intent")?;
+    Ok(())
+}
+
+/// The stage `erasure verify-legacy-key` installs over `prod`, `<stem>.erasure-stage.duckdb`
+/// (removing it unlinks a symlink, never its target).
+fn erasure_stage(prod: &Path) -> Result<PathBuf, String> {
+    sibling(prod, "erasure-stage")
 }
 
 const MALFORMED_INTENT: &str = "the promotion intent is malformed; it was kept for recovery";
@@ -906,7 +941,7 @@ pub(crate) fn sync(
             return Err(e);
         }
     };
-    record_promotion(ledger, &prod, &intent, sha, &resume.meta)?;
+    record_promotion(ledger, &prod, &intent, sha, Some(&resume.meta))?;
     resume.discard();
     Ok(load)
 }
@@ -938,11 +973,15 @@ fn sync_sql(
     })
 }
 
-/// Remove per-run scratch copies (`<stem>.staging.<run_id>.duckdb` and their WALs) left
+/// Remove per-run scratch copies (`<stem>.staging.<run_id>.duckdb` and their WALs) and an
+/// erasure stage (`<stem>.erasure-stage.duckdb`, a full private copy of the raw data) left
 /// by a killed run. Callers hold the production write lock, so no live run of this
-/// database owns one. Production's own WAL is never touched, and neither are the durable
-/// resume checkpoint and backfill staging database: their tokens keep or discard them.
+/// database owns one, and no recovery ever reads an erasure stage (an installed one was
+/// renamed onto production). Production's own WAL is never touched, and neither are the
+/// durable resume checkpoint and backfill staging database: their tokens keep or discard
+/// them. Failing to remove the erasure stage (other than its absence) fails the run.
 fn clean_orphans(prod: &Path) -> Result<(), String> {
+    remove_erasure_stage_strict(prod)?;
     let name = prod
         .file_name()
         .and_then(|n| n.to_str())
@@ -1189,12 +1228,44 @@ fn backfill_paths(prod: &Path) -> Result<(PathBuf, PathBuf), String> {
     Ok((staged, token))
 }
 
+/// What a connector's backfill staging token (`<stem>.backfill.json`) looks like to the
+/// scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackfillStaging {
+    /// No staging token.
+    Absent,
+    /// A token exists (readable, or malformed: the next backfill run discards it and
+    /// returns its chunks to `pending` by itself).
+    Staged,
+    /// A token exists but cannot be read (permissions, I/O error, a symlink, a
+    /// non-regular file, or over the 1 MiB bound). No backfill run can use or discard it
+    /// until an operator intervenes.
+    Unreadable,
+}
+
+/// Classify the backfill staging token of `connector` without modifying anything.
+pub(crate) fn backfill_staging(
+    manifest: &StoreManifest,
+    connector: &ConnectorSpec,
+) -> BackfillStaging {
+    let Ok(prod) = connector_db_path(manifest, connector) else {
+        return BackfillStaging::Absent;
+    };
+    // A token path through a symlink (the token itself included) is refused by every
+    // backfill run, never discarded: it blocks like an unreadable token.
+    let Ok((_, token)) = backfill_paths(&prod) else {
+        return BackfillStaging::Unreadable;
+    };
+    match read_token(&token) {
+        TokenRead::Absent => BackfillStaging::Absent,
+        TokenRead::Unreadable(_) => BackfillStaging::Unreadable,
+        TokenRead::Malformed(_) | TokenRead::Valid(_) => BackfillStaging::Staged,
+    }
+}
+
 /// Whether a backfill staging database awaits promotion (a failed or interrupted run).
 pub(crate) fn has_pending_backfill(manifest: &StoreManifest, connector: &ConnectorSpec) -> bool {
-    connector_db_path(manifest, connector)
-        .ok()
-        .and_then(|prod| backfill_paths(&prod).ok())
-        .is_some_and(|(_, token)| fs::symlink_metadata(token).is_ok())
+    backfill_staging(manifest, connector) != BackfillStaging::Absent
 }
 
 /// A backfill's durable staging area, `<stem>.backfill.duckdb`. Every unit of work (a
@@ -1608,7 +1679,7 @@ impl BackfillStage {
             provenance: &self.provenance,
         };
         install(&self.staged, &self.prod, &intent, &sha)?;
-        record_promotion(ledger, &self.prod, &intent, sha, &self.token)?;
+        record_promotion(ledger, &self.prod, &intent, sha, Some(&self.token))?;
         self.chunks.clear();
         self.dirty = false;
         Ok(None)

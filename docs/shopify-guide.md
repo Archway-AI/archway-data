@@ -50,7 +50,7 @@ The pack fetches ten orders per page and filters on `updated_at` with a ten-minu
 
 The pack pages through order lines and shipping lines independently, 50 at a time per order. It requests refunds separately for each order. Each refund has separate cursors for returned items, adjustments, and refunded shipping lines, with 100 rows per page. After the last page, each refreshed refund replaces its three child collections. An empty collection clears old rows. Other refunds retain their children.
 
-Each child stream can visit 10,000 distinct parents and fetch 10,000 pages per sync. A store with many lines per order can hit the page limit first. When a child reports truncation, the executor restores the saved cursor of its ancestors. The next sync can revisit those orders. A repeat run with the same oversized window can hit the same limit.
+Each child stream visits every parent and can fetch up to 10,000 pages per parent in each sync (`max_pages` is enforced per parent), so it can read more than 10,000 pages in total across parents. A `max_records` limit, when set, is shared by all parents. It keeps a durable worklist, so an interrupted sync resumes with the unfinished parents. When a child reports truncation, the executor restores the saved cursor of its ancestors. The next sync can revisit those orders. A repeat run with the same oversized window can hit the same limit.
 
 ## Backfill more than 10,000 orders
 
@@ -77,7 +77,7 @@ uses shop money and excludes test orders and their refunds.
 * `mart_shopify_orders` shows the lifetime balance per order, including edits and returns.
 * `fct_daily_commerce` groups events by date and currency. The example's ad spend and other marketing metrics are USD only.
 
-When an order edit adds a line item, Shopify includes the added units in `quantity`, so `quantity == currentQuantity` on the new line. The model books those units once on the original sale date, with no separate `order_edit` event. Reporting additions and other edits on their actual dates requires modeling Shopify [SalesAgreement](https://shopify.dev/docs/api/admin-graphql/latest/interfaces/SalesAgreement) records and their `happenedAt` timestamps.
+When an order edit adds a line item, Shopify includes the added units in `quantity`, so `quantity == currentQuantity` on the new line. The model books those units once on the original sale date, with no separate `order_edit` event. Reporting additions and other edits on their actual dates requires modeling Shopify [SalesAgreement](https://shopify.dev/docs/api/admin-graphql/latest/interfaces/SalesAgreement) records and their `happenedAt` timestamps. Raising the quantity on an existing line item follows the same `quantity` semantics: Shopify includes the added units in `quantity`, and the model books them on the original sale date until `SalesAgreement` `happenedAt` is modeled.
 
 Shopify excludes refunded and removed units from [currentQuantity](https://shopify.dev/docs/api/admin-graphql/latest/objects/LineItem#field-LineItem.fields.currentQuantity). The staging model calculates `edited_quantity_delta` as `current_quantity - quantity`. If `currentQuantity` falls below `quantity` by more than the refunded units, the model records the remaining removal as a separate `order_edit` event. It uses `order.updated_at` as an estimate of the edit date. Later updates can move that date.
 
@@ -158,6 +158,10 @@ dbt build --profiles-dir .
 [PR #22](https://github.com/Archway-AI/archway-data/pull/22) added the upstream dbt builds to [hosted CI](../.github/workflows/ci.yml). The [Shopify build check](../examples/dbt_upstream_shopify/check_results.py) requires 103 successful models and 104 passing data tests from the unmodified package.
 
 Some staging models can be empty when the source omits an optional table. The [`shopify_fivetran.order_line_refund` view](../crates/archway-data-rest/src/erd_generator/shopify.rs) converts `restock_type` to lowercase for the upstream refund model.
+
+## Keep erased customers erased
+
+`customers/redact` webhooks record each erased customer in a salted registry inside the raw DuckDB file. REST syncs and backfills drop those customers and scrub personal data on orders, refunds, fulfillments and abandoned checkouts before insert, so a replay does not bring them back. A database that holds receipts from an earlier version (`_archway_erasure_log`, a keyed HMAC-SHA256 of the customer ID under the webhook secret) makes REST syncs fail closed. Run [`archway-data erasure verify-legacy-key`](connectors.md#verify-a-legacy-erasure-key) with the original `SHOPIFY_WEBHOOK_SECRET`. Then a sync with that secret set migrates the receipts into the registry.
 
 ## Combine shop sales and marketing spend
 

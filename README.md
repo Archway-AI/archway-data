@@ -12,7 +12,7 @@ Open [the dashboard](http://127.0.0.1:4120). Five connectors load 557 rows from 
 
 ![Archway Data offline demo output](docs/assets/demo-terminal.svg)
 
-The sample store sold $1,844.00 in merchandise. Subtract $43.00 in discounts and $162.00 in returns to get $1,639.00 in net sales. The JSON report lists shipping and tax refunds separately. [Shopify refund accounting](docs/shopify-guide.md#reconcile-shopify-net-sales)
+The sample store sold $1,844.00 in merchandise. Subtract $43.00 in discounts and $162.00 in returns to get $1,639.00 in net sales. The JSON report lists shipping and tax refunds separately. [Shopify refund accounting](docs/shopify-guide.md#check-extraction-and-reconcile-sales)
 
 Omit `--serve` to print the JSON report and exit. The demo keeps its files in `./archway-demo`. Run it again with a fresh `--dir` or use `--force` to reset the previous sample.
 
@@ -31,6 +31,15 @@ After each run, the benchmark compared the generator totals with DuckDB and the 
 ```sh
 cargo run --release --locked -p archway-data-bench -- --shopify-100k --markdown
 ```
+
+`--shopify-100k` measures local DuckDB loading and Parquet export of generated rows. It makes no HTTP requests. To measure extraction, run `--shopify-e2e`. It starts a loopback HTTP/1.1 GraphQL server, runs `archway-data sync --force` and `archway-data reconcile`, and times both processes. The server returns HTTP 429 once on page two and requires the same cursor on retry. It has no TLS, Internet latency, real Shopify quotas or Parquet export.
+
+```sh
+cargo build --locked -p archway-data-cli -p archway-data-bench
+./target/debug/archway-data-bench --shopify-e2e --quick --json
+```
+
+The [quick run](docs/benchmarks.md#shopify-graphql-extraction-through-the-cli) serves 1,000 orders in ten pages (3,150 rows). Across five runs of an unoptimized build on a shared Linux x86-64 host, the median end-to-end time was 2,536 ms (1,242 rows/s), and all eight reconciliation checks passed. Do not compare this figure with the release-build `--shopify-100k` result: the two measure different work.
 
 ## Connect a Shopify store
 
@@ -111,6 +120,8 @@ All **26 native packs** run without Python. The [certification matrix](docs/conn
 
 The previews read the full configured range on every sync. Live merchant verification is pending. Use [`connect --live-probe`](docs/connectors.md#verify-access) with read-only credentials to check your account. Meta Ads probes the ad account with GET. Its insights job uses POST, so `--require-readonly` still exits with code 2.
 
+The [compatibility matrix](docs/compatibility-matrix.md) ([JSON](docs/compatibility-matrix.json)) lists all 26 built-in packs. For each table and compatibility view it gives the column names, the DuckDB column types, the primary key, the delete behavior and the incremental strategy. Types come from replaying each pack's offline fixtures in DuckDB, so live data can differ for columns marked inferred. The files also list deviations from the Fivetran schema that apply to every pack. They are generated from the packs, and a test fails when the committed files drift.
+
 To draft a pack from a local OpenAPI 3.0 or 3.1 document, run the command below. Check the generated keys, pagination, and skipped endpoints before connecting.
 
 ```sh
@@ -121,9 +132,17 @@ Native SQL sources support PostgreSQL, MySQL, and MariaDB snapshots. PostgreSQL 
 
 ## Keep syncs complete
 
-By default, a truncated REST sync fails closed. It exits with code 1, preserves the cursor and last successful sync time, and skips transforms and publishing. Rows already committed can remain in DuckDB.
+By default, a truncated REST sync fails closed. It exits with code 1, preserves the cursor and last successful sync time, and skips transforms and publishing. The previous complete raw database stays in place.
 
-For incremental root streams, [chunked backfill](docs/connectors.md#backfill-a-native-rest-source) loads one UTC date window at a time. It splits a window when a limit cuts off the response. If a single day still exceeds the limit, the chunk fails. Raise the limit and resume the backfill.
+For incremental root streams, [chunked backfill](docs/connectors.md#backfill-a-native-rest-source) loads one UTC date window at a time. A window that hits a limit is split in half. A single day that still hits a limit is bisected into sub-day intervals (12 hours, 6, 3, 1, then 15 minutes and 1 minute). If a one-minute interval still exceeds the limit, the chunk fails as `chunk_truncated`.
+
+A native REST sync never writes the production DuckDB file in place. It works on a private copy and replaces the production file only when the load is complete and accepted.
+
+- **Fan-out resumes.** Child streams that fan out over parents with `write_disposition` `merge` or `insert_only` (including `replace_by_parent`, which is a `merge` child) and no `replace_window` keep a durable worklist in `<stem>.resume.duckdb` and commit every 250 parents. `append`, `replace` and `scd2` children load in one transaction. Shopify `replace_by_parent` streams have no `max_parents` limit, so an interrupted or failed run resumes with the unfinished parents on the next run. The copy is kept only while the production file, source spec and account are unchanged.
+- **Backfill stages.** A backfill loads each chunk into `<stem>.backfill.duckdb`, bound by `<stem>.backfill.json` to the production state, spec and account. Production is replaced once, when the whole planned range is complete, with no failed or pending chunk and no gap. A stopped or failed run leaves production unchanged, and the next run continues without refetching completed chunks.
+- **Promotion is durable.** Syncs and backfills write `<stem>.promote-intent.json` before they rename the staged file over production. A later sync, backfill or `publish` that finds an intent matching production records that generation in the ledger first.
+- **Recover from a cap.** For a truncated sync, raise the limit and run `sync` again. A truncated sync starts failure backoff, so an immediate ordinary retry may be skipped as `not_due`: run `sync --manifest <path> --force` or wait for the backoff to expire. For a failed chunk, raise the limit and run `backfill` again.
+- **Preview a partial load.** `archway-data sync --manifest <path> --allow-truncated --preview-dir <dir>` loads a copy of the raw database under `<dir>/<connector>/`. It reports `preview`. It never touches the production database, ledger, production receipts or publish targets. Choose a directory outside the raw DuckDB and receipt directories.
 
 - Use `replace_by_parent` to reconcile a complete child collection atomically. An empty collection clears that parent's children. Parents outside the refresh keep their rows.
 - To [keep row history](docs/fivetran-erd-packs.md#keep-row-history), finish backfill first. Set `write_disposition` to `scd2` on a keyed v2 stream. A change to projected values starts a new version. An identical replay keeps the current version.
@@ -161,6 +180,8 @@ Set `SHOPIFY_WEBHOOK_SECRET` in the receiver's environment. Run `archway-data we
 
 For GDPR erasure, `customers/redact` deletes the local customer row and clears identifying fields in related records. Handle downstream copies and backups separately. Route `customers/data_request` and `shop/redact` to separate handlers. See [customer redaction](deploy/README.md#customer-redaction) for the exact fields and storage limits.
 
+Databases with erasure receipts written by `customers/redact` in earlier versions make REST syncs fail closed until you verify the original webhook secret. Run `archway-data erasure verify-legacy-key` with a customer the legacy webhook erased. See [legacy erasure receipts](docs/connectors.md#verify-a-legacy-erasure-key).
+
 ## Destinations
 
 Sync writes to local DuckDB. Publish tables to PostgreSQL, BigQuery, ClickHouse, Snowflake, Apache Iceberg, Parquet Lake, or the Archway Parquet snapshot catalog. Use `publish_targets` after sync or `archway-data publish` for one connector. Remote writes through the standalone command require `--live`. [Destination interoperability matrix](docs/destinations.md#destination-interoperability-matrix)
@@ -186,6 +207,7 @@ Run `archway-data --help` for the command list and `archway-data <command> --hel
 | `demo`, `setup`, `init` | Run the offline store or create a project in the browser or terminal. |
 | `migrate`, `estimate-savings` | Assess or import a connector inventory and estimate monthly costs. |
 | `webhook-serve` | Verify Shopify deliveries and merge queued events into DuckDB. |
+| `erasure verify-legacy-key` | Verify the webhook secret that wrote legacy erasure receipts. |
 | `generate-source`, `new-source`, `test-connector` | List or export native packs, scaffold a source, or replay REST fixtures twice. |
 | `new-destination`, `publish` | Scaffold a destination contract or publish a connector's DuckDB tables. |
 | `validate`, `doctor`, `connect` | Validate a manifest, check the host offline, or probe source credentials. |

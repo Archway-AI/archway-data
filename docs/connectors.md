@@ -34,6 +34,8 @@ Each operator verifies live merchant credentials with [`connect --live-probe`](#
 
 `archway-data generate-source --list` reports stream and entity counts for each pack. One stream can produce several tables. The 26 packs include 21 v2 ERD packs and 5 v1 raw packs. Each `archway.rest-source/2` pack includes an entity relationship diagram (ERD) audit and compatibility views. The `archway.rest-source/1` packs load raw tables. See the [REST spec](declarative-rest-sources.md) and [ERD pack reference](fivetran-erd-packs.md).
 
+The [compatibility matrix](compatibility-matrix.md) ([JSON](compatibility-matrix.json)) lists every table and compatibility view of all 26 packs with DuckDB column types from a replay of the pack's offline fixtures, keys, delete behavior and deviations from the Fivetran schema.
+
 ## Create a native project
 
 Repeat `--pack` to select individual sources. With no selection, `init` uses `hubspot`. The default merchant ID is `demo`.
@@ -126,10 +128,68 @@ A `rest_source` connector can set the manifest's `backfill` block (`enabled`, `s
 - Windows are half-open: `[start 00:00:00Z, end + 1 day 00:00:00Z)`. The executor sends the upper bound where the API supports one and drops records outside the window.
 - The window filters only root streams. Each child stream loads the complete child history of every selected parent. A child stream with its own `incremental` spec is refused before any request, because a child updated outside its parent's window would be skipped.
 - Backfill accepts only `merge` and `insert_only` streams, so a retried or bisected chunk is idempotent. Opaque string cursors are refused.
-- A window that hits `max_pages`, `max_records`, or `max_parents` is split in half, and each half retries with a fresh budget. Caps count per stream and window: a child stream's `max_pages` and `max_records` are one budget shared by every parent in the window, not a budget per parent, and `max_parents` counts the distinct parents the child visits. When a parent stream truncates, its child fan-out is skipped for that window, because the narrower halves reload it. Halving helps when many parents or records fill the window. It cannot help when a single day exceeds a cap, for example one parent with more child pages than `max_pages`. A one-day window that still truncates fails as `chunk_truncated` and stops the run. Raise that stream's cap in the source spec and rerun `backfill`. Completed chunks are kept, so the run resumes at the failed day.
+- A window that hits `max_pages`, `max_records`, or `max_parents` is split in half, and each half retries with a fresh budget. `max_pages` is enforced per parent: each parent's pagination starts over and stops after `max_pages` pages, so a child stream can read more than `max_pages` pages in total across its parents. `max_records` is one budget per stream and window, shared by every parent. `max_parents` counts the distinct parents the child visits. When a parent stream truncates, its child fan-out is skipped for that window, because the narrower halves reload it.
+- A single day that still hits a cap is bisected into half-open UTC sub-day intervals: 12 hours, 6, 3, 1, then 15 minutes and 1 minute. Completed intervals are recorded in the ledger and are not repeated after a restart. An interval of one minute that still truncates fails the chunk as `chunk_truncated` and stops the run. Raise that stream's cap in the source spec and rerun `backfill`.
 - Chunks never move the live incremental cursor. Each chunk keeps its highest cursor in a held `backfill:<stream>` row. The cursor is promoted only when completed chunks cover every calendar day from `start_date` through the window end with no gap and no chunk left pending, running, or failed. If a shortened range leaves a completed chunk past a missing day, the run fails with `backfill_coverage_gap` and names the missing days. Widen the range to load them. The daemon finishes a promotion that was interrupted after the last chunk.
 
-A regular `sync` that hits a page, record, or parent cap is `incomplete`. It exits 1, skips transforms and publishing, and keeps `last_sync_ok_utc`. Pass `sync --allow-truncated` to accept the partial load as a preview: the run reports `ok` with a `truncated` warning, and downstream transforms and publishing then proceed on the partial data, replacing complete targets. The cursor still does not advance. The daemon never sets it.
+### Staging and promotion
+
+A backfill never writes the production raw DuckDB file while it runs. Each chunk, or each sub-day interval of a bisected day, loads into a scratch copy and is committed into a durable staging database, `<stem>.backfill.duckdb`, only if it loaded cleanly. `<stem>.backfill.json` binds the staging database to the production file and WAL it was seeded from, the source spec digest and the account. `<stem>` is the raw database's file name without `.duckdb`.
+
+- Production is replaced once, by the run that finishes the whole planned range with no failed chunk, no pending chunk, gap-free coverage and promoted cursors. A bounded run (`--max-chunks`, or the daemon's per-tick limit) promotes production too when its final permitted chunk finishes the full range with zero failed chunks and complete coverage. A bounded run that leaves chunks pending, and a yielded, gapped or failed run, leaves production unchanged.
+- Before the rename, the run writes `<stem>.promote-intent.json` and syncs it to disk. After the rename it records the new raw generation in the ledger and removes the intent. A later `sync`, `backfill` or `publish` that finds an intent whose digest matches production records that generation first. An intent that production does not match is dropped. An intent that cannot be parsed strictly stays on disk and fails the run.
+- If production changes while a backfill is staged, the stale staging database is discarded and the chunks only it held return to `pending`. A changed spec or account also invalidates completed chunks.
+- A rerun continues from the staging database. Completed chunks are not fetched again.
+
+### Scheduled syncs while a backfill runs
+
+While a backfill-enabled `rest_source` has pending backfill work, a scheduled `sync` without `--force` and every daemon tick skip that connector's live sync. The result reports `"status":"skipped","reason":"backfill_in_progress"`. Backfill work is pending when the backfill was never seeded (an untouched project), when any chunk is `pending`, `running` or `failed`, or when a staged backfill (`<stem>.backfill.json`) awaits promotion. So on a fresh project the daemon runs the backfill from its first tick, instead of loading the whole history in one oversized live sync first. A range whose `start_date` falls after its effective end (`end_date`, else the end date the first open-ended backfill run persisted, else today) never defers live syncs: every backfill run refuses it with `backfill_start_after_end`, so no staged or outstanding work behind it could ever drain.
+
+The daemon loads one backfill chunk per tick by default. The manifest's `backfill.max_chunks_per_tick` overrides that limit. Deferring keeps a live sync from invalidating the staging database. After the last chunk promotes production and the held cursors, the live incremental sync resumes from the promoted cursor when it is next due. Promotion does not force an immediate tick: a scheduled sync that is not yet due reports `"reason":"not_due"`. Each daemon tick summary lists every skipped connector with its reason under `skipped`.
+
+`sync --force` runs immediately. Warning: during a staged backfill, a forced sync replaces production, which breaks the staging token's binding. The next backfill run discards the staging database and returns every chunk that only staging held to `pending`, so that progress is loaded again.
+
+#### Unreadable staging token
+
+If `<stem>.backfill.json` exists but cannot be read, scheduled syncs skip the connector with `"reason":"backfill_staging_unreadable"` and an `action` hint, instead of deferring as `backfill_in_progress`. The token may have lost its read permission, changed owner, become a symlink or non-regular file, or grown over 1 MiB. Every backfill run fails with `cannot read the backfill staging token` and keeps staging untouched. A malformed token is different: the next backfill run discards it by itself and returns its chunks to `pending`.
+
+To recover:
+
+1. Inspect the token and the staging database beside the raw DuckDB file: `ls -l <raw_dir>/<stem>.backfill.json <raw_dir>/<stem>.backfill.duckdb`. `<raw_dir>` is the connector's raw DuckDB directory under `work_root`.
+2. If it is a regular file owned by the account that runs `archway-data`, restore its permissions with `chmod 600 <raw_dir>/<stem>.backfill.json`. The next `backfill` or daemon tick resumes from the staging database without refetching completed chunks.
+3. If you cannot restore its permissions, or the token is a symlink, a non-regular file or larger than 1 MiB, it cannot be trusted. Stop the daemon and move only `<stem>.backfill.json` out of the raw directory. Never delete or move `<stem>.backfill.duckdb` alongside it: a staging database without its token makes the next `backfill` run return every staged-only chunk to `pending` before it discards that database, so no staged-only completion survives. Removing both files instead would let the ledger keep completions whose rows existed only in staging.
+
+`sync --force` is not a recovery for an unreadable token: a same-account forced sync leaves the token in place, so scheduled syncs and backfill runs stay blocked until you fix or move aside the token.
+
+### Resume a fan-out
+
+A `rest_source` sync extracts into a private copy of the raw database, `<stem>.resume.duckdb`, and replaces the production file only when the load is complete and accepted. A child stream (one with `parent_stream`) whose `write_disposition` is `merge` or `insert_only`, and that sets no `replace_window`, keeps a durable worklist of parents and commits every 250 completed parents. `replace_by_parent` children are `merge` streams, so they qualify: each parent's delete and insert commit together with its worklist entry. Child streams with `append`, `replace` or `scd2`, and report streams with a `replace_window`, load in one transaction and restart from the beginning. An interrupted or failed run of a worklist child continues with the unfinished parents and converges to the result of an uninterrupted run. A resumed run does not advance cursors. The copy is kept while it holds fan-out progress and the production generation, spec and account are unchanged. Otherwise it is discarded.
+
+The Shopify pack's `replace_by_parent` streams leave `max_parents` unset, so they visit every parent. The limit accepts 1 through 1,000,000 when you set it. `max_pages` accepts the same range. `max_pages` bounds each parent's pagination in one sync, not the stream's total across parents. `max_records` caps the stream's rows across all parents.
+
+### Truncated syncs and previews
+
+A regular `sync` that hits a page, record, or parent cap is `incomplete`. It exits 1, skips transforms and publishing, keeps `last_sync_ok_utc` and leaves the previous complete raw database in place. Raise the limit and run `sync` again, or run `backfill`. An incomplete sync counts as a failure for scheduling, so its next due time moves out by the failure backoff (1 minute after the first failure, doubling up to 1 hour). An immediate ordinary `sync` retry may therefore report `"reason":"not_due"`. Run `sync --manifest <path> --force`, or wait for the backoff to expire.
+
+To look at a partial load, run `archway-data sync --manifest <path> --allow-truncated`. Each native connector loads a copy of its raw database under `<work_root>/preview/<connector>/`, or under `<dir>/<connector>/` with `archway-data sync --manifest <path> --allow-truncated --preview-dir <dir>`, and reports `preview`. A preview never touches the production database, freshness, failure counts, the ledger's run history or publish targets. It writes receipts under `<preview root>/receipts`. The command refuses a preview directory that resolves onto a raw DuckDB directory or onto the production `receipt_dir`. The daemon never sets `--allow-truncated`.
+
+## Verify a legacy erasure key
+
+Before the salted erasure registry, `customers/redact` stored each erased customer as `_archway_erasure_log` receipts. Each receipt is a keyed HMAC-SHA256 of the customer ID under `SHOPIFY_WEBHOOK_SECRET`. A REST sync of a database that holds such receipts fails closed until you verify the original secret. Run the command below with the secret in the environment. The command never reads the secret from an argument.
+
+```sh
+export SHOPIFY_WEBHOOK_SECRET=...   # the secret the legacy webhook used
+archway-data erasure verify-legacy-key --manifest store-manifest.json \
+  --connector shopify --customer-id 1234567890
+```
+
+Pass `--secret-env NAME` to read a different environment variable. `--customer-id` must name a customer that the legacy webhook erased. The command takes the connector lock and the raw database's exclusive writer lock. It checks that the secret reproduces that customer's legacy receipt, then records a key verifier (`legacy_key_check`, an HMAC of a fixed label that holds no personal data). When a verifier is already recorded, the command writes nothing, but it still succeeds only if the secret matches the verifier and reproduces the named customer's receipt. The command writes the verifier into a private staged copy, checkpoints it, and installs it like a sync promotion. It writes `<stem>.promote-intent.json`, renames the copy over the raw database, and records the new raw generation. If production was a complete-sync verified generation, the new generation stays verified, so a standalone `publish` works without `--allow-unverified-generation`. An unverified database never becomes verified. After a crash between the rename and the ledger write, the next `verify-legacy-key`, `sync`, `backfill` or `publish` records the installed generation from the intent. It prints the line below and prints neither the secret nor the customer ID.
+
+```json
+{"command":"erasure verify-legacy-key","status":"ok","connector":"shopify","verified":true}
+```
+
+A secret that does not reproduce the receipt exits 1 with an error JSON on stderr and leaves the database byte-for-byte unchanged. After verification, a REST sync with `SHOPIFY_WEBHOOK_SECRET` set migrates the legacy receipts into the salted registry and keeps the erased customer scrubbed.
 
 ## Configure a SQL snapshot
 
@@ -220,5 +280,7 @@ archway-data publish --manifest publish-manifest.json --connector sales \
 ```
 
 To develop another destination, run `archway-data new-destination warehouse --output-dir plugins`. The command creates a configuration example, a manifest snippet, and a checklist in `plugins/warehouse/`. Register the backend before using its snippet.
+
+A `rest_source` connector publishes only its last complete raw generation. The ledger records each generation's digest, account and spec digest when a complete sync, promoted backfill or verified webhook writes it. Before publishing, `publish` reconciles a pending promote intent, checks the recorded generation against the connector's current account and spec, refuses a raw database with a WAL sidecar, and copies the file under a shared lock into a private snapshot. It publishes that snapshot only if its digest matches the recorded generation. This applies to the raw file, to any `--source-db` and to the connector's analytics path. A missing ledger or an unrecorded database fails closed. Pass `--allow-unverified-generation` to publish a database that differs from the recorded generation. Transform outputs of other connector kinds are not checked.
 
 A successful publish prints an `archway.destination-publish/1` receipt. If the remote commit outcome is uncertain, inspect the destination journal and reuse the same ID and input when retrying. Recovery depends on the destination and write mode. See [destination settings and recovery](destinations.md) for PostgreSQL, BigQuery, ClickHouse, Snowflake, Iceberg, the Archway Parquet snapshot catalog (`ducklake`), and Parquet Lake.
