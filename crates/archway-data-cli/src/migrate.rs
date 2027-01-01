@@ -850,7 +850,7 @@ mod assess {
                     continue;
                 };
                 let mode = match spec.get("sync_mode") {
-                    None | Some(Value::Null) => fivetran_mode(None),
+                    None => fivetran_mode(None),
                     Some(Value::String(mode)) => fivetran_mode(Some(mode)),
                     Some(_) => {
                         self.inventory.malformed += 1;

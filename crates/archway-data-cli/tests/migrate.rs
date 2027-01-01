@@ -1326,6 +1326,28 @@ fn non_boolean_enabled_selected_and_non_string_sync_modes_fail_closed() {
 }
 
 #[test]
+fn explicit_null_fivetran_sync_mode_is_malformed_not_a_default() {
+    let null_mode = shopify_export(&[]).replace(
+        "\"tables\":{}",
+        "\"tables\":{\"order\":{\"enabled\":true,\"sync_mode\":null}}",
+    );
+    let report = assess("export", &null_mode);
+    assert_eq!(
+        report["readiness"], "blocked_incomplete_inventory",
+        "{report}"
+    );
+    assert_eq!(report["connectors"][0]["inventory"]["status"], "malformed");
+    assert_eq!(
+        report["inventory_gaps"],
+        json!(["shopify:inventory_malformed"])
+    );
+    // Only an absent sync_mode takes the default.
+    let absent =
+        shopify_export(&[]).replace("\"tables\":{}", "\"tables\":{\"order\":{\"enabled\":true}}");
+    assert_eq!(assess("export", &absent)["readiness"], "ready");
+}
+
+#[test]
 fn airbyte_default_and_explicit_namespaces_stay_distinct_blockers() {
     let input = json!({"connections": [{
         "source": {"dockerRepository": "airbyte/source-shopify"},
