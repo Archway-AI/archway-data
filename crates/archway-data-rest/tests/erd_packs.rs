@@ -16,7 +16,10 @@ const PACKS: &[(&str, &str)] = &[
         "shopify",
         "orders order_line_items customers products product_variants",
     ),
-    ("klaviyo", "profiles campaigns flows events"),
+    (
+        "klaviyo",
+        "metrics profiles campaigns sms_campaigns flows lists segments events",
+    ),
     ("salesforce", "accounts contacts opportunities leads"),
     ("zendesk", "tickets ticket_tags users organizations"),
     (
@@ -26,7 +29,10 @@ const PACKS: &[(&str, &str)] = &[
     ("jira", "projects issues issue_changelogs users"),
     ("asana", "projects tasks users"),
     ("notion", "databases pages users"),
-    ("meta_ads", "campaigns ad_sets ads insights"),
+    (
+        "meta_ads",
+        "accounts campaigns ad_sets creatives ads insights",
+    ),
     ("google_ads", "campaigns ad_groups ads campaign_stats"),
     (
         "ga4",
@@ -510,11 +516,14 @@ async fn report_pagination_binds_post_bodies_and_follows_job_downloads() {
         } else {
             s.path = "/ads".into();
         }
-        let env: BTreeMap<_, _> = spec
+        let mut env: BTreeMap<_, _> = spec
             .secret_env_names()
             .into_iter()
             .map(|name| (name.to_owned(), "offline-placeholder".into()))
             .collect();
+        if provider == "meta_ads" {
+            env.insert("META_ADS_ACCOUNT_ID".into(), "act_12".into());
+        }
         let report = RestSourceExecutor::sync(
             &spec,
             &env,
