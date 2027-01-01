@@ -167,8 +167,6 @@ pub(super) fn shopify() -> ErdBlueprint {
     )
 }
 
-}
-
 pub(super) fn braze() -> ErdBlueprint {
     let pages = PaginationSpec::PageNumber {
         page_param: "page".into(),
