@@ -307,12 +307,9 @@ pub(super) fn loop_returns() -> ErdBlueprint {
             "exchanges":[{"exchange_id":"301","exchange_order_id":"1002","sku":"CUP","price":"43.4303"}]}],
             "nextPageUrl":null}),
     )
-    .query(&[("paginate", "true")])
-    .pagination(PaginationSpec::PageNumber {
-        page_param: "page".into(),
-        page_size_param: Some("pageSize".into()),
-        page_size: 100,
-        start_page: 1,
+    .query(&[("paginate", "true"), ("pageSize", "100")])
+    .pagination(PaginationSpec::NextLink {
+        link_path: "nextPageUrl".into(),
     })
     .child(
         "line_items",
@@ -372,12 +369,17 @@ pub(super) fn loop_returns() -> ErdBlueprint {
             ),
         ],
     )
-    .probe(path, &[("limit", "1")], "", json!([{"id":"101"}]))
+    .probe(
+        path,
+        &[("paginate", "true"), ("pageSize", "1")],
+        "returns",
+        json!({"returns":[{"id":"101"}],"nextPageUrl":null}),
+    )
 }
 
 pub(super) fn postscript() -> ErdBlueprint {
     let list = |name: &str, contract: EntityBlueprint, row: Value| {
-        stream(
+        let mut list = stream(
             name,
             &format!("/api/v2/{name}"),
             name,
@@ -387,9 +389,11 @@ pub(super) fn postscript() -> ErdBlueprint {
         .pagination(PaginationSpec::PageNumber {
             page_param: "page".into(),
             page_size_param: None,
-            page_size: 100,
+            page_size: 1,
             start_page: 1,
-        })
+        });
+        list.pages.push(json!({(name): []}));
+        list
     };
     let subscribers = list(
         "subscribers",
@@ -528,7 +532,11 @@ pub(super) fn google_search_console() -> ErdBlueprint {
         default: None,
         example: Some(example.into()),
         format,
-        normalizers: vec![VarNormalizer::Trim],
+        normalizers: if format == VarFormat::EncodedPathSegment {
+            vec![]
+        } else {
+            vec![VarNormalizer::Trim]
+        },
         secret: false,
     };
     blueprint(
@@ -559,8 +567,7 @@ pub(super) fn google_search_console() -> ErdBlueprint {
             ),
         ],
     )
-    // The property must already be URL-encoded. PathSegment rejects percent escapes.
-    .var("site_url", setting("GSC_SITE_URL", "https%3A%2F%2Fshop.example%2F", VarFormat::HeaderValue))
+    .var("site_url", setting("GSC_SITE_URL", "sc-domain%3Aexample.com", VarFormat::EncodedPathSegment))
     .var("start_date", setting("GSC_START_DATE", "2026-01-01", VarFormat::PathSegment))
     .var("end_date", setting("GSC_END_DATE", "2026-01-31", VarFormat::PathSegment))
     .probe(

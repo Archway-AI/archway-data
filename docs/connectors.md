@@ -14,6 +14,8 @@ Both `generate-source --list` and the MCP tool `data_list_packs` report a `certi
 | Offline raw packs (5) | `offline_raw` | `hubspot`, `github`, `linear`, `tiktok_ads`, `posthog` | Raw DuckDB tables under `archway.rest-source/1` after two fixture loads. |
 | Preview offline typed packs (5) | `preview` | `gorgias`, `shipbob`, `loop_returns`, `google_search_console`, `postscript` | [Synthetic replays](../crates/archway-data-rest/tests/shopify_plus_packs.rs) check typed tables and views. Merchant account probes are pending. |
 
+All five `preview` packs use full-refresh `merge` without incremental cursor filtering. Each sync reads the entire configured range and merges rows by primary key. `migrate --assess` skips chunked backfill recommendations for these packs until live API verification confirms incremental cursor support and the packs are promoted.
+
 [Hosted CI](../.github/workflows/ci.yml) builds all three unmodified upstream packages against the demo views and [checks the model and test counts](../examples/dbt_upstream_shopify/check_results.py). Optional entities can be empty. See the [Shopify dbt setup](shopify-guide.md#run-the-upstream-shopify-dbt-package).
 
 Each operator verifies live merchant credentials with [`connect --live-probe`](#verify-access).

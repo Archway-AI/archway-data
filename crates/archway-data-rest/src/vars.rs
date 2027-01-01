@@ -37,6 +37,7 @@ pub enum VarFormat {
     PrefixedDigits,
     #[default]
     PathSegment,
+    EncodedPathSegment,
     HeaderValue,
     ApiVersion,
 }
@@ -51,6 +52,29 @@ pub enum VarNormalizer {
     EnsurePrefix(String),
     StripPrefix(String),
     Lowercase,
+}
+
+fn valid_path_segment(value: &str, encoded: bool) -> bool {
+    if matches!(value, "" | "." | "..") {
+        return false;
+    }
+    let mut bytes = value.as_bytes();
+    while !bytes.is_empty() {
+        bytes = match bytes {
+            [b'%', hi, lo, rest @ ..]
+                if encoded && hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit() =>
+            {
+                rest
+            }
+            [b, rest @ ..]
+                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'~') =>
+            {
+                rest
+            }
+            _ => return false,
+        };
+    }
+    true
 }
 
 impl SourceVarSpec {
@@ -109,12 +133,8 @@ impl SourceVarSpec {
                         .all(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'-'))
                     && digits(suffix)
             }
-            VarFormat::PathSegment => {
-                !matches!(value.as_str(), "" | "." | "..")
-                    && value.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'~')
-                    })
-            }
+            VarFormat::PathSegment => valid_path_segment(&value, false),
+            VarFormat::EncodedPathSegment => valid_path_segment(&value, true),
             VarFormat::HeaderValue => {
                 !value.trim().is_empty() && HeaderValue::from_str(&value).is_ok()
             }
@@ -148,7 +168,9 @@ impl SourceVarSpec {
                 }
                 VarFormat::PrefixedDigits => "act_12345",
                 VarFormat::ApiVersion => "v1",
-                VarFormat::PathSegment | VarFormat::HeaderValue => "example",
+                VarFormat::PathSegment | VarFormat::EncodedPathSegment | VarFormat::HeaderValue => {
+                    "example"
+                }
             })
     }
 
