@@ -177,7 +177,7 @@ fn parent_and_child_views_cast_history_columns_for_each_dialect() {
         assert_eq!(ddl.view_count, 2);
         if dialect == SqlDialect::Postgres {
             assert_eq!(ddl.view_statements.len(), 4);
-            for pair in ddl.view_statements.chunks_exact(2) {
+            for pair in ddl.view_statements.as_chunks::<2>().0 {
                 assert!(pair[0].starts_with("DROP VIEW IF EXISTS "));
                 assert!(pair[1].starts_with("CREATE VIEW "));
             }
