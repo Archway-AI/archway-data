@@ -17,6 +17,10 @@ use serde_json::{Value, json};
 
 use crate::{CliError, cli_error, load, print, runtime};
 
+// `commands.rs` is a non-`mod.rs` file, so name the sibling file explicitly.
+#[path = "sql_cli.rs"]
+mod sql_cli;
+
 #[derive(Subcommand)]
 pub(super) enum Commands {
     /// Apply a PostgreSQL logical replication stream to a DuckDB file.
@@ -68,6 +72,12 @@ pub(super) enum Commands {
         #[arg(long)]
         verify: bool,
     },
+    /// Run one read-only SELECT against a connector's raw (or analytics) DuckDB.
+    Sql(sql_cli::SqlArgs),
+    /// List tables and compatibility views in each connector's raw DuckDB (read-only).
+    Tables(sql_cli::TablesArgs),
+    /// List the raw DuckDB generations recorded in the sync ledger (read-only).
+    Generations(sql_cli::GenerationsArgs),
     /// Summarize health across tenant manifests without writing to their ledgers.
     Fleet {
         /// Supply once per tenant.
@@ -227,6 +237,9 @@ fn protect_openapi_input(input: &Path, dir: &Path, pack: &GeneratedPack) -> Resu
 
 pub(super) fn run(command: Commands, env: &HashMap<String, String>) -> Result<i32, CliError> {
     match command {
+        Commands::Sql(args) => return sql_cli::sql(args, env),
+        Commands::Tables(args) => return sql_cli::tables(args, env),
+        Commands::Generations(args) => return sql_cli::generations(args, env),
         Commands::Cdc {
             spec,
             duckdb,
