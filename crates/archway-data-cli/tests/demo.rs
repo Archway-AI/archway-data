@@ -71,8 +71,8 @@ fn offline_demo_syncs_publishes_and_reconciles_real_databases() {
     assert_eq!(k["attributed_ad_revenue"], 1350.75);
     assert_eq!(k["blended_roas"], 3.86);
     assert_eq!(k["blended_mer"], 4.68);
-    assert_eq!(k["total_rows"], 502);
-    assert_eq!(k["parquet_files"], 54);
+    assert_eq!(k["total_rows"], 557);
+    assert_eq!(k["parquet_files"], 55);
     assert!(k["sync_wall_ms"].as_f64().unwrap() > 0.0);
     assert_eq!(k["connectors_ok"], 5);
     assert_eq!(k["reconcile_checks_passed"], 4);
@@ -237,6 +237,7 @@ fn sales_fixture(fixture: &str) -> Connection {
          CREATE TABLE order_line_items (order_id BIGINT, price DECIMAL(18,4), quantity BIGINT);
          CREATE TABLE refunds (id VARCHAR, order_id BIGINT, total_refunded DECIMAL(18,4));
          CREATE TABLE order_line_refunds (refund_id VARCHAR, subtotal DECIMAL(18,4), total_tax DECIMAL(18,4));
+         CREATE TABLE refund_shipping_lines (refund_id VARCHAR, subtotal DECIMAL(18,4), total_tax DECIMAL(18,4));
          CREATE TABLE order_adjustments (refund_id VARCHAR, reason VARCHAR, amount DECIMAL(18,4), tax_amount DECIMAL(18,4));
          INSERT INTO orders VALUES (1, 'USD', 10, 90);
          INSERT INTO order_line_items VALUES (1, 50, 2);",
@@ -329,6 +330,19 @@ fn partial_return_uses_the_discounted_line_subtotal_once() {
          INSERT INTO order_adjustments VALUES ('a', 'Restocking fee', -2, 0),
                                               ('a', 'Shipping refund', 3, 0.2501);",
         ["43.0000", "3.0000", "2.2501", "48.2501", "47.0000"],
+    );
+}
+
+#[test]
+fn shipping_lines_and_tax_credits_do_not_multiply_returned_merchandise() {
+    check_sales(
+        "INSERT INTO refunds VALUES ('a', 1, 53.9501);
+         INSERT INTO order_line_refunds VALUES ('a', 45, 2);
+         INSERT INTO refund_shipping_lines VALUES ('a', 4, 0.15), ('a', 1, 0.05);
+         INSERT INTO order_adjustments VALUES ('a', 'Restocking fee', -2, 0),
+                                              ('a', 'Shipping refund', 3, 0.2501),
+                                              ('a', 'REFUND_DISCREPANCY', 0, -0.50);",
+        ["43.0000", "8.0000", "2.9501", "53.9501", "47.0000"],
     );
 }
 

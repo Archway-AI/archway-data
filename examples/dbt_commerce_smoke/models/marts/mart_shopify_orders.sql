@@ -30,7 +30,7 @@ select
     coalesce(r.merchandise_returns, 0) as merchandise_returns,
     coalesce(r.shipping_refunds, 0) as shipping_refunds,
     coalesce(r.tax_refunds, 0) as tax_refunds,
-    o.subtotal_price - coalesce(r.merchandise_returns, 0) as net_sales,
+    l.gross_sales - o.discounts - coalesce(r.merchandise_returns, 0) as net_sales,
     l.line_count
 from {{ ref('stg_shopify_orders') }} o
 left join lines l on o.id = l.order_id
