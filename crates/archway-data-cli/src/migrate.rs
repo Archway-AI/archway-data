@@ -738,10 +738,11 @@ mod assess {
             *self.modes.entry(mode).or_default() += 1;
         }
 
-        /// `enabled` defaults to true; anything but a boolean is malformed.
+        /// An absent `enabled` defaults to true; anything but a boolean, including an
+        /// explicit null, is malformed.
         fn flag(&mut self, value: &Value, key: &str) -> Option<bool> {
             match value.get(key) {
-                None | Some(Value::Null) => Some(true),
+                None => Some(true),
                 Some(Value::Bool(b)) => Some(*b),
                 Some(_) => {
                     self.inventory.malformed += 1;
@@ -876,20 +877,38 @@ mod assess {
                 self.inventory.malformed += 1;
                 return;
             };
-            let selected = match pick(&["/config/selected", "/selected"]) {
-                None => true,
-                Some(Value::Bool(b)) => *b,
-                Some(_) => {
-                    self.inventory.malformed += 1;
-                    return;
+            // Every present spelling must have the expected type. An explicit null is
+            // malformed, never a default.
+            let typed = |keys: &[&str], ok: fn(&Value) -> bool| {
+                let mut found = None;
+                for value in keys.iter().filter_map(|k| entry.pointer(k)) {
+                    if !ok(value) {
+                        return Err(());
+                    }
+                    found.get_or_insert(value);
                 }
+                Ok(found)
             };
-            let sync = text(pick(&["/config/syncMode", "/syncMode", "/sync_mode"]));
-            let destination = text(pick(&[
-                "/config/destinationSyncMode",
-                "/destinationSyncMode",
-                "/destination_sync_mode",
-            ]));
+            let (Ok(selected), Ok(sync), Ok(destination)) = (
+                typed(&["/config/selected", "/selected"], Value::is_boolean),
+                typed(
+                    &["/config/syncMode", "/syncMode", "/sync_mode"],
+                    Value::is_string,
+                ),
+                typed(
+                    &[
+                        "/config/destinationSyncMode",
+                        "/destinationSyncMode",
+                        "/destination_sync_mode",
+                    ],
+                    Value::is_string,
+                ),
+            ) else {
+                self.inventory.malformed += 1;
+                return;
+            };
+            let selected = selected.and_then(Value::as_bool).unwrap_or(true);
+            let (sync, destination) = (text(sync), text(destination));
             let (bucket, label) = airbyte_mode(sync, destination);
             let schema = text(namespace).unwrap_or_default();
             self.add(schema, name, selected, bucket);
@@ -1165,8 +1184,17 @@ mod assess {
         let spec = native_pack(source).map(|p| p.spec);
         let mut out = TableMap::default();
         for ((schema, name), &mode) in &tables.enabled_modes {
+            // An unqualified table takes the connector name as its schema unless an
+            // explicitly namespaced table already has that label.
             let qualified = if schema.is_empty() {
-                format!("{connector}.{name}")
+                if tables
+                    .enabled_modes
+                    .contains_key(&(connector.to_owned(), name.clone()))
+                {
+                    format!("{connector}.<default>.{name}")
+                } else {
+                    format!("{connector}.{name}")
+                }
             } else {
                 format!("{schema}.{name}")
             };
@@ -1246,7 +1274,7 @@ mod assess {
             let mut map = map_tables(source, &name, &tables);
             // A name that is not an identifier cannot be matched to any Archway table. It
             // stays a blocker under a positional label, so free text is never echoed.
-            let unnamed_gap = if matches!(source, Source::Rest(_) | Source::Stub) {
+            let unnamed_gap = if !matches!(source, Source::Package(_)) {
                 map.unsupported
                     .extend(tables.unnamed_enabled_refs.iter().map(|label| {
                         if label.starts_with('<') {

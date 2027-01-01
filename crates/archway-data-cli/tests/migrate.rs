@@ -1255,3 +1255,185 @@ fn blocking_gaps_keep_each_connection_and_every_unmappable_name() {
     );
     assert!(!report.to_string().contains("Free text"));
 }
+
+#[test]
+fn non_boolean_enabled_selected_and_non_string_sync_modes_fail_closed() {
+    let airbyte = |streams: Value| {
+        json!({"connections": [{
+            "source": {"dockerRepository": "airbyte/source-shopify"},
+            "syncCatalog": {"streams": streams}
+        }]})
+        .to_string()
+    };
+    let stream = |config: Value| json!([{"stream": {"name": "orders"}, "config": config}]);
+    let cases = [
+        (
+            "fivetran",
+            shopify_export(&[])
+                .replace("\"tables\":{}", "\"tables\":{\"order\":{\"enabled\":null}}"),
+        ),
+        (
+            "fivetran",
+            json!({"data": {"items": [{"service": "shopify",
+                "schemas": {"shopify": {"enabled": null, "tables": {"order": {}}}}}]}})
+            .to_string(),
+        ),
+        (
+            "fivetran",
+            json!({"data": {"items": [{"service": "shopify",
+                "tables": [{"name": "order", "enabled": "yes"}]}]}})
+            .to_string(),
+        ),
+        ("airbyte", airbyte(stream(json!({"selected": null})))),
+        (
+            "airbyte",
+            airbyte(stream(json!({"selected": true, "syncMode": 42}))),
+        ),
+        (
+            "airbyte",
+            airbyte(stream(json!({"selected": true, "syncMode": null}))),
+        ),
+        (
+            "airbyte",
+            airbyte(stream(json!({"selected": null, "syncMode": 42}))),
+        ),
+        (
+            "airbyte",
+            airbyte(json!([{"name": "orders", "selected": true, "sync_mode": 42}])),
+        ),
+    ];
+    for (platform, input) in cases {
+        let report = assess_from(platform, &input);
+        assert_eq!(
+            report["readiness"], "blocked_incomplete_inventory",
+            "{input}"
+        );
+        assert_eq!(
+            report["connectors"][0]["inventory"]["status"], "malformed",
+            "{input}"
+        );
+        assert_eq!(
+            report["inventory_gaps"],
+            json!(["shopify:inventory_malformed"])
+        );
+    }
+    // The same streams with well-typed values stay ready.
+    let report = assess_from(
+        "airbyte",
+        &airbyte(stream(json!({"selected": true, "syncMode": "incremental"}))),
+    );
+    assert_eq!(report["readiness"], "ready", "{report}");
+}
+
+#[test]
+fn airbyte_default_and_explicit_namespaces_stay_distinct_blockers() {
+    let input = json!({"connections": [{
+        "source": {"dockerRepository": "airbyte/source-shopify"},
+        "syncCatalog": {"streams": [
+            {"stream": {"name": "metafield"}, "config": {"selected": true}},
+            {"stream": {"name": "metafield", "namespace": "shopify"}, "config": {"selected": true}},
+            {"stream": {"name": "orders"}, "config": {"selected": true}}
+        ]}
+    }]})
+    .to_string();
+    let report = assess_from("airbyte", &input);
+    assert_eq!(report["readiness"], "blocked_missing_tables");
+    let shop = &report["connectors"][0];
+    assert_eq!(
+        shop["tables"]["enabled"],
+        json!(["metafield", "orders", "shopify.metafield"])
+    );
+    let status = shop["table_status"].as_object().unwrap();
+    assert_eq!(status.len(), 3, "{status:?}");
+    assert_eq!(
+        shop["unsupported_tables"].as_array().unwrap().len(),
+        2,
+        "{shop}"
+    );
+    let gaps = report["blocking_gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 2, "{gaps:?}");
+    assert!(
+        gaps.contains(&json!("shopify:shopify.metafield")),
+        "{gaps:?}"
+    );
+    assert!(
+        gaps.contains(&json!("shopify:shopify.<default>.metafield")),
+        "{gaps:?}"
+    );
+    assert_eq!(report["summary"]["tables_unsupported"], 2);
+}
+
+#[test]
+fn sql_tables_with_non_identifier_names_block_with_positional_gaps() {
+    let input = json!({"data": {"items": [{"service": "postgres",
+        "schemas": {"public": {"tables": {"Free text": {"enabled": true}}}}}]}})
+    .to_string();
+    let report = assess("export", &input);
+    assert_eq!(report["readiness"], "blocked_missing_tables");
+    let pg = &report["connectors"][0];
+    assert_eq!(pg["supported_tables"], json!([]));
+    assert_eq!(pg["unnamed_unmapped_tables"], 1);
+    assert_eq!(
+        report["blocking_gaps"],
+        json!(["postgres:public.<unnamed:1>"])
+    );
+    assert_eq!(report["summary"]["tables_unsupported"], 1);
+    assert!(!report.to_string().contains("Free text"));
+}
+
+#[test]
+fn history_remedies_follow_each_stream_capability() {
+    let history = |service: &str, table: &str| {
+        json!({"service": service, "schemas": {"main": {"tables": {
+            table: {"sync_mode": "HISTORY"}}}}})
+    };
+    let items = [
+        history("github", "issues"),
+        history("google_ads", "campaign_stats"),
+        history("shopify", "fulfillment"),
+    ];
+    let report = assess("export", &json!({"data": {"items": items}}).to_string());
+    let gap = |i: usize| {
+        let gaps = report["connectors"][i]["history_mode_gaps"]
+            .as_array()
+            .unwrap();
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        (
+            gaps[0]["archway_table"].as_str().unwrap().to_owned(),
+            gaps[0]["remedy"].as_str().unwrap().to_owned(),
+        )
+    };
+    let suggests_scd2 = |remedy: &str| {
+        remedy.contains("Set write_disposition \"scd2\"") || remedy.contains("scd2_history profile")
+    };
+
+    // (a) A raw v1 pack rejects scd2, so the remedy is to port, snapshot or keep Fivetran.
+    let (table, remedy) = gap(0);
+    assert_eq!(table, "issues");
+    assert!(
+        remedy.contains("raw archway.rest-source/1 pack"),
+        "{remedy}"
+    );
+    assert!(!suggests_scd2(&remedy), "{remedy}");
+
+    // (b) A replace_window report stream requires merge.
+    let (table, remedy) = gap(1);
+    assert_eq!(table, "campaign_stats");
+    assert!(
+        remedy.contains("replaces a trailing report window"),
+        "{remedy}"
+    );
+    assert!(remedy.contains("write_disposition \"merge\""), "{remedy}");
+    assert!(!suggests_scd2(&remedy), "{remedy}");
+
+    // (c) An embedded child table follows its parent stream.
+    let (table, remedy) = gap(2);
+    assert_eq!(table, "fulfillments");
+    assert!(remedy.contains("embedded in orders rows"), "{remedy}");
+    assert!(
+        remedy.contains("takes no write_disposition of its own"),
+        "{remedy}"
+    );
+    assert!(remedy.contains("covers orders"), "{remedy}");
+    assert!(!remedy.contains("on fulfillments"), "{remedy}");
+}
