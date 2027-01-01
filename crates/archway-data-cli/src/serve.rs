@@ -1,4 +1,4 @@
-//! Long-running servers: the read-only `ui` dashboard and the `mcp` agent surface.
+//! Long-running servers for the dashboard, local setup wizard and MCP.
 //!
 //! Like `daemon`, a server prints one startup JSON line to stderr, drains on SIGTERM/SIGINT
 //! and then prints one `"status": "stopped"` result line to stdout. The exception is
@@ -86,6 +86,33 @@ pub(super) fn dashboard(
     allow_non_loopback: bool,
     ready: impl FnOnce(SocketAddr),
 ) -> Result<&'static str, CliError> {
+    http_server(addr, allow_non_loopback, ready, |local| {
+        Ok(archway_data_ui::router_at(manifest, options, local))
+    })
+}
+
+pub fn setup(
+    dir: PathBuf,
+    addr: SocketAddr,
+    env: &HashMap<String, String>,
+) -> Result<i32, CliError> {
+    let service = crate::setup::CliSetupService::new(dir, env)?;
+    let signal = http_server(
+        addr,
+        false,
+        |local| listening("setup_listening", local),
+        |local| archway_data_ui::setup::router_at(std::sync::Arc::new(service), local),
+    )?;
+    stopped("setup", signal);
+    Ok(0)
+}
+
+fn http_server(
+    addr: SocketAddr,
+    allow_non_loopback: bool,
+    ready: impl FnOnce(SocketAddr),
+    router: impl FnOnce(SocketAddr) -> std::io::Result<axum::Router>,
+) -> Result<&'static str, CliError> {
     crate::runtime()?.block_on(async move {
         let mut signals = StopSignals::register()?;
         let listener = archway_data_ui::bind(addr, allow_non_loopback)
@@ -94,7 +121,7 @@ pub(super) fn dashboard(
         let local = listener
             .local_addr()
             .map_err(|e| CliError::failure(format!("cannot read UI address: {e}")))?;
-        let app = archway_data_ui::router_at(manifest, options, local);
+        let app = router(local).map_err(crate::cli_error)?;
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             axum::serve(listener, app)
