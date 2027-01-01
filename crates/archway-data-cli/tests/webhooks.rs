@@ -1680,3 +1680,81 @@ fn a_crash_between_the_checkpoint_and_the_ledger_write_is_recovered_without_forg
     assert!(generation.complete_sync_verified);
     assert!(!intent_path(&shop).exists());
 }
+
+// ---------------------------------------------------------------------------------------
+// Integration lane 39B round 3.
+
+fn erasure_stage(shop: &Shop) -> PathBuf {
+    shop.db.with_file_name("shopify_raw.erasure-stage.duckdb")
+}
+
+/// A full private copy of the raw database left at `<stem>.erasure-stage.duckdb` (and a
+/// WAL) by an erasure verification killed before its rename, optionally with the stale
+/// intent it wrote (naming a generation production never became).
+fn crash_before_erasure_rename(shop: &Shop, with_intent: bool) {
+    let stage = erasure_stage(shop);
+    fs::copy(&shop.db, &stage).unwrap();
+    fs::write(stage.with_extension("duckdb.wal"), b"orphan").unwrap();
+    if with_intent {
+        let recorded = archway_data_ledger::SyncLedger::open_read_only(&shop.state)
+            .unwrap()
+            .raw_generation("shopify")
+            .unwrap()
+            .unwrap();
+        fs::write(
+            intent_path(shop),
+            json!({"connector": "shopify", "source": "erasure", "run_id": "x",
+                   "sha256": "0".repeat(64), "account_id": recorded.account_id,
+                   "spec_sha256": recorded.spec_sha256, "complete_sync_verified": true})
+            .to_string(),
+        )
+        .unwrap();
+    }
+}
+
+fn assert_no_erasure_leftovers(shop: &Shop, label: &str) {
+    let stage = erasure_stage(shop);
+    assert!(!stage.exists(), "{label}: the erasure stage survived");
+    assert!(
+        !stage.with_extension("duckdb.wal").exists(),
+        "{label}: the erasure stage WAL survived"
+    );
+    assert!(!intent_path(shop).exists(), "{label}: the intent survived");
+}
+
+#[test]
+fn an_erasure_stage_left_before_its_rename_is_removed_by_sync_and_publish() {
+    let shop = legacy_shop();
+    fs::remove_file(&shop.db).unwrap();
+    let synced = archway(&shop.args.manifest, &["sync", "--force"]);
+    assert_eq!(synced["connectors"][0]["status"], "ok", "{synced}");
+
+    // 1. A stale erasure intent plus its stage: the sync drops both before loading.
+    crash_before_erasure_rename(&shop, true);
+    let synced = archway(&shop.args.manifest, &["sync", "--force"]);
+    assert_eq!(synced["connectors"][0]["status"], "ok", "{synced}");
+    assert_no_erasure_leftovers(&shop, "sync with a stale intent");
+    let recorded = archway_data_ledger::SyncLedger::open_read_only(&shop.state)
+        .unwrap()
+        .raw_generation("shopify")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        recorded.source, "sync",
+        "nothing was recorded from the stale intent"
+    );
+    assert_ne!(recorded.generation_sha256, "0".repeat(64));
+
+    // 2. A stage whose intent was never written (killed while staging): the orphan sweep
+    //    removes it.
+    crash_before_erasure_rename(&shop, false);
+    let synced = archway(&shop.args.manifest, &["sync", "--force"]);
+    assert_eq!(synced["connectors"][0]["status"], "ok", "{synced}");
+    assert_no_erasure_leftovers(&shop, "sync without an intent");
+
+    // 3. A standalone publish reconciles the stale intent and drops the stage with it.
+    crash_before_erasure_rename(&shop, true);
+    let (code, stdout, stderr) = publish_verified(&shop);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_no_erasure_leftovers(&shop, "publish with a stale intent");
+}

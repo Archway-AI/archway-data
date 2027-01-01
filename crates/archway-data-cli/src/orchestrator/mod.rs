@@ -1462,13 +1462,33 @@ impl<'a> Orchestrator<'a> {
     ///   no backfill run can make progress (each fails with staging kept) and the sync
     ///   would otherwise defer forever. The row names the operator's recovery.
     ///
-    /// `--force` bypasses this.
+    /// Neither applies when the effective range (manifest end, else persisted anchor,
+    /// else today) starts after it ends: every backfill run refuses it, so deferring
+    /// would block live syncs forever. `--force` bypasses this.
     fn backfill_gate(&self, connector: &ConnectorSpec) -> Result<Option<Value>, CliError> {
         let bf = &connector.backfill;
         let Some(start) = bf.start_date.filter(|_| bf.enabled) else {
             return Ok(None);
         };
         if connector.kind != ConnectorKind::RestSource {
+            return Ok(None);
+        }
+        // The range a backfill run would use: the manifest's end, else the anchor the
+        // first open-ended run persisted, else today. A range that starts after it ends
+        // fails every backfill run with `backfill_start_after_end` before staging or any
+        // chunk is touched, so neither staged nor outstanding work may defer live syncs
+        // behind it forever.
+        let anchor = self
+            .ledger
+            .get_connector_state(&connector.name)
+            .map_err(ledger_err)?
+            .and_then(|s| s.backfill_anchor_end_date)
+            .and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok());
+        let end = bf
+            .end_date
+            .or(anchor)
+            .unwrap_or_else(|| Utc::now().date_naive());
+        if start > end {
             return Ok(None);
         }
         match crate::native::backfill_staging(self.manifest, connector) {
@@ -1484,10 +1504,7 @@ impl<'a> Orchestrator<'a> {
             .ledger
             .backfill_progress(&connector.name, None)
             .map_err(ledger_err)?;
-        // A range that starts after it ends never seeds a chunk (each backfill run fails
-        // with `backfill_start_after_end`): it must not block live syncs forever.
-        let seedable = start <= bf.end_date.unwrap_or_else(|| Utc::now().date_naive());
-        let pending = (p.total == 0 && seedable) || p.completed < p.total;
+        let pending = p.total == 0 || p.completed < p.total;
         Ok(pending.then(|| backfill_in_progress(connector)))
     }
 
@@ -1582,8 +1599,10 @@ fn backfill_staging_unreadable(c: &ConnectorSpec) -> Value {
         "reason": "backfill_staging_unreadable",
         "action": "the backfill staging token <stem>.backfill.json cannot be read; restore \
                    its owner and 0600 permissions (and check its size and that it is a regular \
-                   file) so the backfill resumes, or run `sync --force` to replace production, \
-                   which invalidates staged-only backfill chunks (see docs/connectors.md)",
+                   file, not a symlink) so the backfill resumes, or move aside only \
+                   <stem>.backfill.json (never <stem>.backfill.duckdb) so the next backfill \
+                   resets staged-only chunks to pending and reloads them (see \
+                   docs/connectors.md)",
     })
 }
 

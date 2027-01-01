@@ -537,8 +537,19 @@ fn reconcile_promotion(ledger: &SyncLedger, connector: &str, prod: &Path) -> Res
         };
         return record_promotion(ledger, prod, &intent, doc.sha256, token.as_deref());
     }
-    // Production is not the generation the intent names: its rename never happened.
-    fs::remove_file(&path).map_err(|_| "cannot clear the promotion intent".into())
+    // Production is not the generation the intent names: its rename never happened. An
+    // erasure's stage is a full private copy of the raw data: never leave it behind.
+    fs::remove_file(&path).map_err(|_| "cannot clear the promotion intent")?;
+    if doc.source == "erasure" {
+        remove_db(&erasure_stage(prod)?);
+    }
+    Ok(())
+}
+
+/// The stage `erasure verify-legacy-key` installs over `prod`, `<stem>.erasure-stage.duckdb`
+/// (removing it unlinks a symlink, never its target).
+fn erasure_stage(prod: &Path) -> Result<PathBuf, String> {
+    sibling(prod, "erasure-stage")
 }
 
 const MALFORMED_INTENT: &str = "the promotion intent is malformed; it was kept for recovery";
@@ -942,11 +953,15 @@ fn sync_sql(
     })
 }
 
-/// Remove per-run scratch copies (`<stem>.staging.<run_id>.duckdb` and their WALs) left
+/// Remove per-run scratch copies (`<stem>.staging.<run_id>.duckdb` and their WALs) and an
+/// erasure stage (`<stem>.erasure-stage.duckdb`, a full private copy of the raw data) left
 /// by a killed run. Callers hold the production write lock, so no live run of this
-/// database owns one. Production's own WAL is never touched, and neither are the durable
-/// resume checkpoint and backfill staging database: their tokens keep or discard them.
+/// database owns one, and no recovery ever reads an erasure stage (an installed one was
+/// renamed onto production). Production's own WAL is never touched, and neither are the
+/// durable resume checkpoint and backfill staging database: their tokens keep or discard
+/// them.
 fn clean_orphans(prod: &Path) -> Result<(), String> {
+    remove_db(&erasure_stage(prod)?);
     let name = prod
         .file_name()
         .and_then(|n| n.to_str())
@@ -1213,11 +1228,13 @@ pub(crate) fn backfill_staging(
     manifest: &StoreManifest,
     connector: &ConnectorSpec,
 ) -> BackfillStaging {
-    let Some((_, token)) = connector_db_path(manifest, connector)
-        .ok()
-        .and_then(|prod| backfill_paths(&prod).ok())
-    else {
+    let Ok(prod) = connector_db_path(manifest, connector) else {
         return BackfillStaging::Absent;
+    };
+    // A token path through a symlink (the token itself included) is refused by every
+    // backfill run, never discarded: it blocks like an unreadable token.
+    let Ok((_, token)) = backfill_paths(&prod) else {
+        return BackfillStaging::Unreadable;
     };
     match read_token(&token) {
         TokenRead::Absent => BackfillStaging::Absent,

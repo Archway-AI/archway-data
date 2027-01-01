@@ -143,7 +143,7 @@ A backfill never writes the production raw DuckDB file while it runs. Each chunk
 
 ### Scheduled syncs while a backfill runs
 
-While a backfill-enabled `rest_source` has pending backfill work, a scheduled `sync` without `--force` and every daemon tick skip that connector's live sync. The result reports `"status":"skipped","reason":"backfill_in_progress"`. Backfill work is pending when the backfill was never seeded (an untouched project), when any chunk is `pending`, `running` or `failed`, or when a staged backfill (`<stem>.backfill.json`) awaits promotion. So on a fresh project the daemon runs the backfill from its first tick, instead of loading the whole history in one oversized live sync first.
+While a backfill-enabled `rest_source` has pending backfill work, a scheduled `sync` without `--force` and every daemon tick skip that connector's live sync. The result reports `"status":"skipped","reason":"backfill_in_progress"`. Backfill work is pending when the backfill was never seeded (an untouched project), when any chunk is `pending`, `running` or `failed`, or when a staged backfill (`<stem>.backfill.json`) awaits promotion. So on a fresh project the daemon runs the backfill from its first tick, instead of loading the whole history in one oversized live sync first. A range whose `start_date` falls after its effective end (`end_date`, else the end date the first open-ended backfill run persisted, else today) never defers live syncs: every backfill run refuses it with `backfill_start_after_end`, so no staged or outstanding work behind it could ever drain.
 
 The daemon loads one backfill chunk per tick by default. The manifest's `backfill.max_chunks_per_tick` overrides that limit. Deferring keeps a live sync from invalidating the staging database. After the last chunk promotes production and the held cursors, the live incremental sync resumes from the promoted cursor when it is next due. Promotion does not force an immediate tick: a scheduled sync that is not yet due reports `"reason":"not_due"`. Each daemon tick summary lists every skipped connector with its reason under `skipped`.
 
@@ -157,8 +157,9 @@ To recover:
 
 1. Inspect the token and the staging database beside the raw DuckDB file: `ls -l <raw_dir>/<stem>.backfill.json <raw_dir>/<stem>.backfill.duckdb`. `<raw_dir>` is the connector's raw DuckDB directory under `work_root`.
 2. If it is a regular file owned by the account that runs `archway-data`, restore its permissions with `chmod 600 <raw_dir>/<stem>.backfill.json`. The next `backfill` or daemon tick resumes from the staging database without refetching completed chunks.
-3. If the token is a symlink, a non-regular file or larger than 1 MiB, it cannot be trusted. Stop the daemon and move only the token out of the raw directory. Leave `<stem>.backfill.duckdb` in place: a staging database without its token makes the next `backfill` run return every chunk to `pending` before it discards that database, so no staged-only completion survives. Deleting both files instead would let the ledger keep completions whose rows existed only in staging.
-4. Alternatively, run `archway-data sync --manifest <path> --connector <name> --force` to replace production now. Warning: forcing a production replacement invalidates every staged-only backfill chunk. The next backfill run resets those chunks to `pending` and loads them again.
+3. If you cannot restore its permissions, or the token is a symlink, a non-regular file or larger than 1 MiB, it cannot be trusted. Stop the daemon and move only `<stem>.backfill.json` out of the raw directory. Never delete or move `<stem>.backfill.duckdb` alongside it: a staging database without its token makes the next `backfill` run return every staged-only chunk to `pending` before it discards that database, so no staged-only completion survives. Removing both files instead would let the ledger keep completions whose rows existed only in staging.
+
+`sync --force` is not a recovery for an unreadable token: a same-account forced sync leaves the token in place, so scheduled syncs and backfill runs stay blocked until you fix or move aside the token.
 
 ### Resume a fan-out
 

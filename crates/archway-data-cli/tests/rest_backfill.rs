@@ -2262,7 +2262,9 @@ fn an_unreadable_or_oversized_staging_token_blocks_live_sync_with_an_actionable_
             "{label}: {row}"
         );
         let action = row["action"].as_str().unwrap();
-        assert!(action.contains("sync --force"), "{label}: {row}");
+        // Same-account `sync --force` leaves the unreadable token in place: never offered.
+        assert!(!action.contains("sync --force"), "{label}: {row}");
+        assert!(action.contains("move aside only"), "{label}: {row}");
         assert!(action.contains("docs/connectors.md"), "{label}: {row}");
         let runs = daemon_ticks(&root, 1);
         let tick = runs.iter().find(|r| r["mode"] == "sync").unwrap();
@@ -2296,5 +2298,93 @@ fn an_unreadable_or_oversized_staging_token_blocks_live_sync_with_an_actionable_
     assert_eq!(
         out["connectors"][0]["reason"], "backfill_in_progress",
         "{out}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// Integration lane 39B round 3: effective range and symlinked staging tokens.
+
+/// Persist `anchor` as the connector's backfill anchor, as a first open-ended backfill
+/// run would have.
+fn persist_anchor(root: &Path, anchor: &str) {
+    let ledger = archway_data_ledger::SyncLedger::open(root.join("state")).unwrap();
+    let anchor = chrono::NaiveDate::parse_from_str(anchor, "%Y-%m-%d").unwrap();
+    assert_eq!(
+        ledger
+            .get_or_set_backfill_anchor("shop", anchor, None)
+            .unwrap(),
+        anchor
+    );
+}
+
+#[test]
+fn an_invalid_effective_range_never_defers_a_scheduled_live_sync() {
+    let sync = ["sync", "--manifest", MANIFEST];
+    let runs_live = |root: &Path, label: &str| {
+        make_due(root);
+        let out = cli(root, &sync, 0);
+        let row = &out["connectors"][0];
+        assert_eq!(row["status"], "ok", "{label}: {out}");
+        assert!(row.get("reason").is_none(), "{label}: {out}");
+    };
+    let open_ended = json!({"enabled": true, "start_date": "2024-01-02", "chunk_days": 1,
+                            "order": "newest_first"});
+
+    // 1. Never seeded: the persisted anchor (not today) ends the range before it starts.
+    let (_shop, _tmp, root) = three_days();
+    set_backfill(&root, open_ended.clone());
+    persist_anchor(&root, "2024-01-01");
+    let refused = cli(&root, &["backfill", "--manifest", MANIFEST], 1);
+    assert_eq!(
+        refused["connectors"][0]["error"], "backfill_start_after_end",
+        "{refused}"
+    );
+    runs_live(&root, "never seeded");
+
+    // 2. Staged and outstanding chunks behind the same invalid range: no backfill run can
+    //    drain them, so they must not hold the live sync back either.
+    let (_shop, _tmp, root) = three_days();
+    stage_one_chunk(&root);
+    set_backfill(&root, open_ended);
+    persist_anchor(&root, "2024-01-01");
+    assert!(staging_exists(&root));
+    let refused = cli(&root, &["backfill", "--manifest", MANIFEST], 1);
+    assert_eq!(
+        refused["connectors"][0]["error"], "backfill_start_after_end",
+        "{refused}"
+    );
+    runs_live(&root, "staged and outstanding");
+}
+
+#[test]
+fn a_symlinked_staging_token_blocks_live_sync_as_unreadable() {
+    let (_shop, _tmp, root) = three_days();
+    stage_one_chunk(&root);
+    let dir = root.join("work/duckdb");
+    let token = dir.join("shop.backfill.json");
+    let target = root.join("elsewhere.json");
+    fs::rename(&token, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &token).unwrap();
+
+    let out = cli(&root, &["sync", "--manifest", MANIFEST], 0);
+    let row = &out["connectors"][0];
+    assert_eq!(row["status"], "skipped", "{row}");
+    assert_eq!(row["reason"], "backfill_staging_unreadable", "{row}");
+    let runs = daemon_ticks(&root, 1);
+    let tick = runs.iter().find(|r| r["mode"] == "sync").unwrap();
+    assert_eq!(
+        skip_reasons(tick),
+        ["backfill_staging_unreadable"],
+        "{runs:?}"
+    );
+    // Nothing was promoted or reset, and the symlink was never followed or replaced.
+    assert!(!dir.join("shop.duckdb").exists());
+    let statuses: Vec<String> = chunks(&root).into_iter().map(|c| c.2).collect();
+    assert_eq!(statuses, ["pending", "pending", "completed"]);
+    assert!(
+        fs::symlink_metadata(&token)
+            .unwrap()
+            .file_type()
+            .is_symlink()
     );
 }
