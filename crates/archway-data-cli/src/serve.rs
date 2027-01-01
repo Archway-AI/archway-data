@@ -587,16 +587,19 @@ fn duck_text(value: &duckdb::types::Value) -> Option<String> {
 /// Order edits follow `fct_shopify_financial_events`: Shopify excludes removed and refunded
 /// units from `current_quantity`, so units removed beyond the refunded ones are a signed
 /// `order_edits` adjustment priced at the original unit price with line discounts and
-/// tax-inclusive tax prorated by quantity, dated on `order.updated_at` (the best available
-/// estimate of the edit date). `net_sales = gross_sales - discounts + order_edits - returns`
-/// in `DECIMAL(18,4)`. Days are UTC dates: `epoch_us` keeps the bucketing independent of any
-/// session time zone.
-pub(crate) const SHOPIFY_DAILY_SALES_SQL: &str = "WITH sale_orders AS (
+/// tax-inclusive tax prorated by quantity with `decimal_division(.., quantity, 4)`: exact
+/// integer arithmetic rounded half to even, exactly as the model does (never a `DOUBLE`
+/// division). Edits are dated on `order.updated_at` (the best available estimate of the edit
+/// date). `net_sales = gross_sales - discounts + order_edits - returns` in `DECIMAL(18,4)`.
+/// Days are UTC dates: `epoch_us` keeps the bucketing independent of any session time zone.
+///
+/// `{dataset}` stands for the connector's quoted `dataset_name`; see [`dataset_sql`].
+const SHOPIFY_DAILY_SALES_SQL: &str = "WITH sale_orders AS (
     SELECT id, currency, coalesce(taxes_included, false) AS taxes_included,
            CAST(make_timestamp(epoch_us(coalesce(processed_at, created_at))) AS DATE) AS event_date,
            CAST(make_timestamp(epoch_us(coalesce(updated_at, processed_at, created_at))) AS DATE) AS edit_date,
            CAST(coalesce(total_discounts, 0) AS DECIMAL(18,4)) AS total_discounts
-    FROM src_shopify.orders
+    FROM {dataset}.orders
     WHERE coalesce(test, false) = false
 ), line_amounts AS (
     SELECT l.order_id, l.id, o.taxes_included, coalesce(l.gift_card, false) AS is_gift_card,
@@ -608,7 +611,7 @@ pub(crate) const SHOPIFY_DAILY_SALES_SQL: &str = "WITH sale_orders AS (
            CAST(coalesce((
                SELECT sum(CAST(json_extract_string(t.value, '$.priceSet.shopMoney.amount') AS DECIMAL(18,4)))
                FROM json_each(l.tax_lines) AS t), 0) AS DECIMAL(18,4)) AS tax
-    FROM src_shopify.order_line_items AS l JOIN sale_orders AS o ON o.id = l.order_id
+    FROM {dataset}.order_line_items AS l JOIN sale_orders AS o ON o.id = l.order_id
 ), order_lines AS (
     SELECT order_id,
            CAST(sum(CASE WHEN is_gift_card THEN 0
@@ -619,7 +622,7 @@ pub(crate) const SHOPIFY_DAILY_SALES_SQL: &str = "WITH sale_orders AS (
     GROUP BY order_id
 ), refunded_units AS (
     SELECT r.order_id, c.order_line_id, sum(c.quantity) AS units
-    FROM src_shopify.order_line_refunds AS c JOIN src_shopify.refunds AS r ON r.id = c.refund_id
+    FROM {dataset}.order_line_refunds AS c JOIN {dataset}.refunds AS r ON r.id = c.refund_id
     GROUP BY r.order_id, c.order_line_id
 ), edited AS (
     SELECT l.*,
@@ -632,8 +635,8 @@ pub(crate) const SHOPIFY_DAILY_SALES_SQL: &str = "WITH sale_orders AS (
 ), order_edits AS (
     SELECT order_id,
            CAST(sum(price * edit_units
-                    - CAST(discount * edit_units / quantity AS DECIMAL(18,4))
-                    - CASE WHEN taxes_included THEN CAST(tax * edit_units / quantity AS DECIMAL(18,4))
+                    - decimal_division(discount * edit_units, quantity, 4)
+                    - CASE WHEN taxes_included THEN decimal_division(tax * edit_units, quantity, 4)
                            ELSE 0 END) AS DECIMAL(18,4)) AS adjustment
     FROM edited
     WHERE edit_units <> 0
@@ -642,7 +645,7 @@ pub(crate) const SHOPIFY_DAILY_SALES_SQL: &str = "WITH sale_orders AS (
     SELECT r.id, r.order_id, o.currency, o.taxes_included,
            CAST(make_timestamp(epoch_us(coalesce(r.processed_at, r.created_at))) AS DATE) AS event_date,
            CAST(coalesce(r.total_refunded, 0) AS DECIMAL(18,4)) AS refunded
-    FROM src_shopify.refunds AS r JOIN sale_orders AS o ON o.id = r.order_id
+    FROM {dataset}.refunds AS r JOIN sale_orders AS o ON o.id = r.order_id
 ), returned AS (
     SELECT c.refund_id,
            CASE WHEN coalesce(l.gift_card, false) THEN CAST(0 AS DECIMAL(18,4))
@@ -650,11 +653,11 @@ pub(crate) const SHOPIFY_DAILY_SALES_SQL: &str = "WITH sale_orders AS (
                    - CASE WHEN r.taxes_included THEN CAST(coalesce(c.total_tax, 0) AS DECIMAL(18,4))
                           ELSE CAST(0 AS DECIMAL(18,4)) END
            END AS amount
-    FROM src_shopify.order_line_refunds AS c JOIN refund_events AS r ON r.id = c.refund_id
-    LEFT JOIN src_shopify.order_line_items AS l ON l.order_id = r.order_id AND l.id = c.order_line_id
+    FROM {dataset}.order_line_refunds AS c JOIN refund_events AS r ON r.id = c.refund_id
+    LEFT JOIN {dataset}.order_line_items AS l ON l.order_id = r.order_id AND l.id = c.order_line_id
     UNION ALL
     SELECT a.refund_id, CAST(coalesce(a.amount, 0) AS DECIMAL(18,4))
-    FROM src_shopify.order_adjustments AS a JOIN refund_events AS r ON r.id = a.refund_id
+    FROM {dataset}.order_adjustments AS a JOIN refund_events AS r ON r.id = a.refund_id
     WHERE lower(replace(a.reason, ' ', '_')) IN ('restock', 'restocking_fee', 'return_fee')
 ), events AS (
     SELECT o.event_date, o.currency, 1 AS orders,
@@ -701,14 +704,14 @@ const META_SPEND: &str = "WITH accounts AS (
     SELECT coalesce(CAST(account_id AS VARCHAR), replace(CAST(id AS VARCHAR), 'act_', '')) AS account_id,
            CASE WHEN count(*) = count(currency) AND count(DISTINCT currency) = 1
                 THEN min(currency) END AS currency
-    FROM src_meta_ads.accounts
+    FROM {dataset}.accounts
     GROUP BY 1
 ), spend AS (
     SELECT CAST(i.date AS VARCHAR) AS day, CAST(i.account_id AS VARCHAR) AS account_id, i.spend,
            (SELECT sum(CAST(json_extract_string(v.value, 'value') AS DECIMAL(18,4)))
             FROM json_each(i.action_values) AS v
             WHERE json_extract_string(v.value, 'action_type') = 'purchase') AS revenue
-    FROM src_meta_ads.insights AS i
+    FROM {dataset}.insights AS i
 )
 SELECT s.day, a.currency, CAST(sum(s.spend) * 10000 AS BIGINT),
        CAST(sum(s.revenue) * 10000 AS BIGINT), count(*)
@@ -720,22 +723,43 @@ const GOOGLE_SPEND: &str = "WITH accounts AS (
     SELECT CAST(id AS VARCHAR) AS customer_id,
            CASE WHEN count(*) = count(currency_code) AND count(DISTINCT currency_code) = 1
                 THEN min(currency_code) END AS currency
-    FROM src_google_ads.accounts
+    FROM {dataset}.accounts
     GROUP BY 1
 )
 SELECT CAST(s.date AS VARCHAR), a.currency, CAST(round(sum(s.cost_micros) / 100.0) AS BIGINT),
        CAST(sum(CAST(s.conversions_value AS DECIMAL(18,4))) * 10000 AS BIGINT), count(*)
-FROM src_google_ads.campaign_stats AS s
+FROM {dataset}.campaign_stats AS s
 LEFT JOIN accounts AS a ON a.customer_id = CAST(s.customer_id AS VARCHAR)
 GROUP BY 1, 2
 ORDER BY 1 NULLS FIRST, 2 NULLS FIRST";
 
-/// The commerce connector kinds the cockpit reads, by dataset.
-const KPI_KINDS: [(&str, &str); 3] = [
-    ("shopify", "src_shopify"),
-    ("meta_ads", "src_meta_ads"),
-    ("google_ads", "src_google_ads"),
-];
+/// The commerce connector kinds the cockpit reads.
+const KPI_KINDS: [&str; 3] = ["shopify", "meta_ads", "google_ads"];
+
+/// The KPI kind of a connector, chosen by its provider, never by its dataset name.
+fn kpi_kind(provider: &str) -> Option<&'static str> {
+    match provider {
+        "shopify" | "shopify_bulk" => Some("shopify"),
+        "meta_ads" => Some("meta_ads"),
+        "google_ads" => Some("google_ads"),
+        _ => None,
+    }
+}
+
+/// Fill `{dataset}` in a KPI template with the connector's double-quoted `dataset_name`.
+/// Anything but a plain ASCII SQL identifier is refused, never spliced into SQL.
+fn dataset_sql(template: &str, dataset: &str) -> Result<String, String> {
+    let mut bytes = dataset.bytes();
+    let valid = dataset.len() <= 128
+        && bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid {
+        return Err("connector dataset_name is not a valid SQL identifier".to_owned());
+    }
+    Ok(template.replace("{dataset}", &format!("\"{dataset}\"")))
+}
 
 type StudioResult = Vec<Vec<duckdb::types::Value>>;
 
@@ -749,6 +773,7 @@ enum KpiSource {
 struct KpiOutcome {
     kind: &'static str,
     connector: String,
+    dataset: String,
     source: KpiSource,
 }
 
@@ -911,16 +936,16 @@ impl AdMoney {
     }
 }
 
-/// One advertising connector's spend and attributed revenue, kept per verified account
-/// currency. Rows whose account currency is unmatched, blank or malformed stay apart.
+/// One advertising connector's spend and attributed revenue, kept per verified ISO account
+/// currency. Rows whose account currency is unmatched, blank or malformed are only counted:
+/// their amounts are in unknown (possibly different) currencies, so they are never summed.
 struct AdChannel {
     kind: &'static str,
     connector: String,
     status: &'static str,
     reason: Option<String>,
     by_currency: std::collections::BTreeMap<String, AdMoney>,
-    unverified: Option<AdMoney>,
-    unverified_rows: i64,
+    unverified_rows: u64,
     daily: std::collections::BTreeMap<chrono::NaiveDate, i64>,
 }
 
@@ -932,7 +957,6 @@ impl AdChannel {
             status: "empty",
             reason: None,
             by_currency: Default::default(),
-            unverified: None,
             unverified_rows: 0,
             daily: Default::default(),
         };
@@ -947,20 +971,16 @@ impl AdChannel {
         for row in &rows {
             let spend = row.get(2).and_then(duck_int).unwrap_or(0);
             let revenue = row.get(3).and_then(duck_int);
-            match iso_currency(row.get(1)) {
-                Some(currency) => channel
-                    .by_currency
-                    .entry(currency)
-                    .or_default()
-                    .add(spend, revenue),
-                None => {
-                    channel
-                        .unverified
-                        .get_or_insert_with(AdMoney::default)
-                        .add(spend, revenue);
-                    channel.unverified_rows += row.get(4).and_then(duck_int).unwrap_or(1);
-                }
-            }
+            let Some(currency) = iso_currency(row.get(1)) else {
+                let rows = row.get(4).and_then(duck_int).unwrap_or(1);
+                channel.unverified_rows += u64::try_from(rows).unwrap_or(1).max(1);
+                continue;
+            };
+            channel
+                .by_currency
+                .entry(currency)
+                .or_default()
+                .add(spend, revenue);
             if let Some(day) = parse_day(row.first()) {
                 *channel.daily.entry(day).or_default() += spend;
             }
@@ -975,7 +995,7 @@ impl AdChannel {
     fn currency_status(&self) -> Option<&'static str> {
         if self.status != "ok" {
             None
-        } else if self.unverified.is_some() {
+        } else if self.unverified_rows > 0 {
             Some("incomplete")
         } else if self.by_currency.len() > 1 {
             Some("mixed")
@@ -1024,7 +1044,7 @@ impl AdChannel {
 
     fn json(&self) -> Value {
         let verified = self.verified();
-        let mut breakdown: Vec<Value> = self
+        let breakdown: Vec<Value> = self
             .by_currency
             .iter()
             .map(|(currency, m)| {
@@ -1035,13 +1055,6 @@ impl AdChannel {
                 })
             })
             .collect();
-        if let Some(m) = self.unverified {
-            breakdown.push(json!({
-                "currency": null, "spend": money(m.spend),
-                "attributed_revenue": m.revenue.map(money), "roas": null,
-                "rows": self.unverified_rows,
-            }));
-        }
         json!({
             "channel": self.kind, "connector": self.connector,
             "status": self.status, "reason": self.reason,
@@ -1049,6 +1062,7 @@ impl AdChannel {
             "currencies": self.by_currency.keys().collect::<Vec<_>>(),
             "currency_status": self.currency_status(),
             "by_currency": breakdown,
+            "unverified_row_count": self.unverified_rows,
             "spend": verified.map(|(_, m)| money(m.spend)),
             "attributed_revenue": verified.and_then(|(_, m)| m.revenue).map(money),
             "roas": verified.map_or(Value::Null, |(_, m)| ratio(m.revenue, Some(m.spend))),
@@ -1060,8 +1074,8 @@ fn source_json(kind: &str, connector: Option<&str>, status: &str, reason: Option
     json!({"kind": kind, "connector": connector, "status": status, "reason": reason})
 }
 
-/// Wrap the canonical ledger so every money column arrives as exact integer units.
-fn shopify_kpi_sql() -> String {
+/// Wrap the canonical ledger template so every money column arrives as exact integer units.
+fn shopify_kpi_template() -> String {
     format!(
         "SELECT CAST(event_date AS VARCHAR), currency, orders,
                 CAST(gross_sales * 10000 AS BIGINT), CAST(discounts * 10000 AS BIGINT),
@@ -1071,39 +1085,38 @@ fn shopify_kpi_sql() -> String {
     )
 }
 
+/// The KPI query of one connector kind, against that connector's own dataset.
+fn kpi_sql(kind: &str, dataset: &str) -> Result<String, String> {
+    match kind {
+        "shopify" => dataset_sql(&shopify_kpi_template(), dataset),
+        "meta_ads" => dataset_sql(META_SPEND, dataset),
+        _ => dataset_sql(GOOGLE_SPEND, dataset),
+    }
+}
+
 /// Read every enabled Shopify, Meta Ads and Google Ads connector in parallel.
 fn studio_kpis(manifest: &StoreManifest) -> Value {
-    let shop_sql = shopify_kpi_sql();
     let jobs: Vec<(&'static str, &archway_data_manifest::ConnectorSpec)> = manifest
         .enabled_connectors()
-        .filter_map(|c| {
-            KPI_KINDS
-                .iter()
-                .find(|(_, dataset)| c.dataset_name == *dataset)
-                .map(|(kind, _)| (*kind, c))
-        })
+        .filter_map(|c| kpi_kind(&c.provider).map(|kind| (kind, c)))
         .collect();
     let outcomes = std::thread::scope(|scope| {
         let handles: Vec<_> = jobs
             .iter()
             .map(|&(kind, connector)| {
-                let shop_sql = shop_sql.as_str();
-                let handle = scope.spawn(move || {
-                    let queries: &[&str] = match kind {
-                        "shopify" => &[shop_sql],
-                        "meta_ads" => &[META_SPEND],
-                        _ => &[GOOGLE_SPEND],
-                    };
-                    kpi_source(manifest, connector, queries)
+                let handle = scope.spawn(move || match kpi_sql(kind, &connector.dataset_name) {
+                    Ok(sql) => kpi_source(manifest, connector, &[sql.as_str()]),
+                    Err(reason) => KpiSource::Failed(reason),
                 });
-                (kind, connector.name.clone(), handle)
+                (kind, connector, handle)
             })
             .collect();
         handles
             .into_iter()
             .map(|(kind, connector, handle)| KpiOutcome {
                 kind,
-                connector,
+                connector: connector.name.clone(),
+                dataset: connector.dataset_name.clone(),
                 source: handle
                     .join()
                     .unwrap_or_else(|_| KpiSource::Failed("KPI worker failed".to_owned())),
@@ -1129,6 +1142,7 @@ fn assemble_kpis(outcomes: Vec<KpiOutcome>) -> Value {
         let KpiOutcome {
             kind,
             connector,
+            dataset,
             source,
         } = outcome;
         if let KpiSource::Failed(reason) = &source {
@@ -1136,7 +1150,12 @@ fn assemble_kpis(outcomes: Vec<KpiOutcome>) -> Value {
         }
         let (status, reason) = if kind == "shopify" {
             shop_configured = true;
-            preset_connector.get_or_insert_with(|| connector.clone());
+            if !matches!(source, KpiSource::Failed(_)) && preset_connector.is_none() {
+                // A preset is only offered against a dataset that was read as the KPIs were.
+                preset_connector = dataset_sql(SHOPIFY_DAILY_SALES_SQL, &dataset)
+                    .ok()
+                    .map(|sql| (connector.clone(), sql));
+            }
             match &source {
                 KpiSource::Failed(reason) => {
                     shop_failed = true;
@@ -1160,7 +1179,7 @@ fn assemble_kpis(outcomes: Vec<KpiOutcome>) -> Value {
         );
         statuses.push((connector, status));
     }
-    for (kind, _) in KPI_KINDS {
+    for kind in KPI_KINDS {
         let configured = match kind {
             "shopify" => shop_configured,
             _ => ads.iter().any(|ad| ad.kind == kind),
@@ -1340,10 +1359,10 @@ fn assemble_kpis(outcomes: Vec<KpiOutcome>) -> Value {
     };
 
     let presets: Vec<Value> = preset_connector
-        .map(|connector| {
+        .map(|(connector, sql)| {
             json!({
                 "id": "daily_net_sales", "label": "Daily net sales",
-                "connector": connector, "sql": SHOPIFY_DAILY_SALES_SQL,
+                "connector": connector, "sql": sql,
             })
         })
         .into_iter()
@@ -1879,6 +1898,7 @@ mod tests {
         KpiOutcome {
             kind,
             connector: connector.to_owned(),
+            dataset: format!("src_{kind}"),
             source,
         }
     }
@@ -1964,8 +1984,13 @@ mod tests {
                 assert_eq!(k["totals"]["ad_spend"], Value::Null);
                 assert_eq!(k["totals"]["blended_roas"], Value::Null);
                 assert_eq!(k["totals"]["mer"], Value::Null);
-                assert_eq!(channel["by_currency"][1]["currency"], Value::Null);
-                assert_eq!(channel["by_currency"][1]["spend"], 5.0);
+                assert_eq!(
+                    channel["by_currency"],
+                    json!([{
+                        "currency": "USD", "spend": 10.0, "attributed_revenue": 20.0, "roas": 2.0,
+                    }])
+                );
+                assert_eq!(channel["unverified_row_count"], 1);
             }
         }
 
@@ -1988,6 +2013,129 @@ mod tests {
                 .unwrap()
                 .contains("multiple account currencies")
         );
+    }
+
+    #[test]
+    fn unverified_ad_rows_are_counted_never_summed_across_unknown_currencies() {
+        let mut unmatched = ad_row("2026-01-02", None, 70_000);
+        unmatched[4] = duckdb::types::Value::BigInt(3);
+        let mut blank = ad_row("2026-01-03", Some("  "), 90_000);
+        blank[4] = duckdb::types::Value::BigInt(2);
+        let rows = vec![
+            ad_row("2026-01-01", Some("USD"), 100_000),
+            unmatched,
+            blank,
+            ad_row("2026-01-04", Some("EURO"), 40_000),
+        ];
+        let source = KpiSource::Loaded(vec![rows]);
+        let k = assemble_kpis(vec![usd_shop(), outcome("google_ads", "gads", source)]);
+        let channel = &k["channels"][0];
+        assert_eq!(channel["currency_status"], "incomplete", "{channel}");
+        assert_eq!(channel["unverified_row_count"], 6, "{channel}");
+        // Only verified ISO currencies have amounts; unknown ones are never a subtotal.
+        assert_eq!(
+            channel["by_currency"],
+            json!([{"currency": "USD", "spend": 10.0, "attributed_revenue": 20.0, "roas": 2.0}])
+        );
+        assert_eq!(channel["currencies"], json!(["USD"]));
+        assert!(!channel.to_string().contains("unknown"), "{channel}");
+        for key in ["spend", "attributed_revenue", "roas", "currency"] {
+            assert_eq!(channel[key], Value::Null, "{key}");
+        }
+        assert_eq!(k["totals"]["ad_spend"], Value::Null);
+        assert_eq!(k["totals"]["google_ads_spend"], Value::Null);
+        let reason = k["ad_spend_unavailable_reason"].as_str().unwrap();
+        assert!(reason.contains("gads has 6 spend row(s)"), "{reason}");
+    }
+
+    #[test]
+    fn commerce_connectors_are_chosen_by_provider_and_read_their_own_dataset() {
+        assert_eq!(kpi_kind("shopify"), Some("shopify"));
+        assert_eq!(kpi_kind("shopify_bulk"), Some("shopify"));
+        assert_eq!(kpi_kind("meta_ads"), Some("meta_ads"));
+        assert_eq!(kpi_kind("google_ads"), Some("google_ads"));
+        for other in [
+            "klaviyo",
+            "stripe",
+            "rest_source",
+            "src_shopify",
+            "Shopify",
+            "",
+        ] {
+            assert_eq!(kpi_kind(other), None, "{other}");
+        }
+        for (kind, table) in [
+            ("shopify", "\"shopify_raw\".orders"),
+            ("meta_ads", "\"shopify_raw\".insights"),
+            ("google_ads", "\"shopify_raw\".campaign_stats"),
+        ] {
+            let sql = kpi_sql(kind, "shopify_raw").unwrap();
+            assert!(sql.contains(table), "{kind}: {sql}");
+            assert!(
+                !sql.contains("{dataset}") && !sql.contains("src_"),
+                "{kind}"
+            );
+        }
+        assert!(kpi_sql("google_ads", "_x9").is_ok());
+        assert!(kpi_sql("google_ads", &"a".repeat(128)).is_ok());
+        for bad in [
+            "",
+            "9lives",
+            "has space",
+            "quo\"te",
+            "semi;colon",
+            "dotted.name",
+            "dash-name",
+            "é",
+            &"a".repeat(129),
+        ] {
+            let err = kpi_sql("google_ads", bad).unwrap_err();
+            assert!(err.contains("not a valid SQL identifier"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_refused_dataset_name_is_a_failed_source_that_makes_the_kpis_partial() {
+        let source = match kpi_sql("google_ads", "bad name") {
+            Ok(_) => panic!("an invalid dataset name was accepted"),
+            Err(reason) => KpiSource::Failed(reason),
+        };
+        let k = assemble_kpis(vec![usd_shop(), outcome("google_ads", "gads", source)]);
+        assert_eq!(k["status"], "partial", "{k}");
+        assert_eq!(k["failed_sources"], json!(["gads"]));
+        assert_eq!(k["sources"]["gads"]["status"], "failed");
+        assert_eq!(k["totals"]["net_sales"], 100.0);
+        assert_eq!(k["totals"]["ad_spend"], Value::Null);
+    }
+
+    #[test]
+    fn order_edit_proration_divides_decimals_exactly_with_ties_to_even() {
+        // The same expression `fct_shopify_financial_events` uses, never a DOUBLE division.
+        assert!(
+            SHOPIFY_DAILY_SALES_SQL
+                .contains("decimal_division(discount * edit_units, quantity, 4)")
+        );
+        assert!(
+            SHOPIFY_DAILY_SALES_SQL.contains("decimal_division(tax * edit_units, quantity, 4)")
+        );
+        assert!(!SHOPIFY_DAILY_SALES_SQL.contains("/ quantity"));
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        let divide = |numerator: &str, quantity: i32| -> String {
+            db.query_row(
+                &format!(
+                    "SELECT CAST(decimal_division(CAST({numerator} AS DECIMAL(18,4)), \
+                     CAST({quantity} AS INTEGER), 4) AS VARCHAR)"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(divide("0.0005", 2), "0.0002");
+        assert_eq!(divide("-0.0005", 2), "-0.0002");
+        assert_eq!(divide("0.0015", 2), "0.0008");
+        assert_eq!(divide("1.0005", 2), "0.5002");
+        assert_eq!(divide("-6", 3), "-2.0000");
     }
 
     #[test]

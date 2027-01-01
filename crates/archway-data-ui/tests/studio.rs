@@ -534,16 +534,33 @@ fn studio_page_surfaces_partial_data_currency_estimates_and_exact_integers() {
         assert!(STUDIO_HTML.contains(needle), "page lacks {needle}");
     }
     assert!(!STUDIO_HTML.contains(".join(\"/\")"));
+    // Rows without a valid account currency are counted, never shown as a summed amount.
+    for needle in [
+        "unverified_row_count",
+        " rows omitted (missing valid currency)",
+        "typeof b.currency === \"string\"",
+    ] {
+        assert!(STUDIO_HTML.contains(needle), "page lacks {needle}");
+    }
+    assert!(!STUDIO_HTML.contains("in an unknown currency"));
     // Every money preset groups by currency.
     for needle in [
         "GROUP BY l.title, o.currency",
         "NOT coalesce(o.test, false)",
         "NOT coalesce(l.gift_card, false)",
-        "ON s.customer_id = a.id",
         "GROUP BY s.ad_network_type, a.currency_code",
     ] {
         assert!(STUDIO_HTML.contains(needle), "page lacks {needle}");
     }
+    // Channel performance joins only accounts with one non-blank currency, so an unmatched
+    // account is never grouped under NULL and a conflicting account never duplicates spend.
+    for needle in [
+        "SELECT id, min(upper(trim(currency_code))) AS currency_code\\n  FROM src_google_ads.accounts\\n  GROUP BY id\\n  HAVING count(DISTINCT upper(trim(currency_code))) = 1\\n     AND min(upper(trim(currency_code))) <> ''",
+        "INNER JOIN accounts AS a ON s.customer_id = a.id",
+    ] {
+        assert!(STUDIO_HTML.contains(needle), "page lacks {needle}");
+    }
+    assert!(!STUDIO_HTML.contains("LEFT JOIN (SELECT DISTINCT id, currency_code"));
     // No client-side copy of an order-dated net sales query remains.
     assert!(!STUDIO_HTML.contains("sum(current_subtotal_price)"));
     assert!(!STUDIO_HTML.contains("WHERE currency = 'USD'"));

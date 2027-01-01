@@ -147,7 +147,7 @@ td.num{text-align:right}
     { label: "Top products", connector: "shopify", sql:
       "SELECT l.title AS product_title,\n       o.currency,\n       sum(l.quantity) AS units,\n       sum(l.price * l.quantity) AS gross_revenue\nFROM src_shopify.order_line_items AS l\nJOIN src_shopify.orders AS o ON o.id = l.order_id\nWHERE NOT coalesce(l.gift_card, false)\n  AND NOT coalesce(o.test, false)\nGROUP BY l.title, o.currency\nORDER BY o.currency, gross_revenue DESC\nLIMIT 10" },
     { label: "Channel performance", connector: "google_ads", sql:
-      "SELECT coalesce(s.ad_network_type, 'UNKNOWN') AS channel,\n       a.currency_code,\n       round(sum(s.cost_micros) / 1e6, 2) AS spend,\n       round(sum(CAST(s.conversions_value AS DOUBLE)), 2) AS conversion_value,\n       round(sum(CAST(s.conversions_value AS DOUBLE)) / nullif(sum(s.cost_micros) / 1e6, 0), 2) AS roas\nFROM src_google_ads.campaign_stats AS s\nLEFT JOIN (SELECT DISTINCT id, currency_code FROM src_google_ads.accounts) AS a\n  ON s.customer_id = a.id\nGROUP BY s.ad_network_type, a.currency_code\nORDER BY a.currency_code, spend DESC" },
+      "-- Only accounts with exactly one non-blank currency: unmatched accounts are left out,\n-- never grouped under a NULL currency, and conflicting rows never duplicate spend.\nWITH accounts AS (\n  SELECT id, min(upper(trim(currency_code))) AS currency_code\n  FROM src_google_ads.accounts\n  GROUP BY id\n  HAVING count(DISTINCT upper(trim(currency_code))) = 1\n     AND min(upper(trim(currency_code))) <> ''\n)\nSELECT coalesce(s.ad_network_type, 'UNKNOWN') AS channel,\n       a.currency_code,\n       round(sum(s.cost_micros) / 1e6, 2) AS spend,\n       round(sum(CAST(s.conversions_value AS DOUBLE)), 2) AS conversion_value,\n       round(sum(CAST(s.conversions_value AS DOUBLE)) / nullif(sum(s.cost_micros) / 1e6, 0), 2) AS roas\nFROM src_google_ads.campaign_stats AS s\nINNER JOIN accounts AS a ON s.customer_id = a.id\nGROUP BY s.ad_network_type, a.currency_code\nORDER BY a.currency_code, spend DESC" },
     { label: "shopify_fivetran.order", connector: "shopify", sql:
       "SELECT id, name, created_at, currency, subtotal_price,\n       current_subtotal_price, financial_status\nFROM shopify_fivetran.\"order\"\nORDER BY created_at\nLIMIT 25" }
   ];
@@ -222,9 +222,13 @@ td.num{text-align:right}
   function channelSpend(c) {
     if (c.status === "failed") { return "failed"; }
     if (c.currency_status === "verified") { return amount(c.spend, c.currency); }
-    var parts = (Array.isArray(c.by_currency) ? c.by_currency : []).map(function (b) {
-      return amount(b.spend, b.currency || "in an unknown currency");
-    });
+    // Rows without a valid account currency are only counted: amounts in unknown
+    // currencies are never added together.
+    var parts = (Array.isArray(c.by_currency) ? c.by_currency : []).filter(function (b) {
+      return b && typeof b.currency === "string";
+    }).map(function (b) { return amount(b.spend, b.currency); });
+    var omitted = Number(c.unverified_row_count) || 0;
+    if (omitted > 0) { parts.push(int.format(omitted) + " rows omitted (missing valid currency)"); }
     return (parts.length ? parts.join(" and ") : "-") + (c.currency_status === "mixed" ? " (mixed currencies, not combined)" : " (account currency incomplete, not combined)");
   }
 

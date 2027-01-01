@@ -787,10 +787,7 @@ fn demo_open_serves_the_studio_cockpit_read_only() {
             "shopify",
             "SELECT l.title AS product_title, o.currency, sum(l.quantity) AS units, sum(l.price * l.quantity) AS gross_revenue FROM src_shopify.order_line_items AS l JOIN src_shopify.orders AS o ON o.id = l.order_id WHERE NOT coalesce(l.gift_card, false) AND NOT coalesce(o.test, false) GROUP BY l.title, o.currency ORDER BY o.currency, gross_revenue DESC LIMIT 10",
         ),
-        (
-            "google_ads",
-            "SELECT coalesce(s.ad_network_type, 'UNKNOWN') AS channel, a.currency_code, round(sum(s.cost_micros) / 1e6, 2) AS spend, round(sum(CAST(s.conversions_value AS DOUBLE)), 2) AS conversion_value, round(sum(CAST(s.conversions_value AS DOUBLE)) / nullif(sum(s.cost_micros) / 1e6, 0), 2) AS roas FROM src_google_ads.campaign_stats AS s LEFT JOIN (SELECT DISTINCT id, currency_code FROM src_google_ads.accounts) AS a ON s.customer_id = a.id GROUP BY s.ad_network_type, a.currency_code ORDER BY a.currency_code, spend DESC",
-        ),
+        ("google_ads", channel_performance_preset().as_str()),
         (
             "shopify",
             "SELECT id, name, created_at, currency, subtotal_price, current_subtotal_price, financial_status FROM shopify_fivetran.\"order\" ORDER BY created_at LIMIT 25 -- preview",
@@ -1196,6 +1193,26 @@ fn studio_kpis_use_event_dated_accounting_per_currency() {
     stop(ui);
 }
 
+/// The page's own Channel performance preset, unescaped from its JavaScript string literal.
+fn channel_performance_preset() -> String {
+    let page = archway_data_ui::studio::STUDIO_HTML;
+    let literal = page
+        .split_once("{ label: \"Channel performance\", connector: \"google_ads\", sql:")
+        .unwrap()
+        .1
+        .trim_start()
+        .strip_prefix('"')
+        .unwrap()
+        .split_once("\" }")
+        .unwrap()
+        .0;
+    assert!(
+        !literal.replace("\\n", "").contains('\\'),
+        "unexpected escape"
+    );
+    literal.replace("\\n", "\n")
+}
+
 fn channel<'a>(k: &'a Value, connector: &str) -> &'a Value {
     k["channels"]
         .as_array()
@@ -1279,8 +1296,9 @@ fn studio_combines_ad_spend_only_in_the_verified_shopify_currency() {
     let google = channel(&blank, "google_ads");
     assert_eq!(google["currency_status"], "incomplete");
     assert_eq!(google["spend"], Value::Null);
-    assert_eq!(google["by_currency"][0]["currency"], Value::Null);
-    assert_eq!(google["by_currency"][0]["rows"], 30);
+    // Rows without a valid currency are only counted, never summed into a subtotal.
+    assert_eq!(google["by_currency"], serde_json::json!([]), "{google}");
+    assert_eq!(google["unverified_row_count"], 30);
 
     // Spend rows with no matching account are unverified too, for both networks.
     let unmatched = check(
@@ -1296,13 +1314,9 @@ fn studio_combines_ad_spend_only_in_the_verified_shopify_currency() {
         assert_eq!(c["currency_status"], "incomplete", "{c}");
         assert_eq!(c["spend"], Value::Null, "{c}");
         assert_eq!(c["currencies"], serde_json::json!(["USD"]), "{c}");
-        let unknown = c["by_currency"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|b| b["currency"].is_null())
-            .unwrap();
-        assert_eq!(unknown["rows"], 1, "{c}");
+        let split = c["by_currency"].as_array().unwrap();
+        assert!(split.iter().all(|b| b["currency"] == "USD"), "{c}");
+        assert_eq!(c["unverified_row_count"], 1, "{c}");
     }
 
     // Every row matched to one valid code (trimmed and upper-cased) combines again.
@@ -1389,6 +1403,168 @@ fn studio_inspects_every_enabled_ad_connector() {
     assert_eq!(k["failed_sources"], serde_json::json!([]));
     assert_eq!(k["totals"]["google_ads_spend"], 318.12);
     assert_eq!(k["totals"]["ad_spend"], 509.37);
+}
+
+#[test]
+fn studio_reads_a_commerce_connector_by_provider_from_its_own_dataset_name() {
+    let (_tmp, root) = demo_project();
+    let manifest = root.join(MANIFEST);
+    add_google_connector(&manifest, "gads_custom");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    for c in doc["connectors"].as_array_mut().unwrap() {
+        if c["name"] == "gads_custom" {
+            assert_eq!(c["provider"], "google_ads");
+            c["dataset_name"] = Value::String("custom_google_ads".to_owned());
+        }
+    }
+    fs::write(&manifest, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+    let custom = demo_db(&root, "gads_custom");
+
+    // Never synced, then a database without the connector's dataset: both fail loudly.
+    for present in [false, true] {
+        if present {
+            fs::copy(demo_db(&root, "google_ads"), &custom).unwrap();
+        }
+        let (ui, addr) = serve_ui(&root, &manifest);
+        let k = kpis(&addr);
+        stop(ui);
+        assert_eq!(k["status"], "partial", "{k}");
+        assert_eq!(k["failed_sources"], serde_json::json!(["gads_custom"]));
+        assert_eq!(k["sources"]["gads_custom"]["kind"], "google_ads");
+        assert_eq!(k["sources"]["gads_custom"]["status"], "failed");
+        assert_eq!(k["sources"]["google_ads"]["status"], "ok");
+        assert_eq!(k["totals"]["google_ads_spend"], Value::Null, "{k}");
+        assert_eq!(k["totals"]["ad_spend"], Value::Null);
+        assert_eq!(channel(&k, "gads_custom")["status"], "failed");
+    }
+
+    // The custom dataset (here with doubled costs) is what gets aggregated.
+    Connection::open(&custom)
+        .unwrap()
+        .execute_batch(
+            "CREATE SCHEMA custom_google_ads;
+             CREATE TABLE custom_google_ads.accounts AS SELECT * FROM src_google_ads.accounts;
+             CREATE TABLE custom_google_ads.campaign_stats AS
+                 SELECT * REPLACE (cost_micros * 2 AS cost_micros) FROM src_google_ads.campaign_stats;",
+        )
+        .unwrap();
+    let (ui, addr) = serve_ui(&root, &manifest);
+    let k = kpis(&addr);
+    stop(ui);
+    assert_eq!(k["status"], "ok", "{k}");
+    assert_eq!(k["failed_sources"], serde_json::json!([]));
+    assert_eq!(channel(&k, "gads_custom")["spend"], 318.12, "{k}");
+    assert_eq!(channel(&k, "google_ads")["spend"], 159.06);
+    assert_eq!(k["totals"]["google_ads_spend"], 477.18);
+    assert_eq!(k["totals"]["ad_spend"], 668.43);
+}
+
+#[test]
+fn channel_performance_preset_joins_only_single_currency_accounts() {
+    let (_tmp, root) = demo_project();
+    // Account 2 has conflicting currency rows, account 3 only a blank one and 999 none.
+    edit_db(
+        &root,
+        "google_ads",
+        "INSERT INTO src_google_ads.accounts (_archway_pk, id, currency_code) VALUES
+             ('2a', 2, 'USD'), ('2b', 2, 'EUR'), ('3', 3, '  '), ('4a', 4, 'gbp'), ('4b', 4, ' GBP ');
+         UPDATE src_google_ads.campaign_stats SET customer_id = 2 WHERE date <= DATE '2026-01-05';
+         UPDATE src_google_ads.campaign_stats SET customer_id = 3
+             WHERE date > DATE '2026-01-05' AND date <= DATE '2026-01-10';
+         UPDATE src_google_ads.campaign_stats SET customer_id = 999
+             WHERE date > DATE '2026-01-10' AND date <= DATE '2026-01-15';
+         UPDATE src_google_ads.campaign_stats SET customer_id = 4
+             WHERE date > DATE '2026-01-15' AND date <= DATE '2026-01-20';",
+    );
+    let expected = |filter: &str| -> Vec<Value> {
+        let db = Connection::open(demo_db(&root, "google_ads")).unwrap();
+        let mut stmt = db
+            .prepare(&format!(
+                "SELECT CAST(round(sum(cost_micros) / 1e6, 2) AS VARCHAR) FROM src_google_ads.campaign_stats \
+                 WHERE {filter}"
+            ))
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|v| Value::String(v.unwrap()))
+            .collect()
+    };
+    let usd = expected("customer_id = 1234567890");
+    let gbp = expected("customer_id = 4");
+    let (ui, addr) = serve_ui(&root, &root.join(MANIFEST));
+    let reply = studio_query(&addr, "google_ads", &channel_performance_preset());
+    stop(ui);
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let rows = reply.json()["rows"].as_array().unwrap().clone();
+    assert!(!rows.is_empty());
+    // Never a NULL currency group, never the conflicting account's EUR or duplicated spend.
+    let currencies: std::collections::BTreeSet<&str> =
+        rows.iter().map(|r| r[1].as_str().unwrap()).collect();
+    assert_eq!(currencies, ["GBP", "USD"].into_iter().collect(), "{rows:?}");
+    let total = |code: &str| -> f64 {
+        rows.iter()
+            .filter(|r| r[1] == code)
+            .map(|r| r[2].as_f64().unwrap())
+            .sum()
+    };
+    let parse = |v: &[Value]| v[0].as_str().unwrap().parse::<f64>().unwrap();
+    assert!(
+        (total("USD") - parse(&usd)).abs() < 0.05,
+        "{rows:?} vs {usd:?}"
+    );
+    assert!(
+        (total("GBP") - parse(&gbp)).abs() < 0.05,
+        "{rows:?} vs {gbp:?}"
+    );
+}
+
+#[test]
+fn studio_order_edit_proration_rounds_half_to_even_like_the_model() {
+    let (_tmp, root) = demo_project();
+    edit_db(
+        &root,
+        "shopify",
+        &format!(
+            "{SHOPIFY_EVENTS_FIXTURE}
+            -- Order 7: one of 2 units removed; its 0.0005 line discount prorates to a tie.
+            -- Order 8 (tax inclusive): one of 2 units removed; 1.0005 tax prorates to a tie.
+            INSERT INTO src_shopify.orders (_archway_pk, id, currency, created_at, processed_at,
+                updated_at, total_discounts, subtotal_price, test, taxes_included) VALUES
+                ('7', 7, 'USD', '2026-03-07 09:00:00+00', '2026-03-07 09:00:00+00',
+                 '2026-03-08 12:00:00+00', 0.0005, 2, false, false),
+                ('8', 8, 'USD', '2026-03-07 10:00:00+00', '2026-03-07 10:00:00+00',
+                 '2026-03-08 13:00:00+00', 0, 6, false, true);
+            INSERT INTO src_shopify.order_line_items (_archway_pk, id, order_id, price, quantity,
+                current_quantity, gift_card, tax_lines, discount_allocations, total_discount) VALUES
+                ('l7', 'l7', 7, 1, 2, 1, false, '[]', '[]', 0.0005),
+                ('l8', 'l8', 8, 3, 2, 1, false,
+                 '[{{\"priceSet\":{{\"shopMoney\":{{\"amount\":\"1.0005\"}}}}}}]', '[]', 0);"
+        ),
+    );
+    let (ui, addr) = serve_ui(&root, &root.join(MANIFEST));
+    let k = kpis(&addr);
+    // decimal_division(-0.0005, 2, 4) = -0.0002 and decimal_division(-1.0005, 2, 4) = -0.5002
+    // (ties to even), so the edits are -1 + 0.0002 and -3 + 0.5002: -3.4996 in total.
+    assert_eq!(k["totals"]["order_edits"], -3.4996, "{}", k["totals"]);
+    let daily = k["daily"].as_array().unwrap();
+    let edits = daily.iter().find(|d| d["date"] == "2026-03-08").unwrap();
+    assert_eq!(edits["order_edits"], -3.4996, "{edits}");
+    assert_eq!(edits["net_sales"], -3.4996, "{edits}");
+
+    let preset = k["presets"][0]["sql"].as_str().unwrap().to_owned();
+    let rows = studio_query(&addr, "shopify", &preset);
+    stop(ui);
+    assert_eq!(rows.code, 200, "{}", rows.body);
+    let rows = rows.json();
+    let day = rows["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r[0] == "2026-03-08" && r[1] == "USD")
+        .unwrap()
+        .clone();
+    assert_eq!(day[5], "-3.4996", "{day}");
+    assert_eq!(day[7], "-3.4996", "{day}");
 }
 
 #[test]
