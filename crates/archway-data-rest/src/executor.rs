@@ -23,6 +23,7 @@ pub const DEFAULT_MAX_ASYNC_DOWNLOAD_BYTES: usize = 1024 * 1024 * 1024;
 
 /// `_archway_rest_state` rows named `backfill:<stream>` hold the highest cursor a backfill
 /// chunk loaded. Stream names are identifiers, so the prefix cannot collide with a stream.
+/// Epoch values are held with their unit (`sec:<raw>` or `ms:<raw>`, see [`held_tag`]).
 const BACKFILL_STATE_PREFIX: &str = "backfill:";
 
 /// An inclusive range of UTC calendar days for one historical backfill chunk.
@@ -687,7 +688,10 @@ impl RestSourceExecutor {
     /// was pruned when the range shrank). Promoting it would skip the days in between, so
     /// the call refuses with [`RestError::CoverageGap`] and changes nothing. Every held row
     /// is checked, including rows for streams since removed from the spec or no longer
-    /// incremental; an unparseable held cursor also refuses.
+    /// incremental, by the format its tag declares. An untagged integer outside the spec
+    /// must lie before the bound as both epoch seconds and epoch milliseconds; an
+    /// unparseable held cursor also refuses. A held cursor whose tag no longer matches its
+    /// stream's format is checked, then cleared without promotion.
     pub fn promote_backfill_cursors(
         spec: &RestSourceSpec,
         db_path: &Path,
@@ -710,26 +714,43 @@ impl RestSourceExecutor {
             stmt.query_map([BACKFILL_STATE_PREFIX], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<std::result::Result<_, _>>()?
         };
+        let bound = covered_through
+            .succ_opt()
+            .ok_or(RestError::Invalid("backfill window end out of range"))?
+            .and_time(chrono::NaiveTime::MIN)
+            .and_utc();
         let mut promotions = Vec::new();
         for (key, value) in &held {
             let name = &key[BACKFILL_STATE_PREFIX.len()..];
-            let value = value.as_deref().ok_or(RestError::CoverageGap)?;
+            let (tag, raw) = untag_held(value.as_deref().ok_or(RestError::CoverageGap)?);
             let inc = spec
                 .streams
                 .iter()
                 .find(|s| s.name == name)
                 .and_then(|s| s.incremental.as_ref());
             match inc {
-                Some(inc) => {
+                Some(inc) if tag.is_none_or(|format| format == inc.cursor_format) => {
                     let (_, limit) = coverage.bounds(inc.cursor_format)?;
-                    let cursor = inc.parse(value).map_err(|_| RestError::CoverageGap)?;
+                    let cursor = inc.parse(raw).map_err(|_| RestError::CoverageGap)?;
                     if cursor >= inc.parse(&limit)? {
                         return Err(RestError::CoverageGap);
                     }
-                    promotions.push((name, inc, value));
+                    promotions.push((name, inc, raw));
                 }
-                None if orphan_cursor_within(value, covered_through)? => {}
-                None => return Err(RestError::CoverageGap),
+                _ => {
+                    let formats = match tag {
+                        Some(format) => vec![format],
+                        None if raw.parse::<i64>().is_ok() => {
+                            vec![CursorFormat::EpochSeconds, CursorFormat::EpochMillis]
+                        }
+                        None => vec![CursorFormat::Iso8601],
+                    };
+                    for format in formats {
+                        if held_instant(format, raw)? >= bound {
+                            return Err(RestError::CoverageGap);
+                        }
+                    }
+                }
             }
         }
         let mut promoted = 0;
@@ -790,25 +811,39 @@ impl RestSourceExecutor {
     }
 }
 
-/// Whether a held cursor whose stream is no longer incremental in the spec lies before
-/// `covered_through + 1 day 00:00:00Z`. Without a declared format, an RFC 3339 value is a
-/// timestamp and an integer is epoch seconds, or epoch milliseconds from `1e11` (year
-/// 5138 in seconds) up. Anything else is unparseable and refuses.
-fn orphan_cursor_within(value: &str, covered_through: chrono::NaiveDate) -> Result<bool> {
-    let bound = covered_through
-        .succ_opt()
-        .ok_or(RestError::Invalid("backfill window end out of range"))?
-        .and_time(chrono::NaiveTime::MIN)
-        .and_utc();
-    if let Ok(time) = crate::spec::parse_iso_timestamp(value) {
-        return Ok(time < bound);
+/// The tag a held cursor of `format` carries, so its unit survives the spec that wrote it:
+/// `-86400000` is a 1967 instant in seconds but 1969-12-31 in milliseconds. RFC 3339
+/// timestamps describe themselves and are held raw. The live cursor is never tagged.
+fn held_tag(format: CursorFormat) -> &'static str {
+    match format {
+        CursorFormat::EpochSeconds => "sec:",
+        CursorFormat::EpochMillis => "ms:",
+        CursorFormat::Iso8601 | CursorFormat::String => "",
     }
-    let n: i64 = value.parse().map_err(|_| RestError::CoverageGap)?;
-    Ok(if n >= 100_000_000_000 {
-        n < bound.timestamp_millis()
-    } else {
-        n < bound.timestamp()
-    })
+}
+
+/// Split a held value into the epoch format its tag declares, if any, and the raw cursor.
+fn untag_held(value: &str) -> (Option<CursorFormat>, &str) {
+    for format in [CursorFormat::EpochSeconds, CursorFormat::EpochMillis] {
+        if let Some(raw) = value.strip_prefix(held_tag(format)) {
+            return (Some(format), raw);
+        }
+    }
+    (None, value)
+}
+
+/// The UTC instant of a held cursor read strictly as `format`; anything else refuses.
+fn held_instant(format: CursorFormat, raw: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    let epoch = || raw.parse::<i64>().ok();
+    match format {
+        CursorFormat::Iso8601 => crate::spec::parse_iso_timestamp(raw)
+            .ok()
+            .map(|time| time.to_utc()),
+        CursorFormat::EpochSeconds => epoch().and_then(|n| chrono::DateTime::from_timestamp(n, 0)),
+        CursorFormat::EpochMillis => epoch().and_then(chrono::DateTime::from_timestamp_millis),
+        CursorFormat::String => None,
+    }
+    .ok_or(RestError::CoverageGap)
 }
 
 fn state_table(db: &duckdb::Connection, dataset: &str) -> Result<String> {
@@ -832,12 +867,19 @@ fn hold_backfill_cursor(
 ) -> Result<()> {
     let inc = inc.ok_or(RestError::Database)?;
     let key = format!("{BACKFILL_STATE_PREFIX}{stream}");
-    if let Some(held) = loader::cursor(db, dataset, &key)?
-        && inc.parse(&held)? >= inc.parse(cursor)?
-    {
-        return Ok(());
+    if let Some(held) = loader::cursor(db, dataset, &key)? {
+        let keep = match untag_held(&held) {
+            (Some(format), raw) if format != inc.cursor_format => {
+                held_instant(format, raw)? >= held_instant(inc.cursor_format, cursor)?
+            }
+            (_, raw) => inc.parse(raw)? >= inc.parse(cursor)?,
+        };
+        if keep {
+            return Ok(());
+        }
     }
-    upsert_cursor(db, &state_table(db, dataset)?, &key, cursor)
+    let tagged = format!("{}{cursor}", held_tag(inc.cursor_format));
+    upsert_cursor(db, &state_table(db, dataset)?, &key, &tagged)
 }
 
 fn upsert_cursor(db: &duckdb::Connection, state: &str, stream: &str, cursor: &str) -> Result<()> {

@@ -453,7 +453,7 @@ async fn held_cursors_outside_the_spec_inside_coverage_are_cleared_on_promotion(
     let (spec, _temp, path) = held_beside_orphans(&[
         ("backfill:removed", "2026-01-02T23:59:59Z"),
         ("backfill:plain", "1767312000"),
-        ("backfill:gone_millis", "1767398399999"),
+        ("backfill:gone_millis", "ms:1767398399999"),
     ])
     .await;
     assert_eq!(held_rows(&path).len(), 4);
@@ -469,6 +469,76 @@ async fn held_cursors_outside_the_spec_inside_coverage_are_cleared_on_promotion(
     assert_eq!(cursor(&path, "plain"), None);
     assert!(held_rows(&path).is_empty());
     assert!(!RestSourceExecutor::has_held_backfill_cursors(&path, "raw").unwrap());
+}
+
+/// A database whose only held cursor is `value`, for a stream no longer in the spec.
+fn held_for_a_removed_stream(value: &str) -> (RestSourceSpec, tempfile::TempDir, PathBuf) {
+    let spec = source(
+        "http://127.0.0.1:9",
+        vec![stream("items", "since", "merge")],
+    );
+    let (temp, path) = database();
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+    assert_eq!(
+        RestSourceExecutor::promote_backfill_cursors(&spec, &path, "raw", epoch).unwrap(),
+        0
+    );
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO raw._archway_rest_state VALUES ('backfill:removed', ?, 'seed', 0)",
+            [value],
+        )
+        .unwrap();
+    (spec, temp, path)
+}
+
+#[test]
+fn a_removed_streams_held_epoch_cursor_is_read_by_its_tag_near_1970() {
+    let refuse = |value: &str, through: NaiveDate| {
+        let (spec, _temp, path) = held_for_a_removed_stream(value);
+        let err =
+            RestSourceExecutor::promote_backfill_cursors(&spec, &path, "raw", through).unwrap_err();
+        assert!(matches!(err, RestError::CoverageGap), "{value}: {err:?}");
+        assert_eq!(cursor(&path, "backfill:removed").as_deref(), Some(value));
+    };
+    let ymd = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+    // 1969-12-31T00:00:00Z in milliseconds lies past coverage ending 1969-12-30.
+    refuse("ms:-86400000", ymd(1969, 12, 30));
+    // Untagged, it is also a 1967 instant in seconds; either reading past coverage refuses.
+    refuse("-86400000", ymd(1969, 12, 30));
+    refuse("sec:not-a-number", ymd(1970, 1, 2));
+
+    // 1970-01-02T00:00:00Z in milliseconds lies inside coverage ending 1970-01-02.
+    let (spec, _temp, path) = held_for_a_removed_stream("ms:86400000");
+    assert_eq!(
+        RestSourceExecutor::promote_backfill_cursors(&spec, &path, "raw", ymd(1970, 1, 2)).unwrap(),
+        0
+    );
+    assert!(held_rows(&path).is_empty());
+    assert_eq!(cursor(&path, "removed"), None);
+}
+
+#[tokio::test]
+async fn epoch_cursors_are_held_with_their_unit_and_promoted_raw() {
+    // 2026-01-02T08:00:00Z in milliseconds.
+    let rows = json!([{"id": 1, "updated": 1_767_340_800_000_i64}]);
+    let (base, _) = serve(BTreeMap::from([("items", rows)]), BTreeMap::new()).await;
+    let mut items = stream("items", "since", "merge");
+    items["incremental"]["cursor_format"] = json!("epoch_millis");
+    let spec = source(&base, vec![items]);
+    let (_temp, path) = database();
+    sync(&spec, &path, Some((2, 2))).await.unwrap();
+    assert_eq!(
+        cursor(&path, "backfill:items").as_deref(),
+        Some("ms:1767340800000")
+    );
+    assert_eq!(
+        RestSourceExecutor::promote_backfill_cursors(&spec, &path, "raw", day(2)).unwrap(),
+        1
+    );
+    assert_eq!(cursor(&path, "items").as_deref(), Some("1767340800000"));
+    assert!(held_rows(&path).is_empty());
 }
 
 #[tokio::test]
