@@ -1,0 +1,342 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use archway_data_manifest::{connector_db_path, load_manifest};
+use duckdb::{AccessMode, Config, Connection};
+use serde_json::Value;
+
+const MANIFEST: &str = "store-manifest.json";
+
+fn cli(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_archway-data"));
+    cmd.current_dir(root).env_clear();
+    cmd
+}
+
+fn run(cmd: &mut Command) -> Value {
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{cmd:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1);
+    let value: Value = serde_json::from_str(&stdout).unwrap();
+    let mut sorted = value.clone();
+    sorted.sort_all_objects();
+    assert_eq!(value.to_string(), sorted.to_string());
+    value
+}
+
+fn query(db: &Connection, sql: &str) -> i64 {
+    db.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn offline_demo_syncs_publishes_and_reconciles_real_databases() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let result = run(cli(&root).args(["demo", "--dir", "."]));
+    assert_eq!(result["directory"], root.to_str().unwrap());
+    assert_eq!(
+        result["manifest_path"],
+        root.join(MANIFEST).to_str().unwrap()
+    );
+    assert!(result.get("ui_url").is_none());
+    let k = &result["kpis"];
+    assert_eq!(k["orders"], 24);
+    assert_eq!(k["gross_sales"], 1844.0);
+    assert_eq!(k["discounts"], 43.0);
+    assert_eq!(k["subtotal"], 1801.0);
+    assert_eq!(k["refunds"], 162.0);
+    assert_eq!(k["net_sales"], 1639.0);
+    assert_eq!(k["aov"], 68.29);
+    assert_eq!(k["meta_ads_spend"], 191.25);
+    assert_eq!(k["google_ads_spend"], 159.06);
+    assert_eq!(k["total_ad_spend"], 350.31);
+    assert_eq!(k["attributed_ad_revenue"], 1350.75);
+    assert_eq!(k["blended_roas"], 3.86);
+    assert_eq!(k["blended_mer"], 4.68);
+    for key in ["total_rows", "parquet_files", "sync_wall_ms"] {
+        assert!(k[key].as_f64().unwrap() > 0.0, "{key}");
+    }
+    assert_eq!(k["connectors_ok"], 5);
+    assert_eq!(k["reconcile_checks_passed"], 4);
+    assert_eq!(k["reconcile_status"], "ok");
+    assert_eq!(k["doctor_status"], result["doctor"]["status"]);
+    let manifest = load_manifest(&root.join(MANIFEST)).unwrap();
+    assert_eq!(manifest.enabled_connectors().count(), 5);
+    for dir in ["work", "state", "receipts", "sources", "lake"] {
+        assert_eq!(
+            fs::metadata(root.join(dir)).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    for connector in manifest.enabled_connectors() {
+        assert!(connector.required_env.is_empty());
+        let path = connector.spec_path.as_ref().unwrap();
+        let spec: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(spec["auth"]["type"], "none");
+        assert_eq!(
+            spec["base_url"],
+            format!("https://{}.demo.invalid", connector.name)
+        );
+        assert!(spec.get("vars").is_none());
+        assert_eq!(spec["compat_views"]["enabled"], true);
+        assert!(path.with_file_name("compat_views.sql").is_file());
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let path = connector_db_path(&manifest, connector).unwrap();
+        let db = Connection::open_with_flags(
+            path,
+            Config::default().access_mode(AccessMode::ReadOnly).unwrap(),
+        )
+        .unwrap();
+        let views = format!(
+            "SELECT count(*) FROM information_schema.views WHERE table_schema = '{}_fivetran'",
+            connector.name
+        );
+        assert!(query(&db, &views) > 0);
+        match connector.name.as_str() {
+            "shopify" => {
+                assert_eq!(
+                    query(
+                        &db,
+                        "SELECT count(*) FROM shopify_fivetran.discount_allocation"
+                    ),
+                    6
+                );
+                assert_eq!(
+                    query(&db, r#"SELECT count(*) FROM shopify_fivetran."order""#),
+                    24
+                );
+                assert_eq!(
+                    query(&db, "SELECT count(*) FROM src_shopify.order_line_refunds"),
+                    3
+                );
+                assert_eq!(query(&db, "SELECT count(*) FROM src_shopify.customers"), 12);
+            }
+            "klaviyo" => assert_eq!(query(&db, "SELECT count(*) FROM src_klaviyo.profiles"), 12),
+            "meta_ads" => assert_eq!(
+                query(
+                    &db,
+                    "SELECT count(DISTINCT date) FROM src_meta_ads.insights"
+                ),
+                30
+            ),
+            "google_ads" => assert_eq!(
+                query(
+                    &db,
+                    "SELECT count(DISTINCT date) FROM src_google_ads.campaign_stats"
+                ),
+                30
+            ),
+            "stripe" => assert_eq!(
+                query(
+                    &db,
+                    "SELECT sum(amount - amount_refunded)::BIGINT FROM src_stripe.charges"
+                ),
+                175900
+            ),
+            other => panic!("unexpected connector {other}"),
+        }
+    }
+    let orders = root.join("lake/shopify/orders/**/*.parquet");
+    let published: i64 = Connection::open_in_memory()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM read_parquet(?)",
+            [orders.to_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(published, 24);
+    let doctor = run(cli(&root).args(["doctor", "--manifest", MANIFEST]));
+    assert_eq!(doctor["summary"]["fail"], 0);
+    for check in doctor["checks"].as_array().unwrap() {
+        if check["name"] != "disk" {
+            assert_eq!(check["status"], "ok", "{check}");
+        }
+    }
+    assert_eq!(
+        run(cli(&root).args(["reconcile", "--manifest", MANIFEST]))["status"],
+        "ok"
+    );
+    assert_eq!(
+        run(cli(&root).args(["healthcheck", "--manifest", MANIFEST]))["status"],
+        "healthy"
+    );
+    assert_eq!(
+        run(cli(&root)
+            .arg("healthcheck")
+            .env("ARCHWAY_SYNC_MANIFEST", root.join(MANIFEST)))["status"],
+        "healthy"
+    );
+
+    // A real change in the raw database must break the independent reference check.
+    let path = connector_db_path(&manifest, manifest.connector("shopify").unwrap()).unwrap();
+    Connection::open(path)
+        .unwrap()
+        .execute_batch("UPDATE src_shopify.orders SET subtotal_price = subtotal_price + 1")
+        .unwrap();
+    let mismatch = cli(&root)
+        .args(["reconcile", "--manifest", MANIFEST])
+        .output()
+        .unwrap();
+    assert_eq!(mismatch.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&mismatch.stdout).unwrap();
+    assert_eq!(report["status"], "mismatch");
+    assert!(
+        !cli(&root)
+            .args(["demo", "--dir", "."])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    fs::write(root.join("unrelated.txt"), "keep").unwrap();
+    let fresh = run(cli(&root).args(["demo", "--dir", ".", "--force"]));
+    assert_eq!(fresh["kpis"]["net_sales"], k["net_sales"]);
+    assert_eq!(fresh["kpis"]["parquet_files"], k["parquet_files"]);
+    assert_eq!(fs::read_dir(root.join("receipts")).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_to_string(root.join("unrelated.txt")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn force_refuses_symlinked_paths_and_unrelated_projects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("existing")).unwrap();
+    fs::create_dir(root.join("existing/work")).unwrap();
+    fs::write(root.join("existing/work/data"), "keep").unwrap();
+    symlink(root.join("existing"), root.join("link")).unwrap();
+    symlink(root.join("existing/work"), root.join("lake")).unwrap();
+    for dir in ["link/subdir", "existing", "."] {
+        assert!(
+            !cli(&root)
+                .args(["demo", "--dir", dir, "--force"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    assert!(!root.join("existing/subdir").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("existing/work/data")).unwrap(),
+        "keep"
+    );
+    assert!(
+        !cli(&root)
+            .args(["demo", "--serve", "--addr", "0.0.0.0:0"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!root.join("archway-demo").exists());
+}
+
+struct Dashboard(Child);
+
+impl Drop for Dashboard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn get(addr: &str, path: &str) -> Value {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{path} {response}");
+    serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+#[test]
+fn demo_serves_live_dashboard_until_sigterm() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut server = Dashboard(
+        cli(&root)
+            .args(["demo", "--serve", "--addr", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(server.0.stdout.take().unwrap()).lines();
+    let summary: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    let addr = summary["ui_url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("http://")
+        .unwrap();
+    assert_eq!(get(addr, "/healthz")["status"], "healthy");
+    let overview = get(addr, "/api/overview");
+    assert_eq!(overview["status"], "healthy");
+    assert!(!overview["recent_runs"].as_array().unwrap().is_empty());
+    let connectors = overview["connectors"].as_array().unwrap();
+    assert_eq!(connectors.len(), 5);
+    for row in connectors {
+        assert_eq!(row["last_sync_status"], "ok");
+        assert!(row["schema_drift"].is_object());
+        assert_eq!(
+            row["publish_targets"][0]["destination_kind"],
+            "parquet_lake"
+        );
+        if matches!(row["name"].as_str(), Some("shopify" | "meta_ads")) {
+            assert_eq!(row["last_parity_status"], "ok");
+        }
+    }
+    let receipts = get(addr, "/api/receipts");
+    let receipt = &receipts["receipts"][0];
+    assert_eq!(receipt["schema"], "archway.sync-receipt/1");
+    let publishes = receipt["publishes"].as_array().unwrap();
+    assert_eq!(publishes.len(), 5);
+    assert!(
+        publishes
+            .iter()
+            .all(|p| p["ok"] == true && p["rows_exported"].as_u64().unwrap() > 0)
+    );
+    let raw = root
+        .join("archway-demo/receipts")
+        .join(receipt["run_id"].as_str().unwrap())
+        .join("summary.json");
+    let doc: Value = serde_json::from_slice(&fs::read(raw).unwrap()).unwrap();
+    for row in doc["connectors"].as_array().unwrap() {
+        assert_eq!(row["auto_publish"]["schema"], "archway.auto-publish/1");
+        assert_eq!(row["auto_publish"]["results"][0]["ok"], true);
+    }
+    assert_eq!(get(addr, "/api/doctor")["summary"]["fail"], 0);
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &server.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(server.0.wait().unwrap().success());
+    assert!(lines.next().is_none());
+}

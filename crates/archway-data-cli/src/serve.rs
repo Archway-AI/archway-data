@@ -72,6 +72,20 @@ pub fn ui(
     allow_non_loopback: bool,
 ) -> Result<i32, CliError> {
     let options = HealthOptions::from_env(env).map_err(CliError::failure)?;
+    let signal = dashboard(manifest, options, addr, allow_non_loopback, |local| {
+        listening("ui_listening", local);
+    })?;
+    stopped("ui", signal);
+    Ok(0)
+}
+
+pub(super) fn dashboard(
+    manifest: StoreManifest,
+    options: HealthOptions,
+    addr: SocketAddr,
+    allow_non_loopback: bool,
+    ready: impl FnOnce(SocketAddr),
+) -> Result<&'static str, CliError> {
     crate::runtime()?.block_on(async move {
         let mut signals = StopSignals::register()?;
         let listener = archway_data_ui::bind(addr, allow_non_loopback)
@@ -89,10 +103,8 @@ pub fn ui(
                 })
                 .await
         });
-        listening("ui_listening", local);
-        let signal = supervise("UI", task, stop_tx, signals.recv(), DRAIN_TIMEOUT).await?;
-        stopped("ui", signal);
-        Ok(0)
+        ready(local);
+        supervise("UI", task, stop_tx, signals.recv(), DRAIN_TIMEOUT).await
     })
 }
 

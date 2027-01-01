@@ -71,6 +71,7 @@ fn auto_publishes(doc: &Value, manifest: &StoreManifest) -> Vec<Value> {
                 Some(false) => json!({"status": "failed"}),
                 _ => continue,
             };
+            item["ok"] = json!(result["ok"].as_bool());
             item["connector_name"] = json!(connector.map(|c| &c.name));
             item["target_name"] = json!(target.map(|t| &t.name));
             publishes.push(item);

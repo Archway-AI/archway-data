@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod commands;
+mod demo;
 mod leases;
 mod migrate;
 mod native;
@@ -86,6 +87,8 @@ enum Command {
     Sources(commands::Commands),
     /// Convert a JSON or YAML inventory into a disabled, editable v2 project.
     Migrate(migrate::Args),
+    /// Sync 30 days of synthetic commerce data offline and report sales and ad spend.
+    Demo(demo::Args),
     /// Strictly validate an archway.sync-manifest/1 or /2 file.
     Validate {
         #[arg(long)]
@@ -380,6 +383,7 @@ fn run_exit(result: &Value) -> i32 {
 fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError> {
     match command {
         Command::Sources(cmd) => commands::run(cmd, env),
+        Command::Demo(args) => demo::run(args),
         Command::Migrate(args) => {
             print(&migrate::run(args).map_err(cli_error)?);
             Ok(0)
@@ -680,15 +684,15 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
 }
 
 /// Build a runtime + executor, run `f` against a writable orchestrator, then stop warm workers.
-fn with_orchestrator<F>(
+fn with_orchestrator<F, T>(
     manifest: &StoreManifest,
     env: &HashMap<String, String>,
     engine: EngineArgs,
     skip_unchanged: bool,
     f: F,
-) -> Result<i32, CliError>
+) -> Result<T, CliError>
 where
-    F: FnOnce(&Orchestrator<'_>) -> Result<i32, CliError>,
+    F: FnOnce(&Orchestrator<'_>) -> Result<T, CliError>,
 {
     let rt = runtime()?;
     let exec = {

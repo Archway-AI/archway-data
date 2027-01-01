@@ -402,7 +402,7 @@ async fn publish_inspection_excludes_payloads_and_diagnostics() {
     let outcomes = &batch["publishes"];
     assert_eq!(
         outcomes[0],
-        json!({"connector_name":"shop","target_name":"reporting",
+        json!({"connector_name":"shop","target_name":"reporting","ok":true,
         "destination_kind":"clickhouse","status":"ok","rows_exported":12,"wall_ms":15,
         "bytes_written":212,"table_count":1,"replayed":false})
     );
