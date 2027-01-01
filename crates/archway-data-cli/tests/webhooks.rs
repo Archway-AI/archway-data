@@ -1877,3 +1877,168 @@ fn a_symlinked_erasure_stage_is_unlinked_without_touching_its_target() {
     assert_targets_untouched("publish");
     assert_no_erasure_leftovers(&shop, "publish");
 }
+
+// ---------------------------------------------------------------------------------------
+// Wave 8B: `erasure verify-legacy-key` shares the native loader's strict recovery.
+
+/// `archway-data erasure verify-legacy-key` for customer 301 under [`LEGACY_SECRET`].
+fn verify_legacy_key_cli(shop: &Shop) -> (i32, String, String) {
+    run_archway(
+        &shop.args.manifest,
+        &[
+            "erasure",
+            "verify-legacy-key",
+            "--connector",
+            "shopify",
+            "--customer-id",
+            "301",
+        ],
+        &[("SHOPIFY_WEBHOOK_SECRET", LEGACY_SECRET)],
+    )
+}
+
+/// The command failed operationally (exit 2, a JSON error, nothing on stdout) and left
+/// the raw database byte-for-byte as it was.
+fn assert_verify_fails_closed(shop: &Shop, before: &str, label: &str) {
+    let (code, stdout, stderr) = verify_legacy_key_cli(shop);
+    assert_eq!(code, 2, "{label}: {stdout} {stderr}");
+    assert!(stdout.is_empty(), "{label}: reported success: {stdout}");
+    let error: Value = serde_json::from_str(&stderr).unwrap();
+    assert_eq!(error["status"], "error", "{label}");
+    assert_private(&stdout, &stderr);
+    assert_eq!(file_sha256(&shop.db), before, "{label}: wrote the database");
+}
+
+#[test]
+fn verify_legacy_key_fails_closed_on_an_unremovable_stage_left_before_its_intent() {
+    let shop = legacy_shop();
+    let before = file_sha256(&shop.db);
+    let stage = erasure_stage(&shop);
+    let stage_wal = stage.with_extension("duckdb.wal");
+    for blocked in [&stage, &stage_wal] {
+        let label = format!("unremovable {}", blocked.display());
+        crash_before_erasure_rename(&shop, false);
+        make_unremovable(blocked);
+        assert_verify_fails_closed(&shop, &before, &label);
+        assert_eq!(key_verifiers(&shop.db), 0, "{label}");
+        assert!(!intent_path(&shop).exists(), "{label}");
+        assert!(blocked.is_dir(), "{label}: the blocker was removed");
+        fs::remove_dir_all(blocked).unwrap();
+    }
+    // Once the stage is removable the verification sweeps it and completes.
+    crash_before_erasure_rename(&shop, false);
+    let (code, stdout, stderr) = verify_legacy_key_cli(&shop);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(key_verifiers(&shop.db), 1);
+    assert_no_erasure_leftovers(&shop, "verify after the stage became removable");
+}
+
+#[test]
+fn verify_legacy_key_keeps_the_intent_of_an_unremovable_stage_left_before_its_rename() {
+    let shop = verified_legacy_shop();
+    let before = file_sha256(&shop.db);
+    let stage = erasure_stage(&shop);
+    let stage_wal = stage.with_extension("duckdb.wal");
+    for blocked in [&stage, &stage_wal] {
+        let label = format!("unremovable {}", blocked.display());
+        crash_before_erasure_rename(&shop, true);
+        let intent = fs::read(intent_path(&shop)).unwrap();
+        make_unremovable(blocked);
+        assert_verify_fails_closed(&shop, &before, &label);
+        assert_eq!(
+            fs::read(intent_path(&shop)).unwrap(),
+            intent,
+            "{label}: the recovery intent was cleared or rewritten"
+        );
+        assert_eq!(key_verifiers(&shop.db), 0, "{label}");
+        fs::remove_dir_all(blocked).unwrap();
+    }
+}
+
+#[test]
+fn verify_legacy_key_of_a_recorded_key_fails_closed_on_an_unremovable_stale_stage() {
+    let shop = verified_legacy_shop();
+    let (code, stdout, stderr) = verify_legacy_key_cli(&shop);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(key_verifiers(&shop.db), 1);
+    let verified = file_sha256(&shop.db);
+    let stage = erasure_stage(&shop);
+    let stage_wal = stage.with_extension("duckdb.wal");
+    for with_intent in [false, true] {
+        for blocked in [&stage, &stage_wal] {
+            let label = format!("intent {with_intent}, unremovable {}", blocked.display());
+            crash_before_erasure_rename(&shop, with_intent);
+            make_unremovable(blocked);
+            assert_verify_fails_closed(&shop, &verified, &label);
+            assert_eq!(intent_path(&shop).exists(), with_intent, "{label}");
+            fs::remove_dir_all(blocked).unwrap();
+        }
+    }
+    // Removable again: the already-recorded key verifies and nothing is left behind.
+    let (code, stdout, stderr) = verify_legacy_key_cli(&shop);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(file_sha256(&shop.db), verified);
+    assert_no_erasure_leftovers(&shop, "recorded key after the stage became removable");
+}
+
+#[test]
+fn verify_legacy_key_recovers_a_crash_before_its_rename_and_completes() {
+    for with_intent in [false, true] {
+        let shop = verified_legacy_shop();
+        crash_before_erasure_rename(&shop, with_intent);
+        let (code, stdout, stderr) = verify_legacy_key_cli(&shop);
+        assert_eq!(code, 0, "intent {with_intent}: {stdout} {stderr}");
+        assert_no_erasure_leftovers(&shop, &format!("verify, intent {with_intent}"));
+        assert_eq!(key_verifiers(&shop.db), 1);
+        assert!(!shop.db.with_extension("duckdb.wal").exists());
+        let ledger = archway_data_ledger::SyncLedger::open_read_only(&shop.state).unwrap();
+        let generation = ledger.raw_generation("shopify").unwrap().unwrap();
+        assert_eq!(generation.source, "erasure");
+        assert_eq!(generation.generation_sha256, file_sha256(&shop.db));
+        // The stale intent vouched for nothing: verification is inherited from the
+        // recorded generation the verifier was written on top of.
+        assert!(generation.complete_sync_verified);
+    }
+}
+
+#[test]
+fn a_webhook_flush_fails_closed_on_an_unremovable_erasure_stage_and_keeps_its_deliveries() {
+    let shop = Shop::new();
+    let server = shop.start();
+    server.deliver("orders/updated", "change", ORDER);
+    fs::create_dir_all(shop.db.parent().unwrap()).unwrap();
+    let stage = erasure_stage(&shop);
+    let stage_wal = stage.with_extension("duckdb.wal");
+    for blocked in [&stage, &stage_wal] {
+        make_unremovable(blocked);
+        assert!(server.receiver.flush().is_err());
+        let health = server.health();
+        assert_eq!(health["last_flush_error"], "promotion_recovery_failed");
+        assert_eq!(health["spool_pending"], 1);
+        assert!(!shop.db.exists(), "a delivery was applied beside the stage");
+        fs::remove_dir_all(blocked).unwrap();
+    }
+    // A removable stale stage is swept before the delivery is applied.
+    fs::write(&stage, b"stale private copy").unwrap();
+    fs::write(&stage_wal, b"orphan").unwrap();
+    server.receiver.flush().unwrap();
+    assert!(!stage.exists() && !stage_wal.exists());
+    assert_eq!(server.health()["events_processed"], 1);
+}
+
+#[test]
+fn an_erasure_stage_never_outlives_an_intent_that_cannot_be_reconciled() {
+    let shop = verified_legacy_shop();
+    let before = file_sha256(&shop.db);
+    crash_before_erasure_rename(&shop, false);
+    fs::write(intent_path(&shop), b"{not an intent").unwrap();
+    let stage = erasure_stage(&shop);
+    // The verification and a sync both fail on the malformed intent and keep it, but
+    // the private copy of the raw data is gone either way.
+    assert_verify_fails_closed(&shop, &before, "malformed intent");
+    assert!(!stage.exists() && !stage.with_extension("duckdb.wal").exists());
+    crash_before_erasure_rename(&shop, false);
+    sync_keeps_the_intent(&shop, "sync, malformed intent");
+    assert!(!stage.exists() && !stage.with_extension("duckdb.wal").exists());
+    assert_eq!(fs::read(intent_path(&shop)).unwrap(), b"{not an intent");
+}

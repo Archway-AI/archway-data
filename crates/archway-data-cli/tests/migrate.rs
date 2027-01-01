@@ -1459,3 +1459,273 @@ fn history_remedies_follow_each_stream_capability() {
     assert!(remedy.contains("covers orders"), "{remedy}");
     assert!(!remedy.contains("on fulfillments"), "{remedy}");
 }
+
+// ---------------------------------------------------------------------------------------
+// Wave 8B: split conclusions; history gaps block readiness.
+
+fn assess_with(input: &str, extra: &[&str]) -> Value {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::write(root.join("export"), input).unwrap();
+    let mut args = vec![
+        "migrate", "--from", "fivetran", "--input", "export", "--assess",
+    ];
+    args.extend_from_slice(extra);
+    run(&root, &args, true)
+}
+
+fn stripe_export(tables: &[(&str, &str)]) -> String {
+    let tables: serde_json::Map<String, Value> = tables
+        .iter()
+        .map(|&(name, mode)| (name.to_owned(), json!({"enabled": true, "sync_mode": mode})))
+        .collect();
+    json!({"data": {"items": [{"service": "stripe", "schema": "stripe",
+        "schemas": {"stripe": {"enabled": true, "tables": tables}}}]}})
+    .to_string()
+}
+
+const ACCEPT: &[&str] = &["--accept-prospective-history"];
+
+#[test]
+fn fully_mapped_history_tables_block_readiness_until_history_is_resolved() {
+    // Every table maps, so nothing but the history gap stands between this and "ready".
+    for (input, table, coverage, conclusion) in [
+        (
+            stripe_export(&[
+                ("subscription_history", "HISTORY"),
+                ("charge", "SOFT_DELETE"),
+            ]),
+            "stripe:stripe.subscription_history",
+            "prospective_only",
+            "prospective_only_blocked",
+        ),
+        (
+            shopify_export(&[("order", "SOFT_DELETE"), ("customer", "HISTORY")]),
+            "shopify:shopify.customer",
+            "unsupported",
+            "unsupported_blocked",
+        ),
+    ] {
+        let report = assess_with(&input, &[]);
+        assert_eq!(report["blocking_gaps"], json!([]), "{report}");
+        assert_eq!(report["inventory_gaps"], json!([]), "{report}");
+        assert_eq!(report["summary"]["tables_unsupported"], 0);
+        assert_eq!(report["summary"]["history_mode_gaps"], 1);
+        let conclusions = &report["conclusions"];
+        assert_eq!(conclusions["inventory_completeness"], "complete");
+        assert_eq!(conclusions["table_mapping_coverage"], "complete");
+        assert_eq!(conclusions["historical_coverage"], conclusion, "{report}");
+        assert_eq!(conclusions["cutover_readiness"], "blocked_history_gaps");
+        assert_eq!(report["readiness"], "blocked_history_gaps", "{report}");
+        assert_eq!(report["accepted_history_loss"], false);
+        assert_eq!(
+            report["history_blockers"],
+            json!([format!("{table} ({coverage})")])
+        );
+        assert_eq!(
+            report["connectors"][0]["history_mode_gaps"][0]["coverage"],
+            coverage
+        );
+    }
+}
+
+#[test]
+fn accepting_prospective_history_unblocks_only_tables_with_an_scd2_profile() {
+    // Stripe's subscription_history has an scd2 profile: the operator may accept that
+    // row versions start at cutover, and the report records that choice.
+    let prospective = stripe_export(&[
+        ("subscription_history", "HISTORY"),
+        ("charge", "SOFT_DELETE"),
+    ]);
+    let report = assess_with(&prospective, ACCEPT);
+    assert_eq!(report["accepted_history_loss"], true);
+    assert_eq!(
+        report["conclusions"]["historical_coverage"],
+        "prospective_only_accepted"
+    );
+    assert_eq!(report["conclusions"]["cutover_readiness"], "ready");
+    assert_eq!(report["readiness"], "ready", "{report}");
+    assert_eq!(report["history_blockers"], json!([]));
+    // The gap itself is still reported, with its remedy.
+    assert_eq!(report["summary"]["history_mode_gaps"], 1);
+    let gap = &report["connectors"][0]["history_mode_gaps"][0];
+    assert_eq!(gap["coverage"], "prospective_only");
+    assert!(gap["remedy"].as_str().unwrap().contains("scd2_history"));
+
+    // No profile covers Shopify's customer (or Stripe's charge): the flag accepts nothing
+    // there and cutover stays blocked.
+    for (input, blockers) in [
+        (
+            shopify_export(&[("order", "SOFT_DELETE"), ("customer", "HISTORY")]),
+            json!(["shopify:shopify.customer (unsupported)"]),
+        ),
+        (
+            stripe_export(&[("subscription_history", "HISTORY"), ("charge", "HISTORY")]),
+            json!(["stripe:stripe.charge (unsupported)"]),
+        ),
+    ] {
+        let report = assess_with(&input, ACCEPT);
+        assert_eq!(report["readiness"], "blocked_history_gaps", "{report}");
+        assert_eq!(
+            report["conclusions"]["historical_coverage"],
+            "unsupported_blocked"
+        );
+        assert_eq!(report["history_blockers"], blockers);
+    }
+    let report = assess_with(
+        &shopify_export(&[("order", "SOFT_DELETE"), ("customer", "HISTORY")]),
+        ACCEPT,
+    );
+    assert_eq!(report["accepted_history_loss"], false, "nothing to accept");
+
+    // A SQL snapshot has no SCD2 mode at all: its history tables block too.
+    let sql = json!({"data": {"items": [{"service": "postgres", "schemas": {"public": {
+        "tables": {"orders": {"sync_mode": "HISTORY"}}}}}]}})
+    .to_string();
+    for extra in [&[][..], ACCEPT] {
+        let report = assess_with(&sql, extra);
+        assert_eq!(report["readiness"], "blocked_history_gaps", "{report}");
+        assert_eq!(
+            report["history_blockers"],
+            json!(["postgres:public.orders (unsupported)"])
+        );
+    }
+}
+
+#[test]
+fn a_fully_mapped_inventory_without_history_tables_is_ready() {
+    let input = shopify_export(&[("order", "SOFT_DELETE"), ("product", "LIVE")]);
+    for extra in [&[][..], ACCEPT] {
+        let report = assess_with(&input, extra);
+        assert_eq!(report["readiness"], "ready", "{report}");
+        assert_eq!(report["accepted_history_loss"], false);
+        assert_eq!(report["history_blockers"], json!([]));
+        assert_eq!(
+            report["conclusions"],
+            json!({
+                "inventory_completeness": "complete",
+                "table_mapping_coverage": "complete",
+                "historical_coverage": "not_required",
+                "deletion_compatibility": "divergent",
+                "transformation_compatibility": "verified",
+                "cutover_readiness": "ready",
+            })
+        );
+    }
+}
+
+#[test]
+fn conclusions_stay_orthogonal_when_tables_are_missing_or_inventories_incomplete() {
+    // Missing tables outrank the history gap in `readiness`; each conclusion still
+    // answers only its own question.
+    let report = assess_with(
+        &shopify_export(&[
+            ("order", "SOFT_DELETE"),
+            ("payout", "SOFT_DELETE"),
+            ("customer", "HISTORY"),
+        ]),
+        &[],
+    );
+    assert_eq!(report["readiness"], "blocked_missing_tables");
+    let conclusions = &report["conclusions"];
+    assert_eq!(conclusions["cutover_readiness"], "blocked_missing_tables");
+    assert_eq!(conclusions["table_mapping_coverage"], "partial");
+    assert_eq!(conclusions["historical_coverage"], "unsupported_blocked");
+    assert_eq!(conclusions["transformation_compatibility"], "partial");
+
+    let report = assess_with(
+        &json!({"data": {"items": [{"service": "shopify"}]}}).to_string(),
+        &[],
+    );
+    assert_eq!(report["readiness"], "blocked_incomplete_inventory");
+    let conclusions = &report["conclusions"];
+    assert_eq!(conclusions["inventory_completeness"], "incomplete");
+    assert_eq!(conclusions["table_mapping_coverage"], "unsupported");
+    assert_eq!(conclusions["historical_coverage"], "not_required");
+    assert_eq!(conclusions["deletion_compatibility"], "not_applicable");
+    assert_eq!(conclusions["transformation_compatibility"], "unknown");
+    assert_eq!(
+        conclusions["cutover_readiness"],
+        "blocked_incomplete_inventory"
+    );
+}
+
+#[test]
+fn text_assessment_shows_the_split_conclusions_and_history_blockers() {
+    let text = |extra: &[&str]| {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::write(
+            root.join("export"),
+            stripe_export(&[
+                ("subscription_history", "HISTORY"),
+                ("charge", "SOFT_DELETE"),
+            ]),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_archway-data"))
+            .current_dir(&root)
+            .env_clear()
+            .args([
+                "migrate", "--from", "fivetran", "--input", "export", "--assess", "--format",
+                "text",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let blocked = text(&[]);
+    assert!(
+        blocked.starts_with("Migration readiness (fivetran): blocked_history_gaps"),
+        "{blocked}"
+    );
+    for line in [
+        "  inventory completeness: complete",
+        "  table mapping coverage: complete",
+        "  historical coverage: prospective_only_blocked",
+        "  deletion compatibility: divergent",
+        "  transformation compatibility: verified",
+        "  cutover readiness: blocked_history_gaps",
+        "History blockers: stripe:stripe.subscription_history (prospective_only)",
+        "rerun with --accept-prospective-history",
+    ] {
+        assert!(blocked.contains(line), "missing {line:?} in {blocked}");
+    }
+    let accepted = text(ACCEPT);
+    assert!(
+        accepted.starts_with("Migration readiness (fivetran): ready"),
+        "{accepted}"
+    );
+    assert!(
+        accepted.contains("  historical coverage: prospective_only_accepted"),
+        "{accepted}"
+    );
+    assert!(
+        accepted.contains("Accepted history loss: yes"),
+        "{accepted}"
+    );
+    assert!(accepted.contains("History blockers: -"), "{accepted}");
+}
+
+#[test]
+fn an_adapter_history_table_is_never_ready_even_when_its_name_cannot_be_mapped() {
+    for table in ["site_report", "Free text"] {
+        let input = json!({"data": {"items": [{"service": "search_console", "schemas": {
+            "gsc": {"tables": {table: {"sync_mode": "HISTORY"}}}}}]}})
+        .to_string();
+        for extra in [&[][..], ACCEPT] {
+            let report = assess_with(&input, extra);
+            assert_eq!(report["readiness"], "blocked_history_gaps", "{report}");
+            assert_eq!(
+                report["conclusions"]["historical_coverage"],
+                "unsupported_blocked"
+            );
+            assert_eq!(
+                report["conclusions"]["cutover_readiness"],
+                "blocked_history_gaps"
+            );
+        }
+    }
+}
