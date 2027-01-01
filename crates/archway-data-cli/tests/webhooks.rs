@@ -1,0 +1,889 @@
+#![forbid(unsafe_code)]
+
+#[path = "../src/webhooks.rs"]
+mod webhooks;
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+use archway_data_core::ConnectorLock;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use clap::Parser;
+use duckdb::Connection;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::runtime::Runtime;
+use webhooks::{Receiver, WebhookServeArgs, run_webhook_serve};
+
+#[derive(Parser)]
+struct Cli {
+    #[command(flatten)]
+    args: WebhookServeArgs,
+}
+
+struct Shop {
+    _temp: tempfile::TempDir,
+    args: WebhookServeArgs,
+    state: PathBuf,
+    spool: PathBuf,
+    db: PathBuf,
+}
+
+impl Shop {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let manifest = root.join("manifest.json");
+        let doc = json!({
+            "schema":"archway.sync-manifest/2", "merchant_id":"test-shop", "store_timezone":"UTC",
+            "work_root":root.join("work"), "state_root":state, "receipt_dir":root.join("receipts"),
+            "destination":{"kind":"duckdb", "raw_subdir":"duckdb", "analytics_subdir":"analytics"},
+            "connectors":[{
+                "name":"shopify", "kind":"rest_source", "provider":"shopify",
+                "dataset_name":"src_shopify", "database_filename":"shopify_raw.duckdb",
+                "spec_path":"shopify.rest.json", "schedule":{"interval_seconds":3600}
+            }]
+        });
+        fs::write(&manifest, doc.to_string()).unwrap();
+        let args =
+            Cli::parse_from(["webhook-serve", "--manifest", manifest.to_str().unwrap()]).args;
+        Self {
+            _temp: temp,
+            args,
+            spool: state.join("webhooks/shopify"),
+            state,
+            db: root.join("work/duckdb/shopify_raw.duckdb"),
+        }
+    }
+
+    fn test_key(&self) -> String {
+        format!(
+            "{:x}",
+            Sha256::digest(self.state.as_os_str().as_encoded_bytes())
+        )
+    }
+
+    fn start(&self) -> Server {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let key: [u8; 64] = self.test_key().into_bytes().try_into().unwrap();
+        let receiver = Receiver::new(&self.args, key.to_vec()).unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = receiver.router();
+        runtime.spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Server {
+            _runtime: runtime,
+            receiver,
+            addr,
+            key,
+        }
+    }
+
+    fn pending(&self) -> Vec<PathBuf> {
+        if !self.spool.exists() {
+            return vec![];
+        }
+        fs::read_dir(&self.spool)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "ndjson"))
+            .collect()
+    }
+}
+
+struct Server {
+    _runtime: Runtime,
+    receiver: Receiver,
+    addr: SocketAddr,
+    key: [u8; 64],
+}
+
+impl Server {
+    fn mac(&self, message: &str) -> Vec<u8> {
+        let inner = Sha256::new()
+            .chain_update(self.key.map(|b| b ^ 0x36))
+            .chain_update(message)
+            .finalize();
+        Sha256::new()
+            .chain_update(self.key.map(|b| b ^ 0x5c))
+            .chain_update(inner)
+            .finalize()
+            .to_vec()
+    }
+
+    fn sign(&self, body: &str) -> String {
+        STANDARD.encode(self.mac(body))
+    }
+
+    fn request(&self, line: &str, headers: &str, body: &str, expected: u16) -> String {
+        let mut stream = TcpStream::connect(self.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write!(stream,
+            "{line} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n{body}",
+            body.len()
+        ).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, data) = response
+            .split_once("\r\n\r\n")
+            .expect("complete HTTP response");
+        assert_eq!(
+            head.split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap(),
+            expected
+        );
+        let head = head.to_ascii_lowercase();
+        for header in [
+            "x-content-type-options: nosniff",
+            "x-frame-options: deny",
+            "cache-control: no-store",
+        ] {
+            assert!(head.lines().any(|line| line == header), "missing {header}");
+        }
+        assert!(!response.contains("private-fixture"));
+        data.to_owned()
+    }
+
+    fn post(&self, topic: &str, id: &str, body: &str, signature: Option<&str>, expected: u16) {
+        let mut headers = format!("X-Shopify-Topic: {topic}\r\nX-Shopify-Webhook-Id: {id}\r\n");
+        if let Some(mac) = signature {
+            headers.push_str(&format!("X-Shopify-Hmac-Sha256: {mac}\r\n"));
+        }
+        self.request("POST /webhooks/shopify", &headers, body, expected);
+    }
+
+    fn deliver(&self, topic: &str, id: &str, body: &str) {
+        self.post(topic, id, body, Some(&self.sign(body)), 200);
+    }
+
+    fn health(&self) -> Value {
+        serde_json::from_str(&self.request("GET /healthz", "", "", 200)).unwrap()
+    }
+}
+
+#[test]
+fn defaults_require_a_secret_and_non_loopback_requires_opt_in() {
+    let mut shop = Shop::new();
+    assert_eq!(shop.args.connector, "shopify");
+    assert_eq!(shop.args.addr.to_string(), "127.0.0.1:4122");
+    assert_eq!(shop.args.flush_interval_ms, 2000);
+    assert_eq!(shop.args.secret_env, "SHOPIFY_WEBHOOK_SECRET");
+    assert!(!shop.args.allow_non_loopback && !shop.args.once);
+    assert!(Receiver::new(&shop.args, vec![]).is_err());
+    shop.args.addr = "0.0.0.0:4122".parse().unwrap();
+    let Err(error) = Receiver::new(&shop.args, vec![1; 32]) else {
+        panic!("accepted a non-loopback bind");
+    };
+    assert!(error.contains("non-loopback"));
+    shop.args.allow_non_loopback = true;
+    Receiver::new(&shop.args, vec![1; 32]).unwrap();
+}
+
+#[test]
+fn once_drains_the_spool_without_binding() {
+    // Each child gets its own environment so other tests can run in parallel.
+    const KEY: &str = "ARCHWAY_TEST_SIGNING_KEY";
+    const PATH: &str = "ARCHWAY_TEST_ONCE_MANIFEST";
+    if let Ok(manifest) = std::env::var(PATH) {
+        let addr = std::env::var("ARCHWAY_TEST_ONCE_ADDR").unwrap();
+        let args = Cli::parse_from([
+            "webhook-serve",
+            "--manifest",
+            &manifest,
+            "--addr",
+            &addr,
+            "--secret-env",
+            KEY,
+            "--once",
+        ])
+        .args;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(run_webhook_serve(args));
+        if std::env::var(KEY).unwrap_or_default().is_empty() {
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+        }
+        return;
+    }
+
+    let shop = Shop::new();
+    shop.start().deliver("orders/updated", "change", ORDER);
+    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", "once_drains_the_spool_without_binding"])
+        .env_clear()
+        .env(PATH, &shop.args.manifest)
+        .env(
+            "ARCHWAY_TEST_ONCE_ADDR",
+            busy.local_addr().unwrap().to_string(),
+        );
+    assert!(child.status().unwrap().success());
+    assert!(child.env(KEY, "").status().unwrap().success());
+    assert_eq!(shop.pending().len(), 1);
+    assert!(child.env(KEY, shop.test_key()).status().unwrap().success());
+    assert!(shop.pending().is_empty());
+    let db = Connection::open(&shop.db).unwrap();
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM src_shopify.orders WHERE id = 21"),
+        1
+    );
+}
+
+#[test]
+fn invalid_signatures_and_oversized_bodies_leave_no_deliveries() {
+    let shop = Shop::new();
+    let server = shop.start();
+    let body = r#"{"id":21,"email":"private-fixture@example.invalid"}"#;
+    for signature in [
+        None,
+        Some("!"),
+        Some(server.sign(&format!("{body}\n")).as_str()),
+    ] {
+        server.post("orders/updated", "test-id", body, signature, 401);
+    }
+    let oversized = body.to_owned() + &" ".repeat(1024 * 1024 + 1 - body.len());
+    server.post(
+        "orders/updated",
+        "test-id",
+        &oversized,
+        Some(&server.sign(&oversized)),
+        413,
+    );
+    assert!(!shop.spool.exists());
+    assert!(!shop.db.exists());
+    let health = server.health();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["events_processed"], 0);
+    assert_eq!(health["spool_pending"], 0);
+    assert_eq!(health["duplicates_ignored"], 0);
+}
+
+const ORDER: &str = r#"{
+    "id":21, "customer":{"id":301}, "financial_status":"paid",
+    "total_price":"98765432109876.5432", "subtotal_price":"98765432109876.5431",
+    "total_tax":"0.0001", "updated_at":"2026-01-01T00:00:00Z"
+}"#;
+
+fn count(db: &Connection, query: &str) -> i64 {
+    db.query_row(query, [], |row| row.get(0)).unwrap()
+}
+
+#[test]
+fn durable_order_cancellation_and_refund_replay_across_restarts() {
+    let shop = Shop::new();
+    {
+        let server = shop.start();
+        server.deliver("orders/updated", "change", ORDER);
+        server.deliver("orders/updated", "change", ORDER);
+        let pending = shop.pending();
+        assert_eq!(pending.len(), 1);
+        for dir in [&shop.spool, shop.spool.parent().unwrap()] {
+            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        assert_eq!(
+            pending[0].metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let record = fs::read_to_string(&pending[0]).unwrap();
+        assert_eq!(record.lines().count(), 1);
+        assert!(serde_json::from_str::<Value>(&record).is_ok());
+        assert_eq!(server.health()["duplicates_ignored"], 1);
+    }
+    {
+        let server = shop.start();
+        assert_eq!(server.health()["spool_pending"], 1);
+        server.deliver(
+            "orders/cancelled",
+            "cancel",
+            r#"{"id":21,"cancelled_at":"2026-01-03T00:00:00Z",
+            "financial_status":"voided","updated_at":"2026-01-04T00:00:00Z"}"#,
+        );
+        server.deliver(
+            "refunds/create",
+            "first-refund",
+            r#"{"id":500,"order_id":21,"amount":"21.3400"}"#,
+        );
+        server.deliver(
+            "refunds/create",
+            "refund",
+            r#"{"id":500,"order_id":21,
+            "transactions":[{"kind":"refund","status":"success","amount":"21.3456"}]}"#,
+        );
+        assert_eq!(server.health()["spool_pending"], 4);
+        let guard = ConnectorLock::acquire(&shop.state, "shopify").unwrap();
+        assert!(server.receiver.flush().is_err());
+        assert_eq!(shop.pending().len(), 4);
+        drop(guard);
+        server.receiver.flush().unwrap();
+        assert!(shop.pending().is_empty());
+        assert_eq!(server.health()["events_processed"], 4);
+    }
+    let server = shop.start();
+    server.deliver("orders/updated", "change", ORDER);
+    let health = server.health();
+    assert_eq!(health["duplicates_ignored"], 1);
+    assert_eq!(health["spool_pending"], 0);
+    server.receiver.flush().unwrap();
+    let mut header = [0; 20];
+    fs::File::open(&shop.db)
+        .unwrap()
+        .read_exact(&mut header)
+        .unwrap();
+    assert_eq!(&header[8..12], b"DUCK");
+    // DuckDB StorageVersion::V1_4_0 in the main file header.
+    assert_eq!(u64::from_le_bytes(header[12..20].try_into().unwrap()), 67);
+    let db = Connection::open(&shop.db).unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM src_shopify.orders"), 1);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM src_shopify.orders
+        WHERE id = 21 AND _archway_pk IS NOT NULL AND customer_id = 301
+        AND financial_status = 'voided' AND cancelled_at = TIMESTAMPTZ '2026-01-03 00:00:00+00'
+        AND updated_at = TIMESTAMPTZ '2026-01-04 00:00:00+00'
+        AND typeof(total_price) = 'DECIMAL(18,4)' AND total_price = 98765432109876.5432
+        AND subtotal_price = 98765432109876.5431 AND total_tax = 0.0001"
+        ),
+        1
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM src_shopify.refunds"), 1);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM src_shopify.refunds
+        WHERE id = 'gid://shopify/Refund/500' AND order_id = 21 AND _archway_pk IS NOT NULL
+        AND typeof(amount) = 'DECIMAL(18,4)' AND amount = 21.3456 AND total_refunded = 21.3456"
+        ),
+        1
+    );
+}
+
+#[test]
+fn redaction_removes_only_the_linked_customer_and_leaves_a_keyed_receipt() {
+    let shop = Shop::new();
+    let server = shop.start();
+    fs::create_dir_all(shop.db.parent().unwrap()).unwrap();
+    let config = duckdb::Config::default()
+        .with("storage_compatibility_version", "v1.4.0")
+        .unwrap();
+    Connection::open_with_flags(&shop.db, config).unwrap().execute_batch(
+        "CREATE SCHEMA src_shopify;
+         CREATE TABLE src_shopify.customers (id BIGINT, email VARCHAR);
+         INSERT INTO src_shopify.customers VALUES (301, 'private-fixture@example.invalid'), (302, 'keep');
+         CREATE TABLE src_shopify.orders (id BIGINT, customer_id BIGINT, email VARCHAR, phone VARCHAR,
+            first_name VARCHAR, last_name VARCHAR, _archway_raw_json VARCHAR);
+         INSERT INTO src_shopify.orders VALUES
+            (21, 301, 'private-fixture@example.invalid', '555', 'TestFirst', 'TestLast', '{}'),
+            (22, 302, 'keep', '555', 'Other', 'Person', '{}');"
+    ).unwrap();
+    let body = r#"{"customer":{"id":301,"email":"private-fixture@example.invalid"},"orders_to_redact":[21]}"#;
+    server.deliver("customers/redact", "erase", body);
+    assert!(
+        !fs::read_to_string(&shop.pending()[0])
+            .unwrap()
+            .contains("private-fixture")
+    );
+    server.receiver.flush().unwrap();
+    server.deliver("customers/redact", "erase", body);
+    server.deliver(
+        "orders/updated",
+        "late",
+        r#"{"id":21,"customer_id":null,"email":"private-fixture@example.invalid"}"#,
+    );
+    server.deliver(
+        "orders/updated",
+        "late-new",
+        r#"{"id":23,"customer":{"id":301,"phone":"555"}}"#,
+    );
+    server.receiver.flush().unwrap();
+    assert!(shop.pending().is_empty());
+    let db = Connection::open(&shop.db).unwrap();
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM src_shopify.orders
+        WHERE id = 23 AND phone IS NULL AND _archway_raw_json IS NULL"
+        ),
+        1
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM src_shopify.customers"), 1);
+    assert_eq!(count(&db, "SELECT id FROM src_shopify.customers"), 302);
+    assert_eq!(count(&db, "SELECT count(*) FROM src_shopify.orders WHERE id = 21 AND email IS NULL
+        AND phone IS NULL AND first_name IS NULL AND last_name IS NULL AND _archway_raw_json IS NULL"), 1);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM src_shopify.orders WHERE id = 22 AND email = 'keep'
+        AND _archway_raw_json IS NOT NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM src_shopify._archway_erasure_log"),
+        1
+    );
+    let (hash, receipt): (String, String) = db
+        .query_row(
+            "SELECT customer_id_hash, CAST(e AS VARCHAR) FROM src_shopify._archway_erasure_log e",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let keyed: String = server
+        .mac("301")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(hash, keyed);
+    assert_ne!(hash, format!("{:x}", Sha256::digest(b"301")));
+    for pii in ["private-fixture", "TestFirst", "TestLast"] {
+        assert!(!receipt.contains(pii));
+    }
+}
+
+#[test]
+fn symlinked_spool_component_cannot_redirect_deliveries() {
+    let shop = Shop::new();
+    let elsewhere = shop.state.with_file_name("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::create_dir(&shop.state).unwrap();
+    symlink(&elsewhere, shop.state.join("webhooks")).unwrap();
+    assert!(Receiver::new(&shop.args, vec![1; 32]).is_err());
+    assert!(fs::read_dir(elsewhere).unwrap().next().is_none());
+}
+
+#[test]
+fn restart_between_checkpoint_and_cleanup_does_not_reapply_an_order() {
+    let shop = Shop::new();
+    let marker = shop
+        .spool
+        .join("seen")
+        .join(format!("{:x}", Sha256::digest(b"change")));
+    {
+        let server = shop.start();
+        server.deliver("orders/updated", "change", ORDER);
+        fs::create_dir(&marker).unwrap();
+        assert!(server.receiver.flush().is_err());
+        assert_eq!(shop.pending().len(), 1);
+        fs::remove_dir(marker).unwrap();
+    }
+    {
+        let db = Connection::open(&shop.db).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE src_shopify.orders SET financial_status='newer' WHERE id=21",
+                []
+            )
+            .unwrap(),
+            1
+        );
+    }
+    let server = shop.start();
+    server.receiver.flush().unwrap();
+    assert!(shop.pending().is_empty());
+    let db = Connection::open(&shop.db).unwrap();
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM src_shopify.orders WHERE id=21 AND financial_status='newer'"
+        ),
+        1
+    );
+}
+
+#[test]
+fn malformed_signed_deliveries_do_not_block_the_queue() {
+    let shop = Shop::new();
+    let server = shop.start();
+    for (topic, body) in [
+        ("orders/updated", "invalid"),
+        ("orders/updated", r#"{"id":21,"total_price":"1.00001"}"#),
+        ("orders/cancelled", r#"{"id":21,"cancelled_at":"bad"}"#),
+        ("customers/redact", ORDER),
+        (
+            "refunds/create",
+            r#"{"id":9,"order_id":21,"amount":"100000000000000.00"}"#,
+        ),
+        ("unsupported", ORDER),
+    ] {
+        server.post(topic, "change", body, Some(&server.sign(body)), 400);
+    }
+    assert!(!shop.spool.exists());
+    server.deliver("orders/updated", "change", ORDER);
+    assert_eq!(server.health()["spool_pending"], 1);
+}
+
+#[test]
+fn updates_native_keys_and_rejects_stale_order_changes() {
+    let shop = Shop::new();
+    let server = shop.start();
+    fs::create_dir_all(shop.db.parent().unwrap()).unwrap();
+    let config = duckdb::Config::default()
+        .with("storage_compatibility_version", "v1.4.0")
+        .unwrap();
+    Connection::open_with_flags(&shop.db, config).unwrap().execute_batch(
+        r#"CREATE SCHEMA src_shopify;
+         CREATE TABLE src_shopify.orders (_archway_pk VARCHAR, currency VARCHAR);
+         INSERT INTO src_shopify.orders VALUES ('["21"]', 'USD');
+         CREATE TABLE src_shopify.refunds (id VARCHAR, order_id BIGINT, total_refunded DECIMAL(18,4));
+         INSERT INTO src_shopify.refunds VALUES ('gid://shopify/Refund/500',21,1.0000);"#
+    ).unwrap();
+    server.deliver("orders/updated", "order", ORDER);
+    server.deliver(
+        "orders/updated",
+        "older",
+        r#"{"id":21,"updated_at":"2025-12-31T00:00:00Z","financial_status":"pending"}"#,
+    );
+    server.deliver("refunds/create", "refund", r#"{"id":500,"order_id":21,"transactions":[{"amount":"0.1001"},{"amount":"0.2002"},{"status":"failure","amount":"2"}]}"#);
+    server.receiver.flush().unwrap();
+    let db = Connection::open(&shop.db).unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM src_shopify.orders"), 1);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM src_shopify.orders WHERE id = 21 AND currency='USD' AND financial_status='paid'"
+        ),
+        1
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM src_shopify.refunds"), 1);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM src_shopify.refunds WHERE id = 'gid://shopify/Refund/500' AND total_refunded = 0.3003"
+        ),
+        1
+    );
+}
+
+fn seed(shop: &Shop, sql: &str) {
+    fs::create_dir_all(shop.db.parent().unwrap()).unwrap();
+    let config = duckdb::Config::default()
+        .with("storage_compatibility_version", "v1.4.0")
+        .unwrap();
+    Connection::open_with_flags(&shop.db, config)
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+}
+
+#[test]
+fn redaction_erases_customer_pii_across_orders_refunds_and_fulfillments() {
+    let shop = Shop::new();
+    let server = shop.start();
+    seed(
+        &shop,
+        r#"CREATE SCHEMA src_shopify;
+        CREATE TABLE src_shopify.customers (id BIGINT, email VARCHAR, _archway_raw_json VARCHAR);
+        INSERT INTO src_shopify.customers VALUES
+            (301, 'private-fixture@example.invalid', '{"first_name":"Jane"}'), (302, 'keep', '{}');
+        CREATE TABLE src_shopify.orders (id BIGINT, customer_id BIGINT, email VARCHAR,
+            note VARCHAR, _archway_raw_json VARCHAR);
+        INSERT INTO src_shopify.orders VALUES
+            (21, 301, 'private-fixture@example.invalid', 'leave at 12 Elm St', '{"note":"12 Elm St"}'),
+            (24, 301, 'private-fixture@example.invalid', NULL, '{}'),
+            (22, 302, 'keep', 'keep note', '{}');
+        CREATE TABLE src_shopify.refunds (id VARCHAR, order_id BIGINT, note VARCHAR,
+            _archway_raw_json VARCHAR);
+        INSERT INTO src_shopify.refunds VALUES
+            ('gid://shopify/Refund/501', 21, 'customer Jane at 12 Elm St',
+             '{"note":"customer Jane at 12 Elm St"}'),
+            ('gid://shopify/Refund/502', 24, 'customer Jane at 12 Elm St', '{}'),
+            ('gid://shopify/Refund/503', 22, 'keep note', '{}');
+        CREATE TABLE src_shopify.fulfillments (id VARCHAR, order_id BIGINT,
+            tracking_company VARCHAR, tracking_number VARCHAR, tracking_url VARCHAR,
+            tracking_numbers VARCHAR, tracking_urls VARCHAR, _archway_raw_json VARCHAR);
+        INSERT INTO src_shopify.fulfillments VALUES
+            ('gid://shopify/Fulfillment/601', 21, 'Carrier', 'TRACK-JANE',
+             'https://track.example.invalid/TRACK-JANE', '["TRACK-JANE"]',
+             '["https://track.example.invalid/TRACK-JANE"]', '{"number":"TRACK-JANE"}'),
+            ('gid://shopify/Fulfillment/602', 22, 'Carrier', 'TRACK-KEEP', 'keep', '[]', '[]', '{}');"#,
+    );
+    // Order 24 is linked only by customer_id, not by orders_to_redact.
+    server.deliver(
+        "customers/redact",
+        "erase",
+        r#"{"customer":{"id":301},"orders_to_redact":[21]}"#,
+    );
+    server.receiver.flush().unwrap();
+    // A late refund for a redacted order must not reintroduce its note.
+    server.deliver(
+        "refunds/create",
+        "late-refund",
+        r#"{"id":504,"order_id":21,"amount":"1.00","note":"customer Jane at 12 Elm St"}"#,
+    );
+    server.receiver.flush().unwrap();
+    let db = Connection::open(&shop.db).unwrap();
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM src_shopify.customers WHERE id = 301"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM src_shopify.orders WHERE id IN (21, 24) AND email IS NULL
+            AND note IS NULL AND _archway_raw_json IS NULL AND _archway_redacted"
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM src_shopify.refunds WHERE order_id IN (21, 24)
+            AND note IS NULL AND _archway_raw_json IS NULL"
+        ),
+        3
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM src_shopify.refunds
+            WHERE id = 'gid://shopify/Refund/504' AND amount = 1.0000"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM src_shopify.fulfillments WHERE order_id = 21
+            AND tracking_number IS NULL AND tracking_url IS NULL AND tracking_numbers IS NULL
+            AND tracking_urls IS NULL AND _archway_raw_json IS NULL AND tracking_company = 'Carrier'"
+        ),
+        1
+    );
+    // The unrelated customer's rows are untouched.
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM src_shopify.orders o JOIN src_shopify.refunds r ON r.order_id = o.id
+            JOIN src_shopify.fulfillments f ON f.order_id = o.id
+            WHERE o.id = 22 AND o.note = 'keep note' AND r.note = 'keep note'
+            AND f.tracking_number = 'TRACK-KEEP' AND f._archway_raw_json IS NOT NULL"
+        ),
+        1
+    );
+    let dump: String = db
+        .query_row(
+            "SELECT string_agg(CAST(t AS VARCHAR), '|') FROM (
+                SELECT CAST(o AS VARCHAR) AS t FROM src_shopify.orders o
+                UNION ALL SELECT CAST(r AS VARCHAR) FROM src_shopify.refunds r
+                UNION ALL SELECT CAST(f AS VARCHAR) FROM src_shopify.fulfillments f
+                UNION ALL SELECT CAST(c AS VARCHAR) FROM src_shopify.customers c)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    for pii in ["Jane", "12 Elm St", "TRACK-JANE", "private-fixture"] {
+        assert!(!dump.contains(pii), "{pii} survived redaction");
+    }
+}
+
+#[test]
+fn legacy_numeric_refund_ids_migrate_to_graphql_gids() {
+    for (column, legacy, untouched) in [("BIGINT", "500", "502"), ("VARCHAR", "'500'", "'502'")] {
+        let shop = Shop::new();
+        let server = shop.start();
+        seed(
+            &shop,
+            &format!(
+                "CREATE SCHEMA src_shopify;
+                CREATE TABLE src_shopify.refunds (id {column}, order_id BIGINT,
+                    total_refunded DECIMAL(18,4));
+                INSERT INTO src_shopify.refunds VALUES ({legacy}, 21, 1.0000), (NULL, 22, 2.0000),
+                    ({untouched}, 23, 4.0000);"
+            ),
+        );
+        server.deliver(
+            "refunds/create",
+            "refund",
+            r#"{"id":500,"order_id":21,"amount":"3.50"}"#,
+        );
+        server.deliver(
+            "refunds/create",
+            "new-refund",
+            r#"{"id":501,"order_id":21,"amount":"1.25"}"#,
+        );
+        server.receiver.flush().unwrap();
+        let db = Connection::open(&shop.db).unwrap();
+        let ty: String = db
+            .query_row(
+                "SELECT data_type FROM information_schema.columns
+                WHERE table_schema = 'src_shopify' AND table_name = 'refunds' AND column_name = 'id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ty, "VARCHAR", "{column}");
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM src_shopify.refunds"),
+            4,
+            "{column}"
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM src_shopify.refunds WHERE
+                id = 'gid://shopify/Refund/500' AND order_id = 21 AND total_refunded = 3.5000"
+            ),
+            1,
+            "{column}"
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM src_shopify.refunds WHERE
+                id = 'gid://shopify/Refund/501' AND order_id = 21 AND total_refunded = 1.2500"
+            ),
+            1,
+            "{column}"
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM src_shopify.refunds WHERE
+                id = 'gid://shopify/Refund/502' AND order_id = 23 AND total_refunded = 4.0000"
+            ),
+            1,
+            "{column}"
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM src_shopify.refunds WHERE
+                id IS NULL AND order_id = 22 AND total_refunded = 2.0000"
+            ),
+            1,
+            "{column}"
+        );
+    }
+}
+
+#[test]
+fn refunds_table_without_id_column_gains_graphql_gid_column() {
+    let shop = Shop::new();
+    let server = shop.start();
+    seed(
+        &shop,
+        "CREATE SCHEMA src_shopify;
+        CREATE TABLE src_shopify.refunds (order_id BIGINT, total_refunded DECIMAL(18,4));
+        INSERT INTO src_shopify.refunds VALUES (25, 9.0000);",
+    );
+    server.deliver(
+        "refunds/create",
+        "refund",
+        r#"{"id":503,"order_id":25,"amount":"2.75"}"#,
+    );
+    server.receiver.flush().unwrap();
+    let db = Connection::open(&shop.db).unwrap();
+    let ty: String = db
+        .query_row(
+            "SELECT data_type FROM information_schema.columns
+            WHERE table_schema = 'src_shopify' AND table_name = 'refunds' AND column_name = 'id'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ty, "VARCHAR");
+    assert_eq!(count(&db, "SELECT count(*) FROM src_shopify.refunds"), 2);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM src_shopify.refunds WHERE
+            id = 'gid://shopify/Refund/503' AND order_id = 25 AND total_refunded = 2.7500"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM src_shopify.refunds WHERE
+            id IS NULL AND order_id = 25 AND total_refunded = 9.0000"
+        ),
+        1
+    );
+}
+
+#[test]
+fn data_request_body_replayed_as_redaction_is_rejected() {
+    let shop = Shop::new();
+    let server = shop.start();
+    let body = r#"{"shop_id":1,"shop_domain":"test.example.invalid",
+        "customer":{"id":301,"email":"private-fixture@example.invalid"},
+        "orders_requested":[21],"data_request":{"id":9}}"#;
+    server.post(
+        "customers/redact",
+        "replay",
+        body,
+        Some(&server.sign(body)),
+        400,
+    );
+    let wrong_type = r#"{"customer":{"id":301},"orders_to_redact":21}"#;
+    server.post(
+        "customers/redact",
+        "replay",
+        wrong_type,
+        Some(&server.sign(wrong_type)),
+        400,
+    );
+    assert!(!shop.spool.exists());
+    server.deliver(
+        "customers/redact",
+        "erase",
+        r#"{"customer":{"id":301},"orders_to_redact":[]}"#,
+    );
+    assert_eq!(server.health()["spool_pending"], 1);
+}
+
+#[test]
+fn health_reports_degraded_flushes_and_recovers() {
+    let shop = Shop::new();
+    let server = shop.start();
+    let health = server.health();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["consecutive_flush_failures"], 0);
+    assert!(health["last_flush_error"].is_null());
+    assert!(health["oldest_pending_age_seconds"].is_null());
+    server.deliver("orders/updated", "change", ORDER);
+    let guard = ConnectorLock::acquire(&shop.state, "shopify").unwrap();
+    for failures in 1..=2 {
+        assert!(server.receiver.flush().is_err());
+        let health = server.health();
+        assert_eq!(health["status"], "degraded");
+        assert_eq!(health["consecutive_flush_failures"], failures);
+        assert_eq!(health["last_flush_error"], "connector_lock_unavailable");
+        assert!(health["oldest_pending_age_seconds"].is_u64());
+        assert_eq!(health["spool_pending"], 1);
+    }
+    drop(guard);
+    server.receiver.flush().unwrap();
+    let health = server.health();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["consecutive_flush_failures"], 0);
+    assert!(health["last_flush_error"].is_null());
+    assert!(health["oldest_pending_age_seconds"].is_null());
+    assert_eq!(health["events_processed"], 1);
+}

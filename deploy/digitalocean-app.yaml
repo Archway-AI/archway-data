@@ -1,0 +1,29 @@
+# Synthetic tests only. App Platform discards local files on replacement.
+name: archway-webhook-test
+services:
+  - name: webhooks
+    github:
+      repo: Archway-AI/archway-data
+      branch: main
+      deploy_on_push: false
+    dockerfile_path: Dockerfile
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-1gb
+    http_port: 4122
+    run_command: >-
+      /bin/sh -ec 'umask 077;
+      test -f /var/lib/archway-data/work/shop/store-manifest.json || archway-data init --dir /var/lib/archway-data/work/shop --pack shopify;
+      exec archway-data webhook-serve --manifest /var/lib/archway-data/work/shop/store-manifest.json --addr 0.0.0.0:4122 --allow-non-loopback'
+    health_check:
+      http_path: /healthz
+    envs:
+      - key: SHOPIFY_WEBHOOK_SECRET
+        type: SECRET
+        scope: RUN_TIME
+ingress:
+  rules:
+    - match:
+        path:
+          prefix: /
+      component:
+        name: webhooks

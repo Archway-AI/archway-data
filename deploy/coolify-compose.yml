@@ -1,0 +1,34 @@
+services:
+  webhooks:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev,mode=1777
+    volumes:
+      - type: bind
+        source: ${ARCHWAY_DATA_DIR:?Set the absolute path of the persistent data directory}
+        target: /var/lib/archway-data
+        bind:
+          create_host_path: false
+    environment:
+      SHOPIFY_WEBHOOK_SECRET: ${SHOPIFY_WEBHOOK_SECRET:?Set the webhook secret}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        test -f /var/lib/archway-data/shop/store-manifest.json || archway-data init --dir /var/lib/archway-data/shop --pack shopify
+        exec archway-data webhook-serve --manifest /var/lib/archway-data/shop/store-manifest.json --addr 0.0.0.0:4122 --allow-non-loopback
+    expose: ["4122"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import http.client; c = http.client.HTTPConnection('127.0.0.1', 4122, timeout=3); c.request('GET', '/healthz'); raise SystemExit(c.getresponse().status != 200)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+    stop_grace_period: 30s
