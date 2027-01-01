@@ -118,6 +118,54 @@ other processes.
 | `simulated_import_250ms` | `lazy_warm_pool` | 12,636 | 12,628 | 12,684 |
 | `simulated_import_250ms` | `prewarmed_pool` | 12,716 | 12,628 | 12,748 |
 
+## Shopify GraphQL extraction through the CLI
+
+Build both binaries in the same directory. Each invocation starts a fresh
+[loopback HTTP/1.1 server](../crates/archway-data-bench/src/shopify_e2e.rs)
+and uses a new DuckDB database.
+
+```sh
+export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+cargo build --locked -p archway-data-cli -p archway-data-bench
+./target/debug/archway-data-bench --shopify-e2e --quick --json
+```
+
+The quick run serves 1,000 orders in ten GraphQL pages, including 2,000
+line items and 150 refunds. The server returns HTTP 429 once on page two
+with `Retry-After: 0`. It requires the same cursor on retry. Omit `--quick`
+for 10,000 orders in 100 pages.
+
+The timer starts after fixture generation. It covers both CLI processes,
+from `archway-data sync --force` through `archway-data reconcile`. Sync
+includes HTTP, JSON decoding, pagination, retry and typed DuckDB writes.
+Reconciliation checks all three row counts and compares five sums against
+integer-cent fixture totals with zero tolerance. Throughput divides all
+3,150 quick-run rows by the combined wall time in seconds.
+
+`peak_rss_bytes` is the larger of the two CLI process peaks. The benchmark
+samples Linux `VmHWM` or macOS `ps` RSS at 5 ms intervals. It can miss a
+final spike. It excludes the server and its prebuilt responses. Loopback
+omits Internet latency, TLS and real Shopify quotas. This workload has no
+Parquet export.
+
+### Quick results on commerce-01
+
+Five runs on the shared Linux x86-64 host used the unoptimized Rust 1.95.0
+build above. All five retried the same page once and passed all eight
+checks, including $363,555.62 in net sales and $13,922.51 in refunds.
+
+| Metric | Median | Minimum | Maximum |
+| --- | ---: | ---: | ---: |
+| End-to-end wall time (ms) | 2,536 | 2,346 | 2,771 |
+| Sync (ms) | 1,808 | 1,733 | 2,040 |
+| Reconciliation (ms) | 728 | 585 | 827 |
+| Rows per second | 1,242 | 1,137 | 1,343 |
+| Peak CLI RSS (MiB) | 101.64 | 101.50 | 101.77 |
+
+Sync took the most time in every run. These results describe the local
+HTTP path. The `--shopify-100k` benchmark below loads generated rows
+directly and includes Parquet export.
+
 ## Shopify-scale load benchmark
 
 This benchmark loads 100,000 synthetic Shopify orders, 200,000 line items

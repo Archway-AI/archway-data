@@ -3,6 +3,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::symlink;
+use std::path::Path;
 
 use archway_data_destinations::bigquery::{
     BigQueryJobJournal, BigQueryJobOutcome, BigQueryJobPhase, BigQueryJobRecord, BigQueryJobTarget,
@@ -11,15 +12,18 @@ use archway_data_destinations::bigquery::{
 use archway_data_destinations::postgres::{
     plan_columns, plan_staging_ddl, plan_stale_compat_view_query, plan_swap, validate_postgres_dsn,
 };
+use archway_data_destinations::snowflake::{SnowflakeAuth, SnowflakeStatement};
 use archway_data_destinations::{
-    BigQueryDestination, CompatViewsPlan, DestinationBackend, DestinationCapability,
-    DestinationError, DestinationPublishReceipt, DestinationPublishRequest, DestinationRouter,
-    InMemoryBigQueryTransport, InMemoryPostgresTransport, InMemorySnowflakeTransport,
-    PostgresDestination, PostgresOp, PostgresTableNames, TransportErrorCode, TransportFailure,
-    WriteDisposition, WriteMode, inspect_source,
+    BigQueryCopyJob, BigQueryDestination, BigQueryLoadJob, BigQueryTransport, CompatViewsPlan,
+    DestinationBackend, DestinationCapability, DestinationError, DestinationPublishReceipt,
+    DestinationPublishRequest, DestinationRouter, InMemoryBigQueryTransport,
+    InMemoryPostgresTransport, InMemorySnowflakeTransport, PostgresDestination, PostgresOp,
+    PostgresTableNames, RoutedDestination, SnowflakeConfig, SnowflakeTransport, TransportError,
+    TransportErrorCode, TransportFailure, WriteDisposition, WriteMode, inspect_source,
 };
 use archway_data_manifest::DestinationSpec;
 use common::{scratch, shop_db};
+use serde_json::{Value, json};
 
 const PG_ENV: &str = "WAREHOUSE_PG_DSN";
 const PG_PASSWORD: &str = "Synthetic-Pg-Pw-9f3k";
@@ -811,8 +815,8 @@ fn bigquery_preflight_refusals() {
 
 fn bq_dest(
     s: &common::Scratch,
-    bq: &InMemoryBigQueryTransport,
-) -> archway_data_destinations::RoutedDestination {
+    bq: &(impl BigQueryTransport + Clone + 'static),
+) -> RoutedDestination {
     let staging = s.root.join("staging");
     fs::create_dir_all(&staging).unwrap();
     DestinationRouter::new(env1(BQ_ENV, &key_json()))
@@ -1076,7 +1080,7 @@ fn bigquery_refuses_to_touch_foreign_tables_with_generated_names() {
 
 #[test]
 fn router_dispatches_every_kind_without_fallback() {
-    use serde_json::{from_value, json};
+    use serde_json::from_value;
 
     let temp = scratch();
     let mut router = DestinationRouter::new(BTreeMap::new());
@@ -2182,6 +2186,19 @@ fn postgres_zero_view_plan_still_drops_stale_compat_views_before_the_swap() {
     assert_eq!(pg.committed_compat_views().len(), 1);
 }
 
+fn bigquery_views() -> CompatViewsPlan {
+    let statements: Vec<_> = ["orders", "line_items"].into_iter().map(|t| format!(
+        "CREATE OR REPLACE VIEW `synthetic-proj.shop_fivetran.{t}` AS SELECT order_id FROM `synthetic-proj.shop.{t}`"
+    )).collect();
+    CompatViewsPlan {
+        view_schema: "shop_fivetran".into(),
+        schema_statement: "CREATE SCHEMA IF NOT EXISTS `synthetic-proj.shop_fivetran`".into(),
+        drop_statements: vec![],
+        create_statements: statements,
+        view_count: 2,
+    }
+}
+
 #[test]
 fn bigquery_applies_regional_views_on_replay_and_fresh_publish() {
     let s = scratch();
@@ -2189,16 +2206,7 @@ fn bigquery_applies_regional_views_on_replay_and_fresh_publish() {
     shop_db(&source);
     let bq = InMemoryBigQueryTransport::new();
     let mut dest = bq_dest(&s, &bq);
-    let statements: Vec<_> = ["orders", "line_items"].into_iter().map(|t| format!(
-        "CREATE OR REPLACE VIEW `synthetic-proj.shop_fivetran.{t}` AS SELECT order_id FROM `synthetic-proj.shop.{t}`"
-    )).collect();
-    let plan = CompatViewsPlan {
-        view_schema: "shop_fivetran".into(),
-        schema_statement: "CREATE SCHEMA IF NOT EXISTS `synthetic-proj.shop_fivetran`".into(),
-        drop_statements: vec![],
-        create_statements: statements,
-        view_count: 2,
-    };
+    let plan = bigquery_views();
     replay_with_views(&mut dest, &source, &plan);
     assert!(!bq.datasets().contains_key("empty_views"));
     assert_eq!(bq.copy_jobs().len(), 2);
@@ -2221,24 +2229,28 @@ fn bigquery_applies_regional_views_on_replay_and_fresh_publish() {
     }
 }
 
+fn snowflake_dest(snow: impl SnowflakeTransport + 'static) -> RoutedDestination {
+    let config = serde_json::from_value(serde_json::json!({
+        "account":"org-account","warehouse":"WH","database":"DATA","schema":"STAGE",
+        "user_env":"SF_USER","oauth_token_env":"SF_BEARER"
+    }))
+    .unwrap();
+    DestinationRouter::new(BTreeMap::from([
+        ("SF_USER".into(), "publisher".into()),
+        ("SF_BEARER".into(), "synthetic".into()),
+    ]))
+    .with_snowflake_transport(Box::new(snow))
+    .route(&DestinationSpec::Snowflake(config))
+    .unwrap()
+}
+
 #[test]
 fn snowflake_applies_schema_then_view_on_replay_and_fresh_publish() {
     let s = scratch();
     let source = s.root.join("shop.duckdb");
     shop_db(&source);
     let snow = InMemorySnowflakeTransport::new();
-    let config = serde_json::from_value(serde_json::json!({
-        "account":"org-account","warehouse":"WH","database":"DATA","schema":"STAGE",
-        "user_env":"SF_USER","oauth_token_env":"SF_BEARER"
-    }))
-    .unwrap();
-    let mut dest = DestinationRouter::new(BTreeMap::from([
-        ("SF_USER".into(), "publisher".into()),
-        ("SF_BEARER".into(), "synthetic".into()),
-    ]))
-    .with_snowflake_transport(Box::new(snow.clone()))
-    .route(&DestinationSpec::Snowflake(config))
-    .unwrap();
+    let mut dest = snowflake_dest(snow.clone());
     let plan = CompatViewsPlan {
         view_schema: "shop_fivetran".into(),
         schema_statement: r#"CREATE SCHEMA IF NOT EXISTS "DATA"."shop_fivetran""#.into(),
@@ -2255,4 +2267,365 @@ fn snowflake_applies_schema_then_view_on_replay_and_fresh_publish() {
         snow.compat_view_statements().iter().collect::<Vec<_>>(),
         [&plan.schema_statement, &plan.create_statements[0]].repeat(3)
     );
+}
+
+#[derive(Clone)]
+struct FailViewOnce<T> {
+    inner: T,
+    sql: Option<String>,
+}
+
+impl<T> FailViewOnce<T> {
+    fn check(&mut self, sql: &str) -> Result<(), TransportError> {
+        if self.sql.as_deref() == Some(sql) {
+            self.sql = None;
+            return Err(TransportError::from_driver(&format!(
+                "permission denied: {CUSTOMER} {sql}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl SnowflakeTransport for FailViewOnce<InMemorySnowflakeTransport> {
+    fn connect(
+        &mut self,
+        config: &SnowflakeConfig,
+        auth: SnowflakeAuth<'_>,
+    ) -> Result<(), TransportError> {
+        self.inner.connect(config, auth)
+    }
+
+    fn execute(
+        &mut self,
+        statement: SnowflakeStatement<'_>,
+    ) -> Result<Option<String>, TransportError> {
+        if statement.is_commit() {
+            assert_eq!(statement.sql.matches(" SWAP WITH ").count(), 2);
+        }
+        self.check(statement.sql)?;
+        self.inner.execute(statement)
+    }
+}
+
+impl BigQueryTransport for FailViewOnce<InMemoryBigQueryTransport> {
+    fn run_ddl_query(
+        &mut self,
+        project: &str,
+        location: &str,
+        sql: &str,
+    ) -> Result<(), TransportError> {
+        self.check(sql)?;
+        self.inner.run_ddl_query(project, location, sql)
+    }
+
+    fn ensure_dataset(
+        &mut self,
+        project: &str,
+        location: &str,
+        dataset: &str,
+    ) -> Result<(), TransportError> {
+        self.inner.ensure_dataset(project, location, dataset)
+    }
+
+    fn job(
+        &mut self,
+        project: &str,
+        location: &str,
+        id: &str,
+    ) -> Result<Option<BigQueryJobRecord>, TransportError> {
+        self.inner.job(project, location, id)
+    }
+
+    fn register_publish(
+        &mut self,
+        project: &str,
+        location: &str,
+        id: &str,
+        record: &BigQueryJobRecord,
+    ) -> Result<(), TransportError> {
+        self.inner.register_publish(project, location, id, record)
+    }
+
+    fn create_table(
+        &mut self,
+        project: &str,
+        dataset: &str,
+        table: &str,
+    ) -> Result<u64, TransportError> {
+        self.inner.create_table(project, dataset, table)
+    }
+
+    fn table_generation(
+        &mut self,
+        project: &str,
+        dataset: &str,
+        table: &str,
+    ) -> Result<Option<u64>, TransportError> {
+        self.inner.table_generation(project, dataset, table)
+    }
+
+    fn run_load_job(&mut self, job: &BigQueryLoadJob, file: &Path) -> Result<u64, TransportError> {
+        self.inner.run_load_job(job, file)
+    }
+
+    fn run_copy_job(&mut self, job: &BigQueryCopyJob) -> Result<(), TransportError> {
+        self.inner.run_copy_job(job)
+    }
+
+    fn delete_table(
+        &mut self,
+        project: &str,
+        dataset: &str,
+        table: &str,
+        generation: u64,
+    ) -> Result<(), TransportError> {
+        self.inner.delete_table(project, dataset, table, generation)
+    }
+
+    fn table_row_count(
+        &mut self,
+        project: &str,
+        dataset: &str,
+        table: &str,
+    ) -> Result<u64, TransportError> {
+        self.inner.table_row_count(project, dataset, table)
+    }
+}
+
+fn verify_view_recovery(
+    mut dest: RoutedDestination,
+    req: DestinationPublishRequest,
+    check_tables_and_read_ddl: impl Fn() -> Vec<String>,
+) {
+    let plan = req.compat_views.as_ref().unwrap();
+    let err = dest.publish(&req).unwrap_err();
+    assert_eq!(
+        err,
+        DestinationError::Transport(TransportFailure {
+            operation: "apply_compat_views",
+            code: TransportErrorCode::PermissionDenied,
+        })
+    );
+    assert_error_clean(&err, &[CUSTOMER, "CREATE OR REPLACE VIEW", FAKE_KEY_LINE]);
+    let mut ddl = vec![
+        plan.schema_statement.clone(),
+        plan.create_statements[0].clone(),
+    ];
+    assert_eq!(check_tables_and_read_ddl(), ddl);
+
+    let replay = dest.publish(&req).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.publish_id, req.publish_id);
+    assert_eq!(replay.rows_exported, 10);
+    assert_eq!(
+        replay.table_outcomes,
+        BTreeMap::from([
+            ("line_items".into(), "already_committed".into()),
+            ("orders".into(), "already_committed".into()),
+        ])
+    );
+    assert_eq!(replay.compat_views_applied, 2);
+    ddl.push(plan.schema_statement.clone());
+    ddl.extend_from_slice(&plan.create_statements);
+    assert_eq!(check_tables_and_read_ddl(), ddl);
+}
+
+#[test]
+fn bigquery_second_view_failure_replays_ddl_without_repeating_appends() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let bq = InMemoryBigQueryTransport::new();
+    let plan = bigquery_views();
+    let dest = bq_dest(
+        &s,
+        &FailViewOnce {
+            inner: bq.clone(),
+            sql: Some(plan.create_statements[1].clone()),
+        },
+    );
+    let req = DestinationPublishRequest::new("shop", &source)
+        .with_write_mode(WriteMode::Append)
+        .with_compat_views(Some(plan));
+    verify_view_recovery(dest, req, || {
+        assert_eq!((bq.jobs().len(), bq.copy_jobs().len()), (2, 2));
+        assert_eq!(bq.tables().len(), 2);
+        assert_eq!((bq_rows(&bq, "orders"), bq_rows(&bq, "line_items")), (4, 6));
+        bq.ddl_queries()
+            .into_iter()
+            .map(|(_, _, sql)| sql)
+            .collect()
+    });
+}
+
+#[test]
+fn snowflake_second_view_failure_replays_ddl_after_table_swaps() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let snow = InMemorySnowflakeTransport::new();
+    let plan = CompatViewsPlan {
+        view_schema: "shop_fivetran".into(),
+        schema_statement: r#"CREATE SCHEMA IF NOT EXISTS "DATA"."shop_fivetran""#.into(),
+        drop_statements: vec![],
+        create_statements: ["orders", "line_items"].into_iter().map(|table| format!(
+            r#"CREATE OR REPLACE VIEW "DATA"."shop_fivetran"."{table}" AS SELECT "order_id" FROM "DATA"."STAGE"."{table}""#
+        )).collect(),
+        view_count: 2,
+    };
+    let dest = snowflake_dest(FailViewOnce {
+        inner: snow.clone(),
+        sql: Some(plan.create_statements[1].clone()),
+    });
+    let req = DestinationPublishRequest::new("shop", &source).with_compat_views(Some(plan));
+    verify_view_recovery(dest, req, || {
+        assert_eq!(snow.batches(), 2);
+        assert_eq!(
+            snow.tables(),
+            BTreeMap::from([
+                (r#""DATA"."STAGE"."line_items""#.into(), 6),
+                (r#""DATA"."STAGE"."orders""#.into(), 4),
+            ])
+        );
+        snow.compat_view_statements()
+    });
+}
+
+fn read_json(path: impl AsRef<Path>) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn verify_orders_part(path: &Path, rows: i64, amount: &str) {
+    let reader = duckdb::Connection::open_in_memory().unwrap();
+    let part = format!(
+        "read_parquet({}, hive_partitioning = false)",
+        common::sql_path(path)
+    );
+    let columns = reader
+        .prepare(&format!("DESCRIBE SELECT * FROM {part}"))
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        columns,
+        [
+            ("order_id".into(), "INTEGER".into()),
+            ("customer".into(), "VARCHAR".into()),
+            ("amount".into(), "DECIMAL(12,2)".into()),
+            ("ordered_at".into(), "TIMESTAMP".into()),
+        ]
+    );
+    let totals: (i64, i64, String) = reader
+        .query_row(
+            &format!("SELECT count(*), count(DISTINCT order_id), sum(amount)::VARCHAR FROM {part}"),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(totals, (rows, rows, amount.into()));
+}
+
+#[test]
+fn independent_parquet_reader_checks_manifest_part_schema_rows_and_money() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let lake = s.root.join("lake");
+    let config =
+        serde_json::from_value(json!({"base_uri": format!("file://{}", lake.display())})).unwrap();
+    let mut dest = DestinationRouter::new(BTreeMap::new())
+        .route(&DestinationSpec::ParquetLake(config))
+        .unwrap();
+    let req = DestinationPublishRequest::new("shop", &source)
+        .with_tables(["orders"])
+        .with_publish_id("batch-1");
+    dest.publish(&req).unwrap();
+
+    let manifest = read_json(lake.join("shop/_archway_manifests/batch-1.json"));
+    assert_eq!(manifest["schema"], "archway.parquet-manifest/1");
+    assert_eq!(manifest["publish_id"], "batch-1");
+    assert_eq!(manifest["tables"].as_array().unwrap().len(), 1);
+    let part = &manifest["tables"][0];
+    assert_eq!(part["table"], "orders");
+    assert_eq!(part["rows"], 4);
+    let path = Path::new(
+        part["uri"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("file://")
+            .unwrap(),
+    );
+    assert!(path.starts_with(lake.join("shop/orders")));
+    verify_orders_part(path, 4, "153.75");
+}
+
+#[test]
+fn independent_iceberg_reader_follows_committed_snapshot_to_exact_orders() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let warehouse = s.root.join("warehouse");
+    let mut dest = DestinationRouter::new(BTreeMap::new())
+        .route(&DestinationSpec::Iceberg {
+            catalog_uri: String::new(),
+            warehouse: format!("file://{}", warehouse.display()),
+            credential_env: "ICEBERG_TOKEN".into(),
+        })
+        .unwrap();
+    let req = DestinationPublishRequest::new("shop", &source).with_tables(["orders"]);
+    dest.publish(&req).unwrap();
+    common::exec(&source, "INSERT INTO orders VALUES (5, NULL, 1.25, NULL)");
+    dest.publish(&req.with_publish_id("batch-2")).unwrap();
+
+    let ns = warehouse.join("shop");
+    let pointer = read_json(ns.join("_archway_namespace_commits/current.json"));
+    let commit = read_json(ns.join(pointer["commit_file"].as_str().unwrap()));
+    assert_eq!(commit["publish_id"], "batch-2");
+    let entry = &commit["tables"]["orders"];
+    assert_eq!(entry["record_count"], 5);
+    let metadata = read_json(ns.join(entry["metadata_file"].as_str().unwrap()));
+    assert_eq!(metadata["format-version"], 2);
+    let current = metadata["current-snapshot-id"].as_i64().unwrap();
+    assert_eq!(entry["snapshot_id"], current);
+    assert_eq!(metadata["refs"]["main"]["snapshot-id"], current);
+    let snapshots = metadata["snapshots"].as_array().unwrap();
+    assert_eq!(snapshots.len(), 2);
+    let snapshot = snapshots
+        .iter()
+        .find(|s| s["snapshot-id"] == current)
+        .unwrap();
+    assert_eq!(metadata["current-schema-id"], 0);
+    assert_eq!(snapshot["schema-id"], 0);
+    assert_eq!(
+        metadata["schemas"],
+        json!([{
+            "type": "struct", "schema-id": 0, "fields": [
+                {"id":1,"name":"order_id","type":"int","required":true},
+                {"id":2,"name":"customer","type":"string","required":false},
+                {"id":3,"name":"amount","type":"decimal(12, 2)","required":true},
+                {"id":4,"name":"ordered_at","type":"timestamp","required":false}
+            ]
+        }])
+    );
+    let summary = &snapshot["summary"];
+    assert_eq!(summary["operation"], "overwrite");
+    assert_eq!(summary["archway.publish-id"], "batch-2");
+    assert_eq!(summary["total-data-files"], "1");
+    assert_eq!(summary["total-records"], "5");
+    let part = ns
+        .join("orders")
+        .join(summary["archway.data-file"].as_str().unwrap());
+    assert!(part.starts_with(ns.join("orders/data")));
+    verify_orders_part(&part, 5, "155.00");
+    let field_ids = common::scalar_string(&format!(
+        "SELECT string_agg(field_id || '=' || name, ',' ORDER BY field_id)
+         FROM parquet_schema({}) WHERE field_id IS NOT NULL",
+        common::sql_path(&part)
+    ));
+    assert_eq!(field_ids, "1=order_id,2=customer,3=amount,4=ordered_at");
 }

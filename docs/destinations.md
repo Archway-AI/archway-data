@@ -8,20 +8,29 @@ Sync creates the local DuckDB tables and views. Publishers export base tables by
 
 To review and apply the SQL yourself, generate `compat_views.sql` with `generate-source --dialect`. Set `--source-schema` to the published schema. The Shopify projections for upstream dbt tests are specific to DuckDB.
 
-| Destination | Data and reader coverage | Configuration and transport |
-| --- | --- | --- |
-| DuckDB | Full local tables and compatibility views. Verified with a local DuckDB reader. | `raw_subdir`, `analytics_subdir` |
-| PostgreSQL | [Loopback protocol tests](../crates/archway-data-transports/tests/postgres_live.rs) verify publishing, replay, and rollback. Compatibility view SQL uses `--dialect postgres`. | `dsn_env`, `schema_prefix`, `with_postgres_transport` |
-| BigQuery | Parquet load and copy jobs. Compatibility view SQL uses `--dialect bigquery`. | `project`, `location`, `credential_env`, `with_bigquery_transport` |
-| Snowflake | SQL API statements and staged tables. Compatibility view SQL uses `--dialect snowflake`. | `SnowflakeConfig`, `with_snowflake_transport` |
-| ClickHouse | HTTP Parquet inserts into tables. No generated compatibility views. | `ClickHouseConfig`, `with_clickhouse_transport` |
-| Apache Iceberg | Local Iceberg v2 tables with Parquet data and Avro manifests. Remote catalogs use the CLI lakehouse publisher with `--live`. | `catalog_uri`, `warehouse`, `credential_env` |
-| Parquet Lake | Local, S3, R2, or GCS files. Read the committed `archway.parquet-manifest/1` before reading parts. | `ParquetLakeConfig`, `with_parquet_lake_transport` for object storage |
-| Archway Parquet snapshot catalog (`ducklake`) | Versioned Parquet on a shared filesystem. Read snapshots through Archway's catalog API. Upstream DuckLake attachment is unsupported. | `catalog_dsn_env`, `data_path`, SQLite locally or `with_ducklake_catalog_transport` for PostgreSQL |
+### Destination atomicity and independent reader matrix
 
-[Hosted CI](../.github/workflows/ci.yml) tests [ledger lease coordination](../crates/archway-data-ledger/tests/leases.rs) on live PostgreSQL 17. Cargo ignores this test by default. To run it locally against a disposable instance, set `ARCHWAY_LEASE_TEST_PORT` and run `cargo test --locked -p archway-data-ledger --test leases -- --ignored`.
+A failed publish can leave visible changes. For a retry, keep the same publish ID and input. The [warehouse tests](../crates/archway-data-destinations/tests/warehouse_transports.rs) use in-memory BigQuery and Snowflake transports. They verify the statements the transport accepts and the state of the mock tables. Live SQL execution and independent readers for those two services remain unverified.
 
-The BigQuery and Snowflake entries describe the transports and generated SQL. Live warehouse execution of those views remains unverified.
+| Destination | What becomes visible and when | Reader and recovery evidence | Configuration |
+| --- | --- | --- | --- |
+| DuckDB | Native publish reports tables and a digest from a pinned copy of the resident database. It has no separate table or view swap. | Python DuckDB queries the demo tables and compatibility views. CI also opens the outputs with DuckDB 1.4.5. | `raw_subdir`, `analytics_subdir` |
+| PostgreSQL | One transaction commits table changes, requested view changes and the journal entry. A failed view rolls back the replacement. | A [separate PostgreSQL 17 client](../crates/archway-data-transports/tests/postgres_live.rs) reads the table and view. The total stays at 9.99 on failure and reaches 25.10 on retry. Replaying the ID preserves both rows. | `dsn_env`, `schema_prefix`, `with_postgres_transport` |
+| BigQuery | Each table copy commits separately. The dataset and view statements run sequentially after the copies. | The first view statement succeeds before the second fails. The mock confirms that retry reapplies both views without repeating appends. | `project`, `location`, `credential_env`, `with_bigquery_transport` |
+| Snowflake | Each replacement swap commits separately. Append and journal writes share a transaction. View statements run after the journal commit. | The mock retains both swapped tables and the first view statement on failure. Retry reapplies both views without reloading the tables. | `SnowflakeConfig`, `with_snowflake_transport` |
+| ClickHouse | A table exchange or insert commits separately from its journal entry. A missing acknowledgement can require manual inspection. | Transport tests cover the protocol. No compatibility views or independent live reader here. | `ClickHouseConfig`, `with_clickhouse_transport` |
+| Parquet Lake | The immutable publish manifest commits the set of parts. Unreferenced files can remain after failure. | A fresh DuckDB connection reads the local manifest's Parquet part and checks the schema, four distinct orders and a total of 153.75. | `ParquetLakeConfig`, `with_parquet_lake_transport` for object storage |
+| Apache Iceberg v2 | Local readers follow the atomic namespace pointer in `current.json`. Per-table version hints can lag. | The test follows the commit and snapshot JSON to the Parquet file via `archway.data-file`. It checks field IDs, schema, five distinct orders and 155.00 after replacement. This leaves Avro traversal, external Iceberg engines and remote catalogs untested by this reader. | `catalog_uri`, `warehouse`, `credential_env` |
+| Archway Parquet snapshot catalog (`ducklake`) | One SQLite or PostgreSQL transaction registers references to immutable files. SQLite creates a snapshot on each call. PostgreSQL replays a matching ID. | [Archway catalog tests](../crates/archway-data-destinations/tests/ducklake.rs) check snapshot visibility and time travel. Upstream DuckLake attachment is unsupported. | `catalog_dsn_env`, `data_path`, `with_ducklake_catalog_transport` for PostgreSQL |
+
+Both mock failures return `apply_compat_views` with `PermissionDenied`. Check the tables and earlier views before assuming that a failed publish left the destination unchanged.
+
+[Hosted CI](../.github/workflows/ci.yml) runs five compatibility tests and the [lease test](../crates/archway-data-ledger/tests/leases.rs) on PostgreSQL 17. Cargo ignores them by default. To run them locally, use a disposable server on loopback with the `lease_test` role and the `postgres` database. Adjust the port if needed.
+
+```sh
+ARCHWAY_LEASE_TEST_PORT=5432 cargo test --locked -p archway-data-ledger --test leases -- --ignored
+ARCHWAY_COMPAT_TEST_PORT=5432 cargo test --locked -p archway-data-transports --test postgres_live -- --ignored
+```
 
 ## Routing and requests
 
