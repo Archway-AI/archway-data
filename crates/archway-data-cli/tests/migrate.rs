@@ -306,17 +306,19 @@ fn fivetran_inventory_supports_all_packs_and_adapters() {
     let items = services.map(|service| json!({"service":service,"config":{"password":MARKER}}));
     let (r, m) = migrate("fivetran", &json!({"data":{"items":items}}).to_string());
     assert_eq!(r["scrubbed_secret_fields"], 30);
-    assert_eq!(r["native_rust_count"], 24);
-    assert_eq!(r["dlt_adapter_count"], 6);
+    assert_eq!(r["native_rust_count"], 25);
+    assert_eq!(r["dlt_adapter_count"], 5);
     assert_eq!(r["stub_count"], 0);
     for (i, service) in services.iter().enumerate() {
         let connector = &m["connectors"][i];
         assert_eq!(connector["provider"], *service);
         assert_eq!(
             connector["kind"],
-            match i {
-                5..=7 => "sql_source",
-                24.. => "archway_package",
+            match *service {
+                "postgres" | "mysql" | "mariadb" => "sql_source",
+                "okendo" | "search_console" | "bigquery_export" | "judgeme" | "richpanel" => {
+                    "archway_package"
+                }
                 _ => "rest_source",
             }
         );
@@ -333,6 +335,11 @@ fn commerce_exports_use_native_rest_packs_without_python() {
         "ga4",
         "stripe",
         "recharge",
+        "gorgias",
+        "shipbob",
+        "loop_returns",
+        "google_search_console",
+        "postscript",
     ];
     let fivetran = "version: 2\nsources:\n".to_owned()
         + &services.map(|name| format!("  - name: {name}\n")).concat();
@@ -341,7 +348,7 @@ fn commerce_exports_use_native_rest_packs_without_python() {
     }))}).to_string();
     for (platform, input) in [("fivetran", fivetran), ("airbyte", airbyte)] {
         let (report, manifest) = migrate(platform, &input);
-        assert_eq!(report["native_rust_count"], 7);
+        assert_eq!(report["native_rust_count"], 12);
         assert_eq!(report["dlt_adapter_count"], 0);
         assert_eq!(report["stub_count"], 0);
         assert!(manifest.get("default_venv_python").is_none());
@@ -497,6 +504,8 @@ fn fivetran_assessment_is_read_only_and_classifies_every_provider() {
              "stripe_archive": {"enabled": false, "tables": {"charge": table("SOFT_DELETE")}}}},
         {"service": "postgres", "paused": true, "config": {"password": MARKER}},
         {"service": "gorgias"},
+        {"service": "google_search_console"},
+        {"service": "search_console"},
         {"service": "netsuite_suiteanalytics"},
         {"service": "shopify", "schema": "second_store"}
     ]);
@@ -520,14 +529,16 @@ fn fivetran_assessment_is_read_only_and_classifies_every_provider() {
     assert_eq!(report["scrubbed_secret_fields"], 2);
     assert_eq!(
         report["summary"],
-        json!({"connectors": 6, "native_rust": 4, "dlt_adapter": 1, "unsupported": 1,
+        json!({"connectors": 8, "native_rust": 6, "dlt_adapter": 1, "unsupported": 1,
                "paused": 1, "tables_enabled": 6, "tables_excluded": 2, "history_mode_tables": 1})
     );
     let expected = [
         ("shopify", "native_rust", "rest_source"),
         ("stripe", "native_rust", "rest_source"),
         ("postgres", "native_rust", "sql_source"),
-        ("gorgias", "dlt_adapter", "archway_package"),
+        ("gorgias", "native_rust", "rest_source"),
+        ("google_search_console", "native_rust", "rest_source"),
+        ("search_console", "dlt_adapter", "archway_package"),
         ("custom_rest", "unsupported", "custom_rest_source"),
         ("shopify_2", "native_rust", "rest_source"),
     ];
@@ -543,7 +554,11 @@ fn fivetran_assessment_is_read_only_and_classifies_every_provider() {
             (Some(name), Some(class), Some(kind))
         );
         let native_rest = kind == "rest_source";
-        assert_eq!(c["recommended_backfill"].is_object(), native_rest, "{name}");
+        assert_eq!(
+            c["recommended_backfill"].is_object(),
+            matches!(name, "shopify" | "shopify_2" | "stripe"),
+            "{name}"
+        );
         assert_eq!(
             !c["native_streams"].as_array().unwrap().is_empty(),
             native_rest
@@ -616,7 +631,9 @@ fn fivetran_assessment_is_read_only_and_classifies_every_provider() {
     assert_eq!(output.status.code(), Some(0));
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.starts_with("Migration readiness (fivetran): needs_custom_sources"));
-    assert!(text.contains("- gorgias [dlt_adapter -> archway_package]"));
+    assert!(text.contains("- gorgias [native_rust -> rest_source]"));
+    assert!(text.contains("- google_search_console [native_rust -> rest_source]"));
+    assert!(text.contains("- search_console [dlt_adapter -> archway_package]"));
     assert!(!text.contains(MARKER) && !text.contains("Free text"));
     assert_eq!(tree(&root), before);
 

@@ -25,6 +25,7 @@ mod google_ga4;
 mod klaviyo_meta;
 mod reporting;
 mod shopify;
+mod shopify_plus;
 mod stripe_recharge;
 use builder::*;
 
@@ -194,6 +195,11 @@ registry!(
     stripe_recharge::recharge,
     commerce::braze,
     reporting::gong,
+    shopify_plus::gorgias,
+    shopify_plus::shipbob,
+    shopify_plus::loop_returns,
+    shopify_plus::google_search_console,
+    shopify_plus::postscript,
 );
 
 pub fn generate_erd_pack(provider: &str) -> Result<GeneratedPack> {
@@ -277,12 +283,15 @@ fn compile_views(
     options: &CompatViewOptions,
 ) -> Result<String> {
     spec.validate()?;
-    if spec.schema != SOURCE_SCHEMA_V2
-        || spec.name != audit.provider
-        || !audit
-            .fivetran_erd_baseline
-            .starts_with("https://fivetran.com/docs/")
-    {
+    let baseline = &audit.fivetran_erd_baseline;
+    let documented = baseline.starts_with("https://fivetran.com/docs/")
+        || match audit.provider.as_str() {
+            "shipbob" => baseline.starts_with("https://developer.shipbob.com/"),
+            "loop_returns" => baseline.starts_with("https://docs.loopreturns.com/"),
+            "postscript" => baseline.starts_with("https://developers.postscript.io/"),
+            _ => false,
+        };
+    if spec.schema != SOURCE_SCHEMA_V2 || spec.name != audit.provider || !documented {
         return Err(Invalid("ERD source or baseline"));
     }
     let mut patterns = BTreeSet::new();

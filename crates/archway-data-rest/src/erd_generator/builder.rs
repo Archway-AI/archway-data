@@ -29,6 +29,24 @@ pub(super) fn blueprint(
 }
 
 impl ErdBlueprint {
+    pub(super) fn probe(
+        mut self,
+        path: &str,
+        query: Pairs<'_>,
+        records_path: &str,
+        fixture: Value,
+    ) -> Self {
+        self.probe = Some(crate::ProbeSpec {
+            path: path.into(),
+            method: HttpMethod::Get,
+            query_params: pairs(query),
+            records_path: records_path.into(),
+            body: None,
+        });
+        self.probe_fixture = Some(fixture);
+        self
+    }
+
     pub fn var(mut self, name: &str, spec: SourceVarSpec) -> Self {
         self.vars.insert(name.into(), spec);
         self

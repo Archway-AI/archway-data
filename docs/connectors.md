@@ -1,17 +1,20 @@
 # Configure and test a connector
 
-Archway Data ships 21 REST and GraphQL packs. Each runs in Rust and writes to DuckDB without Python. A pack defines the requests, pagination, and keys for one provider. Choose a pack for a supported API, `sql_source` for a database snapshot, or `dlt_source` for a Python connector you maintain.
+Archway Data ships 26 native REST and GraphQL packs. Each runs in Rust and writes to DuckDB without Python. A pack defines the requests, pagination, and keys for one provider. Choose a pack for a supported API, `sql_source` for a database snapshot, or `dlt_source` for a Python connector you maintain.
 
 ## Connector certification matrix
 
-Offline tests load each pack's fixtures twice. The [typed pack tests](../crates/archway-data-rest/tests/erd_packs.rs) query every DuckDB compatibility view. The [raw pack tests](../crates/archway-data-rest/tests/packs.rs) check that repeated loads merge rows without duplicates.
+Both `generate-source --list` and the MCP tool `data_list_packs` report a `certification` value for each pack. Offline tests load each pack's fixtures twice. The [typed pack tests](../crates/archway-data-rest/tests/erd_packs.rs) query every DuckDB compatibility view. The [raw pack tests](../crates/archway-data-rest/tests/packs.rs) check that repeated loads merge rows without duplicates.
 
-| Verification | Packs | What the tests check |
-| --- | --- | --- |
-| Upstream dbt in hosted CI (3) | `shopify`, `stripe`, `klaviyo` | `fivetran/shopify` 1.12.0 (103 models, 104 tests), `fivetran/stripe` 1.12.0 (63 models, 48 tests), and `fivetran/klaviyo` 1.6.0 (18 models, 20 tests). |
-| Offline commerce packs (3) | `meta_ads`, `google_ads`, `recharge` | Typed DuckDB tables and compatibility views after two fixture loads. |
-| Other offline typed packs (10) | `ga4`, `shopify_bulk`, `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `jira`, `asana`, `notion` | Typed DuckDB tables and compatibility views after two fixture loads. |
-| Offline raw packs (5) | `hubspot`, `github`, `linear`, `tiktok_ads`, `posthog` | Raw DuckDB tables under `archway.rest-source/1` after two fixture loads. |
+| Verification | Certification | Packs | What the tests check |
+| --- | --- | --- | --- |
+| Upstream dbt in hosted CI (3) | `upstream_dbt_ci` | `shopify`, `stripe`, `klaviyo` | `fivetran/shopify` 1.12.0 (103 models, 104 tests), `fivetran/stripe` 1.12.0 (63 models, 48 tests), and `fivetran/klaviyo` 1.6.0 (18 models, 20 tests). |
+| Offline commerce packs (3) | `offline_typed` | `meta_ads`, `google_ads`, `recharge` | Typed DuckDB tables and compatibility views after two fixture loads. |
+| Other offline typed packs (10) | `offline_typed` | `ga4`, `shopify_bulk`, `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `jira`, `asana`, `notion` | Typed DuckDB tables and compatibility views after two fixture loads. |
+| Offline raw packs (5) | `offline_raw` | `hubspot`, `github`, `linear`, `tiktok_ads`, `posthog` | Raw DuckDB tables under `archway.rest-source/1` after two fixture loads. |
+| Preview offline typed packs (5) | `preview` | `gorgias`, `shipbob`, `loop_returns`, `google_search_console`, `postscript` | [Synthetic replays](../crates/archway-data-rest/tests/shopify_plus_packs.rs) check typed tables and views. Merchant account probes are pending. |
+
+All five `preview` packs use full-refresh `merge` without incremental cursor filtering. Each sync reads the entire configured range and merges rows by primary key. `migrate --assess` skips chunked backfill recommendations for these packs until live API verification confirms incremental cursor support and the packs are promoted.
 
 [Hosted CI](../.github/workflows/ci.yml) builds all three unmodified upstream packages against the demo views and [checks the model and test counts](../examples/dbt_upstream_shopify/check_results.py). Optional entities can be empty. See the [Shopify dbt setup](shopify-guide.md#run-the-upstream-shopify-dbt-package).
 
@@ -27,8 +30,9 @@ Each operator verifies live merchant credentials with [`connect --live-probe`](#
 | Customer engagement and sales | `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `hubspot` | Campaigns, CRM records, support conversations, and sales calls. |
 | Projects and development | `jira`, `asana`, `notion`, `github`, `linear` | Issues, tasks, pages, repositories, and projects. |
 | Ads and product analytics | `tiktok_ads`, `posthog` | Ad reports, events, people, and cohorts. |
+| Shopify Plus previews | `gorgias`, `shipbob`, `loop_returns`, `google_search_console`, `postscript` | Support tickets, fulfillment, returns, organic search performance, and SMS activity. |
 
-`archway-data generate-source --list` reports stream and entity counts for each pack. One stream can produce several tables. Of the 21 packs, 16 use `archway.rest-source/2`. Each includes a Fivetran entity relationship diagram (ERD) audit and compatibility views. The other five use `archway.rest-source/1` and load raw tables. See the [REST spec](declarative-rest-sources.md) and [ERD pack reference](fivetran-erd-packs.md).
+`archway-data generate-source --list` reports stream and entity counts for each pack. One stream can produce several tables. The 26 packs include 21 v2 ERD packs and 5 v1 raw packs. Each `archway.rest-source/2` pack includes an entity relationship diagram (ERD) audit and compatibility views. The `archway.rest-source/1` packs load raw tables. See the [REST spec](declarative-rest-sources.md) and [ERD pack reference](fivetran-erd-packs.md).
 
 ## Create a native project
 
@@ -45,9 +49,12 @@ To select a bundle, use one of these commands in the parent directory.
 ```sh
 archway-data init --dir growth --bundle shopify-growth
 archway-data init --dir subscriptions --bundle shopify-subs
+archway-data init --dir plus --bundle shopify-plus
 ```
 
-`shopify-growth` selects `shopify`, `klaviyo`, `meta_ads`, `google_ads`, and `stripe`. `shopify-subs` adds `recharge`. Each source has a spec at `sources/<name>/source.rest.json`. For ERD packs the same directory contains `compat_views.sql` and `erd-audit.json`.
+`shopify-growth` selects `shopify`, `klaviyo`, `meta_ads`, `google_ads`, and `stripe`. `shopify-subs` adds `recharge`. `shopify-plus` adds the [five preview packs](fivetran-erd-packs.md#preview-offline-typed-packs-5) to `shopify-subs`. This creates 11 native connectors and enables three Shopify reconciliation checks for order lines, gross sales, and net sales.
+
+Each source has a spec at `sources/<name>/source.rest.json`. For ERD packs the same directory contains `compat_views.sql` and `erd-audit.json`.
 
 Export the settings listed in `.env.example` to the process environment. The CLI reads the environment directly. Check tenant hosts, account IDs, and stream paths. For example, the GitHub pack needs `OWNER/REPO` in its repository paths. Use a credential with the minimum read permissions for each source. See the [quickstart](quickstart.md) for the first sync and the [Shopify guide](shopify-guide.md) for app scopes and historical orders.
 
@@ -86,7 +93,7 @@ archway-data migrate --from fivetran --input sources.yml --output-dir ./project
 archway-data migrate --from airbyte --input connections.json --output-dir ./project
 ```
 
-Migration imports provider types. It creates fresh source settings and leaves every connector disabled. It selects a native pack or SQL spec when one exists. An unknown provider gets a REST stub. The report identifies stubs and integrations that need an external runtime. Review `project/README.md`, set the variables in `project/.env.example`, and edit the generated account and stream settings before you enable a connector.
+Migration imports provider types. It creates fresh source settings and leaves every connector disabled. It selects a native pack or SQL spec when one exists. An unknown provider gets a REST stub. The report identifies stubs and integrations that need an external runtime. The labels `gorgias` and `google_search_console` select native REST packs. The separate label `search_console` keeps its Python package. Review `project/README.md`, set the variables in `project/.env.example`, and edit the generated account and stream settings before you enable a connector.
 
 ## Verify access
 
@@ -99,6 +106,8 @@ archway-data connect --manifest store-manifest.json --connector shopify --live-p
 ```
 
 `doctor` runs locally. `connect --live-probe` contacts the provider, or runs a probe for a custom Python source. For native REST, `--require-readonly` accepts read-only evidence at the HTTP method level when the probe and all streams use GET. It refuses a POST probe before transmission, including an Admin GraphQL read. Check read scopes in your provider account for those queries. For native SQL, the probe checks database permissions.
+
+For `google_search_console`, the probe lists sites with `GET /webmasters/v3/sites` after OAuth refresh. It never runs the Search Analytics report. A successful probe with `--require-readonly` still returns `readonly_scope_violation` and exit code 2 because the sync uses POST. Use a credential with the [read-only Search Console scope](https://developers.google.com/webmaster-tools/v1/searchanalytics/query#authorization) and run `connect --live-probe` without the strict flag to test access.
 
 ## Backfill a native REST source
 

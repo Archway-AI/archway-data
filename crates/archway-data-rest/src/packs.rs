@@ -12,6 +12,7 @@ use crate::{generate_erd_pack, list_erd_packs};
 #[derive(Clone, Debug, Serialize)]
 pub struct PackSummary {
     pub name: String,
+    pub certification: &'static str,
     pub base_url: String,
     pub streams: Vec<String>,
     pub secret_env_names: Vec<String>,
@@ -70,11 +71,25 @@ pub fn builtin_pack_names() -> impl Iterator<Item = &'static str> {
         .chain(list_erd_packs().iter().copied())
 }
 
+/// Evidence tier for a built-in pack. New ERD packs stay in preview until reviewed.
+pub fn builtin_pack_certification(name: &str) -> &'static str {
+    match name {
+        "shopify" | "stripe" | "klaviyo" => "upstream_dbt_ci",
+        "meta_ads" | "google_ads" | "recharge" | "ga4" | "shopify_bulk" | "braze"
+        | "salesforce" | "zendesk" | "intercom" | "gong" | "jira" | "asana" | "notion" => {
+            "offline_typed"
+        }
+        _ if V1_PACKS.iter().any(|pack| pack.name == name) => "offline_raw",
+        _ => "preview",
+    }
+}
+
 pub fn list_builtin_packs() -> Vec<PackSummary> {
     builtin_pack_names()
         .map(|name| {
             let spec = builtin_pack(name).expect("registered pack must generate");
             PackSummary {
+                certification: builtin_pack_certification(name),
                 secret_env_names: spec
                     .all_env_names()
                     .into_iter()
@@ -341,6 +356,22 @@ const BUNDLES: &[(&str, &[&str])] = &[
             "google_ads",
             "stripe",
             "recharge",
+        ],
+    ),
+    (
+        "shopify-plus",
+        &[
+            "shopify",
+            "klaviyo",
+            "meta_ads",
+            "google_ads",
+            "stripe",
+            "recharge",
+            "gorgias",
+            "shipbob",
+            "loop_returns",
+            "google_search_console",
+            "postscript",
         ],
     ),
 ];

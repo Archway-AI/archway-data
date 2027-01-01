@@ -37,6 +37,7 @@ pub enum VarFormat {
     PrefixedDigits,
     #[default]
     PathSegment,
+    EncodedPathSegment,
     HeaderValue,
     ApiVersion,
 }
@@ -51,6 +52,29 @@ pub enum VarNormalizer {
     EnsurePrefix(String),
     StripPrefix(String),
     Lowercase,
+}
+
+fn valid_path_segment(value: &str, encoded: bool) -> bool {
+    if matches!(value, "" | "." | "..") {
+        return false;
+    }
+    let mut bytes = value.as_bytes();
+    while !bytes.is_empty() {
+        bytes = match bytes {
+            [b'%', hi, lo, rest @ ..]
+                if encoded && hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit() =>
+            {
+                rest
+            }
+            [b, rest @ ..]
+                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'~') =>
+            {
+                rest
+            }
+            _ => return false,
+        };
+    }
+    true
 }
 
 impl SourceVarSpec {
@@ -109,12 +133,8 @@ impl SourceVarSpec {
                         .all(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'-'))
                     && digits(suffix)
             }
-            VarFormat::PathSegment => {
-                !matches!(value.as_str(), "" | "." | "..")
-                    && value.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'~')
-                    })
-            }
+            VarFormat::PathSegment => valid_path_segment(&value, false),
+            VarFormat::EncodedPathSegment => valid_path_segment(&value, true),
             VarFormat::HeaderValue => {
                 !value.trim().is_empty() && HeaderValue::from_str(&value).is_ok()
             }
@@ -148,7 +168,9 @@ impl SourceVarSpec {
                 }
                 VarFormat::PrefixedDigits => "act_12345",
                 VarFormat::ApiVersion => "v1",
-                VarFormat::PathSegment | VarFormat::HeaderValue => "example",
+                VarFormat::PathSegment | VarFormat::EncodedPathSegment | VarFormat::HeaderValue => {
+                    "example"
+                }
             })
     }
 
@@ -344,6 +366,47 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn validates_encoded_path_segments_without_changing_escapes() {
+        let spec: RestSourceSpec = serde_json::from_value(json!({
+            "schema":"archway.rest-source/2","name":"sales","base_url":"https://example.com",
+            "vars":{"site":{"env":"GSC_SITE_URL","format":"encoded_path_segment"}},
+            "streams":[{"name":"reports","path":"sites/{{var.site}}/reports"}]
+        }))
+        .unwrap();
+        spec.validate().unwrap();
+        let resolve_site = |site: &str| {
+            let env = BTreeMap::from([("GSC_SITE_URL".into(), site.into())]);
+            resolve(&spec, Some(&env))
+        };
+        for site in [
+            "sc-domain%3Aexample.com",
+            "https%3A%2F%2Fexample.com%2F",
+            "a_0.~-%2f",
+        ] {
+            let resolved = resolve_site(site).unwrap();
+            assert_eq!(resolved.streams[0].path, format!("sites/{site}/reports"));
+        }
+        for site in [
+            "",
+            ".",
+            "..",
+            "https://shop.example/",
+            "sc-domain:example.com",
+            "a/b",
+            "a?b",
+            "a#b",
+            "a b",
+            "café",
+            "foo%",
+            "foo%2",
+            "foo%ZZ",
+            "foo%0x",
+        ] {
+            assert!(matches!(resolve_site(site), Err(Invalid(_))), "{site:?}");
+        }
+    }
+
+    #[test]
     fn resolves_tenant_settings_in_requests_and_preserves_paging_placeholders() {
         let spec: RestSourceSpec = serde_json::from_value(json!({
             "schema":"archway.rest-source/2","name":"sales","base_url":"https://{{var.shop}}",
@@ -417,6 +480,8 @@ mod tests {
             json!({"env":"TENANT","format":"digits","example":"123","default":"none"}),
             json!({"env":"TENANT","format":"prefixed_digits","example":"act_X"}),
             json!({"env":"TENANT","format":"path_segment","example":".."}),
+            json!({"env":"TENANT","format":"path_segment","example":"a%2Fb"}),
+            json!({"env":"TENANT","format":"encoded_path_segment","example":"%2e."}),
             json!({"env":"TENANT","format":"api_version","example":"v1/next"}),
             json!({"env":"TENANT","format":"header_value","example":"invalid\r\nvalue"}),
         ] {
