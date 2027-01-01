@@ -424,9 +424,19 @@ pub struct ReplaceWindowSpec {
 pub const MAX_FANOUT_LIMIT: usize = 1_000_000;
 
 impl ReplaceWindowSpec {
-    /// The first report date the window replaces, as of `now`, in the window's timezone.
-    pub fn start_date(&self, now: chrono::DateTime<chrono::Utc>) -> Result<chrono::NaiveDate> {
-        let today = match &self.timezone {
+    /// The report dates the window replaces as of `now`, in the window's timezone: the
+    /// half-open range `[start, end)`, where `end` is the local day after today.
+    pub fn date_range(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(chrono::NaiveDate, chrono::NaiveDate)> {
+        let today = self.today(now)?;
+        let end = today.succ_opt().ok_or(Invalid("window end date"))?;
+        Ok((self.start_date(now)?, end))
+    }
+
+    fn today(&self, now: chrono::DateTime<chrono::Utc>) -> Result<chrono::NaiveDate> {
+        Ok(match &self.timezone {
             Some(name) => now
                 .with_timezone(
                     &archway_data_core::parse_iana_timezone(name)
@@ -434,7 +444,12 @@ impl ReplaceWindowSpec {
                 )
                 .date_naive(),
             None => now.date_naive(),
-        };
+        })
+    }
+
+    /// The first report date the window replaces, as of `now`, in the window's timezone.
+    pub fn start_date(&self, now: chrono::DateTime<chrono::Utc>) -> Result<chrono::NaiveDate> {
+        let today = self.today(now)?;
         let back = match self.exact_window_days {
             Some(days) => days
                 .checked_sub(1)

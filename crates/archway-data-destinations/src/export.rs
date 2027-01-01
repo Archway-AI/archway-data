@@ -124,6 +124,13 @@ fn source_relation(con: &Connection, schema: &str, table: &str) -> Result<String
     ))
 }
 
+/// Connector bookkeeping never published by default: dlt state and every `_archway_*`
+/// table (cursors, CDC checkpoints, erasure registries and logs, pending-parent worklists).
+fn is_bookkeeping_table(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("_dlt_") || name.starts_with("_archway_")
+}
+
 /// Inspect publishable base tables in `schema` of the source DuckDB (read-only).
 ///
 /// With `only = None`, every base table except connector bookkeeping tables is
@@ -164,13 +171,7 @@ pub fn inspect_source(
         }
         None => available
             .into_iter()
-            .filter(|t| {
-                !t.starts_with("_dlt_")
-                    && !matches!(
-                        t.to_ascii_lowercase().as_str(),
-                        "_archway_rest_state" | "_archway_sql_state" | "_archway_cdc_checkpoints"
-                    )
-            })
+            .filter(|t| !is_bookkeeping_table(t))
             .collect(),
     };
     if selected.is_empty() {

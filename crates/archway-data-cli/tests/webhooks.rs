@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "../src/generation.rs"]
+mod generation;
 #[path = "../src/webhooks.rs"]
 mod webhooks;
 
@@ -671,7 +673,7 @@ fn redaction_erases_customer_pii_across_orders_refunds_and_fulfillments() {
             &db,
             "SELECT count(*) FROM src_shopify.fulfillments WHERE order_id = 21
             AND tracking_number IS NULL AND tracking_url IS NULL AND tracking_numbers IS NULL
-            AND tracking_urls IS NULL AND _archway_raw_json IS NULL AND tracking_company = 'Carrier'"
+            AND tracking_urls IS NULL AND _archway_raw_json IS NULL AND tracking_company IS NULL"
         ),
         1
     );
@@ -888,24 +890,26 @@ fn health_reports_degraded_flushes_and_recovers() {
     assert_eq!(health["events_processed"], 1);
 }
 
-/// A loopback Shopify-like REST API serving one fixed snapshot for every request.
+/// A loopback Shopify-like API serving one fixed snapshot for every request. Customers,
+/// and the customer on Jane's orders and checkout, use the Shopify GraphQL shape the
+/// generated pack reads (`legacyResourceId`, `customer.legacyResourceId`).
 fn serve_snapshot() -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let jane = json!({"id": 301, "email": "private-fixture@example.invalid",
+    let jane = json!({"legacyResourceId": "301", "email": "private-fixture@example.invalid",
                       "first_name": "Jane", "last_name": "Doe"});
     let address = json!({"address1": "12 Elm St", "first_name": "Jane"});
     let snapshot = move |path: &str| -> Value {
         match path {
             "/customers.json" => json!({"customers": [
-                {"id": 301, "email": "private-fixture@example.invalid", "first_name": "Jane",
+                {"legacyResourceId": "301", "email": "private-fixture@example.invalid", "first_name": "Jane",
                  "last_name": "Doe", "phone": "+15550100", "updated_at": "2024-01-05T09:00:00Z"},
-                {"id": 302, "email": "keep@example.invalid", "first_name": "Kept",
+                {"legacyResourceId": "302", "email": "keep@example.invalid", "first_name": "Kept",
                  "last_name": "Customer", "phone": null, "updated_at": "2024-01-05T09:00:00Z"}]}),
             "/orders.json" => json!({"orders": [
-                {"id": 21, "customer_id": 301, "customer": jane, "email": "private-fixture@example.invalid",
+                {"id": 21, "customer": jane, "email": "private-fixture@example.invalid",
                  "note": "leave at 12 Elm St", "shipping_address": address, "billing_address": address, "updated_at": "2024-01-05T10:00:00Z"},
-                {"id": 24, "customer_id": 301, "customer": jane, "email": "private-fixture@example.invalid",
+                {"id": 24, "customer": jane, "email": "private-fixture@example.invalid",
                  "note": null, "shipping_address": address, "billing_address": null, "updated_at": "2024-01-05T11:00:00Z"},
                 {"id": 22, "customer_id": 302, "customer": {"id": 302}, "email": "keep@example.invalid",
                  "note": "keep note", "shipping_address": null, "billing_address": null, "updated_at": "2024-01-05T12:00:00Z"}]}),
@@ -979,10 +983,13 @@ fn redacted_customers_stay_erased_when_the_original_snapshot_and_a_backfill_repl
     let mut orders = stream("orders", "/orders.json", "orders");
     orders["incremental"] = json!({"cursor_field": "updated_at", "cursor_param": "updated_at_min",
                                    "cursor_format": "iso8601"});
+    let mut customers = stream("customers", "/customers.json", "customers");
+    customers["column_map"] = json!({"legacyResourceId": "id"});
+    customers["column_types"] = json!({"id": "bigint"});
     let spec = json!({
         "schema": "archway.rest-source/2", "name": "shopify", "base_url": url,
         "streams": [
-            stream("customers", "/customers.json", "customers"), orders,
+            customers, orders,
             stream("refunds", "/refunds.json", "refunds"),
             stream("abandoned_checkouts", "/checkouts.json", "checkouts")
         ]

@@ -173,11 +173,18 @@ fn sync_rest_with(root: &Path, body: Value, extra: &[&str], code: i32) -> Value 
     args.extend_from_slice(extra);
     let result = cli(root, &args, &[], code);
     server.join().unwrap();
-    let receipt = read(
-        root.join("receipts")
-            .join(result["run_id"].as_str().unwrap())
-            .join("summary.json"),
-    );
+    let production = root
+        .join("receipts")
+        .join(result["run_id"].as_str().unwrap())
+        .join("summary.json");
+    let written = root.join(result["receipt"]["json_path"].as_str().unwrap());
+    // A preview's receipt stays out of the production receipt directory.
+    if extra.contains(&"--allow-truncated") {
+        assert!(!production.exists() && !written.starts_with(root.join("receipts")));
+    } else {
+        assert_eq!(written, production);
+    }
+    let receipt = read(written);
     assert_eq!(receipt["connectors"], result["connectors"]);
     result
 }
@@ -261,7 +268,11 @@ fn rest_records_telemetry_and_freezes_before_downstream_work() {
             .rows_loaded,
         0
     );
-    assert_eq!(raw_count(&root, "sales_staging"), 1);
+    // The frozen schema was judged on the staged generation: production never changed.
+    assert_eq!(raw_count(&root, "sales_staging"), 2);
+    let generation = ledger.raw_generation("sales").unwrap().unwrap();
+    assert_eq!(generation.run_id, first["run_id"]);
+    assert!(!root.join("work/duckdb/sales.resume.duckdb").exists());
 }
 
 #[test]

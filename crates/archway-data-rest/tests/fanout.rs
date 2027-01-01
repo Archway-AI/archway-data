@@ -169,12 +169,13 @@ async fn truncated_grandchild_retains_both_ancestor_cursors_until_replay() {
     let mut spec = three_generations().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("tasks.duckdb");
-    for (pages, projects, tasks) in [(2, "1", "2"), (1, "1", "2"), (2, "2", "4")] {
-        spec.streams[2].max_pages = pages;
+    // Pages are capped per parent, so the shared record budget truncates the grandchild.
+    for (records, projects, tasks) in [(None, "1", "2"), (Some(1), "1", "2"), (None, "2", "4")] {
+        spec.streams[2].max_records = records;
         let receipt = RestSourceExecutor::sync(&spec, &Params::new(), &path, "raw", options())
             .await
             .unwrap();
-        assert_eq!(receipt.streams[2].truncated, pages == 1);
+        assert_eq!(receipt.streams[2].truncated, records.is_some());
         let db = Connection::open(&path).unwrap();
         for (name, expected) in [("projects", projects), ("tasks", tasks)] {
             let cursor: String = db

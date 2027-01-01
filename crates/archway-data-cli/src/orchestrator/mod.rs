@@ -9,8 +9,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -158,6 +158,20 @@ impl<'a> Orchestrator<'a> {
         Ok(Self::build(manifest, env, ledger, Some(workers)))
     }
 
+    /// A preview orchestrator (`sync --allow-truncated`): runs native loads through
+    /// `workers` into the preview root, with a read-only ledger it never writes.
+    pub fn preview(
+        manifest: &'a StoreManifest,
+        env: &'a HashMap<String, String>,
+        workers: Workers<'a>,
+        preview_dir: PathBuf,
+    ) -> Result<Self, CliError> {
+        let ledger = SyncLedger::open_read_only(&manifest.state_root).map_err(ledger_err)?;
+        Ok(Self::build(manifest, env, ledger, Some(workers))
+            .with_allow_truncated(true)
+            .with_preview_dir(Some(preview_dir)))
+    }
+
     fn build(
         manifest: &'a StoreManifest,
         env: &'a HashMap<String, String>,
@@ -223,6 +237,7 @@ impl<'a> Orchestrator<'a> {
             &self.ledger,
             run_id,
             crate::native::Target::Preview(&root),
+            &mut |_| Ok(()),
         );
         let mut row = json!({
             "name": connector.name,
@@ -583,7 +598,33 @@ impl<'a> Orchestrator<'a> {
         connector: &ConnectorSpec,
         before: Result<Option<DuckDbTableSnapshot>, ()>,
     ) -> Observation {
-        let Ok(Some(after)) = self.snapshot(connector) else {
+        self.observe_snapshot(connector, before, self.snapshot(connector))
+    }
+
+    /// Observe a staged, not yet promoted raw database (the caller owns it).
+    fn observe_staged(
+        &self,
+        connector: &ConnectorSpec,
+        before: Result<Option<DuckDbTableSnapshot>, ()>,
+        staged: &Path,
+    ) -> Observation {
+        let after = DuckDbTableSnapshot::capture_for_source(
+            staged,
+            connector.kind,
+            &connector.dataset_name,
+        )
+        .map(Some)
+        .map_err(|_| ());
+        self.observe_snapshot(connector, before, after)
+    }
+
+    fn observe_snapshot(
+        &self,
+        connector: &ConnectorSpec,
+        before: Result<Option<DuckDbTableSnapshot>, ()>,
+        after: Result<Option<DuckDbTableSnapshot>, ()>,
+    ) -> Observation {
+        let Ok(Some(after)) = after else {
             return Observation {
                 delta: None,
                 drift: Err("schema_snapshot_unavailable"),
@@ -674,15 +715,27 @@ impl<'a> Orchestrator<'a> {
             last_rc = 1;
         }
 
-        let before = self.snapshot(connector);
+        let mut before = Some(self.snapshot(connector));
         lease.check()?;
         let mut native_load = None;
+        // A `rest_source` load is observed (schema policy) on its staged generation,
+        // before promotion, so a refused load never changes production.
+        let mut staged_observation: Option<Observation> = None;
         if ok && connector.kind.is_native() {
             phases_run.push("incremental".into());
             let workers = self
                 .workers
                 .as_ref()
                 .ok_or_else(|| CliError::failure("sync needs a writable orchestrator"))?;
+            let mut gate = |staged: &Path| -> Result<(), String> {
+                let observation =
+                    self.observe_staged(connector, before.take().unwrap_or(Err(())), staged);
+                let refused = observation
+                    .failure(connector.schema_drift_policy)
+                    .map(str::to_owned);
+                staged_observation = Some(observation);
+                refused.map_or(Ok(()), Err)
+            };
             match crate::native::sync(
                 self.manifest,
                 connector,
@@ -692,6 +745,7 @@ impl<'a> Orchestrator<'a> {
                 &self.ledger,
                 run_id,
                 crate::native::Target::Production,
+                &mut gate,
             ) {
                 Ok(load) => {
                     engine = Some(json!({
@@ -699,9 +753,14 @@ impl<'a> Orchestrator<'a> {
                         "wall_ms": load.wall_ms,
                         "rows_loaded": load.rows,
                     }));
-                    // A partial load was never promoted: production still holds the
-                    // previous complete generation, and nothing downstream may run.
-                    if load.outcome != archway_data_rest::LoadOutcome::Complete {
+                    if let Some(reason) = &load.blocked {
+                        ok = false;
+                        last_rc = 1;
+                        last_error.clone_from(reason);
+                        diagnostic = Some(last_error.clone());
+                    } else if load.outcome != archway_data_rest::LoadOutcome::Complete {
+                        // A partial load was never promoted: production still holds the
+                        // previous complete generation, and nothing downstream may run.
                         ok = false;
                         incomplete = true;
                         last_rc = 1;
@@ -779,7 +838,10 @@ impl<'a> Orchestrator<'a> {
         }
 
         lease.check()?;
-        let observation = ok.then(|| self.observe(connector, before));
+        let observation = match staged_observation {
+            Some(observation) => Some(observation),
+            None => ok.then(|| self.observe(connector, before.take().unwrap_or(Err(())))),
+        };
         if let Some(reason) = observation
             .as_ref()
             .and_then(|o| o.failure(connector.schema_drift_policy))
@@ -953,6 +1015,9 @@ impl<'a> Orchestrator<'a> {
         let run_id = new_run_id("sync", &started);
         let t0 = Instant::now();
         let selected = self.select(names)?;
+        if self.allow_truncated {
+            return self.run_preview(&selected, run_id, started, t0);
+        }
         let mut due = Vec::new();
         let mut results = Vec::new();
         for c in &selected {
@@ -974,9 +1039,6 @@ impl<'a> Orchestrator<'a> {
                     if !force && !self.ledger.is_due(&c.name, started).map_err(ledger_err)? {
                         return Ok(json!({"name": c.name, "provider": c.provider, "status": "skipped", "reason": "not_due"}));
                     }
-                    if self.allow_truncated {
-                        return self.preview_one(c, &run_id);
-                    }
                     self.sync_one(c, started, &run_id, lease)
                 });
                 markers
@@ -987,6 +1049,36 @@ impl<'a> Orchestrator<'a> {
             }));
         }
         self.finalize("sync", run_id, started, t0, results, write_empty_receipts)
+    }
+
+    /// `sync --allow-truncated`: preview every selected native connector, isolated from
+    /// production. No connector lock, live marker or lease is taken (the preview only
+    /// reads production under a shared lock), no ledger row, run history entry or alert
+    /// is written, and the receipt goes under `<preview root>/receipts`.
+    fn run_preview(
+        &self,
+        selected: &[&'a ConnectorSpec],
+        run_id: String,
+        started: DateTime<Utc>,
+        t0: Instant,
+    ) -> Result<Value, CliError> {
+        let results = self.fan_out(selected, |c| self.preview_one(c, &run_id));
+        let (mut summary, _) = self.summarize("sync", &run_id, started, t0, results);
+        let dir = self.preview_root().join("receipts");
+        archway_data_core::refuse_symlink_components(&dir).map_err(crate::cli_error)?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| CliError::failure(format!("cannot create preview receipt dir: {e}")))?;
+        let receipt = write_sync_receipt(&dir, &summary, &self.secrets).map_err(|e| {
+            CliError::failure(format!(
+                "ReceiptError: {}",
+                head_chars(&self.scrub(&e.to_string()), 400)
+            ))
+        })?;
+        summary["receipt"] = serde_json::to_value(&receipt).unwrap_or(Value::Null);
+        Ok(summary)
     }
 
     /// Python `run_backfill`.
@@ -1009,58 +1101,28 @@ impl<'a> Orchestrator<'a> {
         self.finalize("backfill", run_id, started, t0, results, persist_if_empty)
     }
 
-    /// Python `_finalize_run`: store views, receipt, `sync_runs` row and alert dispatch.
-    fn finalize(
+    /// The run summary document of `results` (sorted by connector name) and the run's
+    /// finish time.
+    fn summarize(
         &self,
         mode: &str,
-        run_id: String,
+        run_id: &str,
         started: DateTime<Utc>,
         t0: Instant,
         mut results: Vec<Value>,
-        persist_if_empty: bool,
-    ) -> Result<Value, CliError> {
-        let name_of = |v: &Value| {
-            v.get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string()
-        };
+    ) -> (Value, DateTime<Utc>) {
         results.sort_by_key(name_of);
-        let status_of = |v: &Value| {
-            v.get("status")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string()
-        };
-        let transformed = results.iter().any(|r| {
-            status_of(r) == "ok"
-                && r.get("transform")
-                    .and_then(|t| t.get("status"))
-                    .and_then(Value::as_str)
-                    == Some("ok")
-        });
-        let post_transform = (self.manifest.store_views.enabled && transformed).then(|| {
-            match refresh_store_views(self.manifest, &self.ledger) {
-                Ok(report) => self.scrub_value(serde_json::to_value(&report).unwrap_or(Value::Null)),
-                Err(e) => json!({"status": "failed", "error": head_chars(&self.scrub(&e.to_string()), 300)}),
-            }
-        });
         let finished = Utc::now();
         let wall = round_to(t0.elapsed().as_secs_f64(), 4);
-        let ok_cnt = results.iter().filter(|r| status_of(r) == "ok").count();
-        let fail_cnt = results.iter().filter(|r| status_of(r) == "failed").count();
-        let incomplete_cnt = results
-            .iter()
-            .filter(|r| status_of(r) == "incomplete")
-            .count();
-        let skip_cnt = results.iter().filter(|r| status_of(r) == "skipped").count();
-        let preview_cnt = results.iter().filter(|r| status_of(r) == "preview").count();
-        let executed: Vec<String> = results
-            .iter()
-            .filter(|r| matches!(status_of(r).as_str(), "ok" | "failed" | "incomplete"))
-            .map(name_of)
-            .collect();
-        let mut summary = json!({
+        let count = |status: &str| results.iter().filter(|r| status_of(r) == status).count();
+        let (ok_cnt, fail_cnt, incomplete_cnt, skip_cnt, preview_cnt) = (
+            count("ok"),
+            count("failed"),
+            count("incomplete"),
+            count("skipped"),
+            count("preview"),
+        );
+        let summary = json!({
             "run_id": run_id,
             "merchant_id": self.manifest.merchant_id,
             "mode": mode,
@@ -1076,6 +1138,48 @@ impl<'a> Orchestrator<'a> {
             "status": SyncOutcome::of_run(fail_cnt, incomplete_cnt, ok_cnt, preview_cnt).as_str(),
             "connectors": results,
         });
+        (summary, finished)
+    }
+
+    /// Python `_finalize_run`: store views, receipt, `sync_runs` row and alert dispatch.
+    fn finalize(
+        &self,
+        mode: &str,
+        run_id: String,
+        started: DateTime<Utc>,
+        t0: Instant,
+        results: Vec<Value>,
+        persist_if_empty: bool,
+    ) -> Result<Value, CliError> {
+        let transformed = results.iter().any(|r| {
+            status_of(r) == "ok"
+                && r.get("transform")
+                    .and_then(|t| t.get("status"))
+                    .and_then(Value::as_str)
+                    == Some("ok")
+        });
+        let post_transform = (self.manifest.store_views.enabled && transformed).then(|| {
+            match refresh_store_views(self.manifest, &self.ledger) {
+                Ok(report) => self.scrub_value(serde_json::to_value(&report).unwrap_or(Value::Null)),
+                Err(e) => json!({"status": "failed", "error": head_chars(&self.scrub(&e.to_string()), 300)}),
+            }
+        });
+        let (mut summary, finished) = self.summarize(mode, &run_id, started, t0, results);
+        let wall = summary["total_wall_seconds"].as_f64().unwrap_or_default();
+        let count = |key: &str| summary[key].as_u64().unwrap_or(0) as usize;
+        let (ok_cnt, fail_cnt, incomplete_cnt, preview_cnt) = (
+            count("connectors_ok"),
+            count("connectors_failed"),
+            count("connectors_incomplete"),
+            count("connectors_preview"),
+        );
+        let executed: Vec<String> = summary["connectors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| matches!(status_of(r).as_str(), "ok" | "failed" | "incomplete"))
+            .map(name_of)
+            .collect();
         if let Some(pt) = post_transform {
             if matches!(
                 pt.get("status").and_then(Value::as_str),
@@ -1115,10 +1219,6 @@ impl<'a> Orchestrator<'a> {
             receipt_sha256: Some(receipt.json_sha256.clone()),
         };
         summary["receipt"] = serde_json::to_value(&receipt).unwrap_or(Value::Null);
-        // A preview-only run leaves the production run history (and freshness) alone.
-        if summary["status"] == SyncOutcome::Preview.as_str() {
-            return Ok(summary);
-        }
         self.ledger.record_run(&record).map_err(ledger_err)?;
         let failed = summary["status"] == "failed" || summary["status"] == "incomplete";
         if failed || self.manifest.alert_webhook_url_env.is_some() {
@@ -1306,6 +1406,23 @@ impl<'a> Orchestrator<'a> {
             if self.ledger.is_due(&c.name, now).map_err(ledger_err)? {
                 continue;
             }
+            // A changed spec or account must re-run the backfill (which invalidates the
+            // stale chunks) even when the old binding's chunks are all completed.
+            if c.kind == ConnectorKind::RestSource {
+                let stale = crate::native::backfill_binding(c)
+                    .map_err(CliError::failure)
+                    .and_then(|binding| {
+                        self.ledger
+                            .backfill_binding_stale(&c.name, "primary", &binding)
+                            .map_err(ledger_err)
+                    })
+                    // Unreadable spec or state: let the backfill run report the error.
+                    .unwrap_or(true);
+                if stale {
+                    out.push(c.name.clone());
+                    continue;
+                }
+            }
             let p = self
                 .ledger
                 .backfill_progress(&c.name, None)
@@ -1326,6 +1443,20 @@ impl<'a> Orchestrator<'a> {
         }
         Ok(out)
     }
+}
+
+fn name_of(v: &Value) -> String {
+    v.get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn status_of(v: &Value) -> String {
+    v.get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Python `_select_connectors`.

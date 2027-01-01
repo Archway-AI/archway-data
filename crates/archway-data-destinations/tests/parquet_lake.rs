@@ -212,3 +212,42 @@ fn concurrent_writers_commit_one_immutable_manifest() {
     assert!(verified.replayed);
     assert_eq!(a.checksums, verified.checksums);
 }
+
+#[test]
+fn default_discovery_never_publishes_archway_bookkeeping_tables() {
+    let s = scratch();
+    let source = s.root.join("source.duckdb");
+    shop_db(&source);
+    exec(
+        &source,
+        "CREATE TABLE _archway_rest_state (stream_name VARCHAR);
+         CREATE TABLE _archway_erasure_meta (key VARCHAR, value VARCHAR);
+         INSERT INTO _archway_erasure_meta VALUES ('salt', 'secret-salt');
+         CREATE TABLE _archway_redacted_customers (customer_id_hmac VARCHAR);
+         CREATE TABLE _archway_redacted_orders (order_id_hmac VARCHAR);
+         CREATE TABLE _archway_erasure_log (customer_id_hash VARCHAR);
+         CREATE TABLE _archway_pending_parents (stream_name VARCHAR, parent_key VARCHAR);
+         CREATE TABLE _ARCHWAY_Webhook_Batch (delivery_hash VARCHAR);",
+    );
+    let tables = archway_data_destinations::inspect_source(&source, "main", None).unwrap();
+    let mut names: Vec<_> = tables.iter().map(|t| t.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["line_items", "orders"]);
+
+    let root = s.root.join("lake");
+    let mut lake = ParquetLakeDestination::new(config(&root), &BTreeMap::new(), None).unwrap();
+    let receipt = lake
+        .publish(&DestinationPublishRequest::new("shop", &source).with_publish_id("batch-1"))
+        .unwrap();
+    let manifest: ParquetManifest =
+        serde_json::from_slice(&fs::read(receipt.manifest_path.unwrap()).unwrap()).unwrap();
+    assert!(
+        manifest
+            .tables
+            .iter()
+            .all(|t| !t.table.to_ascii_lowercase().starts_with("_archway_")),
+        "{:?}",
+        manifest.tables.iter().map(|t| &t.table).collect::<Vec<_>>()
+    );
+    assert_eq!(manifest.tables.len(), 2);
+}

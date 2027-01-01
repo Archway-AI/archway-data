@@ -9,6 +9,7 @@
 
 mod commands;
 mod demo;
+mod generation;
 mod leases;
 mod migrate;
 mod native;
@@ -819,17 +820,16 @@ where
         executor(engine, manifest)?
     };
     let result = {
-        let orch = Orchestrator::writable(
-            manifest,
-            env,
-            Workers {
-                executor: &exec,
-                handle: rt.handle().clone(),
-            },
-        )?
-        .with_dag_skip_unchanged(skip_unchanged)
-        .with_allow_truncated(preview.is_some())
-        .with_preview_dir(preview);
+        let workers = Workers {
+            executor: &exec,
+            handle: rt.handle().clone(),
+        };
+        // A preview never opens the production ledger for writing.
+        let orch = match preview {
+            Some(dir) => Orchestrator::preview(manifest, env, workers, dir)?,
+            None => Orchestrator::writable(manifest, env, workers)?,
+        }
+        .with_dag_skip_unchanged(skip_unchanged);
         f(&orch)
     };
     rt.block_on(exec.shutdown());

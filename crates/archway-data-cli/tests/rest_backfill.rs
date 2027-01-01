@@ -392,6 +392,11 @@ fn a_single_day_that_still_overflows_fails_closed_without_looping() {
             )]
         );
     }
+    // The truncated minute never reached production: no order of that day was promoted.
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        0
+    );
     // Days before the overflow completed; the bisection depth is bounded by log2(8).
     let ledger = chunks(&root);
     assert_eq!(ledger.iter().filter(|c| c.2 == "split").count(), 3);
@@ -922,4 +927,238 @@ fn an_incremental_child_is_refused_before_credentials_or_the_raw_database() {
         before,
         "ledger, WAL and lock bytes are unchanged"
     );
+}
+
+/// `(chunk_start, completed sub-day intervals)` for every ledger chunk that recorded some.
+fn chunk_intervals(root: &Path) -> Vec<(String, Vec<(String, String)>)> {
+    let conn = rusqlite::Connection::open_with_flags(
+        root.join("state")
+            .join(archway_data_ledger::LEDGER_FILENAME),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT chunk_start, completed_intervals_json FROM backfill_chunks \
+             WHERE completed_intervals_json IS NOT NULL ORDER BY chunk_start",
+        )
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .unwrap()
+        .map(|row| {
+            let (start, json) = row.unwrap();
+            (start, serde_json::from_str(&json).unwrap())
+        })
+        .collect()
+}
+
+fn instant(text: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+}
+
+#[test]
+fn a_failed_chunk_never_promotes_its_partial_rows_into_production() {
+    const ORDERS: i64 = 900;
+    let shop = Arc::new(Shop::evenly(ORDERS));
+    let url = shop.serve();
+    let (_tmp, root) = project(&url, 250, 10, q1(30, "oldest_first"));
+    // Every child request of a March order fails: the Mar 1-30 chunk commits some of its
+    // orders into its stage, then errors.
+    let march = shop
+        .orders
+        .iter()
+        .find(|(_, t)| t.as_str() >= "2024-03-01")
+        .unwrap()
+        .0;
+    shop.fail_children_from.store(march, Ordering::SeqCst);
+    let failed = cli(&root, &["backfill", "--manifest", MANIFEST], 1);
+    let row = &failed["connectors"][0];
+    assert_eq!(row["status"], "failed", "{row}");
+    assert_eq!(row["chunks_completed_this_run"], 2);
+    let conn = db(&root);
+    // The completed January and February chunks were promoted ...
+    let before_march = shop
+        .orders
+        .iter()
+        .filter(|(_, t)| t.as_str() < "2024-03-01")
+        .count() as i64;
+    assert_eq!(
+        scalar(
+            &conn,
+            "SELECT count(*) FROM src_shop.orders WHERE updated_at < '2024-03-01'"
+        ),
+        before_march
+    );
+    // ... and nothing of the failed chunk: no order, no child.
+    assert_eq!(
+        scalar(
+            &conn,
+            "SELECT count(*) FROM src_shop.orders WHERE updated_at >= '2024-03-01'"
+        ),
+        0
+    );
+    assert_eq!(
+        scalar(
+            &conn,
+            &format!("SELECT count(*) FROM src_shop.order_line_items WHERE order_id >= {march}")
+        ),
+        0
+    );
+    drop(conn);
+    // The recorded generation is exactly production, and it is not complete-sync
+    // verified (no sync ever ran), so a standalone publish refuses it.
+    let ledger = archway_data_ledger::SyncLedger::open_read_only(root.join("state")).unwrap();
+    let generation = ledger.raw_generation("shop").unwrap().unwrap();
+    assert!(!generation.complete_sync_verified);
+    assert_eq!(generation.source, "backfill");
+    // No staged copy is left behind.
+    let leftovers: Vec<String> = fs::read_dir(root.join("work/duckdb"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".staging.") || n.ends_with(".retired"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn completed_sub_day_intervals_survive_a_restart_and_are_never_reloaded() {
+    // 120 orders in one second overflow a 100-order cap: the day bisects to minutes and
+    // fails on the overflowing minute. Every clean interval before it was promoted and
+    // recorded, so the retry reloads none of them.
+    let day = EPOCH_START + 4 * 86_400 + 3_600;
+    let shop = Arc::new(Shop::at((0..120).map(|_| day)));
+    let url = shop.serve();
+    let backfill = json!({"enabled": true, "start_date": "2024-01-05", "end_date": "2024-01-05",
+                          "chunk_days": 1, "order": "oldest_first"});
+    let (_tmp, root) = project(&url, 50, 2, backfill);
+    cli(&root, &["backfill", "--manifest", MANIFEST], 1);
+    let recorded = chunk_intervals(&root);
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    let done: Vec<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> = recorded[0]
+        .1
+        .iter()
+        .map(|(s, e)| (instant(s), instant(e)))
+        .collect();
+    // 00:00-01:00 (the 12h/6h/3h/1h ladder) precedes the overflow at 01:00:00.
+    assert!(!done.is_empty());
+    assert!(
+        done.iter()
+            .all(|(_, e)| *e <= instant("2024-01-05T01:00:00Z"))
+    );
+    shop.take_requests();
+
+    cli(&root, &["backfill", "--manifest", MANIFEST], 1);
+    let windows = order_windows(&shop.take_requests());
+    assert!(!windows.is_empty());
+    for (lo, hi) in &windows {
+        let (lo, hi) = (instant(lo), instant(hi));
+        assert!(
+            !done.iter().any(|(s, e)| *s <= lo && hi <= *e),
+            "recorded interval {lo}..{hi} was reloaded"
+        );
+    }
+    // The recorded intervals are unchanged or extended, never lost.
+    let again = chunk_intervals(&root);
+    assert!(again[0].1.len() >= recorded[0].1.len());
+}
+
+#[test]
+fn an_account_change_invalidates_completed_chunks_and_the_daemon_reruns_them() {
+    let noon = |day: i64| EPOCH_START + day * 86_400 + 43_200;
+    let shop = Arc::new(Shop::at((0..3).map(noon)));
+    let url = shop.serve();
+    let backfill = json!({"enabled": true, "start_date": "2024-01-01", "end_date": "2024-01-03",
+                          "chunk_days": 1, "order": "oldest_first"});
+    let (_tmp, root) = project(&url, 250, 10, backfill);
+    let done = cli(&root, &["backfill", "--manifest", MANIFEST], 0);
+    assert_eq!(done["connectors"][0]["chunks_completed_this_run"], 3);
+    let ledger = rusqlite::Connection::open(
+        root.join("state")
+            .join(archway_data_ledger::LEDGER_FILENAME),
+    )
+    .unwrap();
+    ledger
+        .execute(
+            "UPDATE connector_state SET next_due_utc = '2999-01-01T00:00:00+00:00'",
+            [],
+        )
+        .unwrap();
+    drop(ledger);
+    let daemon = |root: &Path| {
+        cli(
+            root,
+            &[
+                "daemon",
+                "--manifest",
+                MANIFEST,
+                "--max-ticks",
+                "1",
+                "--poll-interval",
+                "0",
+                "--no-metrics",
+            ],
+            0,
+        )
+    };
+    // Finished under account A: the daemon leaves it alone.
+    let idle = daemon(&root);
+    assert!(
+        idle["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["mode"] != "backfill"),
+        "{idle}"
+    );
+    // A held cursor loaded under account A (left by an interrupted promotion).
+    db(&root)
+        .execute_batch(
+            "INSERT INTO src_shop._archway_rest_state \
+             VALUES ('backfill:orders', '2099-01-01T00:00:00Z', 'seed', 0)",
+        )
+        .unwrap();
+    // A different account must never inherit account A's completed coverage.
+    let mut doc: Value = serde_json::from_slice(&fs::read(root.join(MANIFEST)).unwrap()).unwrap();
+    doc["connectors"][0]["account_id"] = json!("other-account");
+    fs::write(root.join(MANIFEST), doc.to_string()).unwrap();
+    shop.take_requests();
+    let rerun = daemon(&root);
+    assert!(
+        rerun["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["mode"] == "backfill" && r["connectors_ok"] == 1),
+        "{rerun}"
+    );
+    // A daemon tick is bounded to one chunk: the first chunk reran under the new account.
+    assert_eq!(order_windows(&shop.take_requests()).len(), 1);
+    let conn = rusqlite::Connection::open_with_flags(
+        root.join("state")
+            .join(archway_data_ledger::LEDGER_FILENAME),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let accounts: Vec<String> = conn
+        .prepare("SELECT DISTINCT account_id FROM backfill_chunks")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(accounts, ["other-account"]);
+    let statuses: Vec<String> = conn
+        .prepare("SELECT status FROM backfill_chunks ORDER BY chunk_start")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(statuses, ["completed", "pending", "pending"]);
+    // Account A's held cursor was dropped (the rerun chunk is behind the live cursor, so
+    // it holds none of its own).
+    assert_eq!(cursor(&root, "backfill:orders"), None);
+    assert_eq!(cursor(&root, "orders"), Some(iso(noon(2))));
 }

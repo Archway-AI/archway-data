@@ -136,7 +136,7 @@ pub struct DestinationPublishRequest {
     pub source_duckdb: PathBuf,
     /// Source schema (default `main`).
     pub source_schema: String,
-    /// Tables to publish; `None` publishes every base table except `_dlt_*`.
+    /// Tables to publish; `None` publishes every base table except `_dlt_*` and `_archway_*`.
     pub tables: Option<Vec<String>>,
     /// Replace or append.
     pub write_mode: WriteMode,

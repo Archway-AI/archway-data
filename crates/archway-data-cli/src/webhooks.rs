@@ -309,6 +309,8 @@ impl Receiver {
         }
         let _connector = ConnectorLock::acquire(&t.state_root, &t.connector)
             .map_err(|_| "connector_lock_unavailable")?;
+        // Judge the generation these writes apply on top of before touching it.
+        let base = base_provenance(t).map_err(|_| "generation_check_failed")?;
         let (_writer, mut db) = self.open_raw().map_err(|_| "raw_database_unavailable")?;
         let catalog: String = db
             .query_row("SELECT current_database()", [], |r| r.get(0))
@@ -325,8 +327,11 @@ impl Receiver {
         };
         self.merge_batches(&mut db, &ctx)
             .map_err(|_| "merge_failed")?;
+        // The recorded digest must cover the whole content: no WAL left behind.
+        db.execute_batch("CHECKPOINT;")
+            .map_err(|_| "merge_failed")?;
         db.close().map_err(|_| "merge_failed")?;
-        record_generation(t).map_err(|_| "generation_record_failed")
+        record_generation(t, &base).map_err(|_| "generation_record_failed")
     }
 
     fn open_raw(&self) -> Internal<(OperationLock, Connection)> {
@@ -574,41 +579,32 @@ const CUSTOMERS: &[(&str, &str)] = &[
     ("last_name", "VARCHAR"),
 ];
 
+/// The provenance webhook writes inherit: verified only when the raw database is exactly
+/// the last recorded generation and that generation descends from a complete sync. A
+/// webhook never establishes a verified generation on its own.
+fn base_provenance(t: &Destination) -> Internal<crate::generation::Provenance> {
+    let ledger = archway_data_ledger::SyncLedger::open_read_only(&t.state_root)?;
+    Ok(crate::generation::inherited_provenance(
+        &ledger,
+        &t.connector,
+        &t.db,
+        None,
+    )?)
+}
+
 /// Record the merged raw database as the connector's current generation, so a standalone
 /// `publish` still verifies it after webhook writes.
-fn record_generation(t: &Destination) -> Internal<()> {
-    use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::symlink_metadata(&t.db)?;
-    if !meta.file_type().is_file() {
-        return Err("raw database is not a regular file".into());
-    }
-    let mut hasher = Sha256::new();
-    let mut file = File::open(&t.db)?;
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
+fn record_generation(t: &Destination, base: &crate::generation::Provenance) -> Internal<()> {
     let ledger = archway_data_ledger::SyncLedger::open(&t.state_root)?;
-    ledger.record_raw_generation(&archway_data_ledger::RawGeneration {
-        connector_name: t.connector.clone(),
-        run_id: format!("webhook-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ")),
-        generation_sha256: format!("{:x}", hasher.finalize()),
-        fingerprint: format!(
-            "{}:{}:{}:{}",
-            meta.dev(),
-            meta.ino(),
-            meta.len(),
-            meta.mtime() as i128 * 1_000_000_000 + i128::from(meta.mtime_nsec())
-        ),
-        db_bytes: i64::try_from(meta.len()).unwrap_or(i64::MAX),
-        source: "webhook".into(),
-        recorded_at_utc: archway_data_core::pyfmt::py_isoformat_utc(&chrono::Utc::now()),
-    })?;
+    crate::generation::record_generation(
+        &ledger,
+        &t.connector,
+        &format!("webhook-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ")),
+        "webhook",
+        &t.db,
+        None,
+        base,
+    )?;
     Ok(())
 }
 
@@ -972,6 +968,7 @@ fn customer_match(
     if columns.contains("_archway_raw_json") {
         predicates.push(
             "regexp_extract(coalesce(json_extract_string(_archway_raw_json, '$.customer.id'), \
+             json_extract_string(_archway_raw_json, '$.customer.legacyResourceId'), \
              json_extract_string(_archway_raw_json, '$.customer_id'), ''), '([0-9]+)$', 1) = ?",
         );
     }
@@ -1070,19 +1067,11 @@ fn order_redacted(db: &Connection, ctx: &Ctx, order: i64) -> Internal<bool> {
     Ok(redacted)
 }
 
-/// Columns holding customer-entered or shipment PII on tables keyed by `order_id`.
+/// Columns holding customer-entered or shipment PII on tables keyed by `order_id`; every
+/// such table also clears `_archway_raw_json`. Fulfillments share the REST loader's list.
 const CHILD_PII: &[(&str, &[&str])] = &[
-    ("refunds", &["note", "_archway_raw_json"]),
-    (
-        "fulfillments",
-        &[
-            "tracking_number",
-            "tracking_url",
-            "tracking_numbers",
-            "tracking_urls",
-            "_archway_raw_json",
-        ],
-    ),
+    ("refunds", &["note"]),
+    ("fulfillments", archway_data_rest::FULFILLMENT_PII),
 ];
 
 /// Clears PII on refunds and fulfillments of redacted orders (or only `order`).
@@ -1092,6 +1081,7 @@ fn scrub_order_children(db: &Connection, ctx: &Ctx, order: Option<i64>) -> Inter
         let columns = columns_of(db, ctx, table)?;
         let set = pii
             .iter()
+            .chain(&["_archway_raw_json"])
             .filter(|c| columns.contains(**c))
             .map(|c| format!("{c}=NULL"))
             .collect::<Vec<_>>();
@@ -1190,6 +1180,15 @@ fn erasure_receipt_is_keyed() {
         format!("{:x}", Sha256::digest(b"301"))
     );
     assert_eq!(erasure_receipt(b"a", 301).len(), 64);
+}
+
+#[test]
+fn rest_loader_recomputes_legacy_erasure_receipts() {
+    for secret in [&b"s3cret"[..], &[0xaa; 131][..]] {
+        let key = archway_data_rest::LegacyErasureKey::new(secret).unwrap();
+        assert_eq!(key.receipt("301"), erasure_receipt(secret, 301));
+    }
+    assert!(archway_data_rest::LegacyErasureKey::new(b"").is_none());
 }
 
 #[test]

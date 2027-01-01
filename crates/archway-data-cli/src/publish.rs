@@ -208,38 +208,54 @@ fn explicit_source(path: PathBuf) -> Result<PathBuf, CliError> {
     }
 }
 
-/// Refuse to publish a `rest_source` raw database unless it is byte-identical to the last
-/// complete generation the ledger recorded. A database with no recorded generation
-/// (written before generations existed) still publishes; so do analytics databases and
-/// other connector kinds, whose writers do not stage.
-fn unverified_generation(
+/// Refuse to publish a `rest_source` raw database unless it is byte-identical (and
+/// checkpointed: no WAL sidecar) to the last generation the ledger recorded, and that
+/// generation descends from a complete, verified sync. Applies to the default raw path and
+/// to every explicit `--source-db` except the connector's own transform output (which
+/// the transform derives from a verified raw generation). An unrecorded database or a
+/// missing ledger fails closed. On success the returned shared lock on `source` must be
+/// held until the destination has snapshotted it, so no writer can change the verified
+/// bytes in between.
+fn verify_generation(
     manifest: &StoreManifest,
     connector: &ConnectorSpec,
     source: &Path,
-) -> Result<Option<String>, CliError> {
-    if connector.kind != ConnectorKind::RestSource || source != source_paths(manifest, connector).0
-    {
-        return Ok(None);
+) -> Result<(Option<archway_data_core::OperationLock>, Option<String>), CliError> {
+    if connector.kind != ConnectorKind::RestSource {
+        return Ok((None, None));
+    }
+    let (_, analytics) = source_paths(manifest, connector);
+    let resolved = archway_data_core::resolve_lenient(source);
+    if analytics.is_some_and(|a| archway_data_core::resolve_lenient(&a) == resolved) {
+        return Ok((None, None));
     }
     let ledger = archway_data_ledger::SyncLedger::open_read_only(&manifest.state_root)
         .map_err(|e| CliError::failure(format!("ledger error: {e}")))?;
-    let _reader = archway_data_core::OperationLock::acquire_shared_readonly(
+    let reader = archway_data_core::OperationLock::acquire_shared_readonly(
         source,
         std::time::Duration::from_secs(120),
     )
     .map_err(|_| CliError::failure("cannot lock raw DuckDB for reading"))?;
-    match crate::native::check_generation(&ledger, &connector.name, source)
-        .map_err(CliError::failure)?
-    {
-        crate::native::GenerationCheck::Verified | crate::native::GenerationCheck::Unrecorded => {
-            Ok(None)
-        }
-        crate::native::GenerationCheck::Mismatch => Ok(Some(format!(
-            "raw database of connector {} is not the last complete generation recorded in the \
-             ledger; run a complete sync, or pass --allow-unverified-generation",
-            connector.name
-        ))),
-    }
+    let name = &connector.name;
+    let refusal =
+        match crate::native::check_generation(&ledger, name, source).map_err(CliError::failure)? {
+            crate::native::GenerationCheck::Verified(g) if g.complete_sync_verified => None,
+            crate::native::GenerationCheck::Verified(_) => Some(format!(
+                "raw database of connector {name} was not produced by a verified complete sync \
+             (it was written on top of an unverified generation); run a complete sync, or \
+             pass --allow-unverified-generation"
+            )),
+            crate::native::GenerationCheck::Unrecorded => Some(format!(
+                "no complete-sync generation is recorded for connector {name}, so the raw \
+             database's completeness is unknown; run a complete sync, or pass \
+             --allow-unverified-generation"
+            )),
+            crate::native::GenerationCheck::Mismatch => Some(format!(
+                "raw database of connector {name} is not the last complete generation recorded \
+             in the ledger; run a complete sync, or pass --allow-unverified-generation"
+            )),
+        };
+    Ok((Some(reader), refusal))
 }
 
 /// What `publish` prints: the receipt on stdout or the error document on stderr.
@@ -363,9 +379,12 @@ fn run_publish(
         Some(path) => explicit_source(path)?,
         None => default_source(manifest, connector)?,
     };
-    if !args.allow_unverified_generation
-        && let Some(error) = unverified_generation(manifest, connector, &source)?
-    {
+    let (_verified_lock, refusal) = if args.allow_unverified_generation {
+        (None, None)
+    } else {
+        verify_generation(manifest, connector, &source)?
+    };
+    if let Some(error) = refusal {
         return Ok(PublishOutcome {
             code: 1,
             receipt: None,
@@ -1369,13 +1388,18 @@ mod tests {
             .unwrap();
         }
         drop(db);
+        // A hand-crafted `rest_source` fixture: no sync ever established its generation.
+        let unverified = |connector: &str, source: &Path| PublishArgs {
+            allow_unverified_generation: true,
+            ..args(connector, source)
+        };
         let env = bigquery_env();
         let seams = LiveTestOverrides {
             bigquery_api_base: Some(origin.clone()),
             bigquery_token_uri: Some(format!("{origin}/token")),
             allow_insecure_loopback_for_tests: true,
         };
-        let mut opts = args("bq_live", &source);
+        let mut opts = unverified("bq_live", &source);
         let out = run_publish(&t.manifest, &env, opts, &seams).unwrap();
         assert_eq!(out.code, 0, "{:?}", out.error);
         let original = out.receipt.unwrap();
@@ -1383,7 +1407,7 @@ mod tests {
         assert_eq!(state.lock().unwrap().datasets.len(), 1);
         let uploads = state.lock().unwrap().uploads;
 
-        opts = args("bq_live", &source);
+        opts = unverified("bq_live", &source);
         opts.apply_compat_views = true;
         let out = run_publish(&t.manifest, &env, opts, &seams).unwrap();
         assert_eq!(out.code, 0, "{:?}", out.error);

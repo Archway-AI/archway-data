@@ -1174,3 +1174,176 @@ fn a_pruned_split_child_requeues_its_uncovered_day() {
         assert_eq!(ledger.backfill_progress(name, None).unwrap().pending, 0);
     }
 }
+
+fn binding(spec: &str, account: &str) -> archway_data_ledger::BackfillBinding {
+    archway_data_ledger::BackfillBinding {
+        spec_sha256: spec.into(),
+        account_id: account.into(),
+    }
+}
+
+/// `(chunk_start, chunk_end, status, spec_sha256, account_id)` of one chunk.
+type BoundChunk = (String, String, String, Option<String>, Option<String>);
+
+fn bound_chunks(root: &Path) -> Vec<BoundChunk> {
+    let con = Connection::open(root.join(LEDGER_FILENAME)).unwrap();
+    let mut stmt = con
+        .prepare(
+            "SELECT chunk_start, chunk_end, status, spec_sha256, account_id \
+             FROM backfill_chunks ORDER BY chunk_start, chunk_end",
+        )
+        .unwrap();
+    stmt.query_map([], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+#[test]
+fn split_children_inherit_the_binding_and_never_move_to_another_account() {
+    let (_d, root) = state_root();
+    let ledger = SyncLedger::open(&root).unwrap();
+    let a = binding("spec", "account-a");
+    ledger
+        .bind_backfill_chunks("shop", DEFAULT_PHASE, &a)
+        .unwrap();
+    ledger
+        .seed_backfill_chunks("shop", &[(d(2024, 1, 1), d(2024, 1, 4))], DEFAULT_PHASE)
+        .unwrap();
+    ledger
+        .stamp_backfill_chunks("shop", DEFAULT_PHASE, &a)
+        .unwrap();
+    let wide = ledger
+        .claim_next_chunk("shop", DEFAULT_PHASE)
+        .unwrap()
+        .unwrap();
+    ledger
+        .split_backfill_chunk(
+            wide.id,
+            (d(2024, 1, 1), d(2024, 1, 2)),
+            (d(2024, 1, 3), d(2024, 1, 4)),
+        )
+        .unwrap();
+    while let Some(chunk) = ledger.claim_next_chunk("shop", DEFAULT_PHASE).unwrap() {
+        ledger.mark_chunk_completed_bound(chunk.id, &a).unwrap();
+    }
+    let rows = bound_chunks(&root);
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|r| r.3.as_deref() == Some("spec") && r.4.as_deref() == Some("account-a")),
+        "{rows:?}"
+    );
+    assert!(
+        !ledger
+            .backfill_binding_stale("shop", DEFAULT_PHASE, &a)
+            .unwrap()
+    );
+
+    // Account B never relabels account A's completed children: everything is invalidated.
+    let b = binding("spec", "account-b");
+    assert!(
+        ledger
+            .backfill_binding_stale("shop", DEFAULT_PHASE, &b)
+            .unwrap()
+    );
+    assert_eq!(
+        ledger
+            .bind_backfill_chunks("shop", DEFAULT_PHASE, &b)
+            .unwrap(),
+        3
+    );
+    assert!(bound_chunks(&root).is_empty());
+}
+
+#[test]
+fn chunks_of_unknown_provenance_are_invalidated_not_adopted() {
+    let (_d, root) = state_root();
+    let ledger = SyncLedger::open(&root).unwrap();
+    // A chunk completed before binding existed (NULL binding).
+    ledger
+        .seed_backfill_chunks("shop", &[(d(2024, 1, 1), d(2024, 1, 1))], DEFAULT_PHASE)
+        .unwrap();
+    let legacy = ledger
+        .claim_next_chunk("shop", DEFAULT_PHASE)
+        .unwrap()
+        .unwrap();
+    ledger.mark_chunk_completed::<&str>(legacy.id, &[]).unwrap();
+    let a = binding("spec", "account-a");
+    assert!(
+        ledger
+            .backfill_binding_stale("shop", DEFAULT_PHASE, &a)
+            .unwrap()
+    );
+    assert_eq!(
+        ledger
+            .bind_backfill_chunks("shop", DEFAULT_PHASE, &a)
+            .unwrap(),
+        1
+    );
+    ledger
+        .seed_backfill_chunks("shop", &[(d(2024, 1, 1), d(2024, 1, 1))], DEFAULT_PHASE)
+        .unwrap();
+    ledger
+        .stamp_backfill_chunks("shop", DEFAULT_PHASE, &a)
+        .unwrap();
+    let rows = bound_chunks(&root);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].2, "pending", "legacy completion must be redone");
+    assert_eq!(rows[0].4.as_deref(), Some("account-a"));
+}
+
+#[test]
+fn every_interrupted_chunk_is_reclaimed_at_once() {
+    let (_d, root) = state_root();
+    let ledger = SyncLedger::open(&root).unwrap();
+    let days: Vec<_> = (1..=3).map(|n| (d(2024, 1, n), d(2024, 1, n))).collect();
+    ledger
+        .seed_backfill_chunks("shop", &days, DEFAULT_PHASE)
+        .unwrap();
+    // Three workers died mid-chunk.
+    let running = ledger
+        .claim_next_chunks("shop", Some(3), DEFAULT_PHASE, false)
+        .unwrap();
+    assert_eq!(running.len(), 3);
+    assert_eq!(
+        ledger
+            .reset_interrupted_chunks("shop", DEFAULT_PHASE)
+            .unwrap(),
+        3
+    );
+    let claimable = ledger
+        .claim_next_chunks("shop", None, DEFAULT_PHASE, false)
+        .unwrap();
+    assert_eq!(claimable.len(), 3);
+}
+
+#[test]
+fn completed_sub_day_intervals_are_persisted_per_chunk() {
+    let (_d, root) = state_root();
+    let ledger = SyncLedger::open(&root).unwrap();
+    ledger
+        .seed_backfill_chunks("shop", &[(d(2024, 1, 5), d(2024, 1, 5))], DEFAULT_PHASE)
+        .unwrap();
+    let chunk = ledger
+        .claim_next_chunk("shop", DEFAULT_PHASE)
+        .unwrap()
+        .unwrap();
+    assert!(ledger.chunk_intervals(chunk.id).unwrap().is_empty());
+    let first = ("2024-01-05T00:00:00+00:00", "2024-01-05T12:00:00+00:00");
+    let second = ("2024-01-05T12:00:00+00:00", "2024-01-05T18:00:00+00:00");
+    for (s, e) in [first, second, first] {
+        ledger.record_chunk_interval(chunk.id, s, e).unwrap();
+    }
+    // A fresh handle (a restarted process) still sees both, once each.
+    let reopened = SyncLedger::open_read_only(&root).unwrap();
+    assert_eq!(
+        reopened.chunk_intervals(chunk.id).unwrap(),
+        [
+            (first.0.to_owned(), first.1.to_owned()),
+            (second.0.to_owned(), second.1.to_owned())
+        ]
+    );
+}
