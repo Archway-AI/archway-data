@@ -99,7 +99,43 @@ fn prepare(dir: &Path, force: bool) -> Result<PathBuf, CliError> {
     Ok(root)
 }
 
+const SALES: &str = "
+WITH usd_orders AS (
+    SELECT id, subtotal_price, total_discounts FROM src_shopify.orders WHERE currency = 'USD'
+), usd_refunds AS (
+    SELECT id, total_refunded FROM src_shopify.refunds WHERE order_id IN (SELECT id FROM usd_orders)
+), returned_lines AS (
+    SELECT coalesce(sum(subtotal), 0) AS merchandise, coalesce(sum(total_tax), 0) AS tax
+    FROM src_shopify.order_line_refunds WHERE refund_id IN (SELECT id FROM usd_refunds)
+), adjustments AS (
+    SELECT amount, tax_amount,
+           CASE WHEN lower(reason) LIKE '%tax%' THEN 'tax'
+                WHEN lower(reason) LIKE '%shipping%' THEN 'shipping'
+                ELSE 'merchandise' END AS category
+    FROM src_shopify.order_adjustments WHERE refund_id IN (SELECT id FROM usd_refunds)
+), adjusted AS (
+    SELECT coalesce(sum(CASE WHEN category = 'merchandise' THEN amount END), 0) AS merchandise,
+           coalesce(sum(CASE WHEN category = 'shipping' THEN amount END), 0) AS shipping,
+           coalesce(sum(CASE WHEN category = 'tax' THEN coalesce(nullif(tax_amount, 0), amount)
+                             ELSE tax_amount END), 0) AS tax
+    FROM adjustments
+), totals AS (
+    SELECT count(*) AS orders, coalesce(sum(total_discounts), 0) AS discounts,
+           coalesce(sum(subtotal_price), 0) AS subtotal,
+           (SELECT coalesce(sum(price * quantity), 0) FROM src_shopify.order_line_items
+            WHERE order_id IN (SELECT id FROM usd_orders)) AS gross_sales,
+           (SELECT coalesce(sum(total_refunded), 0) FROM usd_refunds) AS total_refunded
+    FROM usd_orders
+)
+SELECT totals.*, CAST(l.merchandise + a.merchandise AS DECIMAL(18,4)) AS merchandise_returns,
+       CAST(a.shipping AS DECIMAL(18,4)) AS shipping_refunds,
+       CAST(l.tax + a.tax AS DECIMAL(18,4)) AS tax_refunds,
+       CAST(gross_sales - discounts - merchandise_returns AS DECIMAL(18,4)) AS net_sales
+FROM totals CROSS JOIN returned_lines AS l CROSS JOIN adjusted AS a
+";
+
 fn parity_checks() -> Value {
+    let sales = SALES.replace('\n', " ");
     json!({
         "enabled": true, "reference_kind": "duckdb", "reference_env": [],
         "checks": [
@@ -110,13 +146,13 @@ fn parity_checks() -> Value {
             },
             {
                 "name": "shopify_gross_sales_parity", "connector": "shopify", "kind": "money_parity", "tolerance": 0.01,
-                "duckdb_sql": "SELECT sum(price * quantity) FROM src_shopify.order_line_items",
-                "reference_sql": "SELECT sum(subtotal_price + total_discounts) FROM src_shopify.orders"
+                "duckdb_sql": format!("SELECT gross_sales FROM ({sales}) AS sales"),
+                "reference_sql": "SELECT coalesce(sum(subtotal_price + total_discounts), 0) FROM src_shopify.orders WHERE currency = 'USD'"
             },
             {
                 "name": "shopify_net_sales_parity", "connector": "shopify", "kind": "money_parity", "tolerance": 0.01,
-                "duckdb_sql": "SELECT sum(subtotal_price) - (SELECT sum(total_refunded) FROM src_shopify.refunds) FROM src_shopify.orders",
-                "reference_sql": "SELECT sum(current_subtotal_price) FROM src_shopify.orders"
+                "duckdb_sql": format!("SELECT net_sales FROM ({sales}) AS sales"),
+                "reference_sql": "SELECT coalesce(sum(current_subtotal_price), 0) FROM src_shopify.orders WHERE currency = 'USD'"
             },
             {
                 "name": "meta_ads_spend_parity", "connector": "meta_ads", "kind": "money_parity", "tolerance": 0.01,
@@ -166,6 +202,8 @@ fn sync(root: &Path) -> Result<(StoreManifest, Value), CliError> {
                 "destination": {"kind": "parquet_lake", "base_uri": uri, "compression": "snappy"}}]
         }));
     }
+    atomic_write_0600(&root.join("sources/shopify/sales.sql"), SALES.as_bytes())
+        .map_err(cli_error)?;
     let manifest_path = root.join(MANIFEST);
     let doc = json!({
         "schema": "archway.sync-manifest/2", "merchant_id": "northwind-goods", "store_timezone": "UTC",
@@ -233,12 +271,13 @@ fn count_parquet(dir: &Path) -> std::io::Result<usize> {
 }
 
 fn commerce(manifest: &StoreManifest) -> Result<Value, CliError> {
-    // Keep money in cents through the cross-connector arithmetic.
-    const SALES: &str = "SELECT count(*),
-            (SELECT CAST(sum(price * quantity) * 100 AS BIGINT) FROM src_shopify.order_line_items),
-            CAST(sum(total_discounts) * 100 AS BIGINT), CAST(sum(subtotal_price) * 100 AS BIGINT),
-            (SELECT CAST(sum(total_refunded) * 100 AS BIGINT) FROM src_shopify.refunds)
-         FROM src_shopify.orders";
+    let sales_sql = format!(
+        "SELECT orders, CAST(gross_sales * 10000 AS BIGINT), CAST(discounts * 10000 AS BIGINT),
+                CAST(subtotal * 10000 AS BIGINT), CAST(total_refunded * 10000 AS BIGINT),
+                CAST(merchandise_returns * 10000 AS BIGINT), CAST(shipping_refunds * 10000 AS BIGINT),
+                CAST(tax_refunds * 10000 AS BIGINT), CAST(net_sales * 10000 AS BIGINT)
+         FROM ({SALES}) AS sales"
+    );
     const META: &str =
         "SELECT (SELECT CAST(sum(spend) * 100 AS BIGINT) FROM src_meta_ads.insights),
             CAST(sum(CAST(json_extract_string(a.value, 'value') AS DECIMAL(18,2))) * 100 AS BIGINT)
@@ -250,28 +289,40 @@ fn commerce(manifest: &StoreManifest) -> Result<Value, CliError> {
     let (sales, meta_ads, google_ads) = std::thread::scope(|scope| {
         let meta = scope.spawn(|| read_integer_totals(manifest, "meta_ads", META));
         let google = scope.spawn(|| read_integer_totals(manifest, "google_ads", GOOGLE));
-        let sales = read_integer_totals(manifest, "shopify", SALES);
+        let sales = read_integer_totals(manifest, "shopify", &sales_sql);
         (sales, meta.join(), google.join())
     });
-    let [orders, gross, discounts, subtotal, refunds] = sales.map_err(cli_error)?;
+    let [
+        orders,
+        gross,
+        discounts,
+        subtotal,
+        refunds,
+        merchandise,
+        shipping,
+        tax,
+        net,
+    ] = sales.map_err(cli_error)?;
     let query_failed = |_| CliError::failure("ad spend query thread failed");
     let [meta, purchases] = meta_ads.map_err(query_failed)?.map_err(cli_error)?;
     let [google, conversions] = google_ads.map_err(query_failed)?.map_err(cli_error)?;
-    let net = subtotal - refunds;
     let spend = meta + google;
     let attributed = purchases + conversions;
     if orders == 0 || spend == 0 {
         return Err(CliError::failure("demo has no orders or ad spend"));
     }
     let dollars = |cents: i64| cents as f64 / 100.0;
+    let shop_money = |units: i64| units as f64 / 10_000.0;
     Ok(json!({
-        "orders": orders, "gross_sales": dollars(gross), "discounts": dollars(discounts),
-        "subtotal": dollars(subtotal), "refunds": dollars(refunds), "net_sales": dollars(net),
-        "aov": round_to(dollars(net) / orders as f64, 2),
+        "orders": orders, "currency": "USD", "gross_sales": shop_money(gross), "discounts": shop_money(discounts),
+        "subtotal": shop_money(subtotal), "refunds": shop_money(refunds), "total_refunded": shop_money(refunds),
+        "merchandise_returns": shop_money(merchandise), "shipping_refunds": shop_money(shipping),
+        "tax_refunds": shop_money(tax), "net_sales": shop_money(net),
+        "aov": round_to(shop_money(net) / orders as f64, 2),
         "meta_ads_spend": dollars(meta), "google_ads_spend": dollars(google),
         "total_ad_spend": dollars(spend), "attributed_ad_revenue": dollars(attributed),
         "blended_roas": round_to(attributed as f64 / spend as f64, 2),
-        "blended_mer": round_to(net as f64 / spend as f64, 2)
+        "blended_mer": round_to(shop_money(net) / dollars(spend), 2)
     }))
 }
 

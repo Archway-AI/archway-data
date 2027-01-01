@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use archway_data_destinations::{
     DUCKLAKE_CATALOG_FILENAME, DestinationBackend, DestinationCapability, DestinationError,
-    DestinationPublishRequest, DestinationRouter, DuckLakeCatalog, DuckLakeDestination, WriteMode,
+    DestinationPublishRequest, DestinationRouter, DuckLakeCatalog, DuckLakeDestination,
+    InMemoryDuckLakeCatalogTransport, WriteMode,
 };
 use archway_data_manifest::DestinationSpec;
 use common::{files_under, mode, scratch};
@@ -49,6 +50,60 @@ fn fingerprint(root: &Path) -> Vec<(String, u64, std::time::SystemTime, String)>
             )
         })
         .collect()
+}
+
+#[test]
+fn publish_identifies_the_archway_catalog_on_both_backends() {
+    let s = scratch();
+    let source = s.root.join("events.duckdb");
+    events_db(&source);
+    let request = DestinationPublishRequest::new("events_conn", &source);
+    let local = spec(&s.root.join("local"));
+    let mut sqlite = DuckLakeDestination::from_spec(&local, &env("sqlite:")).unwrap();
+    let mut postgres = DuckLakeDestination::from_spec(
+        &spec(&s.root.join("remote")),
+        &env("postgresql://localhost/catalog"),
+    )
+    .unwrap()
+    .with_catalog_transport(Box::new(InMemoryDuckLakeCatalogTransport::new()));
+
+    let first = sqlite.publish(&request).unwrap();
+    let remote = postgres.publish(&request).unwrap();
+    let replay = postgres.publish(&request).unwrap();
+    assert!(replay.replayed);
+    for receipt in [&first, &remote, &replay] {
+        assert_eq!(receipt.destination_kind, "ducklake");
+        assert_eq!(receipt.snapshot_id, "1");
+        assert!(
+            receipt
+                .warnings
+                .iter()
+                .any(|note| note.contains("catalog_format: archway-parquet-snapshot/1"))
+        );
+    }
+
+    let db = rusqlite::Connection::open_with_flags(
+        first.manifest_path.unwrap(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut stmt = db.prepare(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name GLOB 'ducklake_*' ORDER BY name",
+    ).unwrap();
+    let tables = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        tables,
+        [
+            "ducklake_data_files",
+            "ducklake_schema_columns",
+            "ducklake_snapshots",
+            "ducklake_tables",
+        ]
+    );
 }
 
 #[test]

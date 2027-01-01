@@ -6,6 +6,7 @@ use std::net::TcpStream;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use archway_data_manifest::{connector_db_path, load_manifest};
@@ -52,11 +53,16 @@ fn offline_demo_syncs_publishes_and_reconciles_real_databases() {
     );
     assert!(result.get("ui_url").is_none());
     let k = &result["kpis"];
+    assert_eq!(k["currency"], "USD");
     assert_eq!(k["orders"], 24);
     assert_eq!(k["gross_sales"], 1844.0);
     assert_eq!(k["discounts"], 43.0);
     assert_eq!(k["subtotal"], 1801.0);
     assert_eq!(k["refunds"], 162.0);
+    assert_eq!(k["total_refunded"], 162.0);
+    assert_eq!(k["merchandise_returns"], 162.0);
+    assert_eq!(k["shipping_refunds"], 0.0);
+    assert_eq!(k["tax_refunds"], 0.0);
     assert_eq!(k["net_sales"], 1639.0);
     assert_eq!(k["aov"], 68.29);
     assert_eq!(k["meta_ads_spend"], 191.25);
@@ -65,9 +71,9 @@ fn offline_demo_syncs_publishes_and_reconciles_real_databases() {
     assert_eq!(k["attributed_ad_revenue"], 1350.75);
     assert_eq!(k["blended_roas"], 3.86);
     assert_eq!(k["blended_mer"], 4.68);
-    for key in ["total_rows", "parquet_files", "sync_wall_ms"] {
-        assert!(k[key].as_f64().unwrap() > 0.0, "{key}");
-    }
+    assert_eq!(k["total_rows"], 502);
+    assert_eq!(k["parquet_files"], 54);
+    assert!(k["sync_wall_ms"].as_f64().unwrap() > 0.0);
     assert_eq!(k["connectors_ok"], 5);
     assert_eq!(k["reconcile_checks_passed"], 4);
     assert_eq!(k["reconcile_status"], "ok");
@@ -215,6 +221,129 @@ fn offline_demo_syncs_publishes_and_reconciles_real_databases() {
     );
 }
 
+fn sales_fixture(fixture: &str) -> Connection {
+    static SALES: OnceLock<String> = OnceLock::new();
+    let sql = SALES.get_or_init(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        run(cli(tmp.path()).args(["demo", "--dir", "."]));
+        fs::read_to_string(tmp.path().join("sources/shopify/sales.sql")).unwrap()
+    });
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE SCHEMA src_shopify;
+         SET schema = 'src_shopify';
+         CREATE TABLE orders (id BIGINT, currency VARCHAR, total_discounts DECIMAL(18,4),
+                              subtotal_price DECIMAL(18,4));
+         CREATE TABLE order_line_items (order_id BIGINT, price DECIMAL(18,4), quantity BIGINT);
+         CREATE TABLE refunds (id VARCHAR, order_id BIGINT, total_refunded DECIMAL(18,4));
+         CREATE TABLE order_line_refunds (refund_id VARCHAR, subtotal DECIMAL(18,4), total_tax DECIMAL(18,4));
+         CREATE TABLE order_adjustments (refund_id VARCHAR, reason VARCHAR, amount DECIMAL(18,4), tax_amount DECIMAL(18,4));
+         INSERT INTO orders VALUES (1, 'USD', 10, 90);
+         INSERT INTO order_line_items VALUES (1, 50, 2);",
+    )
+    .unwrap();
+    db.execute_batch(fixture).unwrap();
+    db.execute_batch(&format!("CREATE VIEW sales AS {sql}"))
+        .unwrap();
+    db
+}
+
+fn check_sales(fixture: &str, expected: [&str; 5]) {
+    let db = sales_fixture(fixture);
+    let actual: [String; 5] = db
+        .query_row(
+            "SELECT merchandise_returns::VARCHAR, shipping_refunds::VARCHAR,
+                    tax_refunds::VARCHAR, total_refunded::VARCHAR, net_sales::VARCHAR
+             FROM sales",
+            [],
+            |row| {
+                Ok([
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ])
+            },
+        )
+        .unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn shipping_only_refund_preserves_net_sales() {
+    check_sales(
+        "INSERT INTO refunds VALUES ('a', 1, 5.1234);
+         INSERT INTO order_adjustments VALUES ('a', 'SHIPPING_REFUND', 5.1234, 0);",
+        ["0.0000", "5.1234", "0.0000", "5.1234", "90.0000"],
+    );
+}
+
+#[test]
+fn tax_only_refund_preserves_net_sales() {
+    check_sales(
+        "INSERT INTO refunds VALUES ('a', 1, 3.4567);
+         INSERT INTO order_line_refunds VALUES ('a', 0, 1.2345);
+         INSERT INTO order_adjustments VALUES ('a', 'Tax refund', 2.2222, 0);",
+        ["0.0000", "0.0000", "3.4567", "3.4567", "90.0000"],
+    );
+}
+
+#[test]
+fn tax_adjustment_with_both_amounts_counts_the_refund_once() {
+    check_sales(
+        "INSERT INTO refunds VALUES ('a', 1, 2.2222);
+         INSERT INTO order_adjustments VALUES ('a', 'Tax refund', 2.2222, 2.2222);",
+        ["0.0000", "0.0000", "2.2222", "2.2222", "90.0000"],
+    );
+}
+
+#[test]
+fn no_usd_orders_returns_zero_totals() {
+    let db = sales_fixture("UPDATE orders SET currency = 'EUR'");
+    assert_eq!(
+        query(
+            &db,
+            "SELECT count(*) FROM sales
+             WHERE orders = 0 AND gross_sales = 0 AND discounts = 0 AND subtotal = 0
+               AND total_refunded = 0 AND merchandise_returns = 0 AND shipping_refunds = 0
+               AND tax_refunds = 0 AND net_sales = 0"
+        ),
+        1
+    );
+}
+
+#[test]
+fn refund_without_a_breakdown_does_not_imply_a_merchandise_return() {
+    check_sales(
+        "INSERT INTO refunds VALUES ('a', 1, 7.25);",
+        ["0.0000", "0.0000", "0.0000", "7.2500", "90.0000"],
+    );
+}
+
+#[test]
+fn partial_return_uses_the_discounted_line_subtotal_once() {
+    check_sales(
+        "INSERT INTO refunds VALUES ('a', 1, 48.2501);
+         INSERT INTO order_line_refunds VALUES ('a', 45, 2);
+         INSERT INTO order_adjustments VALUES ('a', 'Restocking fee', -2, 0),
+                                              ('a', 'Shipping refund', 3, 0.2501);",
+        ["43.0000", "3.0000", "2.2501", "48.2501", "47.0000"],
+    );
+}
+
+#[test]
+fn usd_sales_exclude_eur_orders_lines_and_refunds() {
+    check_sales(
+        "INSERT INTO orders VALUES (2, 'EUR', 1, 19);
+         INSERT INTO order_line_items VALUES (2, 20, 1);
+         INSERT INTO refunds VALUES ('b', 2, 15);
+         INSERT INTO order_line_refunds VALUES ('b', 10, 1);
+         INSERT INTO order_adjustments VALUES ('b', 'shipping', 4, 0);",
+        ["0.0000", "0.0000", "0.0000", "0.0000", "90.0000"],
+    );
+}
+
 fn assert_force_refused(root: &Path) {
     let out = cli(root)
         .args(["demo", "--dir", ".", "--force"])
@@ -241,14 +370,19 @@ fn force_refuses_to_claim_a_directory_with_an_unrelated_file() {
 }
 
 #[test]
-fn force_refuses_an_oversized_marker_without_overwriting_it() {
+fn force_requires_exact_marker_contents_without_overwriting_invalid_markers() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let marker = root.join(".archway-demo");
-    let fake = b"archway-data demo\nextra";
-    fs::write(&marker, fake).unwrap();
-    assert_force_refused(&root);
-    assert_eq!(fs::read(marker).unwrap(), fake);
+    for fake in [
+        "archway-data demo\nextra",
+        "archway-data demo!",
+        "archway-data demo",
+    ] {
+        fs::write(&marker, fake).unwrap();
+        assert_force_refused(&root);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), fake);
+    }
 }
 
 #[test]

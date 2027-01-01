@@ -2,22 +2,30 @@
 
 Use `archway_data_destinations` for the router, requests, and receipts. Supply live clients from `archway_data_transports`. The CLI accepts these destinations in the manifest and in [publish targets](connectors.md#publish-after-sync).
 
+## Destination interoperability matrix
+
+Sync creates the local DuckDB tables and views. Publishers export base tables. For PostgreSQL, BigQuery, and Snowflake, generate `compat_views.sql` with `generate-source --dialect` and apply it separately in the destination. Set `--source-schema` to the published schema. The Shopify projections for upstream dbt tests are specific to DuckDB.
+
+| Destination | Data and reader coverage | Configuration and transport |
+| --- | --- | --- |
+| DuckDB | Full local tables and compatibility views. Verified with a local DuckDB reader. | `raw_subdir`, `analytics_subdir` |
+| PostgreSQL | [Loopback protocol tests](../crates/archway-data-transports/tests/postgres_live.rs) verify publishing, replay, and rollback. Compatibility view SQL uses `--dialect postgres`. | `dsn_env`, `schema_prefix`, `with_postgres_transport` |
+| BigQuery | Parquet load and copy jobs. Compatibility view SQL uses `--dialect bigquery`. | `project`, `location`, `credential_env`, `with_bigquery_transport` |
+| Snowflake | SQL API statements and staged tables. Compatibility view SQL uses `--dialect snowflake`. | `SnowflakeConfig`, `with_snowflake_transport` |
+| ClickHouse | HTTP Parquet inserts into tables. No generated compatibility views. | `ClickHouseConfig`, `with_clickhouse_transport` |
+| Apache Iceberg | Local Iceberg v2 tables with Parquet data and Avro manifests. Remote catalogs use the CLI lakehouse publisher with `--live`. | `catalog_uri`, `warehouse`, `credential_env` |
+| Parquet Lake | Local, S3, R2, or GCS files. Read the committed `archway.parquet-manifest/1` before reading parts. | `ParquetLakeConfig`, `with_parquet_lake_transport` for object storage |
+| Archway Parquet snapshot catalog (`ducklake`) | Versioned Parquet on a shared filesystem. Read snapshots through Archway's catalog API. Upstream DuckLake attachment is unsupported. | `catalog_dsn_env`, `data_path`, SQLite locally or `with_ducklake_catalog_transport` for PostgreSQL |
+
+[Hosted CI](../.github/workflows/ci.yml) tests [ledger lease coordination](../crates/archway-data-ledger/tests/leases.rs) on live PostgreSQL 17. Cargo ignores this test by default. To run it locally against a disposable instance, set `ARCHWAY_LEASE_TEST_PORT` and run `cargo test --locked -p archway-data-ledger --test leases -- --ignored`.
+
+The BigQuery and Snowflake entries describe the transports and generated SQL. Live warehouse execution of those views remains unverified.
+
 ## Routing and requests
 
-`DestinationRouter::new(env)` takes a scoped `BTreeMap<String, String>`. Fields ending in `_env` name entries in this map. Never put credentials in endpoints, table names, paths, or run IDs. Use trusted endpoints and service account documents. The new HTTP clients refuse redirects and accept plain HTTP only on loopback.
+`DestinationRouter::new(env)` takes a scoped `BTreeMap<String, String>`. Fields ending in `_env` name entries in this map. Never put credentials in endpoints, table names, paths, or run IDs. Use trusted endpoints and service account documents. The HTTP clients refuse redirects and accept plain HTTP only on loopback.
 
-`route(&DestinationSpec)` handles manifest destinations. `route_extended(&ExtendedDestinationSpec)` also accepts the three new configuration types. Wrap an existing spec in `ExtendedDestinationSpec::Manifest` for a mixed batch.
-
-| Destination | Configuration | How to enable publishing |
-|---|---|---|
-| DuckDB | `raw_subdir`, `analytics_subdir` | Local |
-| Iceberg | `catalog_uri`, `warehouse`, `credential_env` | Local catalog and warehouse only |
-| DuckLake | `catalog_dsn_env`, `data_path` | Local SQLite or `with_ducklake_catalog_transport` for PostgreSQL |
-| Postgres | `dsn_env`, `schema_prefix` | `with_postgres_transport` |
-| BigQuery | `project`, `location`, `credential_env` | `with_bigquery_transport` |
-| ClickHouse | `ClickHouseConfig` | `with_clickhouse_transport` |
-| Snowflake | `SnowflakeConfig` | `with_snowflake_transport` |
-| Parquet Lake | `ParquetLakeConfig` | Local files or `with_parquet_lake_transport` for object storage |
+`route(&DestinationSpec)` handles manifest destinations. `route_extended(&ExtendedDestinationSpec)` also accepts the ClickHouse, Snowflake, and Parquet Lake configuration types. Wrap an existing spec in `ExtendedDestinationSpec::Manifest` for a mixed batch.
 
 A local publisher reports `ActiveLocal`. A network publisher with its adapter reports `ActiveWithTransport`. A missing adapter yields `PreflightOnly`, and publishing fails. Preflight checks configuration and credentials without proving connectivity or permissions.
 
@@ -89,7 +97,11 @@ The UTC date comes from the initial publish. Disable date partitioning to omit t
 
 A retry verifies the manifest against a fresh export and reads each stored part to verify size and SHA-256. Matching parts require no upload. An interrupted write can leave unreferenced parts, which a retry reuses only if they match.
 
-## DuckLake catalogs
+## Archway Parquet snapshot catalog
+
+The manifest and CLI keep the destination kind `ducklake`. Both SQLite and PostgreSQL store Archway's versioned Parquet snapshot catalog in `ducklake_snapshots`, `ducklake_tables`, `ducklake_data_files`, and `ducklake_schema_columns`. The existing `warnings` list in each publish receipt includes `catalog_format: archway-parquet-snapshot/1`. This note also appears on successful commits and replays.
+
+The upstream DuckLake SQL catalog uses different tables, including `ducklake_metadata`, `ducklake_snapshot`, and `ducklake_data_file`. Archway does not implement that schema. Standard DuckLake `ATTACH` support requires the upstream schema and verification with an independent DuckLake reader.
 
 `data_path` must be a shared local filesystem path for all readers and writers. Both catalogs reference immutable Parquet files at `data/<connector>/<table>/<sha256>.parquet`. Set the variable named by `catalog_dsn_env` to one of these values.
 
