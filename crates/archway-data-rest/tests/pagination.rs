@@ -325,7 +325,7 @@ async fn stripe_refreshes_a_subscription_and_its_items_after_creation() {
         .retain(|s| matches!(s.name.as_str(), "subscriptions" | "subscription_items"));
     spec.auth = archway_data_rest::AuthSpec::None;
     let db = tempfile::tempdir().unwrap();
-    let path = db.path().join("db");
+    let path = db.path().canonicalize().unwrap().join("db");
     for (status, quantity) in [("active", 1_i64), ("canceled", 2)] {
         let router = Router::new()
             .route(
@@ -388,7 +388,7 @@ async fn recharge_sends_the_incremental_filter_only_on_the_first_page() {
     let receipt = RestSourceExecutor::sync(
         &spec,
         &Params::new(),
-        &db.path().join("db"),
+        &db.path().canonicalize().unwrap().join("db"),
         "raw",
         options(),
     )
