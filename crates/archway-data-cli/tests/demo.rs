@@ -221,7 +221,7 @@ fn offline_demo_syncs_publishes_and_reconciles_real_databases() {
     );
 }
 
-fn check_sales(fixture: &str, expected: [&str; 5]) {
+fn sales_fixture(fixture: &str) -> Connection {
     static SALES: OnceLock<String> = OnceLock::new();
     let sql = SALES.get_or_init(|| {
         let tmp = tempfile::tempdir().unwrap();
@@ -243,13 +243,18 @@ fn check_sales(fixture: &str, expected: [&str; 5]) {
     )
     .unwrap();
     db.execute_batch(fixture).unwrap();
+    db.execute_batch(&format!("CREATE VIEW sales AS {sql}"))
+        .unwrap();
+    db
+}
+
+fn check_sales(fixture: &str, expected: [&str; 5]) {
+    let db = sales_fixture(fixture);
     let actual: [String; 5] = db
         .query_row(
-            &format!(
-                "SELECT merchandise_returns::VARCHAR, shipping_refunds::VARCHAR,
-                      tax_refunds::VARCHAR, total_refunded::VARCHAR, net_sales::VARCHAR
-                      FROM ({sql}) AS sales"
-            ),
+            "SELECT merchandise_returns::VARCHAR, shipping_refunds::VARCHAR,
+                    tax_refunds::VARCHAR, total_refunded::VARCHAR, net_sales::VARCHAR
+             FROM sales",
             [],
             |row| {
                 Ok([
@@ -281,6 +286,30 @@ fn tax_only_refund_preserves_net_sales() {
          INSERT INTO order_line_refunds VALUES ('a', 0, 1.2345);
          INSERT INTO order_adjustments VALUES ('a', 'Tax refund', 2.2222, 0);",
         ["0.0000", "0.0000", "3.4567", "3.4567", "90.0000"],
+    );
+}
+
+#[test]
+fn tax_adjustment_with_both_amounts_counts_the_refund_once() {
+    check_sales(
+        "INSERT INTO refunds VALUES ('a', 1, 2.2222);
+         INSERT INTO order_adjustments VALUES ('a', 'Tax refund', 2.2222, 2.2222);",
+        ["0.0000", "0.0000", "2.2222", "2.2222", "90.0000"],
+    );
+}
+
+#[test]
+fn no_usd_orders_returns_zero_totals() {
+    let db = sales_fixture("UPDATE orders SET currency = 'EUR'");
+    assert_eq!(
+        query(
+            &db,
+            "SELECT count(*) FROM sales
+             WHERE orders = 0 AND gross_sales = 0 AND discounts = 0 AND subtotal = 0
+               AND total_refunded = 0 AND merchandise_returns = 0 AND shipping_refunds = 0
+               AND tax_refunds = 0 AND net_sales = 0"
+        ),
+        1
     );
 }
 
