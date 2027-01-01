@@ -212,10 +212,9 @@ run. Wrapped in `/usr/bin/time -l`, the two runs reported a maximum
 resident set of 408,616,960 bytes for the Markdown run and 415,924,224
 bytes for the JSON run. That bounds the sampled figures from above.
 
-The explicit `CHECKPOINT` takes about 0.1 ms because the WAL is already empty.
-Every run reported `wal_bytes_before_checkpoint: 0`: DuckDB's automatic
-checkpoint had already folded each batch into the main file, so checkpoint
-work is inside the load time. A missing `.wal` file is recorded as 0 bytes;
+The explicit `CHECKPOINT` takes about 0.1 ms. In every measured run the
+`.wal` file was absent right before the explicit `CHECKPOINT`, so each run
+reported `wal_bytes_before_checkpoint: 0`. A missing `.wal` file is recorded as 0 bytes;
 any other error reading its metadata fails the run instead of reporting 0. Parquet bytes vary by a few bytes between
 runs because `_archway_extracted_at` records the actual load time.
 
@@ -282,8 +281,9 @@ editable inputs, not published prices.
 The rolling 30-day window approximates Fivetran's calendar-month MAR
 ([usage-based pricing](https://fivetran.com/docs/core-concepts/usage-based-pricing)).
 Airbyte billing units vary by source and plan
-([manage credits](https://docs.airbyte.com/platform/cloud/managing-airbyte-cloud/manage-credits)),
-and rows synced more than once are billed again. The JSON `assumptions`
+([manage credits](https://docs.airbyte.com/platform/cloud/managing-airbyte-cloud/manage-credits)).
+On row-based Airbyte plans, rows synced more than once are billed again;
+GB-based and capacity-based Airbyte plans bill differently. The JSON `assumptions`
 and `disclaimer` fields and the table output state the same caveats.
 
 The report sets `"estimates_only": true`. Vendor quotes vary by plan, tier,

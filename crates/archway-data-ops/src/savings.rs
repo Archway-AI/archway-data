@@ -39,7 +39,7 @@ pub const MAX_WHAT_IF_MAR: u64 = 1_000_000_000_000;
 pub const MAX_PRICE_USD: f64 = 1_000_000.0;
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
-pub const DISCLAIMER: &str = "Estimates only. Both vendor rates are illustrative editable inputs, not published prices; real prices vary by plan, tier, volume discounts, connector type, minimums and contract, and every rate is a flag. MAR here is distinct rows over a rolling 30-day window, which only approximates Fivetran's calendar-month MAR per connection (https://fivetran.com/docs/core-concepts/usage-based-pricing). Airbyte billing units vary by source and plan, and rows synced more than once are billed again (https://docs.airbyte.com/platform/cloud/managing-airbyte-cloud/manage-credits). Tables labeled table_row_count_upper_bound count every stored row and can exceed recent synced row volume. Self-hosting excludes engineering time. Ask each vendor for a quote before deciding.";
+pub const DISCLAIMER: &str = "Estimates only. Both vendor rates are illustrative editable inputs, not published prices; real prices vary by plan, tier, volume discounts, connector type, minimums and contract, and every rate is a flag. MAR here is distinct rows over a rolling 30-day window, which only approximates Fivetran's calendar-month MAR per connection (https://fivetran.com/docs/core-concepts/usage-based-pricing). Airbyte billing units vary by source and plan: on row-based Airbyte plans rows synced more than once are billed again, while GB-based and capacity-based Airbyte plans bill differently (https://docs.airbyte.com/platform/cloud/managing-airbyte-cloud/manage-credits). Tables labeled table_row_count_upper_bound count every stored row and can exceed recent synced row volume. Self-hosting excludes engineering time. Ask each vendor for a quote before deciding.";
 
 /// Failures never include SQL, paths' contents or row data.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -276,7 +276,11 @@ fn pin_regular_file(path: &Path) -> Result<(File, FileIdentity), SavingsError> {
     refuse_symlink_components(path).map_err(|_| SavingsError::InvalidFile)?;
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Err(SavingsError::Missing),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            // A symlinked sidecar next to an absent database is still refused.
+            check_sidecars(path)?;
+            return Err(SavingsError::Missing);
+        }
         Err(_) => return Err(SavingsError::Unreadable),
     };
     if !meta.file_type().is_file() {
@@ -591,7 +595,7 @@ fn assumptions(p: &Pricing) -> Vec<Assumption> {
             value: p.airbyte_usd_per_million_rows,
             unit: "USD per 1,000,000 rows synced",
             source_url: Some(AIRBYTE_PRICING_URL),
-            note: "Illustrative editable input, not a published Airbyte rate, applied to measured MAR. Airbyte billing units vary by source and plan (see https://docs.airbyte.com/platform/cloud/managing-airbyte-cloud/manage-credits), and rows synced more than once are billed again.",
+            note: "Illustrative editable input, not a published Airbyte rate, applied to measured MAR. Airbyte billing units vary by source and plan (see https://docs.airbyte.com/platform/cloud/managing-airbyte-cloud/manage-credits): on row-based Airbyte plans rows synced more than once are billed again, while GB-based and capacity-based Airbyte plans bill differently.",
         },
         Assumption {
             name: "host_monthly_usd",

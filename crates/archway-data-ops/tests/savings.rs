@@ -405,6 +405,18 @@ fn what_if_mode_and_custom_pricing_are_transparent() {
         ]
     );
     assert!(v["disclaimer"].as_str().unwrap().contains("quote"));
+    // The repeated-row caveat is scoped to row-based Airbyte plans in JSON and text.
+    let airbyte_note = v["assumptions"][1]["note"].as_str().unwrap();
+    let text = render_table(&report);
+    for caveat in [
+        v["disclaimer"].as_str().unwrap(),
+        airbyte_note,
+        text.as_str(),
+    ] {
+        assert!(caveat.contains("row-based Airbyte plans"));
+        assert!(caveat.contains("GB-based and capacity-based Airbyte plans bill differently"));
+        assert!(caveat.contains(savings::AIRBYTE_BILLING_UNITS_URL));
+    }
 
     let custom = Pricing {
         fivetran_usd_per_million_mar: 100.0,
@@ -471,6 +483,17 @@ fn refuses_symlinks_and_never_creates_missing_files() {
         measure_duckdb_mar(&missing, as_of()).unwrap_err(),
         SavingsError::Missing
     );
+    assert!(!missing.exists());
+    // A missing database next to a symlinked sidecar is refused, not reported missing.
+    for suffix in ["wal", "wal.checkpoint"] {
+        let sidecar = root.join(format!("missing.duckdb.{suffix}"));
+        symlink(root.join("elsewhere"), &sidecar).unwrap();
+        assert_eq!(
+            measure_duckdb_mar(&missing, as_of()).unwrap_err(),
+            SavingsError::InvalidFile
+        );
+        fs::remove_file(&sidecar).unwrap();
+    }
     assert!(!missing.exists());
     // Errors never echo paths or SQL.
     assert!(!SavingsError::InvalidFile.to_string().contains('/'));
