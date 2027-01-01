@@ -957,6 +957,9 @@ impl SyncLedger {
 
     /// Seed planned chunks as `pending`, pruning unstarted `pending`/`failed` rows that
     /// are no longer planned and refreshing `order_index` on existing rows.
+    ///
+    /// Sub-chunks created by [`Self::split_backfill_chunk`] survive reseeding while their
+    /// `split` ancestor still lies inside a planned chunk, and inherit its `order_index`.
     pub fn seed_backfill_chunks(
         &self,
         connector_name: &str,
@@ -964,27 +967,45 @@ impl SyncLedger {
         phase: &str,
     ) -> Result<(), LedgerError> {
         let now = now_iso();
-        let desired: HashSet<(String, String)> = chunks
+        let planned: Vec<(String, String)> = chunks
             .iter()
             .map(|(s, e)| (py_date_iso(s), py_date_iso(e)))
             .collect();
+        let desired: HashSet<&(String, String)> = planned.iter().collect();
+        let within = |outer: &(String, String), start: &str, end: &str| {
+            outer.0.as_str() <= start && end <= outer.1.as_str()
+        };
         self.write_txn(|con| {
-            let existing: Vec<(i64, String, String)> = {
+            let existing: Vec<(i64, String, String, String)> = {
                 let mut stmt = con.prepare(
-                    "SELECT id, chunk_start, chunk_end FROM backfill_chunks \
-                     WHERE connector_name = ? AND phase = ? AND status IN ('pending', 'failed')",
+                    "SELECT id, chunk_start, chunk_end, status FROM backfill_chunks \
+                     WHERE connector_name = ? AND phase = ? AND status IN ('pending', 'failed', 'split')",
                 )?;
                 stmt.query_map(params![connector_name, phase], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })?
                 .collect::<Result<_, _>>()?
             };
-            for (id, cs, ce) in existing {
-                if !desired.contains(&(cs, ce)) {
+            let mut splits = Vec::new();
+            for (id, cs, ce, status) in &existing {
+                if status != "split" {
+                    continue;
+                }
+                if planned.iter().any(|p| within(p, cs, ce)) {
+                    splits.push((cs.clone(), ce.clone()));
+                } else {
                     con.execute("DELETE FROM backfill_chunks WHERE id = ?", params![id])?;
                 }
             }
-            for (idx, (s, e)) in chunks.iter().enumerate() {
+            for (id, cs, ce, status) in existing {
+                if status == "split" || desired.contains(&(cs.clone(), ce.clone())) {
+                    continue;
+                }
+                if !splits.iter().any(|p| within(p, &cs, &ce)) {
+                    con.execute("DELETE FROM backfill_chunks WHERE id = ?", params![id])?;
+                }
+            }
+            for (idx, (s, e)) in planned.iter().enumerate() {
                 con.execute(
                     "
                         INSERT INTO backfill_chunks (
@@ -994,12 +1015,87 @@ impl SyncLedger {
                         ON CONFLICT(connector_name, phase, chunk_start, chunk_end) DO UPDATE SET
                             order_index = excluded.order_index
                         ",
+                    params![connector_name, phase, s, e, idx as i64, now],
+                )?;
+                if splits.iter().any(|p| within(&(s.clone(), e.clone()), &p.0, &p.1)) {
+                    con.execute(
+                        "UPDATE backfill_chunks SET order_index = ? \
+                         WHERE connector_name = ? AND phase = ? AND chunk_start >= ? AND chunk_end <= ?",
+                        params![idx as i64, connector_name, phase, s, e],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Replace a claimed multi-day chunk whose window was truncated with two contiguous
+    /// `pending` halves, atomically. The original row stays as a `split` tombstone so
+    /// reseeding keeps the halves, which inherit the chunk's `order_index`.
+    pub fn split_backfill_chunk(
+        &self,
+        chunk_id: i64,
+        first: (NaiveDate, NaiveDate),
+        second: (NaiveDate, NaiveDate),
+    ) -> Result<(), LedgerError> {
+        let invalid = || LedgerError::InvalidArgument("invalid backfill chunk split".into());
+        let (lo, hi) = if first.0 <= second.0 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        if lo.0 > lo.1 || hi.0 > hi.1 || lo.1.succ_opt() != Some(hi.0) {
+            return Err(invalid());
+        }
+        let now = now_iso();
+        self.write_txn(|con| {
+            let row: Option<(String, String, String, String, i64, String)> = con
+                .query_row(
+                    "SELECT connector_name, phase, chunk_start, chunk_end, order_index, status \
+                     FROM backfill_chunks WHERE id = ?",
+                    params![chunk_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((connector, phase, start, end, order, status)) = row else {
+                return Err(LedgerError::InvalidArgument(
+                    "unknown backfill chunk".into(),
+                ));
+            };
+            if status == "completed"
+                || status == "split"
+                || start != py_date_iso(&lo.0)
+                || end != py_date_iso(&hi.1)
+            {
+                return Err(invalid());
+            }
+            con.execute(
+                "UPDATE backfill_chunks SET status = 'split', last_error_code = 'chunk_truncated', \
+                 updated_at_utc = ? WHERE id = ?",
+                params![now, chunk_id],
+            )?;
+            for (s, e) in [first, second] {
+                con.execute(
+                    "INSERT INTO backfill_chunks (
+                        connector_name, phase, chunk_start, chunk_end, order_index,
+                        status, attempts, updated_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)
+                    ON CONFLICT(connector_name, phase, chunk_start, chunk_end) DO NOTHING",
                     params![
-                        connector_name,
+                        connector,
                         phase,
-                        py_date_iso(s),
-                        py_date_iso(e),
-                        idx as i64,
+                        py_date_iso(&s),
+                        py_date_iso(&e),
+                        order,
                         now
                     ],
                 )?;
@@ -1009,7 +1105,9 @@ impl SyncLedger {
     }
 
     /// Claim `pending`/`failed` chunks (plus `running` ones when `reclaim_interrupted`)
-    /// in `order_index, id` order, marking them `running` and incrementing `attempts`.
+    /// in `order_index, chunk_start, id` order (sub-chunks of one split chunk share its
+    /// `order_index` and run chronologically), marking them `running` and incrementing
+    /// `attempts`.
     pub fn claim_next_chunks(
         &self,
         connector_name: &str,
@@ -1027,7 +1125,7 @@ impl SyncLedger {
             let mut sql = format!(
                 "SELECT id, connector_name, phase, chunk_start, chunk_end, order_index, status, attempts \
                  FROM backfill_chunks WHERE connector_name = ? AND phase = ? AND status IN {statuses} \
-                 ORDER BY order_index ASC, id ASC"
+                 ORDER BY order_index ASC, chunk_start ASC, id ASC"
             );
             if limit.is_some() {
                 sql.push_str(" LIMIT ?");
@@ -1180,6 +1278,10 @@ impl SyncLedger {
         })?;
         let mut progress = BackfillProgress::default();
         for (status, count) in rows.unwrap_or_default() {
+            // A split chunk is fully represented by its sub-chunks.
+            if status == "split" {
+                continue;
+            }
             progress.total += count;
             match status.as_str() {
                 "completed" => progress.completed = count,

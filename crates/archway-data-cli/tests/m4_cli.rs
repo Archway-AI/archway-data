@@ -164,13 +164,14 @@ fn rest(root: &Path, body: Value) -> thread::JoinHandle<()> {
 }
 
 fn sync_rest(root: &Path, body: Value, code: i32) -> Value {
+    sync_rest_with(root, body, &[], code)
+}
+
+fn sync_rest_with(root: &Path, body: Value, extra: &[&str], code: i32) -> Value {
     let server = rest(root, body);
-    let result = cli(
-        root,
-        &["sync", "--manifest", MANIFEST, "--force"],
-        &[],
-        code,
-    );
+    let mut args = vec!["sync", "--manifest", MANIFEST, "--force"];
+    args.extend_from_slice(extra);
+    let result = cli(root, &args, &[], code);
     server.join().unwrap();
     let receipt = read(
         root.join("receipts")
@@ -218,11 +219,15 @@ fn rest_records_telemetry_and_freezes_before_downstream_work() {
     doc["connectors"][0]["dataset_name"] = json!("sales_staging");
     doc["connectors"][0]["publish_targets"] = json!([{"name":"archive","destination":lake(&root),"write_mode":"replace","required":true}]);
     write(root.join(MANIFEST), &doc);
-    let first = sync_rest(
+    // An explicit preview accepts the capped load and runs everything downstream.
+    let first = sync_rest_with(
         &root,
         json!([{"id":1,"amount":35},{"id":2,"amount":45},{"id":3}]),
+        &["--allow-truncated"],
         0,
     );
+    assert_eq!(first["status"], "ok");
+    assert_eq!(first["connectors_incomplete"], 0);
     let row = &first["connectors"][0];
     assert_eq!(row["worker"]["engine_used"], "rest_source");
     assert_eq!(row["warnings"], json!(["truncated"]));
@@ -343,4 +348,101 @@ fn postgres_connect_and_copy_use_the_guarded_native_path() {
         }
         peer.join().unwrap();
     }
+}
+
+fn parquet_sum(receipt: &Value) -> i64 {
+    let manifest = read(receipt["manifest_path"].as_str().unwrap());
+    let file = manifest["tables"][0]["uri"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("file://")
+        .unwrap()
+        .to_owned();
+    let db = Connection::open_in_memory().unwrap();
+    db.query_row("SELECT sum(id)::BIGINT FROM read_parquet(?)", [file], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+#[test]
+fn truncated_sync_fails_closed_without_publishing_or_advancing_freshness() {
+    let (_tmp, root) = init();
+    let mut doc = manifest(&root, "rest_source");
+    doc["connectors"][0]["publish_targets"] = json!([{"name":"archive","destination":lake(&root),"write_mode":"replace","required":true}]);
+    write(root.join(MANIFEST), &doc);
+    let manifests = || {
+        fs::read_dir(root.join("lake/sales/_archway_manifests"))
+            .unwrap()
+            .count()
+    };
+
+    // Two rows fit max_records exactly: a complete sync publishes them.
+    let complete = sync_rest(&root, json!([{"id":1},{"id":2}]), 0);
+    let row = &complete["connectors"][0];
+    assert_eq!(row["status"], "ok");
+    assert!(row.get("warnings").is_none());
+    let published = row["auto_publish"]["results"][0]["receipt"].clone();
+    check_parquet(&published);
+    let ledger = SyncLedger::open_read_only(root.join("state")).unwrap();
+    let good = ledger.get_connector_state("sales").unwrap().unwrap();
+    assert_eq!(good.last_sync_status.as_deref(), Some("ok"));
+    assert_eq!(manifests(), 1);
+
+    // Three rows overflow max_records: the load is partial and must not replace the lake.
+    let partial = sync_rest(&root, json!([{"id":10},{"id":20},{"id":30}]), 1);
+    assert_eq!(partial["status"], "incomplete");
+    assert_eq!(
+        (
+            partial["connectors_ok"].clone(),
+            partial["connectors_failed"].clone(),
+            partial["connectors_incomplete"].clone()
+        ),
+        (json!(0), json!(0), json!(1))
+    );
+    let row = &partial["connectors"][0];
+    assert_eq!(row["status"], "incomplete");
+    assert_eq!(row["diagnostic_code"], "sync_truncated");
+    assert_eq!(row["error"], "sync_truncated");
+    assert_eq!(row["returncode"], 1);
+    assert_eq!(row["warnings"], json!(["truncated"]));
+    // No schema baseline update, transform or publish ran on partial data.
+    assert!(row.get("schema_drift").is_none());
+    assert!(row["transform"].is_null() && row.get("auto_publish").is_none());
+    assert_eq!(manifests(), 1);
+    assert_eq!(parquet_sum(&published), 3);
+
+    let state = ledger.get_connector_state("sales").unwrap().unwrap();
+    assert_eq!(state.last_sync_status.as_deref(), Some("incomplete"));
+    assert_eq!(state.last_sync_ok_utc, good.last_sync_ok_utc);
+    assert!(state.last_sync_ok_utc.is_some() && state.initialized);
+    assert_eq!(state.consecutive_failures, 1);
+    assert!(
+        state.next_due_utc < good.next_due_utc,
+        "failure backoff replaces the interval"
+    );
+    let runs = ledger.list_recent_runs(1).unwrap();
+    assert_eq!(runs[0].connectors_failed, 1);
+
+    // Healthcheck explains the degradation without waiting for the failure threshold.
+    let health = cli(&root, &["healthcheck", "--manifest", MANIFEST], &[], 1);
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(
+        health["reasons"],
+        json!(["sales: last sync incomplete (sync_truncated)"])
+    );
+
+    // The same capped load is accepted as an explicit preview.
+    let preview = sync_rest_with(
+        &root,
+        json!([{"id":10},{"id":20},{"id":30}]),
+        &["--allow-truncated"],
+        0,
+    );
+    assert_eq!(preview["status"], "ok");
+    assert_eq!(preview["connectors"][0]["warnings"], json!(["truncated"]));
+    assert_eq!(manifests(), 2);
+    let state = ledger.get_connector_state("sales").unwrap().unwrap();
+    assert_eq!(state.last_sync_status.as_deref(), Some("ok"));
+    assert_eq!(state.consecutive_failures, 0);
 }

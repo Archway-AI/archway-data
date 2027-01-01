@@ -114,6 +114,26 @@ pub fn compute_next_due_utc(
     Ok(base + chrono::Duration::seconds(i64::from(jitter)))
 }
 
+/// One connector's sync outcome. `Incomplete` means the load stopped at a page, record
+/// or parent cap: the raw data is partial, so nothing downstream ran and the ledger keeps
+/// the last complete sync as the freshness watermark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncOutcome {
+    Ok,
+    Incomplete,
+    Failed,
+}
+
+impl SyncOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Incomplete => "incomplete",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// Which engines serve worker jobs.
 pub struct Workers<'a> {
     pub executor: &'a WorkerExecutor,
@@ -174,6 +194,8 @@ pub struct Orchestrator<'a> {
     /// Skip compiled-DAG rebuilds whose inputs are provably unchanged (`--no-skip-unchanged`
     /// turns this off).
     dag_skip_unchanged: bool,
+    /// Accept truncated native loads as complete previews (`sync --allow-truncated`).
+    allow_truncated: bool,
 }
 
 fn ledger_err(e: impl std::fmt::Display) -> CliError {
@@ -224,7 +246,15 @@ impl<'a> Orchestrator<'a> {
             locks_dir: manifest.state_root.join("locks"),
             leases: None,
             dag_skip_unchanged: true,
+            allow_truncated: false,
         }
+    }
+
+    /// Treat a truncated native load as a successful preview. The daemon never sets this.
+    #[must_use]
+    pub fn with_allow_truncated(mut self, allow: bool) -> Self {
+        self.allow_truncated = allow;
+        self
     }
 
     /// Whether compiled-DAG transforms may skip a rebuild of provably unchanged inputs.
@@ -635,6 +665,7 @@ impl<'a> Orchestrator<'a> {
         let mut worker: Option<WorkerResult> = None;
         let mut engine: Option<Value> = None;
         let mut diagnostic: Option<String> = None;
+        let mut incomplete = false;
 
         if let Err(e) = ensure_destination_enabled(&connector.destination) {
             ok = false;
@@ -665,6 +696,15 @@ impl<'a> Orchestrator<'a> {
                         "wall_ms": load.wall_ms,
                         "rows_loaded": load.rows,
                     }));
+                    // Partial data must never reach the schema baseline, transforms or
+                    // replace-mode publish targets.
+                    if load.truncated && !self.allow_truncated {
+                        ok = false;
+                        incomplete = true;
+                        last_rc = 1;
+                        last_error = "sync_truncated".into();
+                        diagnostic = Some(last_error.clone());
+                    }
                     native_load = Some(load);
                 }
                 Err(e) => {
@@ -785,12 +825,12 @@ impl<'a> Orchestrator<'a> {
         let eff_fail = if ok { 0 } else { prev_fail + 1 };
         let next_due =
             compute_next_due_utc(connector, finished, &self.manifest.store_timezone, eff_fail)?;
-        let mut result = SyncResult::new(
-            if ok { "ok" } else { "failed" },
-            started,
-            finished,
-            next_due,
-        );
+        let outcome = match (ok, incomplete) {
+            (true, _) => SyncOutcome::Ok,
+            (false, true) => SyncOutcome::Incomplete,
+            (false, false) => SyncOutcome::Failed,
+        };
+        let mut result = SyncResult::new(outcome.as_str(), started, finished, next_due);
         result.metadata = MetadataUpdate {
             last_reference_sync_utc: ref_synced,
             last_history_cursor_date: if ok { history_cursor.clone() } else { None },
@@ -826,7 +866,7 @@ impl<'a> Orchestrator<'a> {
         let mut row = json!({
             "name": connector.name,
             "provider": connector.provider,
-            "status": if ok { "ok" } else { "failed" },
+            "status": outcome.as_str(),
             "phases_run": phases_run,
             "load_ids": load_ids,
             "returncode": last_rc,
@@ -928,12 +968,16 @@ impl<'a> Orchestrator<'a> {
         let mut engine: Option<Value> = None;
         let mut yielded = false;
         let mut attempted = 0u32;
+        let mut split = 0u32;
+        let mut native_totals: Option<(u64, u64)> = None;
         let parse_date = |s: &str| {
             NaiveDate::parse_from_str(s, "%Y-%m-%d")
                 .map_err(|_| CliError::failure(format!("invalid chunk date {s:?}")))
         };
 
-        if connector.provider == "klaviyo" {
+        // Only the packaged Python adapter has Klaviyo's three-phase backfill. A native
+        // `rest_source` named klaviyo backfills by date window like any other REST source.
+        if connector.kind == ConnectorKind::ArchwayPackage && connector.provider == "klaviyo" {
             for phase in ["reference", "profiles", "events"] {
                 self.ledger
                     .seed_backfill_chunks(&connector.name, &[(start_date, end_d)], phase)
@@ -1022,6 +1066,110 @@ impl<'a> Orchestrator<'a> {
                     }
                 }
                 if failed > 0 || yielded {
+                    break;
+                }
+            }
+        } else if connector.kind == ConnectorKind::RestSource {
+            let planned =
+                plan_backfill_chunks(start_date, end_d, i64::from(bf.chunk_days), bf.order)
+                    .map_err(ledger_err)?;
+            self.ledger
+                .seed_backfill_chunks(&connector.name, &planned, "primary")
+                .map_err(ledger_err)?;
+            let workers = self
+                .workers
+                .as_ref()
+                .ok_or_else(|| CliError::failure("backfill needs a writable orchestrator"))?;
+            let mut reclaimed = false;
+            while limit.is_none_or(|l| attempted < l) {
+                lease.check()?;
+                if self.sync_waiting(&connector.name, 0.0) {
+                    yielded = true;
+                    break;
+                }
+                let claimed = self
+                    .ledger
+                    .claim_next_chunks(&connector.name, Some(1), "primary", !reclaimed)
+                    .map_err(ledger_err)?;
+                reclaimed = true;
+                let Some(chunk) = claimed.into_iter().next() else {
+                    break;
+                };
+                if attempted > 0
+                    && bf.chunk_pause_seconds > 0.0
+                    && self.sync_waiting(&connector.name, bf.chunk_pause_seconds)
+                {
+                    self.ledger
+                        .release_yielded_chunk(chunk.id)
+                        .map_err(ledger_err)?;
+                    yielded = true;
+                    break;
+                }
+                lease.check()?;
+                attempted += 1;
+                let (start, end) = (
+                    parse_date(&chunk.chunk_start)?,
+                    parse_date(&chunk.chunk_end)?,
+                );
+                let loaded = crate::native::backfill_chunk(
+                    self.manifest,
+                    connector,
+                    self.env,
+                    &workers.handle,
+                    DB_WRITE_LOCK_TIMEOUT,
+                    start,
+                    end,
+                );
+                lease.check()?;
+                let load = match loaded {
+                    Ok(load) => load,
+                    Err(e) => {
+                        let err =
+                            scrub_tail(&format!("backfill_chunk_failed: {e}"), &self.secrets, 300);
+                        self.ledger
+                            .mark_chunk_failed(chunk.id, &err)
+                            .map_err(ledger_err)?;
+                        failed += 1;
+                        last_error = Some(err);
+                        break;
+                    }
+                };
+                engine = Some(json!({
+                    "engine_used": connector.kind.as_str(),
+                    "wall_ms": load.wall_ms,
+                    "rows_loaded": load.rows,
+                }));
+                let (rows, wall) = native_totals.unwrap_or_default();
+                native_totals = Some((rows + load.rows, wall + load.wall_ms));
+                if !load.truncated {
+                    self.ledger
+                        .mark_chunk_completed::<&str>(chunk.id, &[])
+                        .map_err(ledger_err)?;
+                    completed += 1;
+                    let meta = MetadataUpdate {
+                        initialized: Some(true),
+                        ..MetadataUpdate::default()
+                    };
+                    self.ledger
+                        .update_connector_metadata(&connector.name, &meta)
+                        .map_err(ledger_err)?;
+                } else if start < end {
+                    // Bisect the window; the halves are retried next, each with a fresh budget.
+                    let mid = start + chrono::Duration::days((end - start).num_days() / 2);
+                    let next = mid
+                        .succ_opt()
+                        .ok_or_else(|| CliError::failure("invalid chunk date"))?;
+                    self.ledger
+                        .split_backfill_chunk(chunk.id, (start, mid), (next, end))
+                        .map_err(ledger_err)?;
+                    split += 1;
+                } else {
+                    // One day is the narrowest window: raise the stream's caps to finish it.
+                    self.ledger
+                        .mark_chunk_failed(chunk.id, "chunk_truncated")
+                        .map_err(ledger_err)?;
+                    failed += 1;
+                    last_error = Some("chunk_truncated".into());
                     break;
                 }
             }
@@ -1117,8 +1265,16 @@ impl<'a> Orchestrator<'a> {
             let meta = MetadataUpdate {
                 connector_kind: Some(connector.kind.as_str().into()),
                 destination_kind: Some(connector.destination.kind().into()),
-                worker_wall_ms: worker.as_ref().and_then(|w| i64::try_from(w.wall_ms).ok()),
-                rows_loaded: i64_of(worker.as_ref().and_then(|w| w.rows_loaded)),
+                worker_wall_ms: i64_of(
+                    native_totals
+                        .map(|(_, wall)| wall)
+                        .or_else(|| worker.as_ref().map(|w| w.wall_ms)),
+                ),
+                rows_loaded: i64_of(
+                    native_totals
+                        .map(|(rows, _)| rows)
+                        .or_else(|| worker.as_ref().and_then(|w| w.rows_loaded)),
+                ),
                 ..MetadataUpdate::default()
             };
             self.ledger
@@ -1178,6 +1334,7 @@ impl<'a> Orchestrator<'a> {
             "yielded_to_sync": yielded,
             "chunks_deferred_this_run": deferred,
             "chunks_failed_this_run": failed,
+            "chunks_split_this_run": split,
             "progress": progress,
             "error": last_error,
             "elapsed_seconds": round_to(t0.elapsed().as_secs_f64(), 4),
@@ -1332,10 +1489,14 @@ impl<'a> Orchestrator<'a> {
         let wall = round_to(t0.elapsed().as_secs_f64(), 4);
         let ok_cnt = results.iter().filter(|r| status_of(r) == "ok").count();
         let fail_cnt = results.iter().filter(|r| status_of(r) == "failed").count();
+        let incomplete_cnt = results
+            .iter()
+            .filter(|r| status_of(r) == "incomplete")
+            .count();
         let skip_cnt = results.iter().filter(|r| status_of(r) == "skipped").count();
         let executed: Vec<String> = results
             .iter()
-            .filter(|r| matches!(status_of(r).as_str(), "ok" | "failed"))
+            .filter(|r| matches!(status_of(r).as_str(), "ok" | "failed" | "incomplete"))
             .map(name_of)
             .collect();
         let mut summary = json!({
@@ -1348,8 +1509,15 @@ impl<'a> Orchestrator<'a> {
             "total_wall_seconds": wall,
             "connectors_ok": ok_cnt,
             "connectors_failed": fail_cnt,
+            "connectors_incomplete": incomplete_cnt,
             "connectors_skipped": skip_cnt,
-            "status": if fail_cnt == 0 { "ok" } else { "failed" },
+            "status": if fail_cnt > 0 {
+                SyncOutcome::Failed
+            } else if incomplete_cnt > 0 {
+                SyncOutcome::Incomplete
+            } else {
+                SyncOutcome::Ok
+            }.as_str(),
             "connectors": results,
         });
         if let Some(pt) = post_transform {
@@ -1361,7 +1529,7 @@ impl<'a> Orchestrator<'a> {
             }
             summary["post_transform"] = pt;
         }
-        if !persist_if_empty && ok_cnt == 0 && fail_cnt == 0 {
+        if !persist_if_empty && ok_cnt == 0 && fail_cnt == 0 && incomplete_cnt == 0 {
             summary["receipt"] = Value::Null;
             return Ok(summary);
         }
@@ -1378,7 +1546,8 @@ impl<'a> Orchestrator<'a> {
             started_at_utc: started,
             finished_at_utc: finished,
             connectors_ok: ok_cnt as i64,
-            connectors_failed: fail_cnt as i64,
+            // The run ledger has no incomplete column: an incomplete connector did not succeed.
+            connectors_failed: (fail_cnt + incomplete_cnt) as i64,
             total_wall_seconds: wall,
             receipt_path: Some(receipt.json_path.to_string_lossy().into_owned()),
             receipt_connector_names: executed,
@@ -1386,7 +1555,7 @@ impl<'a> Orchestrator<'a> {
         };
         summary["receipt"] = serde_json::to_value(&receipt).unwrap_or(Value::Null);
         self.ledger.record_run(&record).map_err(ledger_err)?;
-        let failed = summary["status"] == "failed";
+        let failed = summary["status"] == "failed" || summary["status"] == "incomplete";
         if failed || self.manifest.alert_webhook_url_env.is_some() {
             summary["alert"] = self.dispatch_alert(&summary);
         }

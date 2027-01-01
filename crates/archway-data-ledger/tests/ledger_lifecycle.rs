@@ -650,3 +650,138 @@ fn count_runs_by_mode_groups_and_works_read_only() {
     let ro = SyncLedger::open_read_only(&root).unwrap();
     assert_eq!(ro.count_runs_by_mode().unwrap(), expected);
 }
+
+#[test]
+fn truncated_chunks_split_atomically_and_survive_reseeding() {
+    let (_d, root) = state_root();
+    let ledger = SyncLedger::open(&root).unwrap();
+    let name = "orders";
+    let plan =
+        plan_backfill_chunks(d(2025, 1, 1), d(2025, 1, 16), 8, BackfillOrder::OldestFirst).unwrap();
+    assert_eq!(
+        plan,
+        vec![
+            (d(2025, 1, 1), d(2025, 1, 8)),
+            (d(2025, 1, 9), d(2025, 1, 16))
+        ]
+    );
+    ledger
+        .seed_backfill_chunks(name, &plan, DEFAULT_PHASE)
+        .unwrap();
+    let wide = ledger
+        .claim_next_chunk(name, DEFAULT_PHASE)
+        .unwrap()
+        .unwrap();
+    assert_eq!(wide.chunk_start, "2025-01-01");
+
+    // Halves must exactly tile the claimed window.
+    for (a, b) in [
+        (
+            (d(2025, 1, 1), d(2025, 1, 3)),
+            (d(2025, 1, 5), d(2025, 1, 8)),
+        ),
+        (
+            (d(2025, 1, 2), d(2025, 1, 4)),
+            (d(2025, 1, 5), d(2025, 1, 8)),
+        ),
+        (
+            (d(2025, 1, 1), d(2025, 1, 4)),
+            (d(2025, 1, 5), d(2025, 1, 9)),
+        ),
+    ] {
+        assert!(matches!(
+            ledger.split_backfill_chunk(wide.id, a, b),
+            Err(LedgerError::InvalidArgument(_))
+        ));
+    }
+    ledger
+        .split_backfill_chunk(
+            wide.id,
+            (d(2025, 1, 1), d(2025, 1, 4)),
+            (d(2025, 1, 5), d(2025, 1, 8)),
+        )
+        .unwrap();
+    // A split tombstone is not work: progress counts only its halves.
+    let expect = |pending, completed| BackfillProgress {
+        total: 3,
+        pending,
+        completed,
+        ..Default::default()
+    };
+    assert_eq!(ledger.backfill_progress(name, None).unwrap(), expect(3, 0));
+    // Reseeding the same plan keeps the halves and never resurrects the wide chunk.
+    ledger
+        .seed_backfill_chunks(name, &plan, DEFAULT_PHASE)
+        .unwrap();
+    assert_eq!(ledger.backfill_progress(name, None).unwrap(), expect(3, 0));
+
+    let first = ledger
+        .claim_next_chunk(name, DEFAULT_PHASE)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            first.chunk_start.as_str(),
+            first.chunk_end.as_str(),
+            first.order_index
+        ),
+        ("2025-01-01", "2025-01-04", 0)
+    );
+    // Nested splits keep the ancestor's position ahead of later planned chunks.
+    ledger
+        .split_backfill_chunk(
+            first.id,
+            (d(2025, 1, 1), d(2025, 1, 2)),
+            (d(2025, 1, 3), d(2025, 1, 4)),
+        )
+        .unwrap();
+    assert!(
+        ledger
+            .split_backfill_chunk(
+                first.id,
+                (d(2025, 1, 1), d(2025, 1, 2)),
+                (d(2025, 1, 3), d(2025, 1, 4))
+            )
+            .is_err()
+    );
+    ledger
+        .seed_backfill_chunks(name, &plan, DEFAULT_PHASE)
+        .unwrap();
+    let mut order = Vec::new();
+    while let Some(chunk) = ledger.claim_next_chunk(name, DEFAULT_PHASE).unwrap() {
+        order.push(format!("{}..{}", chunk.chunk_start, chunk.chunk_end));
+        ledger.mark_chunk_completed::<&str>(chunk.id, &[]).unwrap();
+    }
+    assert_eq!(
+        order,
+        [
+            "2025-01-01..2025-01-02",
+            "2025-01-03..2025-01-04",
+            "2025-01-05..2025-01-08",
+            "2025-01-09..2025-01-16"
+        ]
+    );
+    assert_eq!(
+        ledger.backfill_progress(name, None).unwrap(),
+        BackfillProgress {
+            total: 4,
+            completed: 4,
+            ..Default::default()
+        }
+    );
+
+    // A replanned range drops stale split trees that no longer lie inside the plan.
+    let replanned = [(d(2025, 2, 1), d(2025, 2, 2))];
+    ledger
+        .seed_backfill_chunks(name, &replanned, DEFAULT_PHASE)
+        .unwrap();
+    let conn = Connection::open(root.join(LEDGER_FILENAME)).unwrap();
+    let splits: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM backfill_chunks WHERE status = 'split'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(splits, 0);
+}

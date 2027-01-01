@@ -466,3 +466,162 @@ fn rejects_invalid_or_oversized_exports_without_echoing_input() {
         assert!(!root.join("out/store-manifest.json").exists());
     }
 }
+
+fn tree(path: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(path).unwrap() {
+        let child = entry.unwrap().path();
+        out.push(child.display().to_string());
+        if child.is_dir() {
+            out.extend(tree(&child));
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn fivetran_assessment_is_read_only_and_classifies_every_provider() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let table = |mode: &str| json!({"enabled": true, "sync_mode": mode});
+    let items = json!([
+        {"service": "shopify", "schema": "shopify", "paused": false,
+         "config": {"api_password": MARKER},
+         "schemas": {"shopify": {"enabled": true, "tables": {
+             "order": table("SOFT_DELETE"), "order_line": table("SOFT_DELETE"),
+             "customer": table("HISTORY"), "abandoned_checkout": {"enabled": false},
+             "Free text with spaces": table("LIVE")}}}},
+        {"service": "stripe", "schemas": {"stripe": {"enabled": true, "tables": {
+             "charge": table("SOFT_DELETE"), "balance_transaction": table("LIVE")}},
+             "stripe_archive": {"enabled": false, "tables": {"charge": table("SOFT_DELETE")}}}},
+        {"service": "postgres", "paused": true, "config": {"password": MARKER}},
+        {"service": "gorgias"},
+        {"service": "netsuite_suiteanalytics"},
+        {"service": "shopify", "schema": "second_store"}
+    ]);
+    fs::write(
+        root.join("export"),
+        json!({"data": {"items": items}}).to_string(),
+    )
+    .unwrap();
+    let before = tree(&root);
+    let args = [
+        "migrate", "--from", "fivetran", "--input", "export", "--assess",
+    ];
+    let report = run(&root, &args, true);
+    assert_eq!(tree(&root), before, "assessment must write nothing");
+    assert_eq!(report["schema"], "archway.migration-assessment/1");
+    assert_eq!(
+        (report["read_only"].clone(), report["files_written"].clone()),
+        (json!(true), json!(0))
+    );
+    assert_eq!(report["readiness"], "needs_custom_sources");
+    assert_eq!(report["scrubbed_secret_fields"], 2);
+    assert_eq!(
+        report["summary"],
+        json!({"connectors": 6, "native_rust": 4, "dlt_adapter": 1, "unsupported": 1,
+               "paused": 1, "tables_enabled": 6, "tables_excluded": 2, "history_mode_tables": 1})
+    );
+    let expected = [
+        ("shopify", "native_rust", "rest_source"),
+        ("stripe", "native_rust", "rest_source"),
+        ("postgres", "native_rust", "sql_source"),
+        ("gorgias", "dlt_adapter", "archway_package"),
+        ("custom_rest", "unsupported", "custom_rest_source"),
+        ("shopify_2", "native_rust", "rest_source"),
+    ];
+    let connectors = report["connectors"].as_array().unwrap();
+    assert_eq!(connectors.len(), expected.len());
+    for (c, (name, class, kind)) in connectors.iter().zip(expected) {
+        assert_eq!(
+            (
+                c["name"].as_str(),
+                c["classification"].as_str(),
+                c["archway_kind"].as_str()
+            ),
+            (Some(name), Some(class), Some(kind))
+        );
+        let native_rest = kind == "rest_source";
+        assert_eq!(c["recommended_backfill"].is_object(), native_rest, "{name}");
+        assert_eq!(
+            !c["native_streams"].as_array().unwrap().is_empty(),
+            native_rest
+        );
+        assert!(!c["deletion_semantics"].as_str().unwrap().is_empty());
+    }
+    let shop = &connectors[0];
+    assert_eq!(
+        shop["tables"]["enabled"],
+        json!(["customer", "order", "order_line"])
+    );
+    assert_eq!(shop["tables"]["excluded"], json!(["abandoned_checkout"]));
+    assert_eq!(shop["tables"]["unnamed_enabled"], 1);
+    assert_eq!(
+        shop["fivetran_sync_modes"],
+        json!({"history": 1, "live": 1, "soft_delete": 2})
+    );
+    assert!(
+        shop["history_mode_recommendation"]
+            .as_str()
+            .unwrap()
+            .contains("scd2")
+    );
+    assert_eq!(shop["recommended_backfill"]["chunk_days"], 14);
+    assert!(
+        shop["native_streams"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("orders"))
+    );
+    let stripe = &connectors[1];
+    assert_eq!(
+        stripe["schemas"],
+        json!({"enabled": ["stripe"], "excluded": ["stripe_archive"]})
+    );
+    assert_eq!(stripe["tables"]["excluded"], json!(["charge"]));
+    assert_eq!(connectors[2]["paused"], true);
+    assert!(
+        connectors[2]["deletion_semantics"]
+            .as_str()
+            .unwrap()
+            .contains("CDC")
+    );
+    let steps = report["cutover_checklist"].as_array().unwrap();
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.as_str().unwrap().contains("reconcile"))
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.as_str().unwrap().contains("Dual-run"))
+    );
+
+    // Text output is equally read-only and never echoes free-text table names.
+    let output = Command::new(env!("CARGO_BIN_EXE_archway-data"))
+        .current_dir(&root)
+        .env_clear()
+        .args(args)
+        .args(["--format", "text"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.starts_with("Migration readiness (fivetran): needs_custom_sources"));
+    assert!(text.contains("- gorgias [dlt_adapter -> archway_package]"));
+    assert!(!text.contains(MARKER) && !text.contains("Free text"));
+    assert_eq!(tree(&root), before);
+
+    // An assessment never mixes with project generation.
+    let mixed = Command::new(env!("CARGO_BIN_EXE_archway-data"))
+        .current_dir(&root)
+        .env_clear()
+        .args(args)
+        .args(["--output-dir", "out"])
+        .output()
+        .unwrap();
+    assert_eq!(mixed.status.code(), Some(2));
+    assert_eq!(tree(&root), before);
+}

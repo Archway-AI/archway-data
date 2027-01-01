@@ -20,16 +20,16 @@ use archway_data_manifest::{
     ConnectorKind, ConnectorSpec, DltEntrypoint, Provider, StoreManifest,
     ensure_destination_enabled, urlsplit, validate_service_url, validate_webhook_url,
 };
-use archway_data_rest::{HttpMethod, RestSourceExecutor};
+use archway_data_rest::{HttpMethod, RestSourceExecutor, RestStreamSpec};
 use archway_data_sql_source::SqlSourceError;
 use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncReadExt;
 
+use crate::NativeSpec;
 use crate::error::OpsError;
 use crate::http::{MAX_PROBE_BYTES, async_client, read_bounded_json, timeout_duration};
-use crate::{NativeSpec, rest_options};
 
 /// Exit code: every selected connector is ready.
 pub const CONNECT_EXIT_OK: i32 = 0;
@@ -312,17 +312,30 @@ async fn probe_native(
     let failed = |error: &str| json!({"ok":false, "readonly_verified":false, "readonly_proven":false, "error":error});
     match source {
         NativeSpec::Rest(spec) => {
+            // An async job submits its export request (for example a Shopify bulk mutation)
+            // with `submit_method`, whatever the stream's own method says.
+            let effective = |s: &RestStreamSpec| {
+                s.async_job
+                    .as_ref()
+                    .map_or(s.method, |job| job.submit_method)
+            };
+            // Without an explicit probe, a connectivity check would start a real export job.
+            if spec.probe.is_none() && spec.streams.first().is_some_and(|s| s.async_job.is_some()) {
+                return failed("async_job_probe_unsafe");
+            }
             let method = spec
                 .probe
                 .as_ref()
-                .map_or(spec.streams[0].method, |p| p.method);
+                .map_or_else(|| effective(&spec.streams[0]), |p| p.method);
             // An unverified POST could write. A strict probe must refuse it before transmission.
             if require_readonly && method != HttpMethod::Get {
                 return failed("readonly_scope_violation");
             }
             let proven = method == HttpMethod::Get
-                && spec.streams.iter().all(|s| s.method == HttpMethod::Get);
-            let mut options = rest_options(env);
+                && spec.streams.iter().all(|s| effective(s) == HttpMethod::Get);
+            let Ok(mut options) = crate::native::try_rest_options(env) else {
+                return failed("invalid_async_download_cap");
+            };
             options.max_retries = 0;
             options.max_response_bytes = MAX_PROBE_BYTES;
             match tokio::time::timeout(timeout, RestSourceExecutor::probe(spec, &scoped, options))

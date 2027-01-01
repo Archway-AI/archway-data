@@ -1,0 +1,471 @@
+#![forbid(unsafe_code)]
+//! Native `rest_source` date-window backfills against a loopback Shopify-like API:
+//! automatic bisection of truncated windows, convergence, and crash recovery.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use duckdb::Connection;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const MANIFEST: &str = "store-manifest.json";
+/// 2024-01-01T00:00:00Z .. 2024-03-31T23:59:59Z
+const EPOCH_START: i64 = 1_704_067_200;
+const SPAN_SECONDS: i64 = 91 * 86_400;
+const LINES_PER_ORDER: i64 = 2;
+
+fn cli(root: &Path, args: &[&str], code: i32) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_archway-data"))
+        .env_clear()
+        .current_dir(root)
+        .env("PATH", "")
+        .env("ARCHWAY_ALLOW_LOOPBACK_HTTP", "1")
+        .args(args)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "{args:?} {stdout} {stderr}"
+    );
+    serde_json::from_str(if stdout.is_empty() { &stderr } else { &stdout }).unwrap()
+}
+
+fn iso(epoch: i64) -> String {
+    chrono::DateTime::from_timestamp(epoch, 0)
+        .unwrap()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+}
+
+fn decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                out.push(u8::from_str_radix(&text[i + 1..i + 3], 16).unwrap());
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// A deterministic shop whose orders are spread evenly over Q1 2024.
+struct Shop {
+    orders: Vec<(i64, String)>,
+    /// Line-item requests for orders with an id at or above this value return 404.
+    fail_children_from: AtomicI64,
+    /// Serve every order after `updated_at_min`, like an API without an upper-bound filter.
+    ignore_upper_bound: AtomicBool,
+    requests: Mutex<Vec<(String, BTreeMap<String, String>)>>,
+}
+
+impl Shop {
+    fn evenly(count: i64) -> Self {
+        let step = SPAN_SECONDS / (count + 1);
+        Self::at((1..=count).map(|i| EPOCH_START + i * step))
+    }
+
+    fn at(times: impl Iterator<Item = i64>) -> Self {
+        Shop {
+            orders: times
+                .enumerate()
+                .map(|(i, t)| (1000 + i as i64, iso(t)))
+                .collect(),
+            fail_children_from: AtomicI64::new(i64::MAX),
+            ignore_upper_bound: AtomicBool::new(false),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn order(&self, id: i64, updated: &str) -> Value {
+        json!({
+            "id": id, "name": format!("#{id}"), "updated_at": updated,
+            "total_price": format!("{}.{:02}", id % 500, id % 100),
+            "financial_status": if id % 3 == 0 { "refunded" } else { "paid" },
+        })
+    }
+
+    fn respond(&self, path: &str, query: &BTreeMap<String, String>) -> (u16, Value) {
+        if path == "/admin/orders.json" {
+            let min = query.get("updated_at_min").map_or("", String::as_str);
+            let max = match query.get("updated_at_max") {
+                Some(max) if !self.ignore_upper_bound.load(Ordering::SeqCst) => max.as_str(),
+                _ => "~",
+            };
+            let limit: usize = query["limit"].parse().unwrap();
+            let page: usize = query["page"].parse().unwrap();
+            let rows: Vec<Value> = self
+                .orders
+                .iter()
+                .filter(|(_, t)| min <= t.as_str() && t.as_str() <= max)
+                .skip((page - 1) * limit)
+                .take(limit)
+                .map(|(id, t)| self.order(*id, t))
+                .collect();
+            return (200, json!({ "orders": rows }));
+        }
+        let id: i64 = path
+            .strip_prefix("/admin/orders/")
+            .and_then(|p| p.strip_suffix("/line_items.json"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        if id >= self.fail_children_from.load(Ordering::SeqCst) {
+            return (404, json!({"errors": "Not Found"}));
+        }
+        let lines: Vec<Value> = (1..=LINES_PER_ORDER)
+            .map(|n| json!({"id": id * 10 + n, "quantity": n, "sku": format!("SKU-{n}")}))
+            .collect();
+        (200, json!({ "line_items": lines }))
+    }
+
+    fn serve(self: &Arc<Self>) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let shop = Arc::clone(self);
+        thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { break };
+                let mut lines = BufReader::new(&socket).lines();
+                let Some(Ok(head)) = lines.next() else {
+                    continue;
+                };
+                while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+                let target = head.split(' ').nth(1).unwrap_or_default().to_owned();
+                let (path, raw) = target.split_once('?').unwrap_or((&target, ""));
+                let query: BTreeMap<String, String> = raw
+                    .split('&')
+                    .filter_map(|kv| kv.split_once('='))
+                    .map(|(k, v)| (decode(k), decode(v)))
+                    .collect();
+                let (status, body) = shop.respond(path, &query);
+                shop.requests.lock().unwrap().push((path.to_owned(), query));
+                let data = body.to_string();
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                    data.len()
+                );
+            }
+        });
+        url
+    }
+
+    fn take_requests(&self) -> Vec<(String, BTreeMap<String, String>)> {
+        std::mem::take(&mut self.requests.lock().unwrap())
+    }
+}
+
+fn project(url: &str, page_size: u32, max_pages: u32, backfill: Value) -> (TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    cli(&root, &["init", "--dir", "."], 0);
+    let spec = json!({
+        "schema": "archway.rest-source/2", "name": "shop", "base_url": url,
+        "streams": [
+            {"name": "orders", "path": "/admin/orders.json", "records_path": "orders",
+             "primary_key": ["id"], "write_disposition": "merge",
+             "incremental": {"cursor_field": "updated_at", "cursor_param": "updated_at_min",
+                             "cursor_format": "iso8601"},
+             "pagination": {"type": "page_number", "page_param": "page", "page_size_param": "limit",
+                            "page_size": page_size, "start_page": 1},
+             "max_pages": max_pages},
+            {"name": "order_line_items", "path": "/admin/orders/{order_id}/line_items.json",
+             "records_path": "line_items", "primary_key": ["id"], "write_disposition": "merge",
+             "parent_stream": {"stream": "orders", "parent_key": "id", "placeholder": "order_id",
+                               "inject_field": "order_id", "max_parents": 600}}
+        ]
+    });
+    fs::write(root.join("source.json"), spec.to_string()).unwrap();
+    let mut doc: Value = serde_json::from_slice(&fs::read(root.join(MANIFEST)).unwrap()).unwrap();
+    doc["connectors"] = json!([{
+        "name": "shop", "kind": "rest_source", "provider": "shopify", "spec_path": "source.json",
+        "dataset_name": "src_shop", "database_filename": "shop.duckdb",
+        "schedule": {"interval_seconds": 600}, "backfill": backfill
+    }]);
+    fs::write(root.join(MANIFEST), doc.to_string()).unwrap();
+    cli(&root, &["validate", "--manifest", MANIFEST], 0);
+    (tmp, root)
+}
+
+fn q1(chunk_days: u32, order: &str) -> Value {
+    json!({"enabled": true, "start_date": "2024-01-01", "end_date": "2024-03-31",
+           "chunk_days": chunk_days, "order": order})
+}
+
+fn db(root: &Path) -> Connection {
+    Connection::open(root.join("work/duckdb/shop.duckdb")).unwrap()
+}
+
+fn scalar(conn: &Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// Every loaded business column, in key order, without per-run extraction timestamps.
+fn dump(root: &Path) -> String {
+    let conn = db(root);
+    let mut out = String::new();
+    for (table, key) in [("orders", "id"), ("order_line_items", "id")] {
+        let sql = format!(
+            "SELECT to_json(t)::VARCHAR FROM (SELECT * EXCLUDE (_archway_extracted_at) \
+             FROM src_shop.{table}) t ORDER BY {key}"
+        );
+        let mut stmt = conn.prepare(&sql).unwrap();
+        for row in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+            out.push_str(&row.unwrap());
+            out.push('\n');
+        }
+    }
+    let cursors = "SELECT stream_name || '=' || coalesce(cursor_value, '') \
+                   FROM src_shop._archway_rest_state ORDER BY stream_name";
+    let mut stmt = conn.prepare(cursors).unwrap();
+    for row in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+        out.push_str(&row.unwrap());
+        out.push('\n');
+    }
+    out
+}
+
+/// `(chunk_start, chunk_end, status, attempts)` for every ledger chunk.
+fn chunks(root: &Path) -> Vec<(String, String, String, i64)> {
+    let conn = rusqlite::Connection::open_with_flags(
+        root.join("state")
+            .join(archway_data_ledger::LEDGER_FILENAME),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT chunk_start, chunk_end, status, attempts FROM backfill_chunks \
+             ORDER BY chunk_start, chunk_end",
+        )
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn order_windows(requests: &[(String, BTreeMap<String, String>)]) -> Vec<(String, String)> {
+    let mut windows: Vec<_> = requests
+        .iter()
+        .filter(|(path, q)| path == "/admin/orders.json" && q["page"] == "1")
+        .map(|(_, q)| (q["updated_at_min"].clone(), q["updated_at_max"].clone()))
+        .collect();
+    windows.dedup();
+    windows
+}
+
+#[test]
+fn wide_history_bisects_truncated_windows_and_loads_every_order_and_child() {
+    const ORDERS: i64 = 10_080;
+    let shop = Arc::new(Shop::evenly(ORDERS));
+    let url = shop.serve();
+    // About 111 orders a day against a 500-order window cap: 30-day chunks must bisect to
+    // four days before a window fits. Newest-first order proves older windows never
+    // move the incremental cursor backwards.
+    let (_tmp, root) = project(&url, 250, 2, q1(30, "newest_first"));
+    let result = cli(&root, &["backfill", "--manifest", MANIFEST], 0);
+    let row = &result["connectors"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["chunks_failed_this_run"], 0);
+    let split = row["chunks_split_this_run"].as_u64().unwrap();
+    let completed = row["chunks_completed_this_run"].as_u64().unwrap();
+    assert!(split >= 9, "{row}");
+    assert_eq!(row["progress"]["completed"], row["progress"]["total"]);
+    assert_eq!(row["progress"]["total"].as_u64(), Some(completed));
+
+    // Zero missed rows, zero duplicates, every child attached to its order.
+    let conn = db(&root);
+    assert_eq!(
+        scalar(&conn, "SELECT count(*) FROM src_shop.orders"),
+        ORDERS
+    );
+    assert_eq!(
+        scalar(&conn, "SELECT count(DISTINCT id) FROM src_shop.orders"),
+        ORDERS
+    );
+    assert_eq!(
+        scalar(&conn, "SELECT count(*) FROM src_shop.order_line_items"),
+        ORDERS * LINES_PER_ORDER
+    );
+    assert_eq!(
+        scalar(
+            &conn,
+            "SELECT count(*) FROM src_shop.orders o WHERE (SELECT count(*) \
+             FROM src_shop.order_line_items l WHERE l.order_id = o.id) <> 2"
+        ),
+        0
+    );
+    // The incremental cursor only moves forward: it ends at the newest order.
+    let cursor: String = conn
+        .query_row(
+            "SELECT cursor_value FROM src_shop._archway_rest_state WHERE stream_name = 'orders'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cursor, shop.orders.last().unwrap().1);
+
+    // Every window was bounded above, no window ran twice, and no chunk was retried.
+    let requests = shop.take_requests();
+    let windows = order_windows(&requests);
+    assert!(
+        windows
+            .iter()
+            .all(|(lo, hi)| lo.ends_with("T00:00:00Z") && hi.ends_with("T23:59:59Z"))
+    );
+    let mut unique = windows.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), windows.len());
+    assert_eq!(windows.len() as u64, split + completed);
+    let ledger = chunks(&root);
+    assert!(ledger.iter().all(|(_, _, _, attempts)| *attempts == 1));
+    assert_eq!(
+        ledger.iter().filter(|c| c.2 == "split").count() as u64,
+        split
+    );
+    // Truncated windows skip their child fan-out: each order's lines were fetched once.
+    let child_requests = requests
+        .iter()
+        .filter(|(path, _)| path.ends_with("/line_items.json"))
+        .count() as i64;
+    assert_eq!(child_requests, ORDERS);
+
+    // A rerun has nothing left to do.
+    let rerun = cli(&root, &["backfill", "--manifest", MANIFEST], 0);
+    assert_eq!(rerun["connectors"][0]["chunks_completed_this_run"], 0);
+    assert!(shop.take_requests().is_empty());
+}
+
+#[test]
+fn a_single_day_that_still_overflows_fails_closed_without_looping() {
+    // 120 orders on one day against a 100-order window cap can never fit.
+    let day = EPOCH_START + 4 * 86_400;
+    let shop = Arc::new(Shop::at((0..120).map(|i| day + i * 60)));
+    let url = shop.serve();
+    let backfill = json!({"enabled": true, "start_date": "2024-01-01", "end_date": "2024-01-08",
+                          "chunk_days": 8, "order": "oldest_first"});
+    let (_tmp, root) = project(&url, 50, 2, backfill);
+    for attempt in 1..=2 {
+        let result = cli(&root, &["backfill", "--manifest", MANIFEST], 1);
+        let row = &result["connectors"][0];
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["error"], "chunk_truncated");
+        let failed: Vec<_> = chunks(&root)
+            .into_iter()
+            .filter(|c| c.2 == "failed")
+            .collect();
+        assert_eq!(
+            failed,
+            [(
+                "2024-01-05".into(),
+                "2024-01-05".into(),
+                "failed".into(),
+                attempt
+            )]
+        );
+    }
+    // Days before the overflow completed; the bisection depth is bounded by log2(8).
+    let ledger = chunks(&root);
+    assert_eq!(ledger.iter().filter(|c| c.2 == "split").count(), 3);
+    assert!(
+        ledger
+            .iter()
+            .any(|c| c.0 == "2024-01-01" && c.2 == "completed")
+    );
+}
+
+#[test]
+fn interrupted_backfill_resumes_without_rerunning_completed_chunks() {
+    const ORDERS: i64 = 900;
+    let shop = Arc::new(Shop::evenly(ORDERS));
+    let url = shop.serve();
+    // This API ignores the upper bound: the window filter alone must drop later orders
+    // while pagination still walks the unfiltered pages.
+    shop.ignore_upper_bound.store(true, Ordering::SeqCst);
+    let (_tmp, root) = project(&url, 250, 10, q1(30, "oldest_first"));
+    let backfill = ["backfill", "--manifest", MANIFEST];
+
+    // Stop after the first chunk.
+    let first = cli(&root, &[&backfill[..], &["--max-chunks", "1"]].concat(), 0);
+    assert_eq!(first["connectors"][0]["chunks_completed_this_run"], 1);
+    let first_windows = order_windows(&shop.take_requests());
+    assert_eq!(
+        first_windows,
+        [("2024-01-01T00:00:00Z".into(), "2024-01-30T23:59:59Z".into())]
+    );
+
+    // Crash inside the last chunk: its orders land but a child request fails.
+    let march = shop
+        .orders
+        .iter()
+        .find(|(_, t)| t.as_str() >= "2024-03-01")
+        .unwrap()
+        .0;
+    shop.fail_children_from.store(march, Ordering::SeqCst);
+    let crashed = cli(&root, &backfill, 1);
+    let row = &crashed["connectors"][0];
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["chunks_completed_this_run"], 1);
+    assert!(
+        row["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("backfill_chunk_failed")
+    );
+    let windows = order_windows(&shop.take_requests());
+    assert!(!windows.contains(&first_windows[0]));
+
+    // Restart: only the failed chunk and the untouched last one run.
+    shop.fail_children_from.store(i64::MAX, Ordering::SeqCst);
+    let resumed = cli(&root, &backfill, 0);
+    assert_eq!(resumed["connectors"][0]["chunks_completed_this_run"], 2);
+    assert_eq!(
+        order_windows(&shop.take_requests()),
+        [
+            ("2024-03-01T00:00:00Z".into(), "2024-03-30T23:59:59Z".into()),
+            ("2024-03-31T00:00:00Z".into(), "2024-03-31T23:59:59Z".into())
+        ]
+    );
+    // 30-day chunks over Q1 2024: Jan 1-30, Jan 31-Feb 29, Mar 1-30, Mar 31.
+    let attempts: Vec<i64> = chunks(&root).into_iter().map(|c| c.3).collect();
+    assert_eq!(attempts, [1, 1, 2, 1]);
+    assert!(chunks(&root).iter().all(|c| c.2 == "completed"));
+
+    // A clean, uninterrupted backfill of the same shop produces identical tables and cursor.
+    let clean_shop = Arc::new(Shop::evenly(ORDERS));
+    let clean_url = clean_shop.serve();
+    let (_clean_tmp, clean_root) = project(&clean_url, 250, 10, q1(30, "oldest_first"));
+    let clean = cli(&clean_root, &backfill, 0);
+    assert_eq!(clean["connectors"][0]["chunks_completed_this_run"], 4);
+    let (resumed_dump, clean_dump) = (dump(&root), dump(&clean_root));
+    assert_eq!(
+        resumed_dump.lines().count() as i64,
+        ORDERS + ORDERS * LINES_PER_ORDER + 2
+    );
+    assert_eq!(resumed_dump, clean_dump);
+}

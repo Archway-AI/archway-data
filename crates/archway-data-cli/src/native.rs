@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use archway_data_core::{OperationLock, refuse_symlink_components};
 use archway_data_manifest::{ConnectorSpec, StoreManifest, connector_db_path};
-use archway_data_ops::{NativeSpec, rest_options};
-use archway_data_rest::RestSourceExecutor;
+use archway_data_ops::NativeSpec;
+use archway_data_rest::{DateWindow, RestSourceExecutor};
+use chrono::NaiveDate;
 use tokio::runtime::Handle;
 
 pub(crate) struct NativeLoad {
@@ -21,6 +22,38 @@ pub(crate) fn sync(
     handle: &Handle,
     lock_timeout: Duration,
 ) -> Result<NativeLoad, String> {
+    load(manifest, connector, env, handle, lock_timeout, None)
+}
+
+/// Load one inclusive backfill window of a `rest_source`. `truncated` means the window
+/// hit a page, record or parent cap and must be narrowed before it counts as complete.
+pub(crate) fn backfill_chunk(
+    manifest: &StoreManifest,
+    connector: &ConnectorSpec,
+    env: &HashMap<String, String>,
+    handle: &Handle,
+    lock_timeout: Duration,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Result<NativeLoad, String> {
+    load(
+        manifest,
+        connector,
+        env,
+        handle,
+        lock_timeout,
+        Some(DateWindow { start, end }),
+    )
+}
+
+fn load(
+    manifest: &StoreManifest,
+    connector: &ConnectorSpec,
+    env: &HashMap<String, String>,
+    handle: &Handle,
+    lock_timeout: Duration,
+    window: Option<DateWindow>,
+) -> Result<NativeLoad, String> {
     let source = NativeSpec::load(connector)
         .map_err(|e| e.to_string())?
         .ok_or("expected a native source")?;
@@ -31,6 +64,9 @@ pub(crate) fn sync(
         .any(|key| env.get(key).is_none_or(|v| v.trim().is_empty()))
     {
         return Err("missing source credentials".into());
+    }
+    if window.is_some() && !matches!(source, NativeSpec::Rest(_)) {
+        return Err("only rest_source connectors support date-window backfill".into());
     }
     let scoped = source.scoped_env(env);
     let path = connector_db_path(manifest, connector).map_err(|e| e.to_string())?;
@@ -44,13 +80,17 @@ pub(crate) fn sync(
         .map_err(|_| "cannot lock raw DuckDB for writing")?;
     match source {
         NativeSpec::Rest(spec) => {
+            let options = NativeSpec::checked_rest_options(env).map_err(|e| e.to_string())?;
             let receipt = handle
                 .block_on(RestSourceExecutor::sync(
                     &spec,
                     &scoped,
                     &path,
                     &connector.dataset_name,
-                    rest_options(env),
+                    archway_data_rest::ExecutionOptions {
+                        backfill_window: window,
+                        ..options
+                    },
                 ))
                 .map_err(|e| e.to_string())?;
             Ok(NativeLoad {

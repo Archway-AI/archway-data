@@ -499,7 +499,12 @@ impl AlertManager {
             }
             if status == Some("ok") {
                 out.push((name.to_string(), kind, None));
-            } else if status == Some("failed") && (backfill || count >= 2) {
+            } else if match status {
+                // A truncated load is deterministic, not transient: alert on the first run.
+                Some("incomplete") => true,
+                Some("failed") => backfill || count >= 2,
+                _ => false,
+            } {
                 let code = match row.get("diagnostic_code") {
                     Some(Value::String(s)) if !s.is_empty() => s.clone(),
                     _ => kind.to_string(),
