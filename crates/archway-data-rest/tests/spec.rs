@@ -635,3 +635,74 @@ fn replace_windows_require_complete_typed_v2_merge_reports() {
     legacy["streams"][0]["replace_window"] = Value::Null;
     assert!(rejected(legacy));
 }
+
+#[test]
+fn replace_by_parent_requires_a_typed_v2_merge_child() {
+    let source = v2(json!([
+        {"name":"products", "path":"/products", "write_disposition":"merge", "primary_key":["id"]},
+        {"name":"variants", "path":"/products/{product_id}/variants",
+         "write_disposition":"merge", "primary_key":["product_id","id"],
+         "column_types":{"product_id":"bigint"}, "replace_by_parent":true,
+         "parent_stream":{"stream":"products", "parent_key":"id", "placeholder":"product_id",
+                          "inject_field":"product_id"}}
+    ]));
+    assert!(!rejected(source.clone()));
+    let spec: RestSourceSpec = serde_json::from_value(source.clone()).unwrap();
+    assert!(spec.streams[1].replace_by_parent);
+    let wire = serde_json::to_value(&spec).unwrap();
+    assert_eq!(wire["streams"][1]["replace_by_parent"], true);
+    assert!(wire["streams"][0].get("replace_by_parent").is_none());
+
+    let mut v1 = source.clone();
+    v1["schema"] = json!("archway.rest-source/1");
+    assert!(rejected(v1));
+    for value in [json!(true), json!(false), Value::Null] {
+        let mut legacy = valid();
+        legacy["streams"][0]["replace_by_parent"] = value.clone();
+        assert!(rejected(legacy), "v1 replace_by_parent {value}");
+    }
+    let mut varchar = source.clone();
+    varchar["streams"][1]["column_types"] = json!({"product_id":"varchar"});
+    assert!(!rejected(varchar), "varchar parent key");
+    let mut disabled = source.clone();
+    disabled["streams"][1]["replace_by_parent"] = json!(false);
+    disabled["streams"][1]["primary_key"] = json!(["id"]);
+    assert!(!rejected(disabled), "explicit false on v2");
+    let mut root = source.clone();
+    root["streams"][0]["replace_by_parent"] = json!(true);
+    assert!(rejected(root), "root stream");
+    for (key, value) in [
+        ("write_disposition", json!("append")),
+        ("write_disposition", json!("replace")),
+        ("write_disposition", json!("insert_only")),
+        ("column_types", json!({})),
+        ("column_types", json!({"product_id":"json"})),
+        ("column_types", json!({"product_id":"double"})),
+        ("column_types", json!({"product_id":"decimal"})),
+        ("column_types", json!({"product_id":"boolean"})),
+        ("column_types", json!({"product_id":"date"})),
+        ("column_types", json!({"product_id":"timestamptz"})),
+        ("column_types", json!({"id":"bigint"})),
+        ("primary_key", json!(["id"])),
+        ("max_records", json!(5)),
+        (
+            "incremental",
+            json!({"cursor_field":"updated_at","cursor_param":"since","cursor_format":"iso8601"}),
+        ),
+        (
+            "child_tables",
+            json!([{"name":"variant_images","array_path":"images","parent_fk_column":"variant_id",
+                    "primary_key":["variant_id","_archway_array_index"]}]),
+        ),
+    ] {
+        let mut bad = source.clone();
+        bad["streams"][1][key] = value;
+        assert!(rejected(bad), "{key}");
+    }
+    let mut no_fk = source;
+    no_fk["streams"][1]["parent_stream"]
+        .as_object_mut()
+        .unwrap()
+        .remove("inject_field");
+    assert!(rejected(no_fk), "missing parent key column");
+}

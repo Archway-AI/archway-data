@@ -434,6 +434,22 @@ impl PostgresTransport for LivePostgresTransport {
             _ => Err(invalid()),
         }
     }
+
+    fn stale_compat_views(
+        &mut self,
+        query: &PostgresStatement,
+    ) -> Result<Vec<(String, Option<String>)>> {
+        if !matches!(query.op, PostgresOp::FindStaleCompatViews { .. }) {
+            return Err(invalid());
+        }
+        self.rows(&query.sql)?
+            .iter()
+            .map(|row| {
+                let parent = row.try_get(1).map_err(classify)?.map(str::to_owned);
+                Ok((field(row, 0)?, parent))
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

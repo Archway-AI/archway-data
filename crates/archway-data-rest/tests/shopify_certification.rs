@@ -238,38 +238,48 @@ impl Store {
     }
 
     async fn sync(self, path: &Path) -> Result<RestSyncReceipt, RestError> {
-        let app = Router::new()
-            .route(
-                "/admin/oauth/access_scopes.json",
-                get(|| async { Json(json!({"access_scopes":[{"handle":"read_orders"}]})) }),
-            )
-            .route(
-                "/admin/api/2026-10/graphql.json",
-                post(move |Json(body): Json<Value>| async move { self.graphql(body) }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut spec = generate_erd_pack("shopify").unwrap().spec;
-        spec.base_url = format!("http://{}", listener.local_addr().unwrap());
-        spec.auth = AuthSpec::None;
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let env = BTreeMap::from([(
-            "SHOPIFY_SHOP_DOMAIN".into(),
-            "example-shop.myshopify.com".into(),
-        )]);
-        let options = ExecutionOptions {
-            allow_loopback_http: true,
-            max_retries: 0,
-            checkpoint_every_pages: (self.delivery == Delivery::FailSecondLinePage).then_some(1),
-            ..Default::default()
-        };
-        let probe = RestSourceExecutor::probe(&spec, &env, options)
-            .await
-            .unwrap();
-        assert_eq!(probe.records_found, 1);
-        let result = RestSourceExecutor::sync(&spec, &env, path, "src_shopify", options).await;
-        server.abort();
-        result
+        let checkpoint = (self.delivery == Delivery::FailSecondLinePage).then_some(1);
+        serve_and_sync(move |body| self.graphql(body), path, checkpoint).await
     }
+}
+
+/// Serve `graphql` as the shop, then run one sync of the generated pack into `path`.
+async fn serve_and_sync(
+    graphql: impl Fn(Value) -> Result<Json<Value>, StatusCode> + Clone + Send + Sync + 'static,
+    path: &Path,
+    checkpoint_every_pages: Option<u32>,
+) -> Result<RestSyncReceipt, RestError> {
+    let app = Router::new()
+        .route(
+            "/admin/oauth/access_scopes.json",
+            get(|| async { Json(json!({"access_scopes":[{"handle":"read_orders"}]})) }),
+        )
+        .route(
+            "/admin/api/2026-10/graphql.json",
+            post(move |Json(body): Json<Value>| async move { graphql(body) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut spec = generate_erd_pack("shopify").unwrap().spec;
+    spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+    spec.auth = AuthSpec::None;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let env = BTreeMap::from([(
+        "SHOPIFY_SHOP_DOMAIN".into(),
+        "example-shop.myshopify.com".into(),
+    )]);
+    let options = ExecutionOptions {
+        allow_loopback_http: true,
+        max_retries: 0,
+        checkpoint_every_pages,
+        ..Default::default()
+    };
+    let probe = RestSourceExecutor::probe(&spec, &env, options)
+        .await
+        .unwrap();
+    assert_eq!(probe.records_found, 1);
+    let result = RestSourceExecutor::sync(&spec, &env, path, "src_shopify", options).await;
+    server.abort();
+    result
 }
 
 fn strings(db: &Connection, sql: &str) -> Vec<String> {
@@ -499,4 +509,336 @@ async fn failed_child_keeps_cursor_and_retry_and_duplicate_pages_match_clean_syn
             );
         }
     }
+}
+
+/// A shop whose second, incremental sync returns only the parents edited since the first.
+#[derive(Clone, Copy, PartialEq)]
+enum Removal {
+    /// Products 10 and 20, inventory items 30 and 31 and orders 1 and 2, two children each.
+    Initial,
+    /// Product 10 lost a variant, item 30 left a location, order 1 lost a line item and both
+    /// shipping lines.
+    Edited,
+    /// `Edited`, but the second page of product 10's variants fails.
+    EditedFailingVariants,
+    /// `Edited`, but product 10 keeps both variants and its first page promises more with a
+    /// `null` cursor.
+    EditedNullCursor,
+    /// `Edited`, but with an empty cursor.
+    EditedEmptyCursor,
+    /// `Edited`, but product 10 is listed as `"010"`, which a BIGINT column reads as 10.
+    EditedPaddedProductId,
+    /// `Edited`, but product 10's variants arrive as bare `nodes` with no `pageInfo`.
+    EditedWithoutPageInfo,
+}
+
+impl Removal {
+    fn graphql(self, body: Value) -> Result<Json<Value>, StatusCode> {
+        let query = body["query"].as_str().unwrap();
+        let vars = &body["variables"];
+        let page: usize = vars["after"]
+            .as_str()
+            .map_or(0, |s| s.strip_prefix("page-").unwrap().parse().unwrap());
+        let parent = |key: &str, resource: &str| -> i64 {
+            vars[key]
+                .as_str()
+                .unwrap()
+                .strip_prefix(&format!("gid://shopify/{resource}/"))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        // One node per page, so every two-child parent needs a second request.
+        let connection = |nodes: Vec<Value>| {
+            json!({"nodes":nodes.get(page).into_iter().collect::<Vec<_>>(),
+                "pageInfo":{"hasNextPage":page + 1 < nodes.len(),
+                "endCursor":format!("page-{}", page + 1)}})
+        };
+        let initial = self == Removal::Initial;
+        let roots = |edited: i64, unedited: i64| {
+            if initial {
+                vec![edited, unedited]
+            } else {
+                vec![edited]
+            }
+        };
+        let data = if query.contains("orders(") {
+            let rows = roots(1, 2)
+                .into_iter()
+                .map(|id| {
+                    json!({"id":id.to_string(),"legacyResourceId":id.to_string(),
+                        "currencyCode":"USD","createdAt":SOLD,
+                        "updatedAt":if initial { SOLD } else { EDITED },
+                        "transactions":[],"discountCodes":[],"fulfillments":[]})
+                })
+                .collect();
+            json!({"orders":connection(rows)})
+        } else if query.contains("lineItems(") {
+            let id = parent("order_id", "Order");
+            let count = if id == 1 && !initial { 1 } else { 2 };
+            let rows = (1..=count)
+                .map(|i| {
+                    json!({"id":format!("gid://shopify/LineItem/{id}{i}"),"quantity":1,
+                        "originalUnitPriceSet":money(1000),"totalDiscountSet":money(0),
+                        "discountAllocations":[],"taxLines":[]})
+                })
+                .collect();
+            json!({"order":{"lineItems":connection(rows)}})
+        } else if query.contains("shippingLines(") {
+            let id = parent("order_id", "Order");
+            let count = if id == 1 && !initial { 0 } else { 2 };
+            let rows = (1..=count)
+                .map(|i| {
+                    json!({"id":format!("gid://shopify/ShippingLine/{id}{i}"),
+                        "originalPriceSet":money(500),"discountedPriceSet":money(500),"taxLines":[]})
+                })
+                .collect();
+            json!({"order":{"shippingLines":connection(rows)}})
+        } else if query.contains("refunds") {
+            json!({"order":{"refunds":[]}})
+        } else if query.contains("products(") {
+            let rows = roots(10, 20)
+                .into_iter()
+                .map(|id| {
+                    let id = if self == Removal::EditedPaddedProductId {
+                        format!("{id:03}")
+                    } else {
+                        id.to_string()
+                    };
+                    json!({"id":id,"legacyResourceId":id,"updatedAt":SOLD})
+                })
+                .collect();
+            json!({"products":connection(rows)})
+        } else if query.contains("variants(") {
+            let id = parent("product_id", "Product");
+            if self == Removal::EditedFailingVariants && page == 1 {
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            let cursor = match self {
+                Removal::EditedNullCursor => Some(Value::Null),
+                Removal::EditedEmptyCursor => Some(json!("")),
+                _ => None,
+            };
+            // With a broken cursor both variants remain, so page one promises another page.
+            let kept = if id == 10 && !initial && cursor.is_none() {
+                [1].as_slice()
+            } else {
+                &[1, 2]
+            };
+            let mut rows: Vec<Value> = kept
+                .iter()
+                .map(|i| json!({"legacyResourceId":(id * 1000 + i).to_string(),"position":i}))
+                .collect();
+            if self == Removal::EditedFailingVariants {
+                // A new variant arrives on the page before the failure.
+                rows.insert(0, json!({"legacyResourceId":"10003","position":3}));
+            }
+            let mut variants = connection(rows);
+            if self == Removal::EditedWithoutPageInfo && id == 10 {
+                variants.as_object_mut().unwrap().remove("pageInfo");
+            }
+            if let Some(cursor) = cursor {
+                assert_eq!(variants["pageInfo"]["hasNextPage"], true);
+                variants["pageInfo"]["endCursor"] = cursor;
+            }
+            json!({"product":{"variants":variants}})
+        } else if query.contains("inventoryItems(") {
+            let rows = roots(30, 31)
+                .into_iter()
+                .map(|id| json!({"id":id.to_string(),"legacyResourceId":id.to_string()}))
+                .collect();
+            json!({"inventoryItems":connection(rows)})
+        } else if query.contains("locations(") {
+            let rows = (1..=2)
+                .map(|i| json!({"legacyResourceId":i.to_string()}))
+                .collect();
+            json!({"locations":connection(rows)})
+        } else if query.contains("inventoryLevels(") {
+            let id = parent("inventory_item_id", "InventoryItem");
+            let locations = if id == 30 && !initial { 1 } else { 2 };
+            let rows = (1..=locations)
+                .map(|i| {
+                    json!({"id":format!("gid://shopify/InventoryLevel/{i}?inventory_item_id={id}"),
+                        "location":{"legacyResourceId":i.to_string()},
+                        "quantities":[{"id":format!("gid://shopify/InventoryQuantity/{id}{i}"),
+                            "name":"available","quantity":10 * i,"updatedAt":SOLD}]})
+                })
+                .collect();
+            json!({"inventoryItem":{"inventoryLevels":connection(rows)}})
+        } else {
+            let root = [
+                "customers",
+                "collections",
+                "abandonedCheckouts",
+                "refundLineItems",
+                "refundShippingLines",
+                "orderAdjustments",
+            ]
+            .into_iter()
+            .find(|name| query.contains(&format!("{name}(")))
+            .expect("unexpected query");
+            json!({(root):connection(vec![])})
+        };
+        Ok(Json(json!({"data":data})))
+    }
+
+    async fn sync(self, path: &Path) -> Result<RestSyncReceipt, RestError> {
+        serve_and_sync(move |body| self.graphql(body), path, Some(1)).await
+    }
+}
+
+fn children(path: &Path) -> Vec<String> {
+    strings(
+        &Connection::open(path).unwrap(),
+        "
+        SELECT 'variant|' || product_id || '|' || id FROM src_shopify.product_variants
+        UNION ALL
+        SELECT 'level|' || inventory_item_id || '|' || location_id FROM src_shopify.inventory_levels
+        UNION ALL
+        SELECT 'shipping|' || order_id || '|' || id FROM src_shopify.order_shipping_lines
+        UNION ALL
+        SELECT 'line|' || order_id || '|' || id FROM src_shopify.order_line_items
+        ORDER BY 1",
+    )
+}
+
+fn available(path: &Path) -> Vec<String> {
+    strings(
+        &Connection::open(path).unwrap(),
+        "
+        SELECT concat_ws('|', l.inventory_item_id, count(*), sum(q.quantity))
+        FROM shopify_fivetran.inventory_level l
+        JOIN shopify_fivetran.inventory_quantity q ON q.inventory_level_id = l.id
+        WHERE q.name = 'available'
+        GROUP BY l.inventory_item_id ORDER BY l.inventory_item_id",
+    )
+}
+
+const INITIAL_CHILDREN: [&str; 16] = [
+    "level|30|1",
+    "level|30|2",
+    "level|31|1",
+    "level|31|2",
+    "line|1|gid://shopify/LineItem/11",
+    "line|1|gid://shopify/LineItem/12",
+    "line|2|gid://shopify/LineItem/21",
+    "line|2|gid://shopify/LineItem/22",
+    "shipping|1|gid://shopify/ShippingLine/11",
+    "shipping|1|gid://shopify/ShippingLine/12",
+    "shipping|2|gid://shopify/ShippingLine/21",
+    "shipping|2|gid://shopify/ShippingLine/22",
+    "variant|10|10001",
+    "variant|10|10002",
+    "variant|20|20001",
+    "variant|20|20002",
+];
+
+// Product 20, item 31 and order 2 were not refreshed, so they keep every child.
+const EDITED_CHILDREN: [&str; 11] = [
+    "level|30|1",
+    "level|31|1",
+    "level|31|2",
+    "line|1|gid://shopify/LineItem/11",
+    "line|2|gid://shopify/LineItem/21",
+    "line|2|gid://shopify/LineItem/22",
+    "shipping|2|gid://shopify/ShippingLine/21",
+    "shipping|2|gid://shopify/ShippingLine/22",
+    "variant|10|10001",
+    "variant|20|20001",
+    "variant|20|20002",
+];
+
+#[tokio::test]
+async fn refreshed_parents_drop_removed_children_and_keep_unrefreshed_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("shop.duckdb");
+    Removal::Initial.sync(&path).await.unwrap();
+    assert_eq!(children(&path), INITIAL_CHILDREN);
+    assert_eq!(available(&path), ["30|2|30", "31|2|30"]);
+
+    let receipt = Removal::Edited.sync(&path).await.unwrap();
+    assert!(receipt.streams.iter().all(|s| !s.truncated));
+    assert_eq!(children(&path), EDITED_CHILDREN);
+    // Only the remaining location's stock is counted for the refreshed item.
+    assert_eq!(available(&path), ["30|1|10", "31|2|30"]);
+}
+
+#[tokio::test]
+async fn failed_child_page_keeps_every_previous_child_and_retry_converges() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("shop.duckdb");
+    Removal::Initial.sync(&path).await.unwrap();
+    // Checkpoints run after every page, yet neither the first page nor a delete commits.
+    let failed = Removal::EditedFailingVariants.sync(&path).await;
+    assert!(matches!(failed, Err(RestError::Http(500))));
+    assert_eq!(variants(&path), INITIAL_VARIANTS);
+
+    Removal::Edited.sync(&path).await.unwrap();
+    assert_eq!(children(&path), EDITED_CHILDREN);
+}
+
+fn variants(path: &Path) -> Vec<String> {
+    children(path)
+        .into_iter()
+        .filter(|row| row.starts_with("variant|"))
+        .collect()
+}
+
+const INITIAL_VARIANTS: [&str; 4] = [
+    "variant|10|10001",
+    "variant|10|10002",
+    "variant|20|20001",
+    "variant|20|20002",
+];
+
+#[tokio::test]
+async fn next_page_without_a_cursor_fails_and_deletes_no_child() {
+    for store in [Removal::EditedNullCursor, Removal::EditedEmptyCursor] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("shop.duckdb");
+        Removal::Initial.sync(&path).await.unwrap();
+
+        let failed = store.sync(&path).await;
+        assert!(
+            matches!(failed, Err(RestError::Response(m)) if m.contains("cursor")),
+            "{failed:?}"
+        );
+        assert_eq!(variants(&path), INITIAL_VARIANTS);
+    }
+}
+
+#[tokio::test]
+async fn non_canonical_bigint_parent_key_fails_and_deletes_no_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("shop.duckdb");
+    Removal::Initial.sync(&path).await.unwrap();
+
+    // "010" and "10" would delete the same BIGINT parent's rows.
+    let failed = Removal::EditedPaddedProductId.sync(&path).await;
+    assert!(
+        matches!(failed, Err(RestError::Response("non-canonical parent key"))),
+        "{failed:?}"
+    );
+    assert_eq!(variants(&path), INITIAL_VARIANTS);
+}
+
+#[tokio::test]
+async fn child_reply_without_page_info_fails_and_deletes_no_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("shop.duckdb");
+    Removal::Initial.sync(&path).await.unwrap();
+
+    // One node and no `pageInfo` would otherwise read as product 10's complete variant list.
+    let failed = Removal::EditedWithoutPageInfo.sync(&path).await;
+    assert!(
+        matches!(
+            failed,
+            Err(RestError::Response(
+                "missing pagination pageInfo.hasNextPage"
+            ))
+        ),
+        "{failed:?}"
+    );
+    // Orders synced before products keep their refreshed children; every variant remains.
+    assert_eq!(variants(&path), INITIAL_VARIANTS);
 }

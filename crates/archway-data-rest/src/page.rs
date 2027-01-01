@@ -419,20 +419,28 @@ impl Page {
                 None
             }
             PaginationSpec::Cursor { next_path, .. } => {
-                if let Some((parent, "endCursor")) = next_path.rsplit_once('.')
-                    && field(&reply.json, parent, reply.v2).and_then(|v| v.get("hasNextPage"))
-                        == Some(&Value::Bool(false))
-                {
-                    return Ok(None);
+                // A GraphQL connection states whether more pages exist. Without that flag a
+                // partial reply looks complete and lets `replace_by_parent` delete children.
+                let page_info = next_path.strip_suffix(".endCursor");
+                if let Some(info) = page_info {
+                    match field(&reply.json, info, reply.v2).and_then(|i| i.get("hasNextPage")) {
+                        Some(Value::Bool(false)) => return Ok(None),
+                        Some(Value::Bool(true)) => {}
+                        _ => return Err(Response("missing pagination pageInfo.hasNextPage")),
+                    }
                 }
-                let Some(value) = field(&reply.json, next_path, reply.v2).filter(|v| !v.is_null())
-                else {
+                let token = match field(&reply.json, next_path, reply.v2) {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(scalar(value).ok_or(Response("invalid page cursor"))?),
+                }
+                .filter(|token| !token.is_empty());
+                // Stopping here would mark unfetched pages as removed upstream.
+                let Some(token) = token else {
+                    if page_info.is_some() {
+                        return Err(Response("missing cursor for the next page"));
+                    }
                     return Ok(None);
                 };
-                let token = scalar(value).ok_or(Response("invalid page cursor"))?;
-                if token.is_empty() {
-                    return Ok(None);
-                }
                 Some(Self::new(
                     base,
                     stream,

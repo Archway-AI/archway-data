@@ -322,6 +322,12 @@ impl PostgresTransport for ForeignJournal {
     ) -> Result<Option<JournalEntry>, PostgresTransportError> {
         self.0.journal_entry(schema, publish_id)
     }
+    fn stale_compat_views(
+        &mut self,
+        query: &PostgresStatement,
+    ) -> Result<Vec<(String, Option<String>)>, PostgresTransportError> {
+        self.0.stale_compat_views(query)
+    }
 }
 
 #[test]

@@ -14,10 +14,12 @@ mod migrate;
 mod native;
 mod orchestrator;
 mod publish;
+mod savings;
 mod serve;
 mod setup;
 mod transform;
 mod util;
+mod webhooks;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -90,6 +92,10 @@ enum Command {
     Migrate(migrate::Args),
     /// Sync 30 days of synthetic commerce data offline and report sales and ad spend.
     Demo(demo::Args),
+    /// Estimate monthly and annual savings against hosted ELT pricing (estimates only).
+    EstimateSavings(savings::EstimateSavingsArgs),
+    /// Receive HMAC-verified Shopify webhooks and merge them into the raw database.
+    WebhookServe(webhooks::WebhookServeArgs),
     /// Open the local setup wizard for a native REST project.
     Setup {
         #[arg(long)]
@@ -430,6 +436,15 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
     match command {
         Command::Sources(cmd) => commands::run(cmd, env),
         Command::Demo(args) => demo::run(args),
+        Command::EstimateSavings(args) => savings::run_estimate_savings(&args),
+        Command::WebhookServe(args) => {
+            let once = args.once;
+            runtime()?
+                .block_on(webhooks::run_webhook_serve(args))
+                .map_err(CliError::failure)?;
+            print(&json!({"command": "webhook-serve", "once": once, "status": "ok"}));
+            Ok(0)
+        }
         Command::Migrate(args) => {
             let text = args.text();
             let report = migrate::run(args).map_err(cli_error)?;
