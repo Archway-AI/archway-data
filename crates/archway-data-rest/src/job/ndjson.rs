@@ -1,3 +1,10 @@
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufWriter, Write},
+    os::unix::fs::FileExt,
+};
+
 use serde_json::Value;
 
 use crate::{
@@ -13,69 +20,222 @@ const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const BATCH_SIZE: usize = 1_000;
 const MAX_DEPTH: usize = 128;
 
-// A depth-first export only needs the open ancestors. Close each child into
-// its parent's array as soon as the next sibling or root arrives.
-struct Roots<'a> {
-    parent_id: Option<&'a str>,
-    tables: &'a [ChildTableSpec],
-    stack: Vec<(&'a str, Value)>,
+const MAX_SPOOL_LINES: usize = 1_000_000;
+const MAX_ID_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BATCH_WEIGHT: usize = 128 * 1024 * 1024;
+
+struct Record<'a> {
+    offset: u64,
+    len: usize,
+    path: Option<&'a str>,
+    weight: usize,
+    children: Vec<usize>,
 }
 
-impl<'a> Roots<'a> {
-    fn push(&mut self, mut row: Value) -> Result<Option<Value>> {
+struct Spool<'a> {
+    parent_key: &'a str,
+    tables: &'a [ChildTableSpec],
+    file: BufWriter<File>,
+    offset: u64,
+    lines: usize,
+    id_bytes: usize,
+    // JSON spelling distinguishes numeric IDs from strings containing the same digits.
+    // A repeated leaf ID is harmless until another record names it as its parent.
+    ids: HashMap<String, Option<usize>>,
+    parents: Vec<Option<String>>,
+    records: Vec<Record<'a>>,
+}
+
+impl<'a> Spool<'a> {
+    fn new(parent_key: &'a str, tables: &'a [ChildTableSpec]) -> Result<Self> {
+        Ok(Self {
+            parent_key,
+            tables,
+            file: BufWriter::new(tempfile::tempfile()?),
+            offset: 0,
+            lines: 0,
+            id_bytes: 0,
+            ids: HashMap::new(),
+            parents: Vec::new(),
+            records: Vec::new(),
+        })
+    }
+
+    fn push(&mut self, line: &[u8]) -> Result<()> {
+        self.lines += 1;
+        if self.lines > MAX_SPOOL_LINES {
+            return Err(Response("NDJSON line count limit exceeded"));
+        }
+        if line.trim_ascii().is_empty() {
+            return Ok(());
+        }
+        let mut row = decode_json(line)?;
         if !row.is_object() {
             return Err(Response("expected record objects"));
         }
-        let Some(key) = self.parent_id else {
-            return Ok(Some(row));
-        };
-        let Some(parent) = field(&row, key, true) else {
-            let root = self.finish()?;
+        let parent = field(&row, self.parent_key, true)
+            .map(|value| id(value).ok_or(Response("invalid NDJSON parent ID")))
+            .transpose()?;
+        let path = if parent.is_some() {
+            route(self.tables, &row)
+        } else {
             for table in self.tables {
                 array(&mut row, &table.array_path)?;
             }
-            self.stack.push(("", row));
-            return Ok(root);
+            None
         };
-        if !parent.is_string() && !parent.is_number() {
-            return Err(Response("invalid NDJSON parent ID"));
-        }
-        while let Some((_, last)) = self.stack.last() {
-            if last.get("id") == Some(parent) {
-                let path = route(self.tables, &row)?;
-                let depth: usize = self
-                    .stack
-                    .iter()
-                    .map(|(path, _)| path.split('.').count() + 1)
-                    .sum();
-                if depth + path.split('.').count() > MAX_DEPTH {
-                    return Err(Response("NDJSON nesting limit exceeded"));
-                }
-                self.stack.push((path, row));
-                return Ok(None);
-            }
-            self.close_child()?;
-        }
-        Err(Response("unknown NDJSON parent"))
-    }
 
-    fn close_child(&mut self) -> Result<()> {
-        let missing = || Response("unknown NDJSON parent");
-        let (path, row) = self.stack.pop().ok_or_else(missing)?;
-        let (_, parent) = self.stack.last_mut().ok_or_else(missing)?;
-        array(parent, path)?.push(row);
+        let record_id = row.get("id").and_then(id);
+        self.id_bytes +=
+            parent.as_ref().map_or(0, String::len) + record_id.as_ref().map_or(0, String::len);
+        if self.id_bytes > MAX_ID_BYTES {
+            return Err(Response("NDJSON ID index exceeds byte limit"));
+        }
+        if let Some(id) = record_id {
+            self.ids
+                .entry(id)
+                .and_modify(|target| *target = None)
+                .or_insert(Some(self.records.len()));
+        }
+        self.file.write_all(line)?;
+        self.parents.push(parent);
+        // Charge scalar payloads, decoded containers and the extra path created
+        // in a parent for this child. This also bounds a single very wide tree.
+        let path_weight = path.map_or(0, |p| p.len() + p.split('.').count() * NODE_WEIGHT);
+        self.records.push(Record {
+            offset: self.offset,
+            len: line.len(),
+            path,
+            weight: line.len() + node_weight(&row) + path_weight,
+            children: vec![],
+        });
+        self.offset += line.len() as u64;
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<Option<Value>> {
-        while self.stack.len() > 1 {
-            self.close_child()?;
+    async fn emit(
+        mut self,
+        max_records: Option<u64>,
+        reply: &mut Reply,
+        mut emit: impl AsyncFnMut(Vec<Value>) -> Result<()>,
+    ) -> Result<()> {
+        let mut roots = Vec::new();
+        for (index, parent) in self.parents.into_iter().enumerate() {
+            if let Some(id) = parent {
+                let target = self
+                    .ids
+                    .get(&id)
+                    .ok_or(Response("unknown NDJSON parent"))?
+                    .ok_or(Response("ambiguous NDJSON parent"))?;
+                self.records[target].children.push(index);
+            } else {
+                roots.push((index, 0));
+            }
         }
-        Ok(self.stack.pop().map(|(_, root)| root))
+        drop(self.ids);
+        // Each non-root has one resolved parent. Anything unreachable from the
+        // roots belongs to a cycle or hangs from one. Check even truncated roots.
+        let mut visited = 0;
+        for (index, weight) in &mut roots {
+            *weight = validate_tree(&self.records, *index, 1, &mut visited)?;
+        }
+        if visited != self.records.len() {
+            return Err(Response("cycle in NDJSON parents"));
+        }
+
+        let file = self.file.into_inner().map_err(|err| err.into_error())?;
+        let mut buffer = Vec::new();
+        let mut batch_weight = 0;
+        let limit = max_records.unwrap_or(u64::MAX);
+        reply.truncated = roots.len() as u64 > limit;
+        for (index, weight) in roots
+            .into_iter()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+        {
+            if reply.records.len() == BATCH_SIZE || batch_weight + weight > MAX_BATCH_WEIGHT {
+                emit(std::mem::take(&mut reply.records)).await?;
+                batch_weight = 0;
+            }
+            let root = assemble(&self.records, index, &file, &mut buffer, self.tables)?;
+            reply.records.push(root);
+            batch_weight += weight;
+        }
+        Ok(())
     }
 }
 
-fn route<'a>(tables: &'a [ChildTableSpec], row: &Value) -> Result<&'a str> {
+fn id(value: &Value) -> Option<String> {
+    (value.is_string() || value.is_number()).then(|| value.to_string())
+}
+
+// Cover a Value, map entry, allocator overhead and spare container capacity.
+// String contents are charged separately via the line length.
+const NODE_WEIGHT: usize = 4 * size_of::<(String, Value, usize)>();
+
+fn node_weight(row: &Value) -> usize {
+    NODE_WEIGHT
+        + match row {
+            Value::Array(array) => array.iter().map(node_weight).sum(),
+            Value::Object(map) => map
+                .iter()
+                .map(|(key, value)| key.len() + node_weight(value))
+                .sum(),
+            _ => 0usize,
+        }
+}
+
+fn validate_tree(
+    records: &[Record],
+    index: usize,
+    depth: usize,
+    visited: &mut usize,
+) -> Result<usize> {
+    if depth > MAX_DEPTH {
+        return Err(Response("NDJSON nesting limit exceeded"));
+    }
+    *visited += 1;
+    let record = &records[index];
+    let mut weight = record.weight;
+    for &child in &record.children {
+        let path = records[child]
+            .path
+            .ok_or(Response("expected one matching NDJSON child table"))?;
+        weight += validate_tree(records, child, depth + 1 + path.split('.').count(), visited)?;
+        if weight > MAX_BATCH_WEIGHT {
+            break;
+        }
+    }
+    if weight > MAX_BATCH_WEIGHT {
+        return Err(Response("NDJSON root exceeds memory limit"));
+    }
+    Ok(weight)
+}
+
+fn assemble(
+    records: &[Record],
+    index: usize,
+    file: &File,
+    buffer: &mut Vec<u8>,
+    root_tables: &[ChildTableSpec],
+) -> Result<Value> {
+    let record = &records[index];
+    buffer.resize(record.len, 0);
+    file.read_exact_at(buffer, record.offset)?;
+    let mut row = decode_json(buffer)?;
+    for table in root_tables {
+        array(&mut row, &table.array_path)?;
+    }
+    for &child in &record.children {
+        let path = records[child]
+            .path
+            .ok_or(Response("expected one matching NDJSON child table"))?;
+        let value = assemble(records, child, file, buffer, &[])?;
+        array(&mut row, path)?.push(value);
+    }
+    Ok(row)
+}
+
+fn route<'a>(tables: &'a [ChildTableSpec], row: &Value) -> Option<&'a str> {
     let mut matches = tables.iter().filter(|table| {
         let prefix = table.ndjson_id_prefix.as_deref();
         let kind = table.ndjson_type_field.as_deref();
@@ -90,8 +250,8 @@ fn route<'a>(tables: &'a [ChildTableSpec], row: &Value) -> Result<&'a str> {
             })
     });
     match (matches.next(), matches.next()) {
-        (Some(table), None) => Ok(&table.array_path),
-        _ => Err(Response("expected one matching NDJSON child table")),
+        (Some(table), None) => Some(&table.array_path),
+        _ => None,
     }
 }
 
@@ -118,11 +278,9 @@ pub(super) async fn read(
     parent_id: Option<&str>,
     mut emit: impl AsyncFnMut(Vec<Value>) -> Result<()>,
 ) -> Result<Reply> {
-    let mut roots = Roots {
-        parent_id,
-        tables: &stream.child_tables,
-        stack: Vec::new(),
-    };
+    let mut spool = parent_id
+        .map(|key| Spool::new(key, &stream.child_tables))
+        .transpose()?;
     let mut reply = Reply::extract(Default::default(), Value::Array(vec![]), "", true)?;
     let mut line = Vec::new();
     let mut emitted = 0u64;
@@ -144,16 +302,20 @@ pub(super) async fn read(
             }
             line.extend_from_slice(bytes);
             if part.ends_with(b"\n") {
-                if !line.trim_ascii().is_empty()
-                    && let Some(root) = roots.push(decode_json(&line)?)?
-                {
-                    reply.records.push(root);
+                if let Some(spool) = &mut spool {
+                    if chunk.is_some() || !line.is_empty() {
+                        spool.push(&line)?;
+                    }
+                } else if !line.trim_ascii().is_empty() {
+                    let row = decode_json(&line)?;
+                    if !row.is_object() {
+                        return Err(Response("expected record objects"));
+                    }
+                    reply.records.push(row);
                     let count = emitted + reply.records.len() as u64;
                     if stream.max_records == Some(count) {
-                        // A nested export needs the next root to close the previous one.
-                        reply.truncated = !roots.stack.is_empty()
-                            || parts.next().is_some()
-                            || (chunk.is_some() && !download.at_known_end());
+                        reply.truncated =
+                            parts.next().is_some() || (chunk.is_some() && !download.at_known_end());
                         return Ok(reply);
                     }
                     if reply.records.len() == BATCH_SIZE {
@@ -168,8 +330,8 @@ pub(super) async fn read(
             break;
         }
     }
-    if let Some(root) = roots.finish()? {
-        reply.records.push(root);
+    if let Some(spool) = spool {
+        spool.emit(stream.max_records, &mut reply, emit).await?;
     }
     Ok(reply)
 }
