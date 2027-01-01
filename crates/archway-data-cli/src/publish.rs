@@ -19,8 +19,12 @@ use archway_data_core::{refuse_symlink, scrub_str, secret_variants};
 use archway_data_destinations::{
     AutoPublishReport, CompatViewsPlan, DestinationBackend, DestinationError,
     DestinationPublishReceipt, DestinationPublishRequest, DestinationRouter, DuckLakeDestination,
-    PublishTarget, TransportError, TransportFailure, auto_publish::TargetPublisher,
-    is_valid_publish_id, postgres::validate_postgres_dsn, publish_to_targets,
+    PublishTarget, TransportError, TransportFailure,
+    auto_publish::TargetPublisher,
+    bigquery::target_dataset,
+    is_valid_publish_id,
+    postgres::{self, validate_postgres_dsn},
+    publish_to_targets, snowflake,
 };
 use archway_data_lakehouse::{
     HttpOptions, PublishJournal, RemoteIcebergBackend, RemoteIcebergCredentials,
@@ -238,19 +242,19 @@ fn build_compat_views_plan(
     let (dialect, source_schema, catalog) = match destination {
         DestinationSpec::Postgres { schema_prefix, .. } => (
             SqlDialect::Postgres,
-            format!("{schema_prefix}_{}", connector.name).to_ascii_lowercase(),
+            postgres::target_schema(schema_prefix, &connector.name)
+                .map_err(|e| CliError::failure(e.to_string()))?,
             None,
         ),
         DestinationSpec::BigQuery { project, .. } => (
             SqlDialect::BigQuery,
-            connector.name.clone(),
+            target_dataset(&connector.name).map_err(|e| CliError::failure(e.to_string()))?,
             Some(project.clone()),
         ),
-        DestinationSpec::Snowflake(config) => (
-            SqlDialect::Snowflake,
-            config.schema.to_ascii_uppercase(),
-            Some(config.database.to_ascii_uppercase()),
-        ),
+        DestinationSpec::Snowflake(config) => {
+            let (database, schema) = snowflake::target_schema(config);
+            (SqlDialect::Snowflake, schema, Some(database))
+        }
         _ => return Ok(None),
     };
     let Some(NativeSpec::Rest(spec)) = NativeSpec::load(connector)
@@ -299,9 +303,9 @@ fn split_view_ddl(view_schema: String, sql: &str) -> Result<CompatViewsPlan, Cli
     };
     let mut quote = None;
     let mut start = 0;
-    let mut statements = Vec::new();
-    let mut schema_ddl = None;
-    let mut view_count = 0;
+    let mut schema_statement = None;
+    let mut drop_statements = Vec::new();
+    let mut create_statements = Vec::new();
     for (i, ch) in sql.char_indices() {
         if let Some(q) = quote {
             if ch == q {
@@ -312,19 +316,20 @@ fn split_view_ddl(view_schema: String, sql: &str) -> Result<CompatViewsPlan, Cli
         } else if ch == ';' {
             let stmt = sql[start..i].trim();
             start = i + 1;
-            if schema_ddl.is_none() {
+            if schema_statement.is_none() {
                 if !stmt.starts_with("CREATE SCHEMA IF NOT EXISTS ") {
                     return Err(invalid());
                 }
-                schema_ddl = Some(stmt.into());
+                schema_statement = Some(stmt.into());
                 continue;
             }
             if stmt.starts_with("CREATE VIEW ") || stmt.starts_with("CREATE OR REPLACE VIEW ") {
-                view_count += 1;
-            } else if !stmt.starts_with("DROP VIEW IF EXISTS ") {
+                create_statements.push(stmt.into());
+            } else if stmt.starts_with("DROP VIEW IF EXISTS ") {
+                drop_statements.push(stmt.into());
+            } else {
                 return Err(invalid());
             }
-            statements.push(stmt.into());
         }
     }
     if !sql[start..].trim().is_empty() {
@@ -332,9 +337,10 @@ fn split_view_ddl(view_schema: String, sql: &str) -> Result<CompatViewsPlan, Cli
     }
     Ok(CompatViewsPlan {
         view_schema,
-        schema_ddl: schema_ddl.ok_or_else(invalid)?,
-        statements,
-        view_count,
+        schema_statement: schema_statement.ok_or_else(invalid)?,
+        view_count: create_statements.len(),
+        drop_statements,
+        create_statements,
     })
 }
 
@@ -904,8 +910,9 @@ mod tests {
         let plan =
             super::split_view_ddl("views".into(), &format!("-- heading\n{schema};\n{view};"))
                 .unwrap();
-        assert_eq!(plan.schema_ddl, schema);
-        assert_eq!(plan.statements, [view]);
+        assert_eq!(plan.schema_statement, schema);
+        assert!(plan.drop_statements.is_empty());
+        assert_eq!(plan.create_statements, [view]);
         assert_eq!(plan.view_count, 1);
         for bad in [
             "DROP TABLE items;",
@@ -936,12 +943,20 @@ mod tests {
         let plan = build_compat_views_plan(connector, &pg).unwrap().unwrap();
         assert_eq!(plan.view_schema, "notion_fivetran");
         assert_eq!(plan.view_count, 3);
-        assert_eq!(plan.statements.len(), 6);
+        assert_eq!(plan.drop_statements.len(), 3);
+        assert_eq!(plan.create_statements.len(), 3);
         assert_eq!(
-            plan.statements[0],
+            plan.drop_statements[0],
             r#"DROP VIEW IF EXISTS "notion_fivetran"."database""#
         );
-        assert!(plan.statements[1].contains(r#"FROM "raw_bq_live"."databases""#));
+        assert!(plan.create_statements[0].contains(r#"FROM "raw_bq_live"."databases""#));
+
+        let oversized = DestinationSpec::Postgres {
+            schema_prefix: "x".repeat(63 - connector.name.len()),
+            dsn_env: "PG_DSN".into(),
+        };
+        let err = build_compat_views_plan(connector, &oversized).unwrap_err();
+        assert!(err.message.contains("63-byte"));
 
         let snow = DestinationSpec::Snowflake(
             serde_json::from_value(json!({
@@ -954,11 +969,11 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
         let plan = build_compat_views_plan(connector, &snow).unwrap().unwrap();
         assert_eq!(
-            plan.schema_ddl,
+            plan.schema_statement,
             r#"CREATE SCHEMA IF NOT EXISTS "SHOP"."custom_views""#
         );
         assert_eq!(plan.view_count, 3);
-        assert!(plan.statements[0].contains(r#"FROM "SHOP"."RAW"."databases""#));
+        assert!(plan.create_statements[0].contains(r#"FROM "SHOP"."RAW"."databases""#));
 
         connector.provider = "custom_source".into();
         assert!(build_compat_views_plan(connector, &pg).unwrap().is_none());
@@ -1380,16 +1395,28 @@ mod tests {
         let mut opts = args("bq_live", &source);
         let out = run_publish(&t.manifest, &env, opts, &seams).unwrap();
         assert_eq!(out.code, 0, "{:?}", out.error);
-        assert!(out.receipt.unwrap().get("compat_views_applied").is_none());
+        let original = out.receipt.unwrap();
+        assert!(original.get("compat_views_applied").is_none());
         assert_eq!(state.lock().unwrap().datasets.len(), 1);
+        let uploads = state.lock().unwrap().uploads;
 
         opts = args("bq_live", &source);
-        opts.publish_id = Some("with-views".into());
         opts.apply_compat_views = true;
         let out = run_publish(&t.manifest, &env, opts, &seams).unwrap();
         assert_eq!(out.code, 0, "{:?}", out.error);
-        assert_eq!(out.receipt.unwrap()["compat_views_applied"], 3);
+        let replay = out.receipt.unwrap();
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["compat_views_applied"], 3);
+        for key in [
+            "tables_published",
+            "rows_exported",
+            "bytes_written",
+            "checksums",
+        ] {
+            assert_eq!(replay[key], original[key]);
+        }
         let mock = state.lock().unwrap();
+        assert_eq!(mock.uploads, uploads);
         assert_eq!(mock.datasets["notion_fivetran"]["location"], "US");
         assert!(mock.jobs.values().any(|job| {
             job["configuration"]["query"]["query"]

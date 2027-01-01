@@ -1666,8 +1666,9 @@ fn replay_with_views(
     let req = DestinationPublishRequest::new("shop", source);
     let empty = req.clone().with_compat_views(Some(CompatViewsPlan {
         view_schema: "empty_views".into(),
-        schema_ddl: "CREATE SCHEMA IF NOT EXISTS empty_views".into(),
-        statements: vec![],
+        schema_statement: "CREATE SCHEMA IF NOT EXISTS empty_views".into(),
+        drop_statements: vec![],
+        create_statements: vec![],
         view_count: 0,
     }));
     let published = dest.publish(&empty).unwrap();
@@ -1719,18 +1720,24 @@ fn postgres_repairs_views_on_replay_and_commits_replacement_in_one_transaction()
         .unwrap();
     let plan = CompatViewsPlan {
         view_schema: "shop_fivetran".into(),
-        schema_ddl: "CREATE SCHEMA IF NOT EXISTS shop_fivetran".into(),
-        statements: vec![
-            "DROP VIEW IF EXISTS shop_fivetran.orders".into(),
+        schema_statement: "CREATE SCHEMA IF NOT EXISTS shop_fivetran".into(),
+        drop_statements: vec!["DROP VIEW IF EXISTS shop_fivetran.orders".into()],
+        create_statements: vec![
             "CREATE VIEW shop_fivetran.orders AS SELECT order_id FROM analytics_shop.orders".into(),
         ],
         view_count: 1,
     };
     replay_with_views(&mut dest, &source, &plan);
+    assert!(!pg.committed_schemas().contains("empty_views"));
     let ddl = pg.committed_compat_views();
     assert_eq!(
         ddl.iter().map(|s| &s.sql).collect::<Vec<_>>(),
-        [&plan.schema_ddl, &plan.statements[0], &plan.statements[1]].repeat(2)
+        [
+            &plan.schema_statement,
+            &plan.drop_statements[0],
+            &plan.create_statements[0]
+        ]
+        .repeat(2)
     );
     let before = pg.executed_verbs().len();
     let replace = DestinationPublishRequest::new("shop", &source).with_compat_views(Some(plan));
@@ -1753,26 +1760,31 @@ fn bigquery_applies_regional_views_on_replay_and_fresh_publish() {
     )).collect();
     let plan = CompatViewsPlan {
         view_schema: "shop_fivetran".into(),
-        schema_ddl: "CREATE SCHEMA IF NOT EXISTS `synthetic-proj.shop_fivetran`".into(),
-        statements: statements.clone(),
+        schema_statement: "CREATE SCHEMA IF NOT EXISTS `synthetic-proj.shop_fivetran`".into(),
+        drop_statements: vec![],
+        create_statements: statements,
         view_count: 2,
     };
     replay_with_views(&mut dest, &source, &plan);
     assert!(!bq.datasets().contains_key("empty_views"));
     assert_eq!(bq.copy_jobs().len(), 2);
-    let replace = DestinationPublishRequest::new("shop", &source).with_compat_views(Some(plan));
+    let expected = [
+        &plan.schema_statement,
+        &plan.create_statements[0],
+        &plan.create_statements[1],
+    ]
+    .repeat(3);
+    let replace =
+        DestinationPublishRequest::new("shop", &source).with_compat_views(Some(plan.clone()));
     assert_eq!(dest.publish(&replace).unwrap().compat_views_applied, 2);
     assert_eq!(bq.datasets()["shop_fivetran"], "us-central1");
-    assert_eq!(
-        bq.ddl_queries(),
-        statements
-            .iter()
-            .cycle()
-            .take(3 * statements.len())
-            .cloned()
-            .map(|sql| ("synthetic-proj".into(), "us-central1".into(), sql))
-            .collect::<Vec<_>>()
-    );
+    let queries = bq.ddl_queries();
+    assert_eq!(queries.len(), expected.len());
+    for ((project, location, sql), statement) in queries.iter().zip(expected) {
+        assert_eq!(project, "synthetic-proj");
+        assert_eq!(location, "us-central1");
+        assert_eq!(sql, statement);
+    }
 }
 
 #[test]
@@ -1795,8 +1807,9 @@ fn snowflake_applies_schema_then_view_on_replay_and_fresh_publish() {
     .unwrap();
     let plan = CompatViewsPlan {
         view_schema: "shop_fivetran".into(),
-        schema_ddl: r#"CREATE SCHEMA IF NOT EXISTS "DATA"."shop_fivetran""#.into(),
-        statements: vec![r#"CREATE OR REPLACE VIEW "DATA"."shop_fivetran"."orders" AS SELECT "order_id" FROM "DATA"."STAGE"."orders""#.into()],
+        schema_statement: r#"CREATE SCHEMA IF NOT EXISTS "DATA"."shop_fivetran""#.into(),
+        drop_statements: vec![],
+        create_statements: vec![r#"CREATE OR REPLACE VIEW "DATA"."shop_fivetran"."orders" AS SELECT "order_id" FROM "DATA"."STAGE"."orders""#.into()],
         view_count: 1,
     };
     replay_with_views(&mut dest, &source, &plan);
@@ -1806,6 +1819,6 @@ fn snowflake_applies_schema_then_view_on_replay_and_fresh_publish() {
     assert_eq!(dest.publish(&replace).unwrap().compat_views_applied, 1);
     assert_eq!(
         snow.compat_view_statements().iter().collect::<Vec<_>>(),
-        [&plan.schema_ddl, &plan.statements[0]].repeat(3)
+        [&plan.schema_statement, &plan.create_statements[0]].repeat(3)
     );
 }

@@ -113,9 +113,18 @@ pub use archway_data_manifest::PublishWriteMode as WriteMode;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompatViewsPlan {
     pub view_schema: String,
-    pub schema_ddl: String,
-    pub statements: Vec<String>,
+    pub schema_statement: String,
+    pub drop_statements: Vec<String>,
+    pub create_statements: Vec<String>,
     pub view_count: usize,
+}
+
+impl CompatViewsPlan {
+    fn statements(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.schema_statement)
+            .chain(&self.drop_statements)
+            .chain(&self.create_statements)
+    }
 }
 
 /// What to publish: tables from one connector's verified source DuckDB file.
@@ -131,7 +140,7 @@ pub struct DestinationPublishRequest {
     pub tables: Option<Vec<String>>,
     /// Replace or append.
     pub write_mode: WriteMode,
-    /// Optional compatibility views to create after a fresh table commit.
+    /// Optional compatibility views to apply on publish and verified replay.
     pub compat_views: Option<CompatViewsPlan>,
     /// Durable publish / idempotency id (`[A-Za-z0-9_-]{1,64}`). [`Self::new`] generates a
     /// UUIDv4; retrying the *same* request (or one built with the same
@@ -199,6 +208,12 @@ impl DestinationPublishRequest {
     pub fn with_compat_views(mut self, plan: Option<CompatViewsPlan>) -> Self {
         self.compat_views = plan;
         self
+    }
+
+    fn compat_views_plan(&self) -> Option<&CompatViewsPlan> {
+        self.compat_views
+            .as_ref()
+            .filter(|plan| plan.view_count > 0)
     }
 
     #[doc(hidden)]
@@ -298,8 +313,8 @@ pub struct DestinationPublishReceipt {
     /// The publish / idempotency id this receipt belongs to.
     #[serde(default)]
     pub publish_id: String,
-    /// True when the destination had already committed this `publish_id` and nothing was
-    /// re-applied (idempotent retry).
+    /// True when the destination already committed the tables for this `publish_id`.
+    /// A replay can still apply compatibility views.
     #[serde(default)]
     pub replayed: bool,
     /// Tables published, in publish order.

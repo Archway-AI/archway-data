@@ -11,9 +11,8 @@
 //!    committed_at, request_fingerprint, outcome)`. A journal from the earlier
 //!    four-column layout is migrated explicitly (`ALTER TABLE .. ADD COLUMN`) inside the
 //!    same transaction; any other layout is refused. If the journal already holds this
-//!    `publish_id`, `ROLLBACK` and either fail closed (fingerprint differs, or the row
-//!    predates fingerprints) or report a replayed receipt carrying the originally
-//!    committed metrics (nothing is re-applied).
+//!    `publish_id`, verify the fingerprint before applying any requested views. A replay
+//!    skips table writes and returns the original table metrics.
 //! 2. Generate **run-scoped** staging / backup names `<table>__as_<token>` /
 //!    `<table>__ao_<token>` (`token` derived from the `publish_id`), validated against the
 //!    63-byte identifier limit and checked against every existing table and every other
@@ -25,10 +24,9 @@
 //!    explicit quoted column lists on both sides after verifying the destination's column
 //!    types. Before replacing existing tables, release the requested views' dependencies
 //!    using only the plan's explicit `DROP VIEW IF EXISTS` statements.
-//! 5. Record the publish (fingerprint and committed outcome) in the journal and `COMMIT`.
+//! 5. Create the requested views, record the table outcome in the journal and `COMMIT`.
 //!    A transport error on `COMMIT` is [`DestinationError::CommitUncertain`]: retry with
 //!    the same `publish_id`.
-//! 6. Apply optional compatibility views in a separate transaction after a fresh commit.
 //!
 //! Any other failure issues `ROLLBACK`. All network I/O goes through
 //! [`PostgresTransport`]; [`InMemoryPostgresTransport`] simulates it for offline tests.
@@ -53,7 +51,7 @@ use crate::util::{
     hex, publish_token, quote_ident, quote_literal, require_env, require_identifier,
 };
 use crate::{
-    CompatViewsPlan, DestinationBackend, DestinationCapability, DestinationPublishReceipt,
+    DestinationBackend, DestinationCapability, DestinationPublishReceipt,
     DestinationPublishRequest, WriteMode,
 };
 
@@ -802,22 +800,23 @@ fn journal_ddl(schema: &str) -> PostgresStatement {
     )
 }
 
-fn apply_compat_views(transport: &mut dyn PostgresTransport, plan: &CompatViewsPlan) -> Result<()> {
-    let mut batch = vec![PostgresStatement::new("BEGIN", PostgresOp::Begin)];
-    for sql in std::iter::once(&plan.schema_ddl).chain(&plan.statements) {
-        batch.push(PostgresStatement::new(
+fn apply_compat_views<'a>(
+    transport: &mut dyn PostgresTransport,
+    schema: &str,
+    count: usize,
+    statements: impl IntoIterator<Item = &'a String>,
+) -> Result<()> {
+    for sql in statements {
+        let stmt = PostgresStatement::new(
             sql,
             PostgresOp::ApplyCompatViews {
-                schema: plan.view_schema.clone(),
-                count: plan.view_count,
+                schema: schema.to_owned(),
+                count,
             },
-        ));
-    }
-    batch.push(PostgresStatement::new("COMMIT", PostgresOp::Commit));
-    if let Err(err) = transport.execute_batch(&batch) {
-        let _ =
-            transport.execute_batch(&[PostgresStatement::new("ROLLBACK", PostgresOp::Rollback)]);
-        return Err(tx_err("apply_compat_views")(err));
+        );
+        transport
+            .execute_batch(&[stmt])
+            .map_err(tx_err("apply_compat_views"))?;
     }
     Ok(())
 }
@@ -960,12 +959,17 @@ struct TablePlan<'a> {
     content_sha256: String,
 }
 
-/// How a publish transaction ended before `COMMIT` / `ROLLBACK`.
-enum RunOutcome {
-    /// New work staged and journaled: commit it.
-    Fresh,
-    /// The identical request was already committed: roll back, report the original.
-    Replayed(CommittedOutcome),
+/// Resolve the PostgreSQL table schema without opening a connection.
+pub fn target_schema(schema_prefix: &str, connector_name: &str) -> Result<String> {
+    require_identifier("connector_name", connector_name)?;
+    let schema = format!("{schema_prefix}_{connector_name}").to_ascii_lowercase();
+    require_identifier("schema", &schema)?;
+    if schema.len() > MAX_IDENTIFIER_BYTES {
+        return Err(DestinationError::InvalidConfig(
+            "target schema exceeds Postgres' 63-byte identifier limit".into(),
+        ));
+    }
+    Ok(schema)
 }
 
 impl PostgresDestination {
@@ -1001,15 +1005,7 @@ impl PostgresDestination {
 
     /// Target schema for a connector: `{schema_prefix}_{connector}` (lowercase, ≤ 63 bytes).
     pub fn target_schema(&self, connector_name: &str) -> Result<String> {
-        require_identifier("connector_name", connector_name)?;
-        let schema = format!("{}_{}", self.schema_prefix, connector_name).to_ascii_lowercase();
-        require_identifier("schema", &schema)?;
-        if schema.len() > MAX_IDENTIFIER_BYTES {
-            return Err(DestinationError::InvalidConfig(
-                "target schema exceeds Postgres' 63-byte identifier limit".into(),
-            ));
-        }
-        Ok(schema)
+        target_schema(&self.schema_prefix, connector_name)
     }
 
     fn publish_inner(
@@ -1079,10 +1075,10 @@ impl PostgresDestination {
             .ok_or_else(|| DestinationError::TransportUnavailable("postgres".into()))?;
         let mut receipt =
             DestinationPublishReceipt::new("postgres", req, format!("pg-{}", req.publish_id));
-        let compat = req.compat_views.as_ref().filter(|plan| plan.view_count > 0);
+        let compat = req.compat_views_plan();
         let run = |transport: &mut Box<dyn PostgresTransport>,
                    receipt: &mut DestinationPublishReceipt|
-         -> Result<RunOutcome> {
+         -> Result<()> {
             transport
                 .execute_batch(&[
                     PostgresStatement::new("BEGIN", PostgresOp::Begin),
@@ -1100,8 +1096,20 @@ impl PostgresDestination {
                 .journal_entry(&schema, &req.publish_id)
                 .map_err(tx_err("journal_lookup"))?
             {
-                return verify_replay(&req.publish_id, &fingerprint, entry)
-                    .map(RunOutcome::Replayed);
+                verify_replay(&req.publish_id, &fingerprint, entry)?.apply_to(receipt);
+                receipt.replayed = true;
+                receipt.warnings.push(
+                    "Tables already committed for this publish_id. Returning the original table metrics.".into(),
+                );
+                if let Some(plan) = compat {
+                    apply_compat_views(
+                        transport.as_mut(),
+                        &plan.view_schema,
+                        plan.view_count,
+                        plan.statements(),
+                    )?;
+                }
+                return Ok(());
             }
             let existing = transport
                 .list_tables(&schema)
@@ -1179,25 +1187,14 @@ impl PostgresDestination {
                     .checksums
                     .insert(format!("{schema}.{}", p.table.name), digest);
             }
-            // Views follow the renamed table, blocking DROP of the backup. Release
-            // only the plan's views here so a failed swap restores them on rollback.
-            if let Some(plan) = compat
-                && req.write_mode == WriteMode::Replace
-                && plans.iter().any(|p| existing.contains(&p.names.table))
-            {
-                for sql in &plan.statements {
-                    if sql.starts_with("DROP VIEW IF EXISTS ") {
-                        transport
-                            .execute_batch(&[PostgresStatement::new(
-                                sql,
-                                PostgresOp::ApplyCompatViews {
-                                    schema: plan.view_schema.clone(),
-                                    count: 0,
-                                },
-                            )])
-                            .map_err(tx_err("drop_compat_view"))?;
-                    }
-                }
+            // PostgreSQL keeps views bound to the renamed backup until they are dropped.
+            if let Some(plan) = compat {
+                apply_compat_views(
+                    transport.as_mut(),
+                    &plan.view_schema,
+                    0,
+                    &plan.drop_statements,
+                )?;
             }
             for p in &plans {
                 let names: Vec<String> = p.columns.iter().map(|c| c.name.clone()).collect();
@@ -1209,6 +1206,16 @@ impl PostgresDestination {
                     existing.contains(&p.names.table),
                 );
                 transport.execute_batch(&swap).map_err(tx_err("swap"))?;
+            }
+            if let Some(plan) = compat {
+                let creates =
+                    std::iter::once(&plan.schema_statement).chain(&plan.create_statements);
+                apply_compat_views(
+                    transport.as_mut(),
+                    &plan.view_schema,
+                    plan.view_count,
+                    creates,
+                )?;
             }
             for p in &plans {
                 receipt
@@ -1227,38 +1234,21 @@ impl PostgresDestination {
                     &outcome,
                 )])
                 .map_err(tx_err("journal_insert"))?;
-            Ok(RunOutcome::Fresh)
+            Ok(())
         };
-        match run(transport, &mut receipt) {
-            Ok(RunOutcome::Replayed(original)) => {
-                let _ = transport
-                    .execute_batch(&[PostgresStatement::new("ROLLBACK", PostgresOp::Rollback)]);
-                receipt.replayed = true;
-                original.apply_to(&mut receipt);
-                receipt.warnings.push(
-                    "publish_id already committed for this identical request; returning the \
-                     original outcome, nothing re-applied"
-                        .into(),
-                );
-            }
-            Ok(RunOutcome::Fresh) => {
-                if transport
-                    .execute_batch(&[PostgresStatement::new("COMMIT", PostgresOp::Commit)])
-                    .is_err()
-                {
-                    return Err(DestinationError::CommitUncertain {
-                        publish_id: req.publish_id.clone(),
-                    });
-                }
-                if let Some(plan) = compat {
-                    apply_compat_views(transport.as_mut(), plan)?;
-                    receipt.compat_views_applied = plan.view_count;
-                }
-            }
-            Err(e) => {
-                let _ = transport
-                    .execute_batch(&[PostgresStatement::new("ROLLBACK", PostgresOp::Rollback)]);
-                return Err(e);
+        let result = run(transport, &mut receipt);
+        if result.is_err() || (receipt.replayed && compat.is_none()) {
+            let _ = transport
+                .execute_batch(&[PostgresStatement::new("ROLLBACK", PostgresOp::Rollback)]);
+            result?;
+        } else {
+            transport
+                .execute_batch(&[PostgresStatement::new("COMMIT", PostgresOp::Commit)])
+                .map_err(|_| DestinationError::CommitUncertain {
+                    publish_id: req.publish_id.clone(),
+                })?;
+            if let Some(plan) = compat {
+                receipt.compat_views_applied = plan.view_count;
             }
         }
         receipt.wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

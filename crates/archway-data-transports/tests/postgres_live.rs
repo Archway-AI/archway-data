@@ -348,13 +348,11 @@ async fn postgres_compat_views_survive_replacement() {
     let view = format!(r#""{schema}"."order""#);
     let plan = CompatViewsPlan {
         view_schema: schema.clone(),
-        schema_ddl: format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#),
-        statements: vec![
-            format!("DROP VIEW IF EXISTS {view}"),
-            format!(
-                r#"CREATE VIEW {view} AS SELECT "_archway_extracted_at" AS "_fivetran_synced", "id" FROM "{source}"."orders""#
-            ),
-        ],
+        schema_statement: format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#),
+        drop_statements: vec![format!("DROP VIEW IF EXISTS {view}")],
+        create_statements: vec![format!(
+            r#"CREATE VIEW {view} AS SELECT "_archway_extracted_at" AS "_fivetran_synced", "id" FROM "{source}"."orders""#
+        )],
         view_count: 1,
     };
     let dir = tempfile::tempdir().unwrap();
@@ -390,7 +388,7 @@ async fn postgres_compat_views_survive_replacement() {
 
     let replace = prepare(2);
     let mut broken = plan.clone();
-    broken.statements[1] = format!("CREATE VIEW {view} AS SELECT * FROM {source}.missing");
+    broken.create_statements[0] = format!("CREATE VIEW {view} AS SELECT * FROM {source}.missing");
     let error = dest
         .publish(&replace.clone().with_compat_views(Some(broken)))
         .unwrap_err();
