@@ -210,7 +210,7 @@ impl Page {
             Some(job) => (&job.submit_path, job.submit_body.clone()),
             None => (&stream.path, stream.body.clone()),
         };
-        let mut query = stream.query_params.clone();
+        let mut query = stream.request_query();
         let mut vars = Variables::new();
         let mut parent_token = None;
         let mut url = if let (Some(spec), Some(key)) = (&stream.parent_stream, parent) {
@@ -496,6 +496,23 @@ impl Reply {
         {
             return Err(Response("API returned errors"));
         }
+        // Klaviyo can omit the JSON:API sideload on pages with no campaign audiences.
+        if v2
+            && path == "included"
+            && json.get("included").is_none()
+            && json
+                .get("data")
+                .and_then(Value::as_array)
+                .is_some_and(|data| {
+                    if data.is_empty() {
+                        return json["links"].get("next").is_some();
+                    }
+                    data.iter()
+                        .all(|row| row["type"] == "campaign" && row["id"].is_string())
+                })
+        {
+            json["included"] = Value::Array(Vec::new());
+        }
         let mut records = &mut json;
         if !path.is_empty() {
             for part in path.split('.') {
@@ -573,7 +590,7 @@ fn link_header<'a>(headers: &'a HeaderMap, rel: &str) -> Result<Option<&'a str>>
 mod tests {
     use serde_json::json;
 
-    use super::{Bounds, Page};
+    use super::{Bounds, Page, Reply};
     use crate::{CursorFormat, CursorLocation, HttpMethod, IncrementalSpec, RestStreamSpec};
 
     fn stream(param: &str, location: CursorLocation, template: Option<&str>) -> RestStreamSpec {
@@ -641,6 +658,34 @@ mod tests {
             query(&stream("since", q, None), WINDOW),
             [("since".into(), "LO".into())]
         );
+    }
+
+    #[test]
+    fn klaviyo_campaign_without_sideloaded_audiences_has_no_rows() {
+        let page = json!({"data":[{"type":"campaign","id":"c"}],"links":{"next":"/page2"}});
+        let reply = Reply::extract(Default::default(), page.clone(), "included", true).unwrap();
+        assert!(reply.records.is_empty());
+        assert_eq!(reply.json["links"]["next"], "/page2");
+
+        let empty = json!({"data":[],"links":{"next":null}});
+        assert!(
+            Reply::extract(Default::default(), empty, "included", true)
+                .unwrap()
+                .records
+                .is_empty()
+        );
+        for invalid in [
+            json!({}),
+            json!({"data":[]}),
+            json!({"data":[{"id":"other"}]}),
+            json!({"data":[],"included":null}),
+            json!({"data":[],"included":{}}),
+            json!({"data":[],"errors":[{"status":"403"}]}),
+        ] {
+            assert!(Reply::extract(Default::default(), invalid, "included", true).is_err());
+        }
+        assert!(Reply::extract(Default::default(), page.clone(), "other", true).is_err());
+        assert!(Reply::extract(Default::default(), page, "included", false).is_err());
     }
 
     #[test]

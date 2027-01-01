@@ -13,7 +13,9 @@ insert into src_shopify.orders values
     (3, '2026-01-31', null, false, 'USD', false, 0, 0, 0, 50, 50, '2026-01-31'),
     (4, '2026-01-31', null, false, 'CAD', false, 0, 0, 0, 80, 0, '2026-02-10 14:23:00+00'),
     (5, '2026-01-31', null, false, 'EUR', true, 12, 0, 0, 112, 56, '2026-02-02'),
-    (6, '2026-03-01', null, false, 'USD', false, 0, 0, 5, 45, 27, '2026-03-05');
+    (6, '2026-03-01', null, false, 'USD', false, 0, 0, 5, 45, 27, '2026-03-05'),
+    -- Exchange for the unit returned under r4 on order 5. Both prices include 12% tax.
+    (8, '2026-02-28', '2026-03-01 00:05:00+00', false, 'EUR', true, 6.9975, 0, 0, 65.31, 65.31, '2026-03-01 00:05:00+00');
 
 create table src_shopify.order_line_items (
     id varchar, order_id bigint, price decimal(18,4), quantity bigint, current_quantity bigint,
@@ -26,7 +28,8 @@ insert into src_shopify.order_line_items values
     ('c', 3, 50, 1, 1, true, 0, '[]', '[]'),
     ('d', 4, 80, 1, 0, false, 0, '[]', '[]'),
     ('e', 5, 56, 2, 1, false, 0, '[]', '[{"priceSet":{"shopMoney":{"amount":"12"}}}]'),
-    ('f', 6, 25, 2, 1, false, 5, '[{"allocatedAmountSet":{"shopMoney":{"amount":"5"}}}]', '[]');
+    ('f', 6, 25, 2, 1, false, 5, '[{"allocatedAmountSet":{"shopMoney":{"amount":"5"}}}]', '[]'),
+    ('exchange-r4', 8, 65.31, 1, 1, false, 0, '[]', '[{"priceSet":{"shopMoney":{"amount":"6.9975"}}}]');
 
 create table src_shopify.refunds (
     id varchar, order_id bigint, created_at timestamptz, processed_at timestamptz,

@@ -206,11 +206,9 @@ pub fn generate_erd_pack(provider: &str) -> Result<GeneratedPack> {
     generate_erd_pack_from_blueprint(&erd_blueprint(provider)?)
 }
 
-/// `klaviyo` plus `campaign_messages` (one request per campaign) and `campaign_audiences`
-/// (sideloaded from Get Campaigns). Revision `2026-10-15` keeps message status, send time
-/// and audience membership off the campaign itself.
+/// Compatibility alias for the default Klaviyo pack, including messages and audiences.
 pub fn klaviyo_omnichannel_blueprint() -> ErdBlueprint {
-    klaviyo_meta::klaviyo_omnichannel()
+    klaviyo_meta::klaviyo()
 }
 
 /// How a generated pack stores mutable entities.
@@ -315,6 +313,7 @@ pub fn generate_with_view_options(
         spec.streams.push(stream);
         erd_audit.entities.extend(input.entities.iter().cloned());
     }
+    spec.bind_window_timezones().map_err(Invalid)?;
     let compat_views_sql = compile_views(&spec, &erd_audit, &fixtures, &options)?;
     Ok(GeneratedPack {
         spec,
@@ -649,7 +648,7 @@ mod matrix {
         "_fivetran_synced is the Archway extraction time (_archway_extracted_at), not Fivetran's sync time, and keeps that column's varchar UTC text.",
         "Columns marked (inferred), declared: false in JSON, have no declared type. The loader takes the type from the first values it loads (boolean, bigint, double or varchar, widening to varchar on conflict; projected *_at text stays varchar), so the listed type is what the pack's fixtures produce and live data can differ.",
         "Default packs keep one current row per key. Fivetran HISTORY-mode tables need the scd2_history profile (or write_disposition \"scd2\" on the stream); versions start at the first scd2 sync and are bounded by extraction time.",
-        "Report windows delete by UTC date. Google Ads (GAQL LAST_30_DAYS) and GA4 (30daysAgo..yesterday) request local days -30 to -1 and delete rows dated on or after the UTC date 29 days ago. That lower bound never deletes an older, unrequested day in any time zone from UTC-12 to UTC+14; the oldest local day is merged, not replaced, for accounts and properties at or west of UTC. The delete has no upper bound: rows dated on the local today or later are not requested but are deleted until a later sync returns them.",
+        "Google Ads LAST_30_DAYS and GA4 30daysAgo..yesterday replace [local_today - 30d, local_today), including days omitted from the response. Set GOOGLE_ADS_TIMEZONE or GA4_TIMEZONE to the account or property IANA timezone. Both default to UTC.",
     ];
 
     #[derive(Clone, Debug, Serialize)]
@@ -670,8 +669,7 @@ mod matrix {
         pub scd2_history_tables: Vec<String>,
         pub accepted_deviations: Vec<ErdImprovement>,
         pub tables: Vec<TableCompatibility>,
-        /// Tables generated only by an opt-in blueprint such as
-        /// [`super::klaviyo_omnichannel_blueprint`].
+        /// Tables generated only by an opt-in blueprint.
         pub opt_in_tables: Vec<TableCompatibility>,
     }
 
@@ -794,9 +792,15 @@ mod matrix {
             } else {
                 format!(" per {}", window.partition_columns.join(", "))
             };
+            let end = if window.include_today {
+                "local_today + 1d"
+            } else {
+                "local_today"
+            };
             return format!(
-                "Replace rows with {} on or after the UTC date {} days ago{by}",
-                window.date_column, window.lookback_days
+                "Replace rows with {} in [local_today - {}d, {end}){by}",
+                window.date_column,
+                window.days_before_today().expect("validated report window")
             );
         }
         if stream.replace_by_parent {
@@ -1047,8 +1051,8 @@ mod matrix {
         pack_entry(provider, false)
     }
 
-    /// The matrix entry of a built-in pack. Replays the pack's offline fixtures (and the
-    /// opt-in Klaviyo blueprint's) into a temporary DuckDB database and reads every canonical
+    /// The matrix entry of a built-in pack. Replays the pack's offline fixtures
+    /// into a temporary DuckDB database and reads every canonical
     /// table and compatibility view column type from `information_schema`.
     pub fn pack_compatibility(provider: &str) -> Result<PackCompatibility> {
         pack_entry(provider, true)
@@ -1077,16 +1081,6 @@ mod matrix {
             .collect();
         if list_erd_packs().contains(&provider) {
             let pack = generate_erd_pack(provider)?;
-            let opt_in_tables = if provider == "klaviyo" {
-                let full = generate_erd_pack_from_blueprint(&klaviyo_omnichannel_blueprint())?;
-                let default: BTreeSet<_> = pack.spec.streams.iter().map(|s| &s.name).collect();
-                build(&full)?
-                    .into_iter()
-                    .filter(|t| !default.contains(&t.table))
-                    .collect()
-            } else {
-                Vec::new()
-            };
             return Ok(PackCompatibility {
                 provider: provider.into(),
                 certification,
@@ -1096,7 +1090,7 @@ mod matrix {
                 scd2_history_tables: scd2,
                 accepted_deviations: pack.erd_audit.improvements.clone(),
                 tables: build(&pack)?,
-                opt_in_tables,
+                opt_in_tables: Vec::new(),
             });
         }
         let spec = builtin_pack(provider).ok_or(Invalid("unknown pack"))?;
@@ -1293,10 +1287,7 @@ mod matrix {
                     out.push(String::new());
                 };
                 section("", &p.tables);
-                section(
-                    "Opt-in tables (`klaviyo_omnichannel_blueprint`):",
-                    &p.opt_in_tables,
-                );
+                section("Opt-in tables:", &p.opt_in_tables);
                 if out.last().is_some_and(String::is_empty) {
                     out.pop();
                 }

@@ -40,6 +40,10 @@ fn money(cents: i64) -> Value {
     json!({"shopMoney":{"amount":dollars(cents),"currencyCode":"USD"}})
 }
 
+fn zero_rate_tax() -> Value {
+    json!([{"title":"Zero rate","rate":0,"priceSet":money(0)}])
+}
+
 fn timestamp(day: usize) -> String {
     format!("2026-01-{day:02}T12:00:00Z")
 }
@@ -146,7 +150,7 @@ impl Order {
             "variant":{"legacyResourceId":501+self.variant},"sku":format!("NW-{}",501+self.variant),
             "title":PRODUCTS[product],"variantTitle":style,"name":format!("{} - {style}",PRODUCTS[product]),
             "vendor":"Northwind Goods","quantity":self.quantity,"originalUnitPriceSet":money(price),
-            "totalDiscountSet":money(self.discount),"discountAllocations":allocations,"taxLines":[],
+            "totalDiscountSet":money(self.discount),"discountAllocations":allocations,"taxLines":zero_rate_tax(),
             "taxable":false,"requiresShipping":true,"isGiftCard":false,"unfulfilledQuantity":0,
             "fulfillmentStatus":"fulfilled"
         })
@@ -253,7 +257,7 @@ async fn shopify(Json(body): Json<Value>) -> Result<Json<Value>, StatusCode> {
         let row = match root {
             "lineItems" => order.line(),
             "shippingLines" => json!({"id":format!("gid://shopify/ShippingLine/{id}"),
-                "title":"Standard","code":"STD","source":"shopify","taxLines":[],
+                "title":"Standard","code":"STD","source":"shopify","taxLines":zero_rate_tax(),
                 "originalPriceSet":money(500),"discountedPriceSet":money(500)}),
             _ => return Err(StatusCode::NOT_FOUND),
         };
@@ -271,7 +275,12 @@ async fn shopify(Json(body): Json<Value>) -> Result<Json<Value>, StatusCode> {
             })],
             "orderAdjustments" => vec![json!({"id":format!("gid://shopify/OrderAdjustment/{id}"),
                 "reason":"REFUND_DISCREPANCY","amountSet":money(0),"taxAmountSet":money(0)})],
-            "refundShippingLines" => vec![],
+            // These returns refund merchandise only. The store keeps shipping.
+            "refundShippingLines" => vec![json!({
+                "id":format!("gid://shopify/RefundShippingLine/{id}"),"createdAt":timestamp(order.day+1),
+                "shippingLine":{"id":format!("gid://shopify/ShippingLine/{id}")},
+                "subtotalAmountSet":money(0),"taxAmountSet":money(0)
+            })],
             _ => return Err(StatusCode::NOT_FOUND),
         };
         return Ok(Json(json!({"data":{"refund":connection(rows)}})));
@@ -483,17 +492,36 @@ fn klaviyo(pack: &GeneratedPack) -> Router {
             "relationships":{"profile":{"data":{"type":"profile","id":format!("profile_{}",o.customer)}},
                 "metric":{"data":{"type":"metric","id":"metric_demo"}}}})
     }).collect::<Vec<_>>();
+    let mut audiences = Vec::new();
+    let mut messages = BTreeMap::new();
     let campaigns = [
         ("campaign_demo", "Gear guide", "email"),
         ("sms_campaign_demo", "New year text offer", "sms"),
     ]
     .map(|(id, title, channel)| {
+        let message = json!({"type":"campaign-message","id":format!("{channel}_message")});
+        let audience = json!({"type":"campaign-audience","id":format!("{channel}_audience")});
+        let campaign = json!({"type":"campaign","id":id});
+        audiences.push(json!({
+            "type":"campaign-audience","id":audience["id"],
+            "attributes":{"created":timestamp(1),"updated":timestamp(1),
+                "definition":{"name":"Newsletter","included":["list_demo"],"excluded":[],"priority":1}},
+            "relationships":{"campaign":{"data":campaign}}
+        }));
+        messages.insert(id, json!({"data":[{
+            "type":"campaign-message","id":message["id"],
+            "attributes":{"created":timestamp(1),"updated":timestamp(1),
+                "definition":{"name":title,"status":"sent",
+                    "send_options":{"send_time":timestamp(1),"send_strategy":"static"}}},
+            "relationships":{"campaign":{"data":campaign},"campaign-audience":{"data":audience}}
+        }],"links":{"next":null}}));
         json!({
             "type":"campaign","id":id,"attributes":{
                 "definition":{"name":title,"archived":false,"builder":channel},
-                "status":"Sent","sent_at":timestamp(1),"scheduled_at":timestamp(1),
                 "created_at":timestamp(1),"updated_at":timestamp(1)
-            }
+            },
+            "relationships":{"campaign-messages":{"data":[message]},
+                             "campaign-audiences":{"data":[audience]}}
         })
     });
     let mut router = Router::new()
@@ -507,7 +535,14 @@ fn klaviyo(pack: &GeneratedPack) -> Router {
         )
         .route(
             "/api/campaigns",
-            page(json!({"data":campaigns,"links":{"next":null}})),
+            page(json!({"data":campaigns,"included":audiences,"links":{"next":null}})),
+        )
+        .route(
+            "/api/campaigns/{id}/campaign-messages",
+            get(move |Path(id): Path<String>| {
+                let page = messages.get(id.as_str()).cloned();
+                async move { page.map(Json).ok_or(StatusCode::NOT_FOUND) }
+            }),
         );
     for name in ["metrics", "flows", "lists", "segments"] {
         let mut seed = pack.fixtures[&format!("{name}_page1.json")].clone();
@@ -630,7 +665,7 @@ pub(super) fn build(name: &str, base_url: &str) -> Result<(GeneratedPack, Router
     let spec = &mut pack.spec;
     spec.base_url = base_url.into();
     spec.auth = AuthSpec::None;
-    // Bind the public sample account IDs before dropping tenant variables.
+    // Bind the public sample values before dropping tenant variables.
     for (key, var) in std::mem::take(&mut spec.vars) {
         let token = format!("{{{{var.{key}}}}}");
         let sample = var.example.ok_or("missing demo variable example")?;
@@ -639,6 +674,16 @@ pub(super) fn build(name: &str, base_url: &str) -> Result<(GeneratedPack, Router
         }
         for stream in &mut spec.streams {
             stream.path = stream.path.replace(&token, &sample);
+            for value in stream.query_params.values_mut() {
+                *value = value.replace(&token, &sample);
+            }
+            if let Some(zone) = stream
+                .replace_window
+                .as_mut()
+                .and_then(|w| w.timezone.as_mut())
+            {
+                *zone = zone.replace(&token, &sample);
+            }
             if let Some(job) = &mut stream.async_job {
                 job.submit_path = job.submit_path.replace(&token, &sample);
             }

@@ -50,7 +50,7 @@ fn klaviyo_incremental(
 
 // Revision 2026-10-15 models a campaign as a container: name, builder and archive flag
 // sit under `definition`, while status and send times belong to each campaign message.
-// `status`, `sent_at` and `scheduled_at` stay as NULL dbt-facing columns; the opt-in
+// `status`, `sent_at` and `scheduled_at` stay as NULL dbt-facing columns; the
 // `campaign_messages` stream carries the real values.
 fn klaviyo_campaigns() -> StreamBlueprint {
     klaviyo_stream(
@@ -375,6 +375,8 @@ pub(super) fn klaviyo() -> ErdBlueprint {
             metrics,
             klaviyo_incremental(profiles, "updated", "greater-than", Some("1970-01-01T00:00:00Z")),
             klaviyo_campaigns(),
+            klaviyo_campaign_messages(),
+            klaviyo_campaign_audiences(),
             flows,
             lists,
             segments,
@@ -394,22 +396,6 @@ pub(super) fn klaviyo() -> ErdBlueprint {
         ],
     )
     .headers(&[("revision", "2026-10-15"), ("Accept", "application/vnd.api+json")])
-}
-
-/// `klaviyo` plus per-campaign messages and sideloaded audiences. Each sync makes one
-/// extra request per campaign.
-pub(super) fn klaviyo_omnichannel() -> ErdBlueprint {
-    let mut pack = klaviyo();
-    let at = pack
-        .streams
-        .iter()
-        .position(|s| s.spec.name == "campaigns")
-        .map_or(pack.streams.len(), |i| i + 1);
-    pack.streams.splice(
-        at..at,
-        [klaviyo_campaign_messages(), klaviyo_campaign_audiences()],
-    );
-    pack
 }
 
 const AD_ACCOUNT: &str = "/v27.0/{{var.ad_account_id}}";

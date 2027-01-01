@@ -883,49 +883,109 @@ async fn sync_checkpoints_a_standalone_duckdb_1_4_file() {
     assert_eq!(u64::from_le_bytes(header[12..20].try_into().unwrap()), 67);
 }
 
-#[tokio::test]
-async fn east_of_utc_report_preserves_unqueried_day_and_removes_omitted_zero() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().canonicalize().unwrap().join("report.duckdb");
-    let window = archway_data_rest::generate_erd_pack("ga4")
-        .unwrap()
-        .spec
-        .streams
-        .into_iter()
-        .find(|stream| stream.name == "property_daily_metrics")
-        .unwrap()
-        .replace_window
-        .unwrap();
-    let today = chrono::Utc::now().date_naive();
-    let date = |age| (today - chrono::Days::new(age)).to_string();
-    let record = |age, sessions| json!({"date":date(age), "sessions":sessions});
-    let previous = vec![record(30, 42), record(7, 9)];
-    let refreshed = (0..=29)
-        .filter(|&age| age != 7)
-        .map(|age| record(age, 1))
-        .collect();
-    for rows in [previous, refreshed] {
-        let endpoint = serve(move |_| json!({"rows":rows})).await;
-        let spec = serde_json::from_value(json!({
-            "schema":"archway.rest-source/2","name":"ga4","base_url":endpoint,
-            "streams":[{"name":"daily","path":"/rows","records_path":"rows",
-                "write_disposition":"merge","primary_key":["date"],
-                "column_types":{"date":"date","sessions":"bigint"},"replace_window":window}]
+#[test]
+fn local_window_uses_calendar_midnights_across_dst_and_preserves_legacy_defaults() {
+    use archway_data_rest::ReplaceWindowSpec;
+    use chrono::{Days, NaiveDate};
+    let legacy = json!({"date_column":"date","lookback_days":29,"partition_columns":[]});
+    let window: ReplaceWindowSpec = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&window).unwrap(), legacy);
+    let now = "2026-01-01T00:00:00Z".parse().unwrap();
+    let (start, end) = window.date_range(now).unwrap();
+    assert_eq!(start.to_string(), "2025-12-03");
+    assert_eq!(end.to_string(), "2026-01-02");
+
+    for (zone, instant, date) in [
+        ("UTC", "2026-01-01T00:00:00Z", "2026-01-01"),
+        ("America/Los_Angeles", "2026-03-08T07:59:59Z", "2026-03-07"),
+        ("America/Los_Angeles", "2026-03-08T08:00:00Z", "2026-03-08"),
+        ("America/Los_Angeles", "2026-03-09T07:00:00Z", "2026-03-09"),
+        ("America/Los_Angeles", "2026-11-01T07:00:00Z", "2026-11-01"),
+        ("America/Los_Angeles", "2026-11-02T07:59:59Z", "2026-11-01"),
+        ("America/Los_Angeles", "2026-11-02T08:00:00Z", "2026-11-02"),
+        ("Pacific/Auckland", "2026-04-04T11:00:00Z", "2026-04-05"),
+        ("Pacific/Auckland", "2026-04-05T11:59:59Z", "2026-04-05"),
+        ("Pacific/Auckland", "2026-04-05T12:00:00Z", "2026-04-06"),
+        ("Pacific/Auckland", "2026-09-26T11:59:59Z", "2026-09-26"),
+        ("Pacific/Auckland", "2026-09-26T12:00:00Z", "2026-09-27"),
+        ("Pacific/Auckland", "2026-09-27T11:00:00Z", "2026-09-28"),
+    ] {
+        let window: ReplaceWindowSpec = serde_json::from_value(json!({
+            "date_column":"date","lookback_days":29,"exact_window_days":30,
+            "timezone":zone,"include_today":false
         }))
         .unwrap();
-        sync(&spec, &path).await.unwrap();
+        let today: NaiveDate = date.parse().unwrap();
+        let now = instant.parse().unwrap();
+        let start = today - Days::new(30);
+        assert_eq!(
+            window.date_range(now).unwrap(),
+            (start, today),
+            "{zone} {instant}"
+        );
+        assert_eq!(window.start_date(now).unwrap(), start);
     }
-    let result: (i64, i64, i64) = Connection::open(&path)
-        .unwrap()
-        .query_row(
-            "SELECT count(*) FILTER (WHERE date = CAST(? AS DATE) AND sessions = 42),
-                    count(*) FILTER (WHERE date = CAST(? AS DATE)), count(*)
-             FROM warehouse.daily",
-            [date(30), date(7)],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(result, (1, 0, 30));
+}
+
+#[tokio::test]
+async fn optional_timezone_round_trips_without_changing_request_parameters() {
+    let endpoint = serve(|query| {
+        assert_eq!(query, BTreeMap::from([("sort".into(), "date".into())]));
+        json!({"rows":[]})
+    })
+    .await;
+    let source = json!({
+        "schema":"archway.rest-source/2", "name":"report", "base_url":endpoint,
+        "vars":{"timezone":{"env":"REPORT_ZONE","required":false,"format":"header_value"}},
+        "streams":[{"name":"daily","path":"/rows","records_path":"rows",
+            "write_disposition":"merge","primary_key":["date"],
+            "query_params":{"sort":"date"}, "column_types":{"date":"date"},
+            "replace_window":{"date_column":"date","lookback_days":30,
+                "timezone":"{{var.timezone}}","exact_window_days":30,"include_today":false}}]
+    });
+    let spec: RestSourceSpec = serde_json::from_value(source.clone()).unwrap();
+    let wire = serde_json::to_value(&spec).unwrap();
+    assert_eq!(
+        wire["streams"][0]["query_params"],
+        source["streams"][0]["query_params"]
+    );
+    assert_eq!(
+        wire["streams"][0]["replace_window"]["timezone"],
+        "{{var.timezone}}"
+    );
+    let spec = serde_json::from_value(wire).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("report.duckdb");
+    assert_eq!(sync(&spec, &path).await.unwrap().rows_loaded, 0);
+}
+
+#[tokio::test]
+async fn invalid_window_timezone_is_rejected_before_opening_the_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("report.duckdb");
+    let mut spec = archway_data_rest::generate_erd_pack("ga4").unwrap().spec;
+    spec.auth = archway_data_rest::AuthSpec::None;
+    spec.base_url = "http://127.0.0.1:1".into();
+    let env = BTreeMap::from([
+        ("GA4_PROPERTY_ID".into(), "123".into()),
+        ("GA4_TIMEZONE".into(), "Mars/Olympus".into()),
+    ]);
+    let result = RestSourceExecutor::sync(
+        &spec,
+        &env,
+        &path,
+        "warehouse",
+        ExecutionOptions {
+            allow_loopback_http: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(archway_data_rest::RestError::Invalid(_))
+    ));
+    assert!(!path.exists());
 }
 
 #[tokio::test]

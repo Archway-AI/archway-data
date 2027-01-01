@@ -62,6 +62,11 @@ async fn klaviyo_reads_all_campaigns_and_resumes_each_cursor_with_lookback() {
                 );
                 let name = uri.path().strip_prefix("/api/").unwrap();
                 match name {
+                    "campaigns" if q["include"] == "campaign-audiences" => {
+                        assert_eq!(q["fields[campaign]"], "id");
+                        // This JSON:API page has campaign data but omits `included`.
+                        return Json(fixtures["campaigns_page1.json"].clone());
+                    }
                     "campaigns" => assert_eq!(
                         q,
                         Params::from([(
@@ -91,6 +96,12 @@ async fn klaviyo_reads_all_campaigns_and_resumes_each_cursor_with_lookback() {
             },
         ),
     );
+    let app = app.route(
+        "/api/campaigns/campaign_demo/campaign-messages",
+        get(|State(fixtures): State<Fixtures>| async move {
+            Json(fixtures["campaign_messages_page1.json"].clone())
+        }),
+    );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("marketing.duckdb");
     sync_pack(
@@ -118,6 +129,14 @@ async fn klaviyo_reads_all_campaigns_and_resumes_each_cursor_with_lookback() {
         ]
     );
     let db = duckdb::Connection::open(path).unwrap();
+    let audiences: i64 = db
+        .query_row(
+            "SELECT count(*) FROM klaviyo_fivetran.campaign_audience",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(audiences, 0);
     let matches: i64 = db
         .query_row(
             "SELECT count(*) FROM klaviyo_fivetran.event e
@@ -286,7 +305,7 @@ async fn sync_omni(omni: Omni, path: &Path) -> Vec<String> {
             let name = uri.path().strip_prefix("/api/").unwrap().to_owned();
             Json(fixtures[&format!("{name}_page1.json")].clone())
         });
-    let mut pack = generate_erd_pack_from_blueprint(&klaviyo_omnichannel_blueprint()).unwrap();
+    let mut pack = generate_erd_pack("klaviyo").unwrap();
     let app = app.with_state(Arc::new(pack.fixtures.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     pack.spec.base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -337,8 +356,8 @@ const ATTRIBUTED_EVENTS: &str = "
       JOIN klaviyo_fivetran.campaign c ON c.id = coalesce(m.campaign_id, e.campaign_id)";
 
 #[test]
-fn omnichannel_blueprint_passes_the_pack_verifier() {
-    let pack = generate_erd_pack_from_blueprint(&klaviyo_omnichannel_blueprint()).unwrap();
+fn klaviyo_default_pack_includes_messages_and_audiences() {
+    let pack = generate_erd_pack("klaviyo").unwrap();
     let names: Vec<_> = pack.spec.streams.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(
         names,
@@ -367,15 +386,8 @@ fn omnichannel_blueprint_passes_the_pack_verifier() {
     let report = verify_erd_pack_offline(&pack).unwrap();
     assert_eq!(report.view_rows["campaign_message"], 1);
     assert_eq!(report.view_rows["campaign_audience"], 1);
-    // The default pack makes no per-campaign requests.
-    let default = generate_erd_pack("klaviyo").unwrap();
-    assert!(
-        default
-            .spec
-            .streams
-            .iter()
-            .all(|s| s.parent_stream.is_none())
-    );
+    let alias = generate_erd_pack_from_blueprint(&klaviyo_omnichannel_blueprint()).unwrap();
+    assert_eq!(alias.compat_views_sql, pack.compat_views_sql);
 }
 
 #[tokio::test]

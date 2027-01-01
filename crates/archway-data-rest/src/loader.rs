@@ -1675,7 +1675,7 @@ fn replace_window_at(
     window: &crate::ReplaceWindowSpec,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    let (start, end) = window.date_range(now)?;
+    let (start, end) = stream.window_dates(window, now)?;
     let (start, end) = (start.to_string(), end.to_string());
     let date = quote(&window.date_column);
     let mut sql = format!(
@@ -1899,6 +1899,7 @@ pub(crate) fn load(
 ) -> Result<(u64, u64)> {
     let schema = schema(conn, dataset)?;
     let target = format!("{schema}.{}", quote(&stream.name));
+    let started_at = Utc::now();
     let mut rows_loaded = 0;
     let mut bytes_written = 0;
     let mut tx = conn.transaction()?;
@@ -2000,6 +2001,14 @@ pub(crate) fn load(
             ),
             params![stream.name, end.break_value().flatten(), Utc::now().to_rfc3339(), finished],
         )?;
+        // Relative report dates may have shifted between pages. Roll back the
+        // transaction rather than clear a day that the report did not request.
+        if let Some(window) = &stream.replace_window
+            && stream.window_dates(window, started_at)?
+                != stream.window_dates(window, Utc::now())?
+        {
+            return Err(RestError::Response("report crossed local midnight"));
+        }
         tx.commit()?;
         rows_loaded += rows;
         bytes_written += bytes;
@@ -2346,6 +2355,47 @@ mod tests {
     }
 
     #[test]
+    fn empty_google_reports_clear_thirty_calendar_dates_across_dst() {
+        let (_dir, conn) = database();
+        let spec = crate::generate_erd_pack("ga4").unwrap().spec;
+        for (zone, instant, today) in [
+            ("America/Los_Angeles", "2026-03-09T07:00:00Z", "2026-03-09"),
+            ("America/Los_Angeles", "2026-11-02T07:59:59Z", "2026-11-01"),
+            ("Pacific/Auckland", "2026-04-05T11:59:59Z", "2026-04-05"),
+            ("Pacific/Auckland", "2026-09-27T11:00:00Z", "2026-09-28"),
+        ] {
+            let env = BTreeMap::from([
+                ("GA4_PROPERTY_ID".into(), "123".into()),
+                ("GA4_TIMEZONE".into(), zone.into()),
+            ]);
+            let resolved = crate::vars::resolve(&spec, Some(&env)).unwrap();
+            let stream = &resolved.streams[0];
+            conn.execute(
+                "CREATE OR REPLACE TABLE src.report AS
+                 SELECT CAST(? AS DATE) + i::INTEGER AS date, i FROM range(-31, 2) t(i)",
+                [today],
+            )
+            .unwrap();
+            replace_window_at(
+                &conn,
+                "src.report",
+                stream,
+                stream.replace_window.as_ref().unwrap(),
+                instant.parse().unwrap(),
+            )
+            .unwrap();
+            let left: Vec<i64> = conn
+                .prepare("SELECT i FROM src.report ORDER BY i")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<duckdb::Result<_>>()
+                .unwrap();
+            assert_eq!(left, [-31, 0, 1], "{zone} {instant}");
+        }
+    }
+
+    #[test]
     fn report_window_replaces_only_its_own_local_days() {
         let (_dir, conn) = database();
         conn.execute_batch(
@@ -2361,6 +2411,7 @@ mod tests {
             partition_columns: vec![],
             timezone: Some("America/New_York".into()),
             exact_window_days: Some(3),
+            include_today: true,
         };
         let stream = RestStreamSpec {
             name: "report".into(),

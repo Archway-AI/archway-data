@@ -222,7 +222,7 @@ impl TryFrom<SourceWire> for RestSourceSpec {
             });
         }
         let auth = source.auth.into_spec(&source.schema)?;
-        Ok(Self {
+        let mut spec = Self {
             schema: source.schema,
             vars: source.vars.unwrap_or_default(),
             compat_views: source.compat_views.flatten(),
@@ -232,7 +232,9 @@ impl TryFrom<SourceWire> for RestSourceSpec {
             auth,
             probe: source.probe,
             streams,
-        })
+        };
+        spec.bind_window_timezones()?;
+        Ok(spec)
     }
 }
 
@@ -413,10 +415,40 @@ pub struct ReplaceWindowSpec {
     /// are computed, matching the request's date bounds. `None` keeps UTC dates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
-    /// Replace exactly this many report days ending today (in `timezone`), instead of
-    /// `lookback_days + 1` days.
+    /// Replace exactly this many report days, overriding the lookback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_window_days: Option<u32>,
+    /// Include the current local day. Set false for reports ending yesterday.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub include_today: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+const TIMEZONE_VAR: &str = "{{var.timezone}}";
+const WINDOW_TIMEZONE: &str = "\0window.timezone";
+
+// The request resolver interpolates query values. Keep the local binding out of
+// both the serialized source and the HTTP request.
+fn no_query(params: &Params) -> bool {
+    params.is_empty() || (params.len() == 1 && params.contains_key(WINDOW_TIMEZONE))
+}
+
+fn serialize_query<S: serde::Serializer>(
+    params: &Params,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_map(
+        params
+            .iter()
+            .filter(|(key, _)| key.as_str() != WINDOW_TIMEZONE),
+    )
 }
 
 /// Highest accepted `max_parents` and `max_pages`: the durable parent worklist and
@@ -424,41 +456,50 @@ pub struct ReplaceWindowSpec {
 pub const MAX_FANOUT_LIMIT: usize = 1_000_000;
 
 impl ReplaceWindowSpec {
-    /// The report dates the window replaces as of `now`, in the window's timezone: the
-    /// half-open range `[start, end)`, where `end` is the local day after today.
+    /// Half-open local calendar dates. Subtract whole dates so a DST transition
+    /// cannot shift a boundary by an hour.
     pub fn date_range(
         &self,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(chrono::NaiveDate, chrono::NaiveDate)> {
-        let today = self.today(now)?;
-        let end = today.succ_opt().ok_or(Invalid("window end date"))?;
-        Ok((self.start_date(now)?, end))
+        self.date_range_in(now, self.timezone.as_deref())
     }
 
-    fn today(&self, now: chrono::DateTime<chrono::Utc>) -> Result<chrono::NaiveDate> {
-        Ok(match &self.timezone {
+    fn date_range_in(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        timezone: Option<&str>,
+    ) -> Result<(chrono::NaiveDate, chrono::NaiveDate)> {
+        let today = match timezone {
+            None | Some(TIMEZONE_VAR) => now.date_naive(),
             Some(name) => now
                 .with_timezone(
                     &archway_data_core::parse_iana_timezone(name)
                         .map_err(|_| Invalid("replace window timezone"))?,
                 )
                 .date_naive(),
-            None => now.date_naive(),
-        })
+        };
+        let end = if self.include_today {
+            today.succ_opt().ok_or(Invalid("window end date"))?
+        } else {
+            today
+        };
+        let start = today
+            .checked_sub_days(chrono::Days::new(self.days_before_today()?.into()))
+            .ok_or(Invalid("window start date"))?;
+        Ok((start, end))
     }
 
-    /// The first report date the window replaces, as of `now`, in the window's timezone.
+    pub(crate) fn days_before_today(&self) -> Result<u32> {
+        match self.exact_window_days {
+            Some(0) => Err(Invalid("replace window exact_window_days")),
+            Some(days) => Ok(days - u32::from(self.include_today)),
+            None => Ok(self.lookback_days),
+        }
+    }
+
     pub fn start_date(&self, now: chrono::DateTime<chrono::Utc>) -> Result<chrono::NaiveDate> {
-        let today = self.today(now)?;
-        let back = match self.exact_window_days {
-            Some(days) => days
-                .checked_sub(1)
-                .ok_or(Invalid("replace window exact_window_days"))?,
-            None => self.lookback_days,
-        };
-        today
-            .checked_sub_days(chrono::Days::new(back.into()))
-            .ok_or(Invalid("window start date"))
+        self.date_range(now).map(|(start, _)| start)
     }
 }
 
@@ -476,7 +517,11 @@ pub struct RestStreamSpec {
     pub method: HttpMethod,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<Value>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "no_query",
+        serialize_with = "serialize_query"
+    )]
     pub query_params: Params,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: Params,
@@ -1022,7 +1067,60 @@ impl RestSourceSpec {
         self.validate_for(true)
     }
 
+    pub(crate) fn bind_window_timezones(&mut self) -> std::result::Result<(), &'static str> {
+        for stream in &mut self.streams {
+            if stream.query_params.contains_key(WINDOW_TIMEZONE) {
+                return Err("reserved window timezone parameter");
+            }
+            if stream
+                .replace_window
+                .as_ref()
+                .and_then(|w| w.timezone.as_deref())
+                != Some(TIMEZONE_VAR)
+            {
+                continue;
+            }
+            let var = self
+                .vars
+                .get_mut("timezone")
+                .ok_or("unknown timezone variable")?;
+            if var.secret {
+                return Err("secret window timezone");
+            }
+            if !var.required && var.default.is_none() {
+                var.default = Some("UTC".into());
+            }
+            stream
+                .query_params
+                .insert(WINDOW_TIMEZONE.into(), TIMEZONE_VAR.into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_for(&self, allow_local: bool) -> Result<()> {
+        if self
+            .streams
+            .iter()
+            .any(|s| s.query_params.contains_key(WINDOW_TIMEZONE))
+        {
+            let mut sample = self.clone();
+            if let Some(var) = sample.vars.get("timezone") {
+                for name in var.default.iter().chain(&var.example) {
+                    archway_data_core::parse_iana_timezone(name.trim())
+                        .map_err(|_| Invalid("replace window timezone"))?;
+                }
+            }
+            for stream in &mut sample.streams {
+                if let Some(window) = &mut stream.replace_window
+                    && window.timezone.as_deref() == Some(TIMEZONE_VAR)
+                {
+                    // The template check rejects unresolved tokens. At runtime window_dates
+                    // validates the zone supplied by the executor.
+                    window.timezone = Some("UTC".into());
+                }
+            }
+            return crate::vars::resolve(&sample, None)?.validate_resolved(allow_local);
+        }
         crate::vars::resolve(self, None)?.validate_resolved(allow_local)
     }
 
@@ -1473,6 +1571,29 @@ impl RestStreamSpec {
             .ok_or(Invalid("missing cursor placeholder"))
     }
 
+    pub(crate) fn request_query(&self) -> Params {
+        let mut params = self.query_params.clone();
+        params.remove(WINDOW_TIMEZONE);
+        params
+    }
+
+    pub(crate) fn window_dates(
+        &self,
+        window: &ReplaceWindowSpec,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(chrono::NaiveDate, chrono::NaiveDate)> {
+        let timezone = match window.timezone.as_deref() {
+            Some(TIMEZONE_VAR) => Some(
+                self.query_params
+                    .get(WINDOW_TIMEZONE)
+                    .ok_or(Invalid("unbound window timezone"))?
+                    .as_str(),
+            ),
+            literal => literal,
+        };
+        window.date_range_in(now, timezone)
+    }
+
     pub(crate) fn validate(&self, allow_local: bool) -> Result<()> {
         if self.projection.is_none()
             && (self.compat_view.is_some()
@@ -1501,7 +1622,7 @@ impl RestStreamSpec {
                 &self.path,
                 self.method,
                 self.body.as_ref(),
-                &self.query_params,
+                &self.request_query(),
                 &self.records_path,
                 read_only_query,
             )?;
@@ -1527,8 +1648,7 @@ impl RestStreamSpec {
                 || !self.child_tables.is_empty()
                 || self.max_records.is_some()
                 || window.lookback_days == 0
-                || window.exact_window_days == Some(0)
-                || window.start_date(chrono::Utc::now()).is_err()
+                || self.window_dates(window, chrono::Utc::now()).is_err()
                 || self.column_types.get(&window.date_column) != Some(&ColumnType::Date)
             {
                 return Err(Invalid(

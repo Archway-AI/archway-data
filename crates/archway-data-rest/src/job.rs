@@ -24,24 +24,45 @@ struct Counts {
 
 const MISMATCH: crate::RestError = Response("bulk object count mismatch");
 
+fn parse_count(value: &Value) -> Result<u64> {
+    match value {
+        Value::String(s) if s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse().map_err(|_| MISMATCH)
+        }
+        _ => value.as_u64().ok_or(MISMATCH),
+    }
+}
+
 impl Counts {
     fn parse(status: &Value, job: &AsyncJobSpec) -> Result<Self> {
+        let mut counts = if job.format == AsyncDownloadFormat::Ndjson {
+            Self::ndjson(status, job)?
+        } else {
+            Self::default()
+        };
+        // Configured counts must also agree with any built-in bulk counts.
+        for (path, count) in [
+            (&job.object_count_path, &mut counts.objects),
+            (&job.root_object_count_path, &mut counts.roots),
+        ] {
+            if let Some(path) = path {
+                let value = parse_count(field(status, path, true).ok_or(MISMATCH)?)?;
+                if count.is_some_and(|n| n != value) {
+                    return Err(MISMATCH);
+                }
+                *count = Some(value);
+            }
+        }
+        Ok(counts)
+    }
+
+    fn ndjson(status: &Value, job: &AsyncJobSpec) -> Result<Self> {
         let parent = job
             .status_path
             .rsplit_once('.')
             .map_or("", |(path, _)| path);
         let node = field(status, parent, true).ok_or(MISMATCH)?;
-        let count = |name: &str| {
-            node.get(name)
-                .map(|value| match value {
-                    Value::String(s) if s.bytes().all(|b| b.is_ascii_digit()) => {
-                        s.parse().map_err(|_| MISMATCH)
-                    }
-                    _ => value.as_u64().ok_or(MISMATCH),
-                })
-                .transpose()
-        };
-        let objects = count("objectCount")?;
+        let objects = node.get("objectCount").map(parse_count).transpose()?;
         let query = job
             .poll_body
             .as_ref()
@@ -65,7 +86,7 @@ impl Counts {
         }
         Ok(Self {
             objects,
-            roots: count("rootObjectCount")?,
+            roots: node.get("rootObjectCount").map(parse_count).transpose()?,
         })
     }
 
@@ -107,21 +128,7 @@ impl Job<'_> {
                 page.url = url;
                 page.body = None;
             }
-            // Apply the same credential boundary to every paginated download.
-            let origin = Url::parse(self.base)
-                .map_err(|_| crate::RestError::Invalid("base URL"))?
-                .origin();
-            let request = if page.url.origin() == origin {
-                http.download(auth, page.url.clone(), self.headers).await?
-            } else if page
-                .url
-                .host_str()
-                .is_some_and(|host| self.spec.allowed_download_hosts.iter().any(|h| h == host))
-            {
-                http.request_stream_anonymous(page.url.clone())?
-            } else {
-                return Err(Response("cross-origin job download"));
-            };
+            let mut request = self.download_request(http, auth, &page.url).await?;
             if self.spec.format == AsyncDownloadFormat::Ndjson {
                 let (mut reply, spool) = http
                     .request_stream(request, deadline, async |download| {
@@ -147,28 +154,87 @@ impl Job<'_> {
                 }
                 return Ok(reply);
             }
-            // JSON and CSV exports share the async download cap, not the page cap. Their
-            // pagination (`next_link`) reads the body, so response headers are not needed.
-            let buffered = deadline.min(Instant::now() + self.request_timeout);
-            let download = http.request_stream(request, buffered, async |mut download| {
-                let mut bytes = Vec::new();
-                while let Some(chunk) = download.chunk().await? {
-                    bytes.extend_from_slice(&chunk);
+            // Counted JSON may span next links. Keep one download budget and
+            // verify the complete export before any page reaches a checkpoint.
+            let mut rows = Vec::new();
+            let mut used = 0;
+            let mut index = 1;
+            loop {
+                let buffered = deadline.min(Instant::now() + self.request_timeout);
+                let download = http.request_stream(request, buffered, async |mut download| {
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = download.chunk().await? {
+                        if download.remaining_bytes() < used {
+                            return Err(Response("response exceeds byte limit"));
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    Ok(bytes)
+                });
+                let bytes = timeout_at(buffered, download)
+                    .await
+                    .map_err(|_| crate::RestError::Transport)??;
+                used += bytes.len();
+                let json = if self.spec.format == AsyncDownloadFormat::Csv {
+                    csv(&bytes)?
+                } else {
+                    decode_json(&bytes)?
+                };
+                let mut reply =
+                    Reply::extract(Default::default(), json, &self.stream.records_path, true)?;
+                if counts == Counts::default() {
+                    return Ok(reply);
                 }
-                Ok(bytes)
-            });
-            let bytes = timeout_at(buffered, download)
-                .await
-                .map_err(|_| crate::RestError::Transport)??;
-            let json = if self.spec.format == AsyncDownloadFormat::Csv {
-                csv(&bytes)?
-            } else {
-                decode_json(&bytes)?
-            };
-            Reply::extract(Default::default(), json, &self.stream.records_path, true)
+                let Some(next) = page.next(
+                    self.base,
+                    self.stream,
+                    Default::default(),
+                    index,
+                    &reply,
+                    None,
+                )?
+                else {
+                    let total = (rows.len() + reply.records.len()) as u64;
+                    counts.verify(total, total)?;
+                    if !rows.is_empty() {
+                        rows.append(&mut reply.records);
+                        reply.records = rows;
+                    }
+                    return Ok(reply);
+                };
+                if index == self.stream.max_pages {
+                    return Err(MISMATCH);
+                }
+                rows.append(&mut reply.records);
+                index += 1;
+                *page = next;
+                request = self.download_request(http, auth, &page.url).await?;
+            }
         })
         .await
         .map_err(|_| Response("async job timed out"))?
+    }
+
+    async fn download_request(
+        &self,
+        http: &mut Transport,
+        auth: &mut AuthResolver<'_>,
+        url: &Url,
+    ) -> Result<reqwest::RequestBuilder> {
+        // Apply the same credential boundary to every paginated download.
+        let origin = Url::parse(self.base)
+            .map_err(|_| crate::RestError::Invalid("base URL"))?
+            .origin();
+        if url.origin() == origin {
+            http.download(auth, url.clone(), self.headers).await
+        } else if url
+            .host_str()
+            .is_some_and(|host| self.spec.allowed_download_hosts.iter().any(|h| h == host))
+        {
+            http.request_stream_anonymous(url.clone())
+        } else {
+            Err(Response("cross-origin job download"))
+        }
     }
 
     async fn submit_and_poll(
@@ -229,23 +295,17 @@ impl Job<'_> {
                 return Err(Response("async job failed"));
             }
             if job.done_values.contains(&state) {
-                let counts = if job.format == AsyncDownloadFormat::Ndjson {
-                    Counts::parse(&status, job)?
-                } else {
-                    Counts::default()
-                };
+                let counts = Counts::parse(&status, job)?;
                 let url = match (&job.download_path, &job.download_url_path) {
                     (Some(path), None) => job_url(path)?,
                     (None, Some(key))
                         if job.allow_empty_download
                             && field(&status, key, true) == Some(&Value::Null) =>
                     {
-                        if job.format == AsyncDownloadFormat::Ndjson {
-                            if counts.objects != Some(0) {
-                                return Err(MISMATCH);
-                            }
-                            counts.verify(0, 0)?;
+                        if job.format == AsyncDownloadFormat::Ndjson && counts.objects != Some(0) {
+                            return Err(MISMATCH);
                         }
+                        counts.verify(0, 0)?;
                         return Ok(None);
                     }
                     (None, Some(key)) => download_url(&poll, &status, key)?,

@@ -1127,12 +1127,18 @@ async fn bulk_requires_exact_download_and_root_counts_before_applying_caps() {
 
 #[tokio::test]
 async fn counted_flat_download_checks_records_past_the_root_limit() {
-    for (count, success) in [(2, true), (3, false)] {
+    for (count, explicit, success) in [
+        (2, None, true),
+        (3, None, false),
+        (2, Some(2), true),
+        (2, Some(3), false),
+        (3, Some(2), false),
+    ] {
         let router = Router::new()
             .route(
                 "/api/jobs/42",
                 get(move || async move {
-                    Json(json!({"job":{"state":"done", "url":"/download", "objectCount":count}}))
+                    Json(json!({"job":{"state":"done", "url":"/download", "objectCount":count}, "exported":explicit}))
                 }),
             )
             .route("/download", get(|| async { "{\"id\":1}\n{\"id\":2}" }));
@@ -1141,6 +1147,7 @@ async fn counted_flat_download_checks_records_past_the_root_limit() {
         stream.max_records = Some(1);
         let job = stream.async_job.as_mut().unwrap();
         job.download_url_path = Some("job.url".into());
+        job.object_count_path = explicit.map(|_| "exported".into());
         let result = RestSourceExecutor::probe(&spec, &BTreeMap::new(), options()).await;
         if success {
             assert_eq!(result.unwrap().records_found, 1);
@@ -1152,6 +1159,139 @@ async fn counted_flat_download_checks_records_past_the_root_limit() {
                 ),
                 "{result:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn shopify_bulk_declares_both_poll_count_paths() {
+    let pack = archway_data_rest::generate_erd_pack("shopify_bulk").unwrap();
+    let job = pack.spec.streams[0].async_job.as_ref().unwrap();
+    assert_eq!(
+        job.object_count_path.as_deref(),
+        Some("data.node.objectCount")
+    );
+    assert_eq!(
+        job.root_object_count_path.as_deref(),
+        Some("data.node.rootObjectCount")
+    );
+}
+
+#[tokio::test]
+async fn explicit_counts_check_all_download_formats_before_record_caps() {
+    for (format, payload, roots) in [
+        ("json", r#"{"data":[{"id":1},{"id":2}]}"#, 2),
+        ("csv", "id\n1\n2\n", 2),
+        ("ndjson", "{\"id\":1}\n{\"id\":2,\"parent\":1}", 1),
+    ] {
+        for (counts, success) in [
+            (json!({"total":"2","roots":roots}), true),
+            (json!({"total":3,"roots":roots}), false),
+            (json!({"total":2,"roots":roots+1}), false),
+            (json!({"roots":roots}), false),
+            (json!({"total":2}), false),
+            (json!({"total":null,"roots":roots}), false),
+            (json!({"total":"2","roots":"-1"}), false),
+            (json!({"total":"18446744073709551616","roots":roots}), false),
+        ] {
+            let poll =
+                json!({"job":{"state":"done"}, "result":{"url":"/download", "stats":counts}});
+            let router = Router::new()
+                .route("/api/jobs/42", get(move || async move { Json(poll) }))
+                .route("/download", get(move || async move { payload }));
+            let mut spec = source(router, format).await;
+            let stream = &mut spec.streams[0];
+            stream.max_records = Some(1);
+            let job = stream.async_job.as_mut().unwrap();
+            job.object_count_path = Some("result.stats.total".into());
+            job.root_object_count_path = Some("result.stats.roots".into());
+            if format == "json" {
+                stream.records_path = "data".into();
+            } else if format == "ndjson" {
+                job.ndjson_parent_id_field = Some("parent".into());
+                stream.child_tables = serde_json::from_value(json!([{
+                    "name":"lines","array_path":"lines","primary_key":["id"],"parent_fk_column":"order_id"
+                }])).unwrap();
+            }
+            let result = RestSourceExecutor::probe(&spec, &BTreeMap::new(), options()).await;
+            if success {
+                assert_eq!(result.unwrap().records_found, roots);
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(RestError::Response("bulk object count mismatch"))
+                    ),
+                    "{format} {counts} {result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn counted_json_validates_the_entire_download_before_emitting_rows() {
+    const FIRST: &str = r#"{"data":[{"id":1}],"next":"/last"}"#;
+    const LAST: &str = r#"{"data":[{"id":2}]}"#;
+    let size = FIRST.len() + LAST.len();
+    let mismatch = Some("bulk object count mismatch");
+    for (expected, pages, bytes, error) in [
+        (2, 2, size, None),
+        (1, 2, size, mismatch),
+        (3, 2, size, mismatch),
+        (1, 1, size, mismatch),
+        (2, 2, size - 1, Some("response exceeds byte limit")),
+    ] {
+        let poll = json!({"job":{"state":"done"}, "result":{"url":"/first", "count":expected}});
+        let router = Router::new()
+            .route("/api/jobs/42", get(move || async move { Json(poll) }))
+            .route("/first", get(|| async { FIRST }))
+            .route("/last", get(|| async { LAST }));
+        let mut spec = source(router, "json").await;
+        let stream = &mut spec.streams[0];
+        stream.async_job.as_mut().unwrap().root_object_count_path = Some("result.count".into());
+        stream.records_path = "data".into();
+        stream.column_map.insert("id".into(), "id".into());
+        stream.projection = Some(archway_data_rest::ProjectionSpec { cursor_field: None });
+        stream.pagination = archway_data_rest::PaginationSpec::NextLink {
+            link_path: "next".into(),
+        };
+        stream.max_pages = pages;
+        let mut opts = options();
+        opts.max_async_download_bytes = bytes;
+        let result = RestSourceExecutor::probe(&spec, &BTreeMap::new(), opts).await;
+        if let Some(error) = error {
+            assert!(
+                matches!(result, Err(RestError::Response(reason)) if reason == error),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap().records_found, 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_zero_required_for_missing_download_even_for_buffered_formats() {
+    for (total, success) in [(0, true), (1, false)] {
+        let router = Router::new().route(
+            "/api/jobs/42",
+            get(move || async move {
+                Json(json!({"job":{"state":"done"}, "result":{"url":null, "total":total}}))
+            }),
+        );
+        let mut spec = source(router, "csv").await;
+        let job = spec.streams[0].async_job.as_mut().unwrap();
+        job.object_count_path = Some("result.total".into());
+        job.allow_empty_download = true;
+        let result = RestSourceExecutor::probe(&spec, &BTreeMap::new(), options()).await;
+        if success {
+            assert_eq!(result.unwrap().records_found, 0);
+        } else {
+            assert!(matches!(
+                result,
+                Err(RestError::Response("bulk object count mismatch"))
+            ));
         }
     }
 }

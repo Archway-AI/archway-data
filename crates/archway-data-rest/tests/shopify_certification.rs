@@ -948,6 +948,7 @@ fn sales_and_returns_follow_separate_periods_and_currencies() {
             "2026-02-03|USD|0.0000|-5.0000",
             "2026-02-04|USD|0.0000|-2.0000",
             "2026-02-10|CAD|-80.0000|-80.0000",
+            "2026-03-01|EUR|58.3125|65.3100",
             "2026-03-01|USD|45.0000|45.0000",
             "2026-03-03|USD|-18.0000|-18.0000",
             "2026-03-04|USD|0.0000|-5.0000",
@@ -977,7 +978,8 @@ fn sales_and_returns_follow_separate_periods_and_currencies() {
             "3|0.0000|50.0000",
             "4|0.0000|0.0000",
             "5|50.0000|0.0000",
-            "6|27.0000|0.0000"
+            "6|27.0000|0.0000",
+            "8|58.3125|0.0000"
         ]
     );
     assert_eq!(
@@ -987,6 +989,41 @@ fn sales_and_returns_follow_separate_periods_and_currencies() {
         FROM fct_daily_commerce WHERE event_date = '2026-03-03'"
         ),
         ["-2.0000|-1.0000|1.0000"]
+    );
+}
+
+#[test]
+fn tax_inclusive_exchange_books_the_replacement_in_its_own_period() {
+    let db = financial_ledger();
+    // Order 5 sold two units. One came back in February for a pricier replacement (8).
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT concat_ws('|', order_id, event_type, event_date, currency,
+                                 net_sales, taxes - tax_refunds, total_sales)
+             FROM fct_shopify_financial_events WHERE order_id IN (5, 8) ORDER BY event_at"
+        ),
+        [
+            "5|sale|2026-01-31|EUR|100.0000|12.0000|112.0000",
+            "5|refund|2026-02-02|EUR|-50.0000|-6.0000|-56.0000",
+            "8|sale|2026-03-01|EUR|58.3125|6.9975|65.3100",
+        ]
+    );
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT concat_ws('|', event_month, currency, sum(net_sales), sum(taxes), sum(total_sales))
+             FROM fct_daily_commerce WHERE currency IN ('EUR', 'USD')
+             GROUP BY event_month, currency ORDER BY event_month, currency"
+        ),
+        [
+            "2026-01-01|EUR|100.0000|12.0000|112.0000",
+            "2026-01-01|USD|100.0000|2.0000|107.0000",
+            "2026-02-01|EUR|-50.0000|-6.0000|-56.0000",
+            "2026-02-01|USD|-40.0000|-2.0000|-47.0000",
+            "2026-03-01|EUR|58.3125|6.9975|65.3100",
+            "2026-03-01|USD|27.0000|0.0000|20.7500",
+        ]
     );
 }
 

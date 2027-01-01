@@ -181,28 +181,31 @@ impl RestStreamSpec {
     }
 }
 
-// The loader deletes by UTC date while Google reports by the account or property's local
-// date, which runs from one day behind UTC (UTC-12) to one day ahead (UTC+14).
-//
-// Lower bound (guaranteed): GAQL `LAST_30_DAYS` and GA4 `30daysAgo`..`yesterday` cover local
-// days -30..-1. Ahead of UTC that starts at UTC day -29, so a 29-day cutoff never deletes an
-// older historical day that was not requested, in any time zone. At or west of UTC the local
-// day -30 is merged, not replaced.
-//
-// Upper bound (not bounded yet): the delete is `date >= cutoff` with no end date, so rows
-// dated on the local today or later, which the request excludes, are deleted too. They come
-// back once a later request covers them. An account-time-zone upper limit is not wired.
-const LOOKBACK_DAYS: u32 = 29;
+// Both APIs exclude the current account or property day.
 const ADS_DATE_RANGE: &str = "LAST_30_DAYS";
 const GA4_START_DATE: &str = "30daysAgo";
 
-fn report_window(lookback_days: u32, partition_columns: Vec<String>) -> ReplaceWindowSpec {
+fn report_window(partition_columns: Vec<String>) -> ReplaceWindowSpec {
     ReplaceWindowSpec {
         date_column: "date".into(),
-        lookback_days,
+        lookback_days: 30,
         partition_columns,
-        timezone: None,
-        exact_window_days: None,
+        timezone: Some("{{var.timezone}}".into()),
+        exact_window_days: Some(30),
+        include_today: false,
+    }
+}
+
+fn report_timezone(env: &str) -> SourceVarSpec {
+    SourceVarSpec {
+        env: env.into(),
+        required: false,
+        default: Some("UTC".into()),
+        example: Some("UTC".into()),
+        // Allow IANA names containing slashes. The window validates the zone.
+        format: VarFormat::HeaderValue,
+        normalizers: vec![VarNormalizer::Trim],
+        secret: false,
     }
 }
 
@@ -227,7 +230,7 @@ fn ad_stats() -> Vec<StreamBlueprint> {
             .cursor("date")
             .alias("_archway_pk", "_fivetran_id")
             .deletes(
-                "Replace the customer's rows dated on or after the UTC date 29 days ago with the GAQL LAST_30_DAYS result. Older rows merge.",
+                "Replace the customer's previous 30 complete local days with GAQL LAST_30_DAYS. An empty report clears only those dates.",
             );
         for (key, target) in [
             ("customer_id", "accounts.id"),
@@ -261,7 +264,7 @@ fn ad_stats() -> Vec<StreamBlueprint> {
             contract,
             row,
         );
-        report.spec.replace_window = Some(report_window(LOOKBACK_DAYS, vec!["customer_id".into()]));
+        report.spec.replace_window = Some(report_window(vec!["customer_id".into()]));
         report
     };
 
@@ -377,6 +380,7 @@ pub(super) fn google_ads() -> ErdBlueprint {
             ),
         ],
     )
+    .var("timezone", report_timezone("GOOGLE_ADS_TIMEZONE"))
     .var(
         "customer_id",
         SourceVarSpec {
@@ -428,7 +432,7 @@ fn ga4_report(
             .cursor("date")
             .alias("_archway_pk", "_fivetran_id")
             .deletes(
-                "Replace rows dated on or after the UTC date 29 days ago with the 30daysAgo..yesterday report. An empty report clears that window. Older rows merge.",
+                "Replace the property's previous 30 complete local days with 30daysAgo..yesterday. An empty report clears only those dates.",
             ),
         json!({
             "dimensionHeaders": headers(dimensions), "metricHeaders": headers(metrics),
@@ -447,7 +451,7 @@ fn ga4_report(
         page_size: 10_000,
         start_offset: 0,
     });
-    report.spec.replace_window = Some(report_window(LOOKBACK_DAYS, vec![]));
+    report.spec.replace_window = Some(report_window(vec![]));
     for (array, fields) in [("dimensionValues", dimensions), ("metricValues", metrics)] {
         for (index, &(_, column, ty, _)) in fields.iter().enumerate() {
             report
@@ -550,10 +554,11 @@ pub(super) fn ga4() -> ErdBlueprint {
             improvement(
                 "Silent gaps after inactivity",
                 "Fivetran temporarily skips a report after 30 days without data for a property.",
-                "Run all four reports on every sync and replace the previous 29 UTC days to pick up late events.",
+                "Run all four reports on every sync and replace the previous 30 complete property days to pick up late events.",
             ),
         ],
     )
+    .var("timezone", report_timezone("GA4_TIMEZONE"))
     .var(
         "property_id",
         SourceVarSpec {

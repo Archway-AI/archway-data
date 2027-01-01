@@ -157,6 +157,19 @@ elif package == "klaviyo":
     with duckdb.connect(os.environ["KLAVIYO_DUCKDB"], read_only=True) as db:
         check_values(
             db,
+            "campaign message and audience links",
+            """
+            select count(*) as links, count(distinct c.campaign_id) as campaigns,
+                   count(distinct m.id) as messages, count(distinct a.id) as audiences
+            from main_klaviyo.klaviyo__campaigns c
+            join klaviyo_fivetran.campaign_message m on m.campaign_id = c.campaign_id
+            join klaviyo_fivetran.campaign_audience a
+              on a.campaign_id = c.campaign_id and a.id = m.audience_id
+            """,
+            {"links": 2, "campaigns": 2, "messages": 2, "audiences": 2},
+        )
+        check_values(
+            db,
             "klaviyo__events",
             """
             select count(*) as row_count, count(distinct event_id) as events,
