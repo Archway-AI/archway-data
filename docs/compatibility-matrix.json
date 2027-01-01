@@ -9912,6 +9912,11 @@
               "declared": true
             },
             {
+              "name": "taxes_included",
+              "type": "boolean",
+              "declared": true
+            },
+            {
               "name": "test",
               "type": "boolean",
               "declared": true
@@ -10067,6 +10072,11 @@
               "name": "tags",
               "type": "json",
               "source": "tags"
+            },
+            {
+              "name": "taxes_included",
+              "type": "boolean",
+              "source": "taxes_included"
             },
             {
               "name": "test",
@@ -10473,6 +10483,11 @@
           },
           "columns": [
             {
+              "name": "current_quantity",
+              "type": "bigint",
+              "declared": true
+            },
+            {
               "name": "discount_allocations",
               "type": "json",
               "declared": true
@@ -10573,6 +10588,11 @@
               "name": "_fivetran_synced",
               "type": "varchar",
               "source": "_archway_extracted_at"
+            },
+            {
+              "name": "current_quantity",
+              "type": "bigint",
+              "source": "current_quantity"
             },
             {
               "name": "discount_allocations",
@@ -10965,8 +10985,8 @@
           ],
           "write_disposition": "merge",
           "history_mode": "current_state_only",
-          "delete_semantics": "Merge retains rows absent from later responses.",
-          "refresh": "Full read for every refunds row"
+          "delete_semantics": "Replace the child set whenever the parent is refreshed.",
+          "refresh": "Replace the rows of every refreshed parent"
         },
         {
           "table": "order_adjustments",
@@ -11049,8 +11069,8 @@
           ],
           "write_disposition": "merge",
           "history_mode": "current_state_only",
-          "delete_semantics": "Merge retains rows absent from later responses.",
-          "refresh": "Full read for every refunds row"
+          "delete_semantics": "Replace the child set whenever the parent is refreshed.",
+          "refresh": "Replace the rows of every refreshed parent"
         },
         {
           "table": "refund_shipping_lines",
@@ -11136,8 +11156,8 @@
           ],
           "write_disposition": "merge",
           "history_mode": "current_state_only",
-          "delete_semantics": "Merge retains rows absent from later responses.",
-          "refresh": "Full read for every refunds row"
+          "delete_semantics": "Replace the child set whenever the parent is refreshed.",
+          "refresh": "Replace the rows of every refreshed parent"
         },
         {
           "table": "customers",
@@ -12477,6 +12497,11 @@
               "declared": true
             },
             {
+              "name": "taxes_included",
+              "type": "boolean",
+              "declared": true
+            },
+            {
               "name": "test",
               "type": "boolean",
               "declared": true
@@ -12634,6 +12659,11 @@
               "source": "tags"
             },
             {
+              "name": "taxes_included",
+              "type": "boolean",
+              "source": "taxes_included"
+            },
+            {
               "name": "test",
               "type": "boolean",
               "source": "test"
@@ -12696,6 +12726,11 @@
             "order_id": "orders.id"
           },
           "columns": [
+            {
+              "name": "current_quantity",
+              "type": "bigint",
+              "declared": true
+            },
             {
               "name": "discount_allocations",
               "type": "json",
@@ -12804,6 +12839,11 @@
               "source": "_archway_extracted_at"
             },
             {
+              "name": "current_quantity",
+              "type": "bigint",
+              "source": "current_quantity"
+            },
+            {
               "name": "discount_allocations",
               "type": "json",
               "source": "discount_allocations"
@@ -12907,6 +12947,671 @@
           "write_disposition": "merge",
           "history_mode": "current_state_only",
           "delete_semantics": "Replace lines for each returned order. Reject incomplete line collections.",
+          "refresh": "Replace the positions of each returned orders row"
+        },
+        {
+          "table": "order_shipping_lines",
+          "compat_view": "order_shipping_line",
+          "derived_from": null,
+          "grain": "One shipping line per order",
+          "primary_key": [
+            "order_id",
+            "id"
+          ],
+          "foreign_keys": {
+            "order_id": "orders.id"
+          },
+          "columns": [
+            {
+              "name": "code",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "discounted_price",
+              "type": "decimal(18,4)",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "price",
+              "type": "decimal(18,4)",
+              "declared": true
+            },
+            {
+              "name": "source",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "tax_lines",
+              "type": "json",
+              "declared": true
+            },
+            {
+              "name": "title",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "order_id",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "_archway_array_index",
+              "type": "bigint",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "code",
+              "type": "varchar",
+              "source": "code"
+            },
+            {
+              "name": "discounted_price",
+              "type": "decimal(18,4)",
+              "source": "discounted_price"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "order_id",
+              "type": "bigint",
+              "source": "order_id"
+            },
+            {
+              "name": "price",
+              "type": "decimal(18,4)",
+              "source": "price"
+            },
+            {
+              "name": "source",
+              "type": "varchar",
+              "source": "source"
+            },
+            {
+              "name": "tax_lines",
+              "type": "json",
+              "source": "tax_lines"
+            },
+            {
+              "name": "title",
+              "type": "varchar",
+              "source": "title"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Replace the child set whenever the parent is refreshed.",
+          "refresh": "Replace the positions of each returned orders row"
+        },
+        {
+          "table": "transactions",
+          "compat_view": "transaction",
+          "derived_from": null,
+          "grain": "One payment transaction per order",
+          "primary_key": [
+            "order_id",
+            "id"
+          ],
+          "foreign_keys": {
+            "order_id": "orders.id"
+          },
+          "columns": [
+            {
+              "name": "amount",
+              "type": "decimal(18,4)",
+              "declared": true
+            },
+            {
+              "name": "currency",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "created_at",
+              "type": "timestamp with time zone",
+              "declared": true
+            },
+            {
+              "name": "error_code",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "gateway",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "kind",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "parent_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "processed_at",
+              "type": "timestamp with time zone",
+              "declared": true
+            },
+            {
+              "name": "status",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "test",
+              "type": "boolean",
+              "declared": true
+            },
+            {
+              "name": "order_id",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "_archway_array_index",
+              "type": "bigint",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "amount",
+              "type": "decimal(18,4)",
+              "source": "amount"
+            },
+            {
+              "name": "created_at",
+              "type": "timestamp with time zone",
+              "source": "created_at"
+            },
+            {
+              "name": "currency",
+              "type": "varchar",
+              "source": "currency"
+            },
+            {
+              "name": "error_code",
+              "type": "varchar",
+              "source": "error_code"
+            },
+            {
+              "name": "gateway",
+              "type": "varchar",
+              "source": "gateway"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "kind",
+              "type": "varchar",
+              "source": "kind"
+            },
+            {
+              "name": "order_id",
+              "type": "bigint",
+              "source": "order_id"
+            },
+            {
+              "name": "parent_id",
+              "type": "varchar",
+              "source": "parent_id"
+            },
+            {
+              "name": "processed_at",
+              "type": "timestamp with time zone",
+              "source": "processed_at"
+            },
+            {
+              "name": "status",
+              "type": "varchar",
+              "source": "status"
+            },
+            {
+              "name": "test",
+              "type": "boolean",
+              "source": "test"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Replace the child set whenever the parent is refreshed.",
+          "refresh": "Replace the positions of each returned orders row"
+        },
+        {
+          "table": "refunds",
+          "compat_view": "refund",
+          "derived_from": null,
+          "grain": "One refund issued on an order",
+          "primary_key": [
+            "order_id",
+            "id"
+          ],
+          "foreign_keys": {
+            "order_id": "orders.id"
+          },
+          "columns": [
+            {
+              "name": "created_at",
+              "type": "timestamp with time zone",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "note",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "processed_at",
+              "type": "timestamp with time zone",
+              "declared": true
+            },
+            {
+              "name": "total_refunded",
+              "type": "decimal(18,4)",
+              "declared": true
+            },
+            {
+              "name": "order_id",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "_archway_array_index",
+              "type": "bigint",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "created_at",
+              "type": "timestamp with time zone",
+              "source": "created_at"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "note",
+              "type": "varchar",
+              "source": "note"
+            },
+            {
+              "name": "order_id",
+              "type": "bigint",
+              "source": "order_id"
+            },
+            {
+              "name": "processed_at",
+              "type": "timestamp with time zone",
+              "source": "processed_at"
+            },
+            {
+              "name": "total_refunded",
+              "type": "decimal(18,4)",
+              "source": "total_refunded"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Replace the child set whenever the parent is refreshed.",
+          "refresh": "Replace the positions of each returned orders row"
+        },
+        {
+          "table": "order_line_refunds",
+          "compat_view": "order_line_refund",
+          "derived_from": null,
+          "grain": "One refunded line per refund",
+          "primary_key": [
+            "refund_id",
+            "id"
+          ],
+          "foreign_keys": {
+            "order_id": "orders.id",
+            "order_line_id": "order_line_items.id",
+            "refund_id": "refunds.id"
+          },
+          "columns": [
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "order_line_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "quantity",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "refund_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "restock_type",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "subtotal",
+              "type": "decimal(18,4)",
+              "declared": true
+            },
+            {
+              "name": "total_tax",
+              "type": "decimal(18,4)",
+              "declared": true
+            },
+            {
+              "name": "order_id",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "_archway_array_index",
+              "type": "bigint",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "order_id",
+              "type": "bigint",
+              "source": "order_id"
+            },
+            {
+              "name": "order_line_id",
+              "type": "varchar",
+              "source": "order_line_id"
+            },
+            {
+              "name": "quantity",
+              "type": "bigint",
+              "source": "quantity"
+            },
+            {
+              "name": "refund_id",
+              "type": "varchar",
+              "source": "refund_id"
+            },
+            {
+              "name": "restock_type",
+              "type": "varchar",
+              "source": "restock_type"
+            },
+            {
+              "name": "subtotal",
+              "type": "decimal(18,4)",
+              "source": "subtotal"
+            },
+            {
+              "name": "total_tax",
+              "type": "decimal(18,4)",
+              "source": "total_tax"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Replace the child set whenever the parent is refreshed.",
+          "refresh": "Replace the positions of each returned orders row"
+        },
+        {
+          "table": "order_adjustments",
+          "compat_view": "order_adjustment",
+          "derived_from": null,
+          "grain": "One adjustment per refund",
+          "primary_key": [
+            "refund_id",
+            "id"
+          ],
+          "foreign_keys": {
+            "order_id": "orders.id",
+            "refund_id": "refunds.id"
+          },
+          "columns": [
+            {
+              "name": "amount",
+              "type": "decimal(18,4)",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "reason",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "refund_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "tax_amount",
+              "type": "decimal(18,4)",
+              "declared": true
+            },
+            {
+              "name": "order_id",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "_archway_array_index",
+              "type": "bigint",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "amount",
+              "type": "decimal(18,4)",
+              "source": "amount"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "order_id",
+              "type": "bigint",
+              "source": "order_id"
+            },
+            {
+              "name": "reason",
+              "type": "varchar",
+              "source": "reason"
+            },
+            {
+              "name": "refund_id",
+              "type": "varchar",
+              "source": "refund_id"
+            },
+            {
+              "name": "tax_amount",
+              "type": "decimal(18,4)",
+              "source": "tax_amount"
+            },
+            {
+              "name": "kind",
+              "type": "varchar"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Replace the child set whenever the parent is refreshed.",
+          "refresh": "Replace the positions of each returned orders row"
+        },
+        {
+          "table": "refund_shipping_lines",
+          "compat_view": "refund_shipping_line",
+          "derived_from": null,
+          "grain": "One refunded shipping line per refund",
+          "primary_key": [
+            "refund_id",
+            "id"
+          ],
+          "foreign_keys": {
+            "order_id": "orders.id",
+            "refund_id": "refunds.id",
+            "shipping_line_id": "order_shipping_lines.id"
+          },
+          "columns": [
+            {
+              "name": "created_at",
+              "type": "timestamp with time zone",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "refund_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "shipping_line_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "subtotal",
+              "type": "decimal(18,4)",
+              "declared": true
+            },
+            {
+              "name": "total_tax",
+              "type": "decimal(18,4)",
+              "declared": true
+            },
+            {
+              "name": "order_id",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "_archway_array_index",
+              "type": "bigint",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "created_at",
+              "type": "timestamp with time zone",
+              "source": "created_at"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "order_id",
+              "type": "bigint",
+              "source": "order_id"
+            },
+            {
+              "name": "refund_id",
+              "type": "varchar",
+              "source": "refund_id"
+            },
+            {
+              "name": "shipping_line_id",
+              "type": "varchar",
+              "source": "shipping_line_id"
+            },
+            {
+              "name": "subtotal",
+              "type": "decimal(18,4)",
+              "source": "subtotal"
+            },
+            {
+              "name": "total_tax",
+              "type": "decimal(18,4)",
+              "source": "total_tax"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Replace the child set whenever the parent is refreshed.",
           "refresh": "Replace the positions of each returned orders row"
         }
       ],
