@@ -21,6 +21,8 @@ pub(crate) struct Job<'a> {
     pub spec: &'a AsyncJobSpec,
     pub headers: &'a BTreeMap<String, String>,
     pub base: &'a str,
+    /// Buffered (JSON and CSV) downloads keep the total request timeout.
+    pub request_timeout: Duration,
 }
 
 impl Job<'_> {
@@ -70,13 +72,25 @@ impl Job<'_> {
                     })
                     .await;
             }
-            let (headers, bytes) = http.request_bytes(request, &mut 0).await?;
+            // JSON and CSV exports share the async download cap, not the page cap. Their
+            // pagination (`next_link`) reads the body, so response headers are not needed.
+            let buffered = deadline.min(Instant::now() + self.request_timeout);
+            let download = http.request_stream(request, buffered, async |mut download| {
+                let mut bytes = Vec::new();
+                while let Some(chunk) = download.chunk().await? {
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(bytes)
+            });
+            let bytes = timeout_at(buffered, download)
+                .await
+                .map_err(|_| crate::RestError::Transport)??;
             let json = if self.spec.format == AsyncDownloadFormat::Csv {
                 csv(&bytes)?
             } else {
                 decode_json(&bytes)?
             };
-            Reply::extract(headers, json, &self.stream.records_path, true)
+            Reply::extract(Default::default(), json, &self.stream.records_path, true)
         })
         .await
         .map_err(|_| Response("async job timed out"))?

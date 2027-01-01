@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use archway_data_core::BackfillOrder;
 use archway_data_ledger::{
-    BackfillProgress, DEFAULT_PHASE, LEDGER_FILENAME, LedgerError, MetadataUpdate, RunRecord,
-    SyncLedger, SyncResult, plan_backfill_chunks,
+    BackfillCoverage, BackfillProgress, DEFAULT_PHASE, LEDGER_FILENAME, LedgerError,
+    MetadataUpdate, RunRecord, SyncLedger, SyncResult, plan_backfill_chunks,
 };
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use rusqlite::Connection;
@@ -649,4 +649,528 @@ fn count_runs_by_mode_groups_and_works_read_only() {
     assert_eq!(ledger.count_runs_by_mode().unwrap(), expected);
     let ro = SyncLedger::open_read_only(&root).unwrap();
     assert_eq!(ro.count_runs_by_mode().unwrap(), expected);
+}
+
+#[test]
+fn truncated_chunks_split_atomically_and_survive_reseeding() {
+    let (_d, root) = state_root();
+    let ledger = SyncLedger::open(&root).unwrap();
+    let name = "orders";
+    let plan =
+        plan_backfill_chunks(d(2025, 1, 1), d(2025, 1, 16), 8, BackfillOrder::OldestFirst).unwrap();
+    assert_eq!(
+        plan,
+        vec![
+            (d(2025, 1, 1), d(2025, 1, 8)),
+            (d(2025, 1, 9), d(2025, 1, 16))
+        ]
+    );
+    ledger
+        .seed_backfill_chunks(name, &plan, DEFAULT_PHASE)
+        .unwrap();
+    let wide = ledger
+        .claim_next_chunk(name, DEFAULT_PHASE)
+        .unwrap()
+        .unwrap();
+    assert_eq!(wide.chunk_start, "2025-01-01");
+
+    // Halves must exactly tile the claimed window.
+    for (a, b) in [
+        (
+            (d(2025, 1, 1), d(2025, 1, 3)),
+            (d(2025, 1, 5), d(2025, 1, 8)),
+        ),
+        (
+            (d(2025, 1, 2), d(2025, 1, 4)),
+            (d(2025, 1, 5), d(2025, 1, 8)),
+        ),
+        (
+            (d(2025, 1, 1), d(2025, 1, 4)),
+            (d(2025, 1, 5), d(2025, 1, 9)),
+        ),
+    ] {
+        assert!(matches!(
+            ledger.split_backfill_chunk(wide.id, a, b),
+            Err(LedgerError::InvalidArgument(_))
+        ));
+    }
+    ledger
+        .split_backfill_chunk(
+            wide.id,
+            (d(2025, 1, 1), d(2025, 1, 4)),
+            (d(2025, 1, 5), d(2025, 1, 8)),
+        )
+        .unwrap();
+    // A split tombstone is not work: progress counts only its halves.
+    let expect = |pending, completed| BackfillProgress {
+        total: 3,
+        pending,
+        completed,
+        ..Default::default()
+    };
+    assert_eq!(ledger.backfill_progress(name, None).unwrap(), expect(3, 0));
+    // Reseeding the same plan keeps the halves and never resurrects the wide chunk.
+    ledger
+        .seed_backfill_chunks(name, &plan, DEFAULT_PHASE)
+        .unwrap();
+    assert_eq!(ledger.backfill_progress(name, None).unwrap(), expect(3, 0));
+
+    let first = ledger
+        .claim_next_chunk(name, DEFAULT_PHASE)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            first.chunk_start.as_str(),
+            first.chunk_end.as_str(),
+            first.order_index
+        ),
+        ("2025-01-01", "2025-01-04", 0)
+    );
+    // Nested splits keep the ancestor's position ahead of later planned chunks.
+    ledger
+        .split_backfill_chunk(
+            first.id,
+            (d(2025, 1, 1), d(2025, 1, 2)),
+            (d(2025, 1, 3), d(2025, 1, 4)),
+        )
+        .unwrap();
+    assert!(
+        ledger
+            .split_backfill_chunk(
+                first.id,
+                (d(2025, 1, 1), d(2025, 1, 2)),
+                (d(2025, 1, 3), d(2025, 1, 4))
+            )
+            .is_err()
+    );
+    ledger
+        .seed_backfill_chunks(name, &plan, DEFAULT_PHASE)
+        .unwrap();
+    let mut order = Vec::new();
+    while let Some(chunk) = ledger.claim_next_chunk(name, DEFAULT_PHASE).unwrap() {
+        order.push(format!("{}..{}", chunk.chunk_start, chunk.chunk_end));
+        ledger.mark_chunk_completed::<&str>(chunk.id, &[]).unwrap();
+    }
+    assert_eq!(
+        order,
+        [
+            "2025-01-01..2025-01-02",
+            "2025-01-03..2025-01-04",
+            "2025-01-05..2025-01-08",
+            "2025-01-09..2025-01-16"
+        ]
+    );
+    assert_eq!(
+        ledger.backfill_progress(name, None).unwrap(),
+        BackfillProgress {
+            total: 4,
+            completed: 4,
+            ..Default::default()
+        }
+    );
+
+    // A replanned range drops stale split trees that no longer lie inside the plan.
+    let replanned = [(d(2025, 2, 1), d(2025, 2, 2))];
+    ledger
+        .seed_backfill_chunks(name, &replanned, DEFAULT_PHASE)
+        .unwrap();
+    let conn = Connection::open(root.join(LEDGER_FILENAME)).unwrap();
+    let splits: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM backfill_chunks WHERE status = 'split'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(splits, 0);
+}
+
+#[test]
+fn seeding_never_inserts_a_larger_window_over_existing_sub_chunks() {
+    let (_d, root) = state_root();
+    let ledger = SyncLedger::open(&root).unwrap();
+    let name = "orders";
+    let narrow = [
+        (d(2025, 1, 1), d(2025, 1, 4)),
+        (d(2025, 1, 5), d(2025, 1, 8)),
+    ];
+    ledger
+        .seed_backfill_chunks(name, &narrow, DEFAULT_PHASE)
+        .unwrap();
+    let before = ledger.backfill_progress(name, None).unwrap();
+    assert_eq!(before.total, 2);
+    // Split the first chunk, then reseed with one larger parent window covering the
+    // surviving sub-chunks: the parent must not be inserted on top of them.
+    let wide = (d(2025, 1, 1), d(2025, 1, 8));
+    let first = ledger
+        .claim_next_chunk(name, DEFAULT_PHASE)
+        .unwrap()
+        .unwrap();
+    ledger
+        .split_backfill_chunk(
+            first.id,
+            (d(2025, 1, 1), d(2025, 1, 2)),
+            (d(2025, 1, 3), d(2025, 1, 4)),
+        )
+        .unwrap();
+    ledger
+        .seed_backfill_chunks(name, &[wide], DEFAULT_PHASE)
+        .unwrap();
+    let conn = Connection::open(root.join(LEDGER_FILENAME)).unwrap();
+    let wide_rows: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM backfill_chunks WHERE chunk_start = '2025-01-01' AND chunk_end = '2025-01-08'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        wide_rows, 0,
+        "larger overlapping window must not be inserted"
+    );
+    // The days outside the split tombstone are still queued, so nothing is skipped.
+    let mut stmt = conn
+        .prepare(
+            "SELECT chunk_start, chunk_end, status FROM backfill_chunks ORDER BY chunk_start, chunk_end",
+        )
+        .unwrap();
+    let rows: Vec<(String, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let row = |a: &str, b: &str, s: &str| (a.to_owned(), b.to_owned(), s.to_owned());
+    assert_eq!(
+        rows,
+        [
+            row("2025-01-01", "2025-01-02", "pending"),
+            row("2025-01-01", "2025-01-04", "split"),
+            row("2025-01-03", "2025-01-04", "pending"),
+            row("2025-01-05", "2025-01-08", "pending"),
+        ]
+    );
+    assert_eq!(ledger.backfill_progress(name, None).unwrap().total, 3);
+}
+
+fn chunk_rows(root: &Path) -> Vec<(String, String, String)> {
+    let conn = Connection::open(root.join(LEDGER_FILENAME)).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT chunk_start, chunk_end, status FROM backfill_chunks \
+             ORDER BY chunk_start, chunk_end",
+        )
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn row(a: &str, b: &str, s: &str) -> (String, String, String) {
+    (a.to_owned(), b.to_owned(), s.to_owned())
+}
+
+#[test]
+fn replanning_a_split_range_never_requeues_completed_days() {
+    let (_d, root) = state_root();
+    let ledger = SyncLedger::open(&root).unwrap();
+    let name = "orders";
+    ledger
+        .seed_backfill_chunks(name, &[(d(2025, 1, 1), d(2025, 1, 4))], DEFAULT_PHASE)
+        .unwrap();
+    let wide = ledger
+        .claim_next_chunk(name, DEFAULT_PHASE)
+        .unwrap()
+        .unwrap();
+    ledger
+        .split_backfill_chunk(
+            wide.id,
+            (d(2025, 1, 1), d(2025, 1, 2)),
+            (d(2025, 1, 3), d(2025, 1, 4)),
+        )
+        .unwrap();
+    let first = ledger
+        .claim_next_chunk(name, DEFAULT_PHASE)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.chunk_start, "2025-01-01");
+    ledger.mark_chunk_completed::<&str>(first.id, &[]).unwrap();
+
+    // Replan Jan 1..4 as Jan 1..3 and Jan 4: completed Jan 1..2 must not be queued again.
+    let replanned = [
+        (d(2025, 1, 1), d(2025, 1, 3)),
+        (d(2025, 1, 4), d(2025, 1, 4)),
+    ];
+    ledger
+        .seed_backfill_chunks(name, &replanned, DEFAULT_PHASE)
+        .unwrap();
+    assert_eq!(
+        chunk_rows(&root),
+        [
+            row("2025-01-01", "2025-01-02", "completed"),
+            row("2025-01-03", "2025-01-03", "pending"),
+            row("2025-01-04", "2025-01-04", "pending"),
+        ]
+    );
+    let mut claimed = Vec::new();
+    while let Some(chunk) = ledger.claim_next_chunk(name, DEFAULT_PHASE).unwrap() {
+        claimed.push(format!("{}..{}", chunk.chunk_start, chunk.chunk_end));
+        ledger.mark_chunk_completed::<&str>(chunk.id, &[]).unwrap();
+    }
+    assert_eq!(
+        claimed,
+        ["2025-01-03..2025-01-03", "2025-01-04..2025-01-04"]
+    );
+    assert_eq!(
+        ledger
+            .backfill_coverage(name, DEFAULT_PHASE, d(2025, 1, 1), d(2025, 1, 4))
+            .unwrap(),
+        BackfillCoverage::Complete {
+            start: d(2025, 1, 1),
+            end: d(2025, 1, 4)
+        }
+    );
+    // Reseeding the finished plan queues nothing.
+    ledger
+        .seed_backfill_chunks(name, &replanned, DEFAULT_PHASE)
+        .unwrap();
+    assert_eq!(ledger.backfill_progress(name, None).unwrap().pending, 0);
+}
+
+#[test]
+fn a_completed_chunk_past_a_missing_day_never_counts_as_coverage() {
+    // Live cursor Jan 1; backfill Jan 2..4 newest first, one day per chunk.
+    let (_d, root) = state_root();
+    let ledger = SyncLedger::open(&root).unwrap();
+    let name = "shop";
+    let (start, end) = (d(2026, 1, 2), d(2026, 1, 4));
+    let plan = plan_backfill_chunks(start, end, 1, BackfillOrder::NewestFirst).unwrap();
+    ledger
+        .seed_backfill_chunks(name, &plan, DEFAULT_PHASE)
+        .unwrap();
+    assert_eq!(
+        ledger
+            .backfill_coverage(name, DEFAULT_PHASE, start, end)
+            .unwrap(),
+        BackfillCoverage::Outstanding { chunks: 3 }
+    );
+    // `--max-chunks 1` completes Jan 4 first.
+    let jan4 = ledger
+        .claim_next_chunk(name, DEFAULT_PHASE)
+        .unwrap()
+        .unwrap();
+    assert_eq!(jan4.chunk_start, "2026-01-04");
+    ledger.mark_chunk_completed::<&str>(jan4.id, &[]).unwrap();
+
+    // The end date shrinks to Jan 2: reseeding drops pending Jan 3, keeps completed Jan 4.
+    let short = plan_backfill_chunks(start, d(2026, 1, 2), 1, BackfillOrder::NewestFirst).unwrap();
+    ledger
+        .seed_backfill_chunks(name, &short, DEFAULT_PHASE)
+        .unwrap();
+    assert_eq!(
+        chunk_rows(&root),
+        [
+            row("2026-01-02", "2026-01-02", "pending"),
+            row("2026-01-04", "2026-01-04", "completed"),
+        ]
+    );
+    let jan2 = ledger
+        .claim_next_chunk(name, DEFAULT_PHASE)
+        .unwrap()
+        .unwrap();
+    ledger.mark_chunk_completed::<&str>(jan2.id, &[]).unwrap();
+
+    // Every chunk is complete (2/2), yet Jan 3 was never loaded: no promotion past it.
+    let progress = ledger.backfill_progress(name, None).unwrap();
+    assert_eq!((progress.completed, progress.total), (2, 2));
+    assert_eq!(
+        ledger
+            .backfill_coverage(name, DEFAULT_PHASE, start, d(2026, 1, 2))
+            .unwrap(),
+        BackfillCoverage::Gap {
+            from: d(2026, 1, 3),
+            to: d(2026, 1, 3)
+        }
+    );
+
+    // Widening the range back over Jan 3 queues only Jan 3 and then covers Jan 2..4.
+    ledger
+        .seed_backfill_chunks(name, &plan, DEFAULT_PHASE)
+        .unwrap();
+    let jan3 = ledger
+        .claim_next_chunk(name, DEFAULT_PHASE)
+        .unwrap()
+        .unwrap();
+    assert_eq!(jan3.chunk_start, "2026-01-03");
+    assert!(
+        ledger
+            .claim_next_chunk(name, DEFAULT_PHASE)
+            .unwrap()
+            .is_none()
+    );
+    ledger.mark_chunk_completed::<&str>(jan3.id, &[]).unwrap();
+    assert_eq!(
+        ledger
+            .backfill_coverage(name, DEFAULT_PHASE, start, end)
+            .unwrap(),
+        BackfillCoverage::Complete { start, end }
+    );
+    // A range that starts before every completed chunk is not covered either.
+    assert_eq!(
+        ledger
+            .backfill_coverage(name, DEFAULT_PHASE, d(2026, 1, 1), end)
+            .unwrap(),
+        BackfillCoverage::Gap {
+            from: d(2026, 1, 1),
+            to: d(2026, 1, 1)
+        }
+    );
+}
+
+#[test]
+fn an_inherited_pending_row_over_completed_days_is_replaced_by_its_uncovered_days() {
+    let (_d, root) = state_root();
+    let ledger = SyncLedger::open(&root).unwrap();
+    let name = "orders";
+    let plan = [(d(2025, 1, 1), d(2025, 1, 3))];
+    ledger
+        .seed_backfill_chunks(name, &[(d(2025, 1, 1), d(2025, 1, 2))], DEFAULT_PHASE)
+        .unwrap();
+    let done = ledger
+        .claim_next_chunk(name, DEFAULT_PHASE)
+        .unwrap()
+        .unwrap();
+    ledger.mark_chunk_completed::<&str>(done.id, &[]).unwrap();
+    // An older planner left a pending Jan 1..3 row (and a failed Jan 2..5 row) on top of
+    // completed Jan 1..2.
+    let conn = Connection::open(root.join(LEDGER_FILENAME)).unwrap();
+    for (start, end, status) in [
+        ("2025-01-01", "2025-01-03", "pending"),
+        ("2025-01-02", "2025-01-05", "failed"),
+    ] {
+        conn.execute(
+            "INSERT INTO backfill_chunks (connector_name, phase, chunk_start, chunk_end, \
+             order_index, status, attempts, updated_at_utc) \
+             VALUES (?, ?, ?, ?, 0, ?, 0, '2025-01-01T00:00:00+00:00')",
+            rusqlite::params![name, DEFAULT_PHASE, start, end, status],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    ledger
+        .seed_backfill_chunks(name, &plan, DEFAULT_PHASE)
+        .unwrap();
+    assert_eq!(
+        chunk_rows(&root),
+        [
+            row("2025-01-01", "2025-01-02", "completed"),
+            row("2025-01-03", "2025-01-03", "pending"),
+        ]
+    );
+    let mut claimed = Vec::new();
+    while let Some(chunk) = ledger.claim_next_chunk(name, DEFAULT_PHASE).unwrap() {
+        claimed.push(format!("{}..{}", chunk.chunk_start, chunk.chunk_end));
+        ledger.mark_chunk_completed::<&str>(chunk.id, &[]).unwrap();
+    }
+    assert_eq!(claimed, ["2025-01-03..2025-01-03"]);
+    assert_eq!(
+        ledger
+            .backfill_coverage(name, DEFAULT_PHASE, d(2025, 1, 1), d(2025, 1, 3))
+            .unwrap(),
+        BackfillCoverage::Complete {
+            start: d(2025, 1, 1),
+            end: d(2025, 1, 3)
+        }
+    );
+}
+
+#[test]
+fn a_pruned_split_child_requeues_its_uncovered_day() {
+    for stale_status in ["pending", "failed"] {
+        let (_d, root) = state_root();
+        let ledger = SyncLedger::open(&root).unwrap();
+        let name = "orders";
+        let plan = [(d(2025, 1, 1), d(2025, 1, 6))];
+        ledger
+            .seed_backfill_chunks(name, &plan, DEFAULT_PHASE)
+            .unwrap();
+        let wide = ledger
+            .claim_next_chunk(name, DEFAULT_PHASE)
+            .unwrap()
+            .unwrap();
+        ledger
+            .split_backfill_chunk(
+                wide.id,
+                (d(2025, 1, 1), d(2025, 1, 3)),
+                (d(2025, 1, 4), d(2025, 1, 6)),
+            )
+            .unwrap();
+        // Jan 1..2 was completed by an earlier plan while Jan 1..3 is still unstarted.
+        let conn = Connection::open(root.join(LEDGER_FILENAME)).unwrap();
+        conn.execute(
+            "UPDATE backfill_chunks SET status = ? \
+             WHERE chunk_start = '2025-01-01' AND chunk_end = '2025-01-03'",
+            [stale_status],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO backfill_chunks (connector_name, phase, chunk_start, chunk_end, \
+             order_index, status, attempts, updated_at_utc) \
+             VALUES (?, ?, '2025-01-01', '2025-01-02', 0, 'completed', 1, '2025-01-01T00:00:00Z')",
+            [name, DEFAULT_PHASE],
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(
+            chunk_rows(&root),
+            [
+                row("2025-01-01", "2025-01-02", "completed"),
+                row("2025-01-01", "2025-01-03", stale_status),
+                row("2025-01-01", "2025-01-06", "split"),
+                row("2025-01-04", "2025-01-06", "pending"),
+            ]
+        );
+
+        // Reseeding drops stale Jan 1..3 and queues only Jan 3, never Jan 1..2 or Jan 4..6.
+        ledger
+            .seed_backfill_chunks(name, &plan, DEFAULT_PHASE)
+            .unwrap();
+        let expected = [
+            row("2025-01-01", "2025-01-02", "completed"),
+            row("2025-01-01", "2025-01-06", "split"),
+            row("2025-01-03", "2025-01-03", "pending"),
+            row("2025-01-04", "2025-01-06", "pending"),
+        ];
+        assert_eq!(chunk_rows(&root), expected, "{stale_status}");
+        ledger
+            .seed_backfill_chunks(name, &plan, DEFAULT_PHASE)
+            .unwrap();
+        assert_eq!(chunk_rows(&root), expected, "reseeding is idempotent");
+
+        let mut claimed = Vec::new();
+        while let Some(chunk) = ledger.claim_next_chunk(name, DEFAULT_PHASE).unwrap() {
+            claimed.push(format!("{}..{}", chunk.chunk_start, chunk.chunk_end));
+            ledger.mark_chunk_completed::<&str>(chunk.id, &[]).unwrap();
+        }
+        claimed.sort();
+        assert_eq!(
+            claimed,
+            ["2025-01-03..2025-01-03", "2025-01-04..2025-01-06"]
+        );
+        assert_eq!(
+            ledger
+                .backfill_coverage(name, DEFAULT_PHASE, d(2025, 1, 1), d(2025, 1, 6))
+                .unwrap(),
+            BackfillCoverage::Complete {
+                start: d(2025, 1, 1),
+                end: d(2025, 1, 6)
+            }
+        );
+        ledger
+            .seed_backfill_chunks(name, &plan, DEFAULT_PHASE)
+            .unwrap();
+        assert_eq!(ledger.backfill_progress(name, None).unwrap().pending, 0);
+    }
 }

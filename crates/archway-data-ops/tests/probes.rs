@@ -422,3 +422,178 @@ async fn dlt_source_probe_runs_isolated_and_honours_fractional_timeout() {
     );
     assert_eq!(report.status, "probe_failed");
 }
+
+/// A native `shopify_bulk` source pointed at `url`, with an optional explicit probe.
+fn shopify_bulk_manifest(
+    root: &std::path::Path,
+    url: &str,
+    probe: Option<Value>,
+) -> (
+    archway_data_manifest::StoreManifest,
+    std::collections::HashMap<String, String>,
+) {
+    shopify_bulk_manifest_with(root, url, probe, |_| {})
+}
+
+fn shopify_bulk_manifest_with(
+    root: &std::path::Path,
+    url: &str,
+    probe: Option<Value>,
+    mutate: impl FnOnce(&mut Value),
+) -> (
+    archway_data_manifest::StoreManifest,
+    std::collections::HashMap<String, String>,
+) {
+    let mut spec = serde_json::to_value(
+        archway_data_rest::generate_erd_pack("shopify_bulk")
+            .unwrap()
+            .spec,
+    )
+    .unwrap();
+    // The built-in pack ships a GET probe; a hand-written spec may omit it.
+    spec["base_url"] = json!(url);
+    spec["auth"] = json!({"type": "bearer", "env": "SHOP_TOKEN"});
+    match probe {
+        Some(probe) => spec["probe"] = probe,
+        None => {
+            spec.as_object_mut().unwrap().remove("probe");
+        }
+    }
+    mutate(&mut spec);
+    let parsed: archway_data_rest::RestSourceSpec = serde_json::from_value(spec.clone()).unwrap();
+    std::fs::write(root.join("source.json"), spec.to_string()).unwrap();
+    let connector = json!({
+        "name":"shop", "kind":"rest_source", "spec_path":"source.json",
+        "dataset_name":"src_shop", "database_filename":"shop_raw.duckdb",
+        "schedule":{"interval_seconds":3600}
+    });
+    let mut doc = manifest_doc(root, vec![connector], json!({}));
+    doc.as_object_mut().unwrap().remove("default_venv_python");
+    let path = root.join("manifest.json");
+    std::fs::write(&path, doc.to_string()).unwrap();
+    let mut credentials = env(&[("ARCHWAY_ALLOW_LOOPBACK_HTTP", "1")]);
+    for name in parsed.all_env_names() {
+        credentials.insert(name.to_owned(), "example-value".to_owned());
+    }
+    (load_manifest(&path).unwrap(), credentials)
+}
+
+#[tokio::test]
+async fn async_job_source_without_a_probe_is_refused_before_any_request() {
+    let server = MockServer::start(|_| Reply::json(200, json!({"data": {}}))).await;
+    let (_tmp, root) = temp_root();
+    let (manifest, credentials) = shopify_bulk_manifest(&root, &server.url(), None);
+    assert!(
+        archway_data_rest::generate_erd_pack("shopify_bulk")
+            .unwrap()
+            .spec
+            .streams[0]
+            .async_job
+            .is_some()
+    );
+    for strict in [false, true] {
+        let report = connect_check(&manifest, &credentials, &live(strict))
+            .await
+            .unwrap();
+        assert_eq!(report.status, "probe_failed", "{:?}", report.to_value());
+        let probe = &report.connector("shop").unwrap()["probe"];
+        assert_eq!(probe["error"], "async_job_probe_unsafe");
+        assert_eq!(probe["readonly_verified"], false);
+    }
+    // No bulk-operation mutation, or anything else, ever reached the shop.
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn async_job_on_a_later_stream_without_a_probe_is_refused_before_any_request() {
+    let server = MockServer::start(|_| Reply::json(200, json!({"data": {}}))).await;
+    let (_tmp, root) = temp_root();
+    let (manifest, credentials) = shopify_bulk_manifest_with(&root, &server.url(), None, |spec| {
+        // Stream 0 becomes an ordinary GET stream; the async job moves to stream 1.
+        let streams = spec["streams"].as_array_mut().unwrap();
+        let plain = json!({
+            "name": "plain_first", "path": "/admin/api/2026-10/shop.json",
+            "method": "get", "records_path": "", "primary_key": ["id"],
+            "write_disposition": "merge", "pagination": {"type": "none"}
+        });
+        streams.insert(0, plain);
+    });
+    for strict in [false, true] {
+        let report = connect_check(&manifest, &credentials, &live(strict))
+            .await
+            .unwrap();
+        assert_eq!(report.status, "probe_failed", "{:?}", report.to_value());
+        let probe = &report.connector("shop").unwrap()["probe"];
+        assert_eq!(probe["error"], "async_job_probe_unsafe");
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn async_job_source_with_a_get_probe_checks_safely_without_claiming_readonly() {
+    let server = MockServer::start(|_| Reply::json(200, json!([{"id": 1}]))).await;
+    let (_tmp, root) = temp_root();
+    let probe = json!({"path": "/admin/api/2025-10/shop.json", "method": "get"});
+    let (manifest, credentials) = shopify_bulk_manifest(&root, &server.url(), Some(probe));
+    let report = connect_check(&manifest, &credentials, &live(false))
+        .await
+        .unwrap();
+    assert_eq!(report.status, "ok", "{:?}", report.to_value());
+    let probe = &report.connector("shop").unwrap()["probe"];
+    assert_eq!(probe["ok"], true);
+    assert_eq!(probe["records_found"], 1);
+    // The sync itself still submits a POST mutation, so it is never proven read-only.
+    assert_eq!(probe["readonly_verified"], false);
+    assert_eq!(probe["readonly_proven"], false);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert!(requests[0].path.starts_with("/admin/api/2025-10/shop.json"));
+}
+
+#[tokio::test]
+async fn async_download_cap_is_bounded_and_invalid_values_fail_before_probing() {
+    let defaults = archway_data_ops::NativeSpec::checked_rest_options(&env(&[])).unwrap();
+    assert_eq!(defaults.max_async_download_bytes, 1024 * 1024 * 1024);
+    let key = "ARCHWAY_REST_MAX_ASYNC_DOWNLOAD_BYTES";
+    for (value, expected) in [
+        ("1048576", Some(1 << 20)),
+        ("17179869184", Some(16 << 30)),
+        (" 2147483648 ", Some(2 << 30)),
+        ("1048575", None),
+        ("17179869185", None),
+        ("1GiB", None),
+        ("", None),
+    ] {
+        let parsed = archway_data_ops::NativeSpec::checked_rest_options(&env(&[(key, value)]));
+        assert_eq!(
+            parsed.as_ref().ok().map(|o| o.max_async_download_bytes),
+            expected,
+            "{value}"
+        );
+        if let Err(error) = parsed {
+            let message = error.to_string();
+            assert!(
+                message.contains(key) && !message.contains(value.trim()) || value.trim().is_empty()
+            );
+        }
+        // The infallible compatibility path keeps the default instead.
+        assert_eq!(
+            archway_data_ops::rest_options(&env(&[(key, value)])).max_async_download_bytes,
+            expected.unwrap_or(1024 * 1024 * 1024)
+        );
+    }
+    let server = MockServer::start(|_| Reply::json(200, json!([{"id": 1}]))).await;
+    let (_tmp, root) = temp_root();
+    let probe = json!({"path": "/admin/api/2025-10/shop.json", "method": "get"});
+    let (manifest, mut credentials) = shopify_bulk_manifest(&root, &server.url(), Some(probe));
+    credentials.insert(key.into(), "12".into());
+    let report = connect_check(&manifest, &credentials, &live(false))
+        .await
+        .unwrap();
+    assert_eq!(
+        report.connector("shop").unwrap()["probe"]["error"],
+        "invalid_async_download_cap"
+    );
+    assert!(server.requests().is_empty());
+}

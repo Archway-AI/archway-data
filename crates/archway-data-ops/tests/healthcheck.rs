@@ -325,3 +325,33 @@ fn healthcheck_is_fast() {
         started.elapsed()
     );
 }
+
+#[test]
+fn a_single_incomplete_sync_degrades_health_and_keeps_last_ok() {
+    let (_tmp, _root, manifest, ledger) = setup(two_connectors());
+    let now = Utc::now();
+    record(&ledger, "shop", "ok", now - Duration::minutes(10));
+    record(&ledger, "shop", "incomplete", now - Duration::minutes(5));
+    record(&ledger, "pay", "ok", now - Duration::minutes(5));
+    let state = ledger.get_connector_state("shop").unwrap().unwrap();
+    assert_eq!(state.consecutive_failures, 1);
+    assert!(state.initialized);
+    let (code, report) = healthcheck(&manifest, &opts(Some(3600), now));
+    assert_eq!(code, EXIT_UNHEALTHY, "{}", report.to_json_line());
+    assert_eq!(report.status, "degraded");
+    assert_eq!(
+        report.reasons,
+        vec!["shop: last sync incomplete (sync_truncated)".to_string()]
+    );
+    let rows = report.connectors.as_ref().unwrap();
+    assert_eq!(rows[0].last_sync_status.as_deref(), Some("incomplete"));
+    // Freshness still measures from the last complete sync, ten minutes ago.
+    assert!((rows[0].lag_seconds.unwrap() - 600.0).abs() < 2.0);
+    let doc: Value = serde_json::from_str(&report.to_json_line()).unwrap();
+    assert_eq!(doc["connectors"][0]["last_sync_status"], "incomplete");
+
+    // A complete sync clears the degradation.
+    record(&ledger, "shop", "ok", now - Duration::minutes(1));
+    let (code, report) = healthcheck(&manifest, &opts(Some(3600), now));
+    assert_eq!(code, EXIT_HEALTHY, "{}", report.to_json_line());
+}

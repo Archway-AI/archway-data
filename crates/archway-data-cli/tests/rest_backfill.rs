@@ -1,0 +1,924 @@
+#![forbid(unsafe_code)]
+//! Native `rest_source` date-window backfills against a loopback Shopify-like API:
+//! automatic bisection of truncated windows, convergence, and crash recovery.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use duckdb::Connection;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const MANIFEST: &str = "store-manifest.json";
+/// 2024-01-01T00:00:00Z .. 2024-03-31T23:59:59Z
+const EPOCH_START: i64 = 1_704_067_200;
+const SPAN_SECONDS: i64 = 91 * 86_400;
+const LINES_PER_ORDER: i64 = 2;
+
+fn cli(root: &Path, args: &[&str], code: i32) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_archway-data"))
+        .env_clear()
+        .current_dir(root)
+        .env("PATH", "")
+        .env("ARCHWAY_ALLOW_LOOPBACK_HTTP", "1")
+        .args(args)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "{args:?} {stdout} {stderr}"
+    );
+    serde_json::from_str(if stdout.is_empty() { &stderr } else { &stdout }).unwrap()
+}
+
+fn iso(epoch: i64) -> String {
+    chrono::DateTime::from_timestamp(epoch, 0)
+        .unwrap()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+}
+
+fn decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                out.push(u8::from_str_radix(&text[i + 1..i + 3], 16).unwrap());
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// A deterministic shop whose orders are spread evenly over Q1 2024.
+struct Shop {
+    orders: Vec<(i64, String)>,
+    /// Line-item requests for orders with an id at or above this value return 404.
+    fail_children_from: AtomicI64,
+    /// Serve every order after `updated_at_min`, like an API without an upper-bound filter.
+    ignore_upper_bound: AtomicBool,
+    requests: Mutex<Vec<(String, BTreeMap<String, String>)>>,
+}
+
+impl Shop {
+    fn evenly(count: i64) -> Self {
+        let step = SPAN_SECONDS / (count + 1);
+        Self::at((1..=count).map(|i| EPOCH_START + i * step))
+    }
+
+    fn at(times: impl Iterator<Item = i64>) -> Self {
+        Shop {
+            orders: times
+                .enumerate()
+                .map(|(i, t)| (1000 + i as i64, iso(t)))
+                .collect(),
+            fail_children_from: AtomicI64::new(i64::MAX),
+            ignore_upper_bound: AtomicBool::new(false),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn order(&self, id: i64, updated: &str) -> Value {
+        json!({
+            "id": id, "name": format!("#{id}"), "updated_at": updated,
+            "total_price": format!("{}.{:02}", id % 500, id % 100),
+            "financial_status": if id % 3 == 0 { "refunded" } else { "paid" },
+        })
+    }
+
+    fn respond(&self, path: &str, query: &BTreeMap<String, String>) -> (u16, Value) {
+        if path == "/admin/orders.json" {
+            let min = query.get("updated_at_min").map_or("", String::as_str);
+            let max = match query.get("updated_at_max") {
+                Some(max) if !self.ignore_upper_bound.load(Ordering::SeqCst) => max.as_str(),
+                _ => "~",
+            };
+            let limit: usize = query["limit"].parse().unwrap();
+            let page: usize = query["page"].parse().unwrap();
+            let rows: Vec<Value> = self
+                .orders
+                .iter()
+                .filter(|(_, t)| min <= t.as_str() && t.as_str() <= max)
+                .skip((page - 1) * limit)
+                .take(limit)
+                .map(|(id, t)| self.order(*id, t))
+                .collect();
+            return (200, json!({ "orders": rows }));
+        }
+        let id: i64 = path
+            .strip_prefix("/admin/orders/")
+            .and_then(|p| p.strip_suffix("/line_items.json"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        if id >= self.fail_children_from.load(Ordering::SeqCst) {
+            return (404, json!({"errors": "Not Found"}));
+        }
+        let lines: Vec<Value> = (1..=LINES_PER_ORDER)
+            .map(|n| json!({"id": id * 10 + n, "quantity": n, "sku": format!("SKU-{n}")}))
+            .collect();
+        (200, json!({ "line_items": lines }))
+    }
+
+    fn serve(self: &Arc<Self>) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let shop = Arc::clone(self);
+        thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { break };
+                let mut lines = BufReader::new(&socket).lines();
+                let Some(Ok(head)) = lines.next() else {
+                    continue;
+                };
+                while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+                let target = head.split(' ').nth(1).unwrap_or_default().to_owned();
+                let (path, raw) = target.split_once('?').unwrap_or((&target, ""));
+                let query: BTreeMap<String, String> = raw
+                    .split('&')
+                    .filter_map(|kv| kv.split_once('='))
+                    .map(|(k, v)| (decode(k), decode(v)))
+                    .collect();
+                let (status, body) = shop.respond(path, &query);
+                shop.requests.lock().unwrap().push((path.to_owned(), query));
+                let data = body.to_string();
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                    data.len()
+                );
+            }
+        });
+        url
+    }
+
+    fn take_requests(&self) -> Vec<(String, BTreeMap<String, String>)> {
+        std::mem::take(&mut self.requests.lock().unwrap())
+    }
+}
+
+fn project(url: &str, page_size: u32, max_pages: u32, backfill: Value) -> (TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    cli(&root, &["init", "--dir", "."], 0);
+    let spec = json!({
+        "schema": "archway.rest-source/2", "name": "shop", "base_url": url,
+        "streams": [
+            {"name": "orders", "path": "/admin/orders.json", "records_path": "orders",
+             "primary_key": ["id"], "write_disposition": "merge",
+             "incremental": {"cursor_field": "updated_at", "cursor_param": "updated_at_min",
+                             "cursor_format": "iso8601"},
+             "pagination": {"type": "page_number", "page_param": "page", "page_size_param": "limit",
+                            "page_size": page_size, "start_page": 1},
+             "max_pages": max_pages},
+            {"name": "order_line_items", "path": "/admin/orders/{order_id}/line_items.json",
+             "records_path": "line_items", "primary_key": ["id"], "write_disposition": "merge",
+             "parent_stream": {"stream": "orders", "parent_key": "id", "placeholder": "order_id",
+                               "inject_field": "order_id", "max_parents": 600}}
+        ]
+    });
+    fs::write(root.join("source.json"), spec.to_string()).unwrap();
+    let mut doc: Value = serde_json::from_slice(&fs::read(root.join(MANIFEST)).unwrap()).unwrap();
+    doc["connectors"] = json!([{
+        "name": "shop", "kind": "rest_source", "provider": "shopify", "spec_path": "source.json",
+        "dataset_name": "src_shop", "database_filename": "shop.duckdb",
+        "schedule": {"interval_seconds": 600}, "backfill": backfill
+    }]);
+    fs::write(root.join(MANIFEST), doc.to_string()).unwrap();
+    cli(&root, &["validate", "--manifest", MANIFEST], 0);
+    (tmp, root)
+}
+
+fn q1(chunk_days: u32, order: &str) -> Value {
+    json!({"enabled": true, "start_date": "2024-01-01", "end_date": "2024-03-31",
+           "chunk_days": chunk_days, "order": order})
+}
+
+fn db(root: &Path) -> Connection {
+    Connection::open(root.join("work/duckdb/shop.duckdb")).unwrap()
+}
+
+fn scalar(conn: &Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// Every loaded business column, in key order, without per-run extraction timestamps.
+fn dump(root: &Path) -> String {
+    let conn = db(root);
+    let mut out = String::new();
+    for (table, key) in [("orders", "id"), ("order_line_items", "id")] {
+        let sql = format!(
+            "SELECT to_json(t)::VARCHAR FROM (SELECT * EXCLUDE (_archway_extracted_at) \
+             FROM src_shop.{table}) t ORDER BY {key}"
+        );
+        let mut stmt = conn.prepare(&sql).unwrap();
+        for row in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+            out.push_str(&row.unwrap());
+            out.push('\n');
+        }
+    }
+    let cursors = "SELECT stream_name || '=' || coalesce(cursor_value, '') \
+                   FROM src_shop._archway_rest_state ORDER BY stream_name";
+    let mut stmt = conn.prepare(cursors).unwrap();
+    for row in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+        out.push_str(&row.unwrap());
+        out.push('\n');
+    }
+    out
+}
+
+/// `(chunk_start, chunk_end, status, attempts)` for every ledger chunk.
+fn chunks(root: &Path) -> Vec<(String, String, String, i64)> {
+    let conn = rusqlite::Connection::open_with_flags(
+        root.join("state")
+            .join(archway_data_ledger::LEDGER_FILENAME),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT chunk_start, chunk_end, status, attempts FROM backfill_chunks \
+             ORDER BY chunk_start, chunk_end",
+        )
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn order_windows(requests: &[(String, BTreeMap<String, String>)]) -> Vec<(String, String)> {
+    let mut windows: Vec<_> = requests
+        .iter()
+        .filter(|(path, q)| path == "/admin/orders.json" && q["page"] == "1")
+        .map(|(_, q)| (q["updated_at_min"].clone(), q["updated_at_max"].clone()))
+        .collect();
+    windows.dedup();
+    windows
+}
+
+#[test]
+fn wide_history_bisects_truncated_windows_and_loads_every_order_and_child() {
+    const ORDERS: i64 = 10_080;
+    let shop = Arc::new(Shop::evenly(ORDERS));
+    let url = shop.serve();
+    // About 111 orders a day against a 500-order window cap: 30-day chunks must bisect to
+    // four days before a window fits. Newest-first order proves older windows never
+    // move the incremental cursor backwards.
+    let (_tmp, root) = project(&url, 250, 2, q1(30, "newest_first"));
+    let result = cli(&root, &["backfill", "--manifest", MANIFEST], 0);
+    let row = &result["connectors"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["chunks_failed_this_run"], 0);
+    let split = row["chunks_split_this_run"].as_u64().unwrap();
+    let completed = row["chunks_completed_this_run"].as_u64().unwrap();
+    assert!(split >= 9, "{row}");
+    assert_eq!(row["progress"]["completed"], row["progress"]["total"]);
+    assert_eq!(row["progress"]["total"].as_u64(), Some(completed));
+
+    // Zero missed rows, zero duplicates, every child attached to its order.
+    let conn = db(&root);
+    assert_eq!(
+        scalar(&conn, "SELECT count(*) FROM src_shop.orders"),
+        ORDERS
+    );
+    assert_eq!(
+        scalar(&conn, "SELECT count(DISTINCT id) FROM src_shop.orders"),
+        ORDERS
+    );
+    assert_eq!(
+        scalar(&conn, "SELECT count(*) FROM src_shop.order_line_items"),
+        ORDERS * LINES_PER_ORDER
+    );
+    assert_eq!(
+        scalar(
+            &conn,
+            "SELECT count(*) FROM src_shop.orders o WHERE (SELECT count(*) \
+             FROM src_shop.order_line_items l WHERE l.order_id = o.id) <> 2"
+        ),
+        0
+    );
+    // The incremental cursor only moves forward: it ends at the newest order.
+    let cursor: String = conn
+        .query_row(
+            "SELECT cursor_value FROM src_shop._archway_rest_state WHERE stream_name = 'orders'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cursor, shop.orders.last().unwrap().1);
+    drop(conn);
+
+    // Every window was a bounded half-open day range, no window ran twice, and no chunk
+    // was retried.
+    let requests = shop.take_requests();
+    let windows = order_windows(&requests);
+    assert!(
+        windows
+            .iter()
+            .all(|(lo, hi)| lo.ends_with("T00:00:00Z") && hi.ends_with("T00:00:00Z") && lo < hi)
+    );
+    let mut unique = windows.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), windows.len());
+    assert_eq!(windows.len() as u64, split + completed);
+    let ledger = chunks(&root);
+    assert!(ledger.iter().all(|(_, _, _, attempts)| *attempts == 1));
+    assert_eq!(
+        ledger.iter().filter(|c| c.2 == "split").count() as u64,
+        split
+    );
+    // Truncated windows skip their child fan-out: each order's lines were fetched once.
+    let child_requests = requests
+        .iter()
+        .filter(|(path, _)| path.ends_with("/line_items.json"))
+        .count() as i64;
+    assert_eq!(child_requests, ORDERS);
+
+    // A rerun has nothing left to do.
+    let rerun = cli(&root, &["backfill", "--manifest", MANIFEST], 0);
+    assert_eq!(rerun["connectors"][0]["chunks_completed_this_run"], 0);
+    assert!(shop.take_requests().is_empty());
+}
+
+#[test]
+fn a_single_day_that_still_overflows_fails_closed_without_looping() {
+    // 120 orders on one day against a 100-order window cap can never fit.
+    let day = EPOCH_START + 4 * 86_400;
+    let shop = Arc::new(Shop::at((0..120).map(|i| day + i * 60)));
+    let url = shop.serve();
+    let backfill = json!({"enabled": true, "start_date": "2024-01-01", "end_date": "2024-01-08",
+                          "chunk_days": 8, "order": "oldest_first"});
+    let (_tmp, root) = project(&url, 50, 2, backfill);
+    for attempt in 1..=2 {
+        let result = cli(&root, &["backfill", "--manifest", MANIFEST], 1);
+        let row = &result["connectors"][0];
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["error"], "chunk_truncated");
+        let failed: Vec<_> = chunks(&root)
+            .into_iter()
+            .filter(|c| c.2 == "failed")
+            .collect();
+        assert_eq!(
+            failed,
+            [(
+                "2024-01-05".into(),
+                "2024-01-05".into(),
+                "failed".into(),
+                attempt
+            )]
+        );
+    }
+    // Days before the overflow completed; the bisection depth is bounded by log2(8).
+    let ledger = chunks(&root);
+    assert_eq!(ledger.iter().filter(|c| c.2 == "split").count(), 3);
+    assert!(
+        ledger
+            .iter()
+            .any(|c| c.0 == "2024-01-01" && c.2 == "completed")
+    );
+}
+
+#[test]
+fn interrupted_backfill_resumes_without_rerunning_completed_chunks() {
+    const ORDERS: i64 = 900;
+    let shop = Arc::new(Shop::evenly(ORDERS));
+    let url = shop.serve();
+    // This API ignores the upper bound: the window filter alone must drop later orders
+    // while pagination still walks the unfiltered pages.
+    shop.ignore_upper_bound.store(true, Ordering::SeqCst);
+    let (_tmp, root) = project(&url, 250, 10, q1(30, "oldest_first"));
+    let backfill = ["backfill", "--manifest", MANIFEST];
+
+    // Stop after the first chunk.
+    let first = cli(&root, &[&backfill[..], &["--max-chunks", "1"]].concat(), 0);
+    assert_eq!(first["connectors"][0]["chunks_completed_this_run"], 1);
+    let first_windows = order_windows(&shop.take_requests());
+    assert_eq!(
+        first_windows,
+        [("2024-01-01T00:00:00Z".into(), "2024-01-31T00:00:00Z".into())]
+    );
+
+    // Crash inside the last chunk: its orders land but a child request fails.
+    let march = shop
+        .orders
+        .iter()
+        .find(|(_, t)| t.as_str() >= "2024-03-01")
+        .unwrap()
+        .0;
+    shop.fail_children_from.store(march, Ordering::SeqCst);
+    let crashed = cli(&root, &backfill, 1);
+    let row = &crashed["connectors"][0];
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["chunks_completed_this_run"], 1);
+    assert!(
+        row["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("backfill_chunk_failed")
+    );
+    let windows = order_windows(&shop.take_requests());
+    assert!(!windows.contains(&first_windows[0]));
+
+    // Restart: only the failed chunk and the untouched last one run.
+    shop.fail_children_from.store(i64::MAX, Ordering::SeqCst);
+    let resumed = cli(&root, &backfill, 0);
+    assert_eq!(resumed["connectors"][0]["chunks_completed_this_run"], 2);
+    assert_eq!(
+        order_windows(&shop.take_requests()),
+        [
+            ("2024-03-01T00:00:00Z".into(), "2024-03-31T00:00:00Z".into()),
+            ("2024-03-31T00:00:00Z".into(), "2024-04-01T00:00:00Z".into())
+        ]
+    );
+    // 30-day chunks over Q1 2024: Jan 1-30, Jan 31-Feb 29, Mar 1-30, Mar 31.
+    let attempts: Vec<i64> = chunks(&root).into_iter().map(|c| c.3).collect();
+    assert_eq!(attempts, [1, 1, 2, 1]);
+    assert!(chunks(&root).iter().all(|c| c.2 == "completed"));
+
+    // A clean, uninterrupted backfill of the same shop produces identical tables and cursor.
+    let clean_shop = Arc::new(Shop::evenly(ORDERS));
+    let clean_url = clean_shop.serve();
+    let (_clean_tmp, clean_root) = project(&clean_url, 250, 10, q1(30, "oldest_first"));
+    let clean = cli(&clean_root, &backfill, 0);
+    assert_eq!(clean["connectors"][0]["chunks_completed_this_run"], 4);
+    let (resumed_dump, clean_dump) = (dump(&root), dump(&clean_root));
+    assert_eq!(
+        resumed_dump.lines().count() as i64,
+        ORDERS + ORDERS * LINES_PER_ORDER + 2
+    );
+    assert_eq!(resumed_dump, clean_dump);
+}
+
+fn cursor(root: &Path, stream: &str) -> Option<String> {
+    db(root)
+        .query_row(
+            "SELECT cursor_value FROM src_shop._archway_rest_state WHERE stream_name = ?",
+            [stream],
+            |r| r.get(0),
+        )
+        .ok()
+}
+
+/// Seed the raw database with a live incremental cursor, as a regular sync would leave it.
+fn seed_live_cursor(root: &Path, value: &str) {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let dir = root.join("work/duckdb");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    let path = dir.join("shop.duckdb");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE SCHEMA src_shop;
+         CREATE TABLE src_shop._archway_rest_state (
+           stream_name VARCHAR PRIMARY KEY, cursor_value VARCHAR,
+           updated_at_utc VARCHAR, rows_total BIGINT
+         )",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO src_shop._archway_rest_state VALUES ('orders', ?, 'seed', 0)",
+        [value],
+    )
+    .unwrap();
+    drop(conn);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn a_partial_backfill_never_moves_the_live_cursor_past_an_unfinished_chunk() {
+    // One order at noon on each day of January 2024.
+    let noon = |day: i64| EPOCH_START + day * 86_400 + 43_200;
+    let shop = Arc::new(Shop::at((0..31).map(noon)));
+    let url = shop.serve();
+    let backfill = json!({"enabled": true, "start_date": "2024-01-01", "end_date": "2024-01-31",
+                          "chunk_days": 1, "order": "newest_first"});
+    let (_tmp, root) = project(&url, 250, 10, backfill);
+    seed_live_cursor(&root, "2024-01-01T00:00:00Z");
+    let backfill = ["backfill", "--manifest", MANIFEST];
+
+    // Newest first: Jan 31 completes while Jan 1..30 are still pending.
+    let first = cli(&root, &[&backfill[..], &["--max-chunks", "1"]].concat(), 0);
+    assert_eq!(first["connectors"][0]["chunks_completed_this_run"], 1);
+    assert_eq!(
+        order_windows(&shop.take_requests()),
+        [("2024-01-31T00:00:00Z".into(), "2024-02-01T00:00:00Z".into())]
+    );
+    // The live cursor must not jump to Jan 31, or incremental syncs would skip Jan 2..30.
+    assert_eq!(
+        cursor(&root, "orders").as_deref(),
+        Some("2024-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        cursor(&root, "backfill:orders"),
+        Some(iso(noon(30))),
+        "the chunk's high-water mark is held for promotion"
+    );
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        1
+    );
+
+    // A few more chunks still leave a gap (Jan 2..27), so the cursor stays put.
+    let more = cli(&root, &[&backfill[..], &["--max-chunks", "3"]].concat(), 0);
+    assert_eq!(more["connectors"][0]["chunks_completed_this_run"], 3);
+    assert_eq!(
+        cursor(&root, "orders").as_deref(),
+        Some("2024-01-01T00:00:00Z")
+    );
+
+    // Once Jan 1..30 finish too, the live cursor advances to the newest loaded order.
+    let rest = cli(&root, &backfill, 0);
+    let row = &rest["connectors"][0];
+    assert_eq!(row["chunks_completed_this_run"], 27, "{row}");
+    assert_eq!(row["progress"]["completed"], 31);
+    assert_eq!(cursor(&root, "orders"), Some(iso(noon(30))));
+    assert_eq!(cursor(&root, "backfill:orders"), None);
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        31
+    );
+}
+
+#[test]
+fn a_crash_between_the_duckdb_commit_and_the_ledger_update_converges() {
+    const ORDERS: i64 = 300;
+    let shop = Arc::new(Shop::evenly(ORDERS));
+    let url = shop.serve();
+    let (_tmp, root) = project(&url, 250, 10, q1(30, "oldest_first"));
+    let backfill = ["backfill", "--manifest", MANIFEST];
+    let first = cli(&root, &[&backfill[..], &["--max-chunks", "1"]].concat(), 0);
+    assert_eq!(first["connectors"][0]["chunks_completed_this_run"], 1);
+    let loaded = scalar(&db(&root), "SELECT count(*) FROM src_shop.orders");
+    assert!(loaded > 0);
+
+    // The chunk's rows are committed to DuckDB, but the process died before SQLite
+    // recorded the chunk as completed: it is still `running`.
+    let ledger = rusqlite::Connection::open(
+        root.join("state")
+            .join(archway_data_ledger::LEDGER_FILENAME),
+    )
+    .unwrap();
+    let reset = ledger
+        .execute(
+            "UPDATE backfill_chunks SET status = 'running' WHERE chunk_start = '2024-01-01'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(reset, 1);
+    drop(ledger);
+
+    // The rerun reclaims the interrupted chunk, reloads it idempotently and finishes.
+    let resumed = cli(&root, &backfill, 0);
+    let row = &resumed["connectors"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["chunks_completed_this_run"], 4);
+    let ledger = chunks(&root);
+    assert!(ledger.iter().all(|c| c.2 == "completed"));
+    assert_eq!(ledger.iter().map(|c| c.3).collect::<Vec<_>>(), [2, 1, 1, 1]);
+    let conn = db(&root);
+    assert_eq!(
+        scalar(&conn, "SELECT count(DISTINCT id) FROM src_shop.orders"),
+        ORDERS
+    );
+    assert_eq!(
+        scalar(&conn, "SELECT count(*) FROM src_shop.orders"),
+        ORDERS
+    );
+    drop(conn);
+
+    // Identical to a clean, uninterrupted backfill.
+    let clean_shop = Arc::new(Shop::evenly(ORDERS));
+    let clean_url = clean_shop.serve();
+    let (_clean_tmp, clean_root) = project(&clean_url, 250, 10, q1(30, "oldest_first"));
+    cli(&clean_root, &backfill, 0);
+    assert_eq!(dump(&root), dump(&clean_root));
+}
+
+fn set_backfill(root: &Path, backfill: Value) {
+    let mut doc: Value = serde_json::from_slice(&fs::read(root.join(MANIFEST)).unwrap()).unwrap();
+    doc["connectors"][0]["backfill"] = backfill;
+    fs::write(root.join(MANIFEST), doc.to_string()).unwrap();
+}
+
+#[test]
+fn a_shortened_range_never_promotes_a_cursor_across_a_missing_day() {
+    let noon = |day: i64| EPOCH_START + day * 86_400 + 43_200;
+    // One order at noon on each of Jan 2, 3 and 4 2024.
+    let shop = Arc::new(Shop::at((1..4).map(noon)));
+    let url = shop.serve();
+    let range = |end: &str| {
+        json!({"enabled": true, "start_date": "2024-01-02", "end_date": end,
+               "chunk_days": 1, "order": "newest_first"})
+    };
+    let (_tmp, root) = project(&url, 250, 10, range("2024-01-04"));
+    seed_live_cursor(&root, "2024-01-01T00:00:00Z");
+    let backfill = ["backfill", "--manifest", MANIFEST];
+
+    // Jan 4 completes first.
+    let first = cli(&root, &[&backfill[..], &["--max-chunks", "1"]].concat(), 0);
+    assert_eq!(first["connectors"][0]["chunks_completed_this_run"], 1);
+    assert_eq!(cursor(&root, "backfill:orders"), Some(iso(noon(3))));
+
+    // The end date shrinks to Jan 2, dropping pending Jan 3 but keeping completed Jan 4.
+    set_backfill(&root, range("2024-01-02"));
+    let shortened = cli(&root, &backfill, 1);
+    let row = &shortened["connectors"][0];
+    assert_eq!(row["status"], "failed", "{row}");
+    assert_eq!(row["chunks_completed_this_run"], 1);
+    assert_eq!(row["progress"]["completed"], 2);
+    assert_eq!(row["progress"]["total"], 2);
+    let error = row["error"].as_str().unwrap();
+    assert!(
+        error
+            .starts_with("backfill_coverage_gap: no completed chunk covers 2024-01-03..2024-01-03"),
+        "{error}"
+    );
+    // Jan 4's cursor is never promoted over the unloaded Jan 3.
+    assert_eq!(
+        cursor(&root, "orders").as_deref(),
+        Some("2024-01-01T00:00:00Z")
+    );
+    assert_eq!(cursor(&root, "backfill:orders"), Some(iso(noon(3))));
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        2
+    );
+
+    // Restoring the range loads only Jan 3, then promotes.
+    shop.take_requests();
+    set_backfill(&root, range("2024-01-04"));
+    let restored = cli(&root, &backfill, 0);
+    assert_eq!(restored["connectors"][0]["chunks_completed_this_run"], 1);
+    assert_eq!(
+        order_windows(&shop.take_requests()),
+        [("2024-01-03T00:00:00Z".into(), "2024-01-04T00:00:00Z".into())]
+    );
+    assert_eq!(cursor(&root, "orders"), Some(iso(noon(3))));
+    assert_eq!(cursor(&root, "backfill:orders"), None);
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        3
+    );
+}
+
+#[test]
+fn the_daemon_finishes_an_interrupted_cursor_promotion() {
+    let noon = |day: i64| EPOCH_START + day * 86_400 + 43_200;
+    let shop = Arc::new(Shop::at((0..5).map(noon)));
+    let url = shop.serve();
+    let backfill = json!({"enabled": true, "start_date": "2024-01-01", "end_date": "2024-01-05",
+                          "chunk_days": 1, "order": "oldest_first"});
+    let (_tmp, root) = project(&url, 250, 10, backfill);
+    seed_live_cursor(&root, "2024-01-01T00:00:00Z");
+    let done = cli(&root, &["backfill", "--manifest", MANIFEST], 0);
+    assert_eq!(done["connectors"][0]["progress"]["completed"], 5);
+    assert_eq!(cursor(&root, "orders"), Some(iso(noon(4))));
+
+    // The process stopped after the last chunk but before promotion: every chunk is
+    // completed, the live cursor is still old, and the held cursor remains.
+    let conn = db(&root);
+    conn.execute_batch(&format!(
+        "UPDATE src_shop._archway_rest_state SET cursor_value = '2024-01-01T00:00:00Z' \
+         WHERE stream_name = 'orders';
+         INSERT INTO src_shop._archway_rest_state VALUES ('backfill:orders', '{}', 'seed', 0)",
+        iso(noon(4))
+    ))
+    .unwrap();
+    drop(conn);
+    // Keep the connector off the live-sync schedule so only the backfill path can act.
+    let ledger = rusqlite::Connection::open(
+        root.join("state")
+            .join(archway_data_ledger::LEDGER_FILENAME),
+    )
+    .unwrap();
+    ledger
+        .execute(
+            "UPDATE connector_state SET next_due_utc = '2999-01-01T00:00:00+00:00'",
+            [],
+        )
+        .unwrap();
+    drop(ledger);
+    shop.take_requests();
+
+    let daemon = cli(
+        &root,
+        &[
+            "daemon",
+            "--manifest",
+            MANIFEST,
+            "--max-ticks",
+            "1",
+            "--poll-interval",
+            "0",
+        ],
+        0,
+    );
+    let runs = daemon["runs"].as_array().unwrap();
+    assert!(
+        runs.iter()
+            .any(|r| r["mode"] == "backfill" && r["connectors_ok"] == 1),
+        "{daemon}"
+    );
+    assert!(shop.take_requests().is_empty(), "promotion reloads nothing");
+    assert_eq!(cursor(&root, "orders"), Some(iso(noon(4))));
+    assert_eq!(cursor(&root, "backfill:orders"), None);
+
+    // With nothing held, the daemon no longer selects the finished connector.
+    let idle = cli(
+        &root,
+        &[
+            "daemon",
+            "--manifest",
+            MANIFEST,
+            "--max-ticks",
+            "1",
+            "--poll-interval",
+            "0",
+        ],
+        0,
+    );
+    assert!(
+        idle["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["mode"] != "backfill"),
+        "{idle}"
+    );
+}
+
+#[test]
+fn a_held_cursor_from_a_pruned_failed_chunk_is_never_promoted() {
+    let noon = |day: i64| EPOCH_START + day * 86_400 + 43_200;
+    // One order at noon on each of Jan 2, 3 and 4 2024.
+    let shop = Arc::new(Shop::at((1..4).map(noon)));
+    let url = shop.serve();
+    let range = |end: &str| {
+        json!({"enabled": true, "start_date": "2024-01-02", "end_date": end,
+               "chunk_days": 1, "order": "newest_first"})
+    };
+    // 1. The live cursor is at Jan 1 and Jan 2..4 backfill newest first.
+    let (_tmp, root) = project(&url, 250, 10, range("2024-01-04"));
+    seed_live_cursor(&root, "2024-01-01T00:00:00Z");
+    let backfill = ["backfill", "--manifest", MANIFEST];
+
+    // 2. Jan 4 commits its held cursor to DuckDB...
+    let first = cli(&root, &[&backfill[..], &["--max-chunks", "1"]].concat(), 0);
+    assert_eq!(first["connectors"][0]["chunks_completed_this_run"], 1);
+    assert_eq!(cursor(&root, "backfill:orders"), Some(iso(noon(3))));
+    // 3. ...but SQLite never records it, and its reclaimed retry fails.
+    let ledger = rusqlite::Connection::open(
+        root.join("state")
+            .join(archway_data_ledger::LEDGER_FILENAME),
+    )
+    .unwrap();
+    let reset = ledger
+        .execute(
+            "UPDATE backfill_chunks SET status = 'failed' \
+             WHERE chunk_start = '2024-01-04'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(reset, 1);
+    drop(ledger);
+
+    // 4. The end date shrinks to Jan 2, pruning pending Jan 3 and failed Jan 4.
+    set_backfill(&root, range("2024-01-02"));
+    shop.take_requests();
+    // 5. Jan 2 completes, so the ledger alone reports complete coverage of Jan 2.
+    let shortened = cli(&root, &backfill, 1);
+    let row = &shortened["connectors"][0];
+    assert_eq!(
+        chunks(&root)
+            .into_iter()
+            .map(|c| (c.0, c.2))
+            .collect::<Vec<_>>(),
+        [("2024-01-02".to_owned(), "completed".to_owned())]
+    );
+    assert_eq!(
+        order_windows(&shop.take_requests()),
+        [("2024-01-02T00:00:00Z".into(), "2024-01-03T00:00:00Z".into())]
+    );
+    // 6. Promotion refuses: Jan 4's held cursor lies past Jan 2 and would skip Jan 3.
+    assert_eq!(row["status"], "failed", "{row}");
+    assert_eq!(row["chunks_completed_this_run"], 1);
+    let error = row["error"].as_str().unwrap();
+    assert!(error.starts_with("backfill_coverage_gap"), "{error}");
+    assert_eq!(
+        cursor(&root, "orders").as_deref(),
+        Some("2024-01-01T00:00:00Z")
+    );
+    assert_eq!(cursor(&root, "backfill:orders"), Some(iso(noon(3))));
+
+    // Widening the range back queues Jan 3 and Jan 4; then the held cursor is covered.
+    set_backfill(&root, range("2024-01-04"));
+    let restored = cli(&root, &backfill, 0);
+    let row = &restored["connectors"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["chunks_completed_this_run"], 2);
+    assert_eq!(cursor(&root, "orders"), Some(iso(noon(3))));
+    assert_eq!(cursor(&root, "backfill:orders"), None);
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        3
+    );
+}
+
+#[test]
+fn an_incremental_child_is_refused_before_credentials_or_the_raw_database() {
+    let shop = Arc::new(Shop::evenly(10));
+    let url = shop.serve();
+    let (_tmp, root) = project(&url, 250, 10, q1(30, "oldest_first"));
+    // The child stream gets its own incremental cursor, which windows cannot bound.
+    let spec_path = root.join("source.json");
+    let mut spec: Value = serde_json::from_slice(&fs::read(&spec_path).unwrap()).unwrap();
+    spec["streams"][1]["incremental"] = json!({"cursor_field": "updated_at",
+        "cursor_param": "updated_at_min", "cursor_format": "iso8601"});
+    fs::write(&spec_path, spec.to_string()).unwrap();
+    // The connector needs a credential the environment does not provide.
+    let mut doc: Value = serde_json::from_slice(&fs::read(root.join(MANIFEST)).unwrap()).unwrap();
+    doc["connectors"][0]["required_env"] = json!(["SHOP_TOKEN"]);
+    fs::write(root.join(MANIFEST), doc.to_string()).unwrap();
+    // An existing raw database.
+    seed_live_cursor(&root, "2024-01-01T00:00:00Z");
+    let raw_dir = root.join("work/duckdb");
+    let raw = raw_dir.join("shop.duckdb");
+    let listing = || {
+        let mut names: Vec<_> = fs::read_dir(&raw_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let (bytes, modified, files) = (
+        fs::read(&raw).unwrap(),
+        fs::metadata(&raw).unwrap().modified().unwrap(),
+        listing(),
+    );
+
+    let state = root.join("state");
+    let ledger = state.join(archway_data_ledger::LEDGER_FILENAME);
+    assert!(ledger.is_file(), "init created the ledger");
+    let state_files = || {
+        let mut files: Vec<(std::ffi::OsString, Vec<u8>)> = match fs::read_dir(&state) {
+            Ok(dir) => dir
+                .map(|e| e.unwrap())
+                .filter(|e| e.file_type().unwrap().is_file())
+                .map(|e| (e.file_name(), fs::read(e.path()).unwrap()))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        files.sort();
+        files
+    };
+    let before = state_files();
+
+    let out = cli(&root, &["backfill", "--manifest", MANIFEST], 2);
+    assert_eq!(out["status"], "error", "{out}");
+    let error = out["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("shop: backfill_spec_invalid")
+            && error.contains("child stream with its own incremental cursor"),
+        "{error}"
+    );
+    assert!(
+        !out.to_string().contains("missing source credentials"),
+        "{out}"
+    );
+    assert!(shop.take_requests().is_empty());
+    assert_eq!(fs::read(&raw).unwrap(), bytes);
+    assert_eq!(fs::metadata(&raw).unwrap().modified().unwrap(), modified);
+    assert_eq!(listing(), files, "no WAL or lock file was created");
+    assert_eq!(
+        state_files(),
+        before,
+        "ledger, WAL and lock bytes are unchanged"
+    );
+}

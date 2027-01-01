@@ -24,7 +24,7 @@ const MAX_BYTES: usize = 1024 * 1024;
 
 #[derive(clap::Args)]
 #[command(
-    after_help = "Example: archway-data migrate --from fivetran --input sources.yml --output-dir ./project\n\nUse strict JSON or one YAML document with maps, lists and quoted or plain values. YAML anchors, aliases and tags are unsupported. Only connector types are imported. Review the generated specs and disabled connectors before syncing."
+    after_help = "Example: archway-data migrate --from fivetran --input sources.yml --output-dir ./project\n         archway-data migrate --from fivetran --input connectors.json --assess --format text\n\nUse strict JSON or one YAML document with maps, lists and quoted or plain values. YAML anchors, aliases and tags are unsupported. Only connector types are imported. Review the generated specs and disabled connectors before syncing."
 )]
 pub struct Args {
     #[arg(long, value_parser = ["airbyte", "fivetran"])]
@@ -33,11 +33,24 @@ pub struct Args {
     #[arg(long, alias = "input-file")]
     input: PathBuf,
     /// Project directory. Existing directories must be empty unless --force is used.
-    #[arg(long)]
-    output_dir: PathBuf,
+    #[arg(long, required_unless_present = "assess")]
+    output_dir: Option<PathBuf>,
     /// Replace generated files without removing unrelated files.
     #[arg(long)]
     force: bool,
+    /// Print a read-only migration readiness assessment and write no files.
+    #[arg(long, conflicts_with_all = ["output_dir", "force"])]
+    assess: bool,
+    /// Assessment output format.
+    #[arg(long, value_parser = ["json", "text"], default_value = "json", requires = "assess")]
+    format: String,
+}
+
+impl Args {
+    /// Whether the report should be printed as plain text.
+    pub fn text(&self) -> bool {
+        self.format == "text"
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -194,6 +207,16 @@ fn identify(item: &Value) -> Result<Source> {
 }
 
 fn inventory(args: &Args) -> Result<(Vec<Source>, usize)> {
+    let (doc, count) = document(args)?;
+    let sources = entries(&doc, &args.from)?
+        .iter()
+        .map(|item| classify(&doc, item))
+        .collect::<Result<_>>()?;
+    Ok((sources, count))
+}
+
+/// The export with every secret-like field nulled, and how many fields were nulled.
+fn document(args: &Args) -> Result<(Value, usize)> {
     let bytes = read_regular_file_bounded(&args.input, MAX_BYTES)
         .map_err(|_| "expected a regular export file of at most 1 MiB")?;
     let text = std::str::from_utf8(&bytes).map_err(|_| "expected UTF-8 export")?;
@@ -203,7 +226,11 @@ fn inventory(args: &Args) -> Result<(Vec<Source>, usize)> {
         yaml::parse(text)?
     };
     let count = scrub_fields(&mut doc);
-    let paths: &[&str] = match args.from.as_str() {
+    Ok((doc, count))
+}
+
+fn entries<'d>(doc: &'d Value, from: &str) -> Result<&'d [Value]> {
+    let paths: &[&str] = match from {
         "airbyte" => &[
             "/connections",
             "/connection",
@@ -223,7 +250,7 @@ fn inventory(args: &Args) -> Result<(Vec<Source>, usize)> {
     let entries = paths
         .iter()
         .find_map(|path| doc.pointer(path))
-        .unwrap_or(&doc);
+        .unwrap_or(doc);
     let items = match entries {
         Value::Array(items) => items.as_slice(),
         Value::Object(_) => std::slice::from_ref(entries),
@@ -232,25 +259,25 @@ fn inventory(args: &Args) -> Result<(Vec<Source>, usize)> {
     if !(1..=64).contains(&items.len()) {
         return Err("expected 1 to 64 connectors");
     }
-    let mut sources = Vec::new();
-    for item in items {
-        let reference = source_id(item).and_then(|id| {
-            doc.get("sources")?
-                .as_array()?
-                .iter()
-                .find(|s| source_id(s) == Some(id))
-        });
-        let nested = item
-            .get("source")
-            .or(reference)
-            .and_then(|s| identify(s).ok());
-        sources.push(match nested {
-            Some(Source::Stub) => identify(item).unwrap_or(Source::Stub),
-            Some(template) => template,
-            None => identify(item)?,
-        });
-    }
-    Ok((sources, count))
+    Ok(items)
+}
+
+fn classify(doc: &Value, item: &Value) -> Result<Source> {
+    let reference = source_id(item).and_then(|id| {
+        doc.get("sources")?
+            .as_array()?
+            .iter()
+            .find(|s| source_id(s) == Some(id))
+    });
+    let nested = item
+        .get("source")
+        .or(reference)
+        .and_then(|s| identify(s).ok());
+    Ok(match nested {
+        Some(Source::Stub) => identify(item).unwrap_or(Source::Stub),
+        Some(template) => template,
+        None => identify(item)?,
+    })
 }
 
 // Use synthetic account settings. The manifest validator enforces canonical
@@ -361,9 +388,16 @@ fn directory(path: &Path) -> Result<()> {
 
 pub fn run(args: Args) -> Result<Value> {
     safe_path(&args.input)?;
+    if args.assess {
+        return assess::report(&args);
+    }
     let (sources, scrubbed) = inventory(&args)?;
-    directory(&args.output_dir)?;
-    let root = args.output_dir.canonicalize().map_err(|_| IO_ERROR)?;
+    let output_dir = args
+        .output_dir
+        .as_deref()
+        .ok_or("--output-dir is required")?;
+    directory(output_dir)?;
+    let root = output_dir.canonicalize().map_err(|_| IO_ERROR)?;
     if root.to_str().is_none() {
         return Err("the project directory must have a UTF-8 path");
     }
@@ -562,6 +596,456 @@ fn install(input: &Path, root: &Path, dir: &Path, files: Vec<String>) -> Result<
     Ok(())
 }
 
+/// A read-only readiness report for moving an export to archway-data. It reads only the
+/// input file and reports identifier-shaped names; any other user text is counted, never
+/// echoed.
+mod assess {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use archway_data_rest::{
+        HttpMethod, ProjectPack, RestStreamSpec, SOURCE_SCHEMA_V2, project_pack,
+    };
+    use serde_json::{Value, json};
+
+    use super::{Args, Result, Source, classify, document, entries};
+
+    const SCHEMA: &str = "archway.migration-assessment/1";
+
+    /// Keep source-defined names such as `order_line`; count anything else.
+    fn identifier(text: &str) -> Option<&str> {
+        let first = text.chars().next()?;
+        (text.len() <= 64
+            && (first.is_ascii_alphabetic() || first == '_')
+            && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then_some(text)
+    }
+
+    #[derive(Default)]
+    struct Tables {
+        /// `schema.table` (or `table` without a schema), so equal names never collapse.
+        enabled: Vec<String>,
+        excluded: Vec<String>,
+        /// `(schema, table)` pairs; the same table name in two schemas is two tables.
+        enabled_pairs: BTreeSet<(String, String)>,
+        excluded_pairs: BTreeSet<(String, String)>,
+        unnamed_enabled: usize,
+        unnamed_excluded: usize,
+        schemas_enabled: Vec<String>,
+        schemas_excluded: Vec<String>,
+        modes: BTreeMap<&'static str, usize>,
+    }
+
+    impl Tables {
+        fn add(&mut self, schema: &str, name: &str, enabled: bool, mode: Option<&str>) {
+            let qualified = match (schema, identifier(name)) {
+                (_, None) => None,
+                ("", Some(n)) => Some(n.to_owned()),
+                (schema, Some(n)) => identifier(schema).map(|s| format!("{s}.{n}")),
+            };
+            match (qualified, enabled) {
+                (Some(q), true) => {
+                    if !self
+                        .enabled_pairs
+                        .insert((schema.to_owned(), name.to_owned()))
+                    {
+                        return;
+                    }
+                    self.enabled.push(q);
+                }
+                (Some(q), false) => {
+                    if !self
+                        .excluded_pairs
+                        .insert((schema.to_owned(), name.to_owned()))
+                    {
+                        return;
+                    }
+                    self.excluded.push(q);
+                }
+                (None, true) => self.unnamed_enabled += 1,
+                (None, false) => self.unnamed_excluded += 1,
+            }
+            if !enabled {
+                return;
+            }
+            let mode = match mode.map(str::to_ascii_uppercase).as_deref() {
+                Some("HISTORY") => "history",
+                Some("LIVE") => "live",
+                _ => "soft_delete",
+            };
+            *self.modes.entry(mode).or_default() += 1;
+        }
+
+        fn enabled_of(value: &Value) -> bool {
+            value
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        }
+
+        // Fivetran schema config: {"schemas": {schema: {"enabled", "tables": {table: {...}}}}}
+        // and dbt sources.yml: {"tables": [{"name": table}]}.
+        fn collect(item: &Value) -> Self {
+            let mut out = Self::default();
+            let schemas = ["/schemas", "/schema_config/schemas", "/config/schemas"]
+                .iter()
+                .find_map(|path| item.pointer(path).and_then(Value::as_object));
+            for (schema, config) in schemas.into_iter().flatten() {
+                let enabled = Self::enabled_of(config);
+                if let Some(name) = identifier(schema) {
+                    if enabled {
+                        out.schemas_enabled.push(name.to_owned());
+                    } else {
+                        out.schemas_excluded.push(name.to_owned());
+                    }
+                }
+                for (table, spec) in config
+                    .get("tables")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                {
+                    let mode = spec.get("sync_mode").and_then(Value::as_str);
+                    out.add(schema, table, enabled && Self::enabled_of(spec), mode);
+                }
+            }
+            for table in item
+                .get("tables")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(name) = table.get("name").and_then(Value::as_str) {
+                    out.add("", name, Self::enabled_of(table), None);
+                }
+            }
+            for list in [
+                &mut out.enabled,
+                &mut out.excluded,
+                &mut out.schemas_enabled,
+                &mut out.schemas_excluded,
+            ] {
+                list.sort();
+                list.dedup();
+            }
+            out
+        }
+
+        fn enabled_count(&self) -> usize {
+            self.enabled_pairs.len() + self.unnamed_enabled
+        }
+
+        fn excluded_count(&self) -> usize {
+            self.excluded_pairs.len() + self.unnamed_excluded
+        }
+    }
+
+    fn deletion_semantics(source: Source) -> &'static str {
+        match source {
+            Source::Rest("shopify" | "shopify_bulk") => {
+                "Orders and products merge by id. Deleted products and cancelled orders stay as rows; Fivetran's _fivetran_deleted flag has no equivalent, so filter parity queries on status instead."
+            }
+            Source::Rest("stripe") => {
+                "Stripe objects merge by id. Stripe deletes few objects, and deleted customers stay in raw tables until a full re-sync; compare on _fivetran_deleted = false."
+            }
+            Source::Rest(_) => {
+                "Streams merge by primary key. Rows deleted at the source stay until a full re-sync, where Fivetran soft-deletes them with _fivetran_deleted. Compare parity on _fivetran_deleted = false."
+            }
+            Source::Sql("postgres") => {
+                "PostgreSQL snapshots merge by key and retain keys absent from the snapshot, so hard deletes are not removed. Logical-replication CDC propagates hard deletes; use CDC where Fivetran used soft deletes."
+            }
+            Source::Sql(_) => {
+                "MySQL snapshots merge by key and retain keys absent from the snapshot, so hard deletes are not removed and are not soft-deleted either."
+            }
+            Source::Package(_) => {
+                "The dlt adapter decides delete handling per resource. Verify it against _fivetran_deleted before cutover."
+            }
+            Source::Stub => {
+                "No native connector. Define primary keys and a delete strategy in a custom rest_source or dlt_source."
+            }
+        }
+    }
+
+    /// The connector's built-in native pack, if it has one.
+    fn native_pack(source: Source) -> Option<ProjectPack> {
+        match source {
+            Source::Rest(provider) => project_pack(provider, "assess_probe").ok(),
+            _ => None,
+        }
+    }
+
+    const SCD2_INITIALIZATION: &str = "Switching an already-populated merge table to scd2 leaves its existing rows with NULL history metadata, so unchanged rows drop out of active-row views: backfill that metadata, or load scd2 streams into a fresh table (or re-sync) instead.";
+
+    fn history(source: Source, tables: &Tables) -> String {
+        let n = tables.modes.get("history").copied().unwrap_or(0);
+        let pack = native_pack(source);
+        let v2 = pack.is_some_and(|p| p.spec.schema == SOURCE_SCHEMA_V2);
+        match (n, source) {
+            (0, _) => "No Fivetran history-mode tables. Merge disposition matches.".to_owned(),
+            (_, Source::Rest(_)) if v2 && !backfill(source).is_null() => {
+                format!(
+                    "{n} history-mode table(s): chunked backfill supports only merge and insert_only, so backfill first and set write_disposition \"scd2\" on the matching streams only after the backfill completes. Row versions start from that point. {SCD2_INITIALIZATION}"
+                )
+            }
+            (_, Source::Rest(_)) if v2 => {
+                format!(
+                    "{n} history-mode table(s): set write_disposition \"scd2\" on the matching streams. This pack has no incremental root stream and so no chunked backfill, so row versions start from the first sync with scd2 enabled. {SCD2_INITIALIZATION}"
+                )
+            }
+            (_, Source::Rest(_)) => format!(
+                "{n} history-mode table(s): this connector's native pack uses archway.rest-source/1, which rejects write_disposition \"scd2\". Port the source to archway.rest-source/2 before enabling scd2, snapshot the raw tables, or keep Fivetran for those tables. {SCD2_INITIALIZATION}"
+            ),
+            _ => format!(
+                "{n} history-mode table(s): this connector has no native SCD2 mode. Snapshot the raw tables or keep Fivetran for those tables."
+            ),
+        }
+    }
+
+    /// How to run the live connectivity probe, derived from the built-in pack the way
+    /// `connect --live-probe` decides. An async-job pack without an explicit probe is refused
+    /// (`async_job_probe_unsafe`) because probing would start a real export job.
+    /// `--require-readonly` refuses any non-GET request (GraphQL, bulk-export POSTs), so
+    /// only GET-only REST sources and SQL sources get it; the others must verify read-only
+    /// scopes with the provider.
+    fn live_probe(source: Source) -> Value {
+        const STRICT: &str = "connect --live-probe --require-readonly";
+        const SCOPES: &str = "connect --live-probe (without --require-readonly, which refuses this source's POST/GraphQL requests before sending them), then confirm the credential has only read-only scopes in the provider's admin console";
+        const ASYNC: &str = "connect --live-probe refuses this source with async_job_probe_unsafe: its async export job has no explicit probe, and probing would start a real export. Add an explicit probe to the spec before probing, and meanwhile confirm the credential has only read-only scopes in the provider's admin console";
+        match source {
+            Source::Sql(_) => json!(STRICT),
+            Source::Rest(_) => {
+                let Some(pack) = native_pack(source) else {
+                    return json!(SCOPES);
+                };
+                let spec = &pack.spec;
+                if spec.probe.is_none() && spec.streams.iter().any(|s| s.async_job.is_some()) {
+                    return json!(ASYNC);
+                }
+                let effective = |s: &RestStreamSpec| {
+                    s.async_job
+                        .as_ref()
+                        .map_or(s.method, |job| job.submit_method)
+                };
+                let get_only = spec
+                    .probe
+                    .as_ref()
+                    .is_none_or(|probe| probe.method == HttpMethod::Get)
+                    && spec.streams.iter().all(|s| effective(s) == HttpMethod::Get);
+                json!(if get_only { STRICT } else { SCOPES })
+            }
+            Source::Package(_) => json!(
+                "connect --live-probe, then confirm the credential has only read-only scopes in the provider's admin console"
+            ),
+            Source::Stub => Value::Null,
+        }
+    }
+
+    /// Chunked backfill windows root streams by their incremental cursor, so a provider whose
+    /// built-in pack has no incremental root stream gets no recommendation.
+    fn backfill(source: Source) -> Value {
+        let has_incremental_root = native_pack(source).is_some_and(|p| {
+            p.spec
+                .streams
+                .iter()
+                .any(|s| s.parent_stream.is_none() && s.incremental.is_some())
+        });
+        let (Source::Rest(provider), true) = (source, has_incremental_root) else {
+            return Value::Null;
+        };
+        let chunk_days = match provider {
+            "shopify" | "stripe" | "klaviyo" | "recharge" => 14,
+            _ => 30,
+        };
+        json!({
+            "enabled": true, "order": "newest_first", "chunk_days": chunk_days,
+            "start_date": "<first day of the Fivetran historical sync>",
+        })
+    }
+
+    const BACKFILL_NOTE: &str = "Windows that hit page or record caps bisect automatically down to one day. Use merge or insert_only dispositions while backfill is enabled.";
+
+    pub(super) fn report(args: &Args) -> Result<Value> {
+        let (doc, scrubbed) = document(args)?;
+        let items = entries(&doc, &args.from)?;
+        let mut counts = BTreeMap::new();
+        let mut connectors = Vec::new();
+        let mut totals: BTreeMap<&str, usize> = BTreeMap::new();
+        for (i, item) in items.iter().enumerate() {
+            let source = classify(&doc, item)?;
+            let provider = source.provider();
+            let n = counts.entry(provider).or_insert(0);
+            *n += 1;
+            let name = if *n == 1 {
+                provider.to_owned()
+            } else {
+                format!("{provider}_{n}")
+            };
+            let (classification, kind) = match source {
+                Source::Rest(_) => ("native_rust", "rest_source"),
+                Source::Sql(_) => ("native_rust", "sql_source"),
+                Source::Package(_) => ("dlt_adapter", "archway_package"),
+                Source::Stub => ("unsupported", "custom_rest_source"),
+            };
+            let streams: Vec<String> = match source {
+                Source::Rest(pack) => project_pack(pack, &name)
+                    .map(|p| p.spec.streams.into_iter().map(|s| s.name).collect())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let tables = Tables::collect(item);
+            let paused = item.get("paused").and_then(Value::as_bool).unwrap_or(false);
+            *totals.entry(classification).or_default() += 1;
+            *totals.entry("paused").or_default() += usize::from(paused);
+            *totals.entry("tables_enabled").or_default() += tables.enabled_count();
+            *totals.entry("tables_excluded").or_default() += tables.excluded_count();
+            *totals.entry("history_mode_tables").or_default() +=
+                tables.modes.get("history").copied().unwrap_or(0);
+            connectors.push(json!({
+                "input_index": i, "name": name, "provider": provider,
+                "classification": classification, "archway_kind": kind, "paused": paused,
+                "native_streams": streams,
+                "schemas": {"enabled": tables.schemas_enabled, "excluded": tables.schemas_excluded},
+                "tables": {
+                    "enabled": tables.enabled, "excluded": tables.excluded,
+                    "unnamed_enabled": tables.unnamed_enabled,
+                    "unnamed_excluded": tables.unnamed_excluded,
+                },
+                "fivetran_sync_modes": tables.modes,
+                "deletion_semantics": deletion_semantics(source),
+                "history_mode_recommendation": history(source, &tables),
+                "live_probe_recommendation": live_probe(source),
+                "recommended_backfill": backfill(source),
+                "recommended_backfill_note": if backfill(source).is_null() {
+                    Value::Null
+                } else {
+                    json!(BACKFILL_NOTE)
+                },
+            }));
+        }
+        let count = |key: &str| totals.get(key).copied().unwrap_or(0);
+        let readiness = if count("unsupported") > 0 {
+            "needs_custom_sources"
+        } else if count("dlt_adapter") > 0 {
+            "needs_python_adapters"
+        } else {
+            "ready"
+        };
+        let checklist = [
+            "Generate the project: archway-data migrate --from <platform> --input <export> --output-dir <dir>. Connectors start disabled.",
+            "Set credentials and enable each connector (generated connectors start disabled, and connect --live-probe skips disabled ones), then run doctor and each connector's live_probe_recommendation: --require-readonly for GET-only REST and SQL sources, for GraphQL or POST sources (shopify, shopify_bulk, google_ads, ga4) a plain --live-probe plus a read-only scope check in the provider's admin console, and for async-job sources without an explicit probe (meta_ads) no live probe until one is configured, since connect --live-probe refuses them with async_job_probe_unsafe.",
+            "Add the recommended backfill block where one is given and rerun backfill until it exits 0 with status \"ok\" (no backfill_coverage_gap or other error) and progress.completed equals progress.total. Equal counts alone are not enough: a run can report every retained chunk completed and still fail on a coverage gap. Providers without an incremental root stream get no chunked backfill.",
+            "Dual-run for at least 7 days: keep the Fivetran connector active and schedule archway-data sync into a separate schema.",
+            "Gate cutover on reconcile: exact decimal parity for revenue tables on 3 consecutive days, excluding _fivetran_deleted rows.",
+            "Repoint BI and dbt sources, pause (do not delete) the Fivetran connector, and keep it 14 days for rollback.",
+        ];
+        Ok(json!({
+            "schema": SCHEMA,
+            "source_platform": args.from,
+            "read_only": true,
+            "files_written": 0,
+            "readiness": readiness,
+            "summary": {
+                "connectors": connectors.len(),
+                "native_rust": count("native_rust"),
+                "dlt_adapter": count("dlt_adapter"),
+                "unsupported": count("unsupported"),
+                "paused": count("paused"),
+                "tables_enabled": count("tables_enabled"),
+                "tables_excluded": count("tables_excluded"),
+                "history_mode_tables": count("history_mode_tables"),
+            },
+            "connectors": connectors,
+            "cutover_checklist": checklist,
+            "scrubbed_secret_fields": scrubbed,
+        }))
+    }
+
+    /// Plain-text rendering of [`report`] for operators.
+    pub(super) fn text(report: &Value) -> String {
+        let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        let n = |v: &Value| v.as_u64().unwrap_or(0);
+        let list = |v: &Value| {
+            let items: Vec<String> = v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect();
+            if items.is_empty() {
+                "-".to_owned()
+            } else {
+                items.join(", ")
+            }
+        };
+        let sum = &report["summary"];
+        let mut out = vec![
+            format!(
+                "Migration readiness ({}): {}",
+                s(&report["source_platform"]),
+                s(&report["readiness"])
+            ),
+            format!(
+                "Connectors: {} (native Rust {}, dlt adapter {}, unsupported {}, paused {})",
+                n(&sum["connectors"]),
+                n(&sum["native_rust"]),
+                n(&sum["dlt_adapter"]),
+                n(&sum["unsupported"]),
+                n(&sum["paused"])
+            ),
+            format!(
+                "Tables: {} enabled, {} excluded, {} in history mode",
+                n(&sum["tables_enabled"]),
+                n(&sum["tables_excluded"]),
+                n(&sum["history_mode_tables"])
+            ),
+            String::new(),
+        ];
+        for c in report["connectors"].as_array().into_iter().flatten() {
+            out.push(format!(
+                "- {} [{} -> {}]{}",
+                s(&c["name"]),
+                s(&c["classification"]),
+                s(&c["archway_kind"]),
+                if c["paused"] == true { " (paused)" } else { "" }
+            ));
+            out.push(format!(
+                "  enabled tables: {}",
+                list(&c["tables"]["enabled"])
+            ));
+            out.push(format!(
+                "  excluded tables: {}",
+                list(&c["tables"]["excluded"])
+            ));
+            out.push(format!("  deletes: {}", s(&c["deletion_semantics"])));
+            out.push(format!(
+                "  history: {}",
+                s(&c["history_mode_recommendation"])
+            ));
+            if let Some(probe) = c["live_probe_recommendation"].as_str() {
+                out.push(format!("  live probe: {probe}"));
+            }
+            if let Some(days) = c["recommended_backfill"]["chunk_days"].as_u64() {
+                out.push(format!("  backfill: newest_first, {days}-day chunks"));
+            }
+        }
+        out.push(String::new());
+        out.push("Cutover checklist:".to_owned());
+        for (i, step) in report["cutover_checklist"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            out.push(format!("{}. {}", i + 1, s(step)));
+        }
+        out.join("\n")
+    }
+}
+
+/// Plain-text rendering of an assessment report.
+pub fn render_text(report: &Value) -> String {
+    assess::text(report)
+}
+
 // A single YAML document with block or single-line flow collections. Keep scalar
 // text as text so e.g. a numeric identifier never loses leading zeroes.
 mod yaml {
@@ -699,7 +1183,12 @@ mod yaml {
         }
         let object = text.starts_with('{');
         if !object && !text.starts_with('[') {
-            return scalar(text).map(Value::String);
+            let plain = scalar(text)?;
+            return Ok(match (text, plain.as_str()) {
+                ("true" | "True" | "TRUE", _) => Value::Bool(true),
+                ("false" | "False" | "FALSE", _) => Value::Bool(false),
+                _ => Value::String(plain),
+            });
         }
         let mut rest = text[1..]
             .strip_suffix(if object { '}' } else { ']' })

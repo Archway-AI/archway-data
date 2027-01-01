@@ -30,7 +30,7 @@ use archway_data_core::scrub_str;
 use archway_data_engine::{EngineError, run_reconcile};
 use archway_data_ledger::SyncLedger;
 use archway_data_manifest::{
-    InvocationParams, StoreManifest, ensure_destination_enabled, load_manifest,
+    ConnectorKind, InvocationParams, StoreManifest, ensure_destination_enabled, load_manifest,
 };
 use archway_data_ops::{
     ConnectOptions, DEFAULT_METRICS_ADDR, HealthOptions, MetricsServer, MetricsState,
@@ -149,6 +149,12 @@ enum Command {
         /// Rebuild compiled-DAG transforms even when their inputs are provably unchanged.
         #[arg(long)]
         no_skip_unchanged: bool,
+        /// Accept a load cut short by max_pages, max_records or max_parents as a preview;
+        /// transforms and publishing then run on the partial data.
+        /// Without it a truncated sync is `incomplete`: it exits 1 and skips transforms and
+        /// publishing so partial data never replaces complete targets.
+        #[arg(long)]
+        allow_truncated: bool,
         #[command(flatten)]
         engine: EngineArgs,
     },
@@ -385,6 +391,20 @@ fn ensure_destinations(manifest: &StoreManifest, names: &[String]) -> Result<(),
     Ok(())
 }
 
+/// Refuse a backfill-enabled `rest_source` whose spec cannot be backfilled by date window
+/// before the writable ledger is opened or any credential is read.
+fn ensure_backfill_specs(manifest: &StoreManifest, names: &[String]) -> Result<(), CliError> {
+    for c in select_connectors(manifest, names)? {
+        let enabled = c.backfill.enabled && c.backfill.start_date.is_some();
+        if enabled && c.kind == ConnectorKind::RestSource {
+            native::validate_backfill_spec(c).map_err(|e| {
+                CliError::failure(format!("{}: backfill_spec_invalid: {e}", c.name))
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn executor(engine: EngineArgs, manifest: &StoreManifest) -> Result<WorkerExecutor, CliError> {
     let config = WorkerPoolConfig {
         replenish_on_recycle: manifest.worker_pool.replenish_on_recycle.unwrap_or(true),
@@ -397,12 +417,12 @@ fn executor(engine: EngineArgs, manifest: &StoreManifest) -> Result<WorkerExecut
 }
 
 fn run_exit(result: &Value) -> i32 {
-    let failed = result.get("status").and_then(Value::as_str) == Some("failed")
-        || result
-            .get("connectors_failed")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            > 0;
+    let count = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let failed = matches!(
+        result.get("status").and_then(Value::as_str),
+        Some("failed" | "incomplete")
+    ) || count("connectors_failed") > 0
+        || count("connectors_incomplete") > 0;
     i32::from(failed)
 }
 
@@ -411,7 +431,13 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
         Command::Sources(cmd) => commands::run(cmd, env),
         Command::Demo(args) => demo::run(args),
         Command::Migrate(args) => {
-            print(&migrate::run(args).map_err(cli_error)?);
+            let text = args.text();
+            let report = migrate::run(args).map_err(cli_error)?;
+            if text {
+                println!("{}", migrate::render_text(&report));
+            } else {
+                print(&report);
+            }
             Ok(0)
         }
         Command::Validate { manifest } => validate(&manifest),
@@ -470,11 +496,13 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
             connector,
             force,
             no_skip_unchanged,
+            allow_truncated,
             engine,
         } => {
             let m = load(&manifest)?;
             ensure_destinations(&m, &connector)?;
-            with_orchestrator(&m, env, engine, !no_skip_unchanged, |orch| {
+            let skip = !no_skip_unchanged;
+            with_sync_orchestrator(&m, env, engine, skip, allow_truncated, |orch| {
                 let result = orch.run_sync(&connector, force, false)?;
                 print(&result);
                 Ok(run_exit(&result))
@@ -490,6 +518,7 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
                 return Err(CliError::failure("--max-chunks must be >= 1"));
             }
             let m = load(&manifest)?;
+            ensure_backfill_specs(&m, &connector)?;
             ensure_destinations(&m, &connector)?;
             with_orchestrator(&m, env, engine, true, |orch| {
                 let result = orch.run_backfill(&connector, max_chunks, None, true)?;
@@ -739,6 +768,21 @@ fn with_orchestrator<F, T>(
 where
     F: FnOnce(&Orchestrator<'_>) -> Result<T, CliError>,
 {
+    with_sync_orchestrator(manifest, env, engine, skip_unchanged, false, f)
+}
+
+/// [`with_orchestrator`], optionally accepting truncated native loads as previews.
+fn with_sync_orchestrator<F, T>(
+    manifest: &StoreManifest,
+    env: &HashMap<String, String>,
+    engine: EngineArgs,
+    skip_unchanged: bool,
+    allow_truncated: bool,
+    f: F,
+) -> Result<T, CliError>
+where
+    F: FnOnce(&Orchestrator<'_>) -> Result<T, CliError>,
+{
     let rt = runtime()?;
     let exec = {
         let _guard = rt.enter();
@@ -753,7 +797,8 @@ where
                 handle: rt.handle().clone(),
             },
         )?
-        .with_dag_skip_unchanged(skip_unchanged);
+        .with_dag_skip_unchanged(skip_unchanged)
+        .with_allow_truncated(allow_truncated);
         f(&orch)
     };
     rt.block_on(exec.shutdown());
@@ -899,6 +944,7 @@ fn tick_summary(tick: u64, mode: &str, res: &Value) -> Value {
         "run_id": res.get("run_id").cloned().unwrap_or(Value::Null),
         "connectors_ok": res.get("connectors_ok").cloned().unwrap_or(json!(0)),
         "connectors_failed": res.get("connectors_failed").cloned().unwrap_or(json!(0)),
+        "connectors_incomplete": res.get("connectors_incomplete").cloned().unwrap_or(json!(0)),
         "connectors_skipped": res.get("connectors_skipped").cloned().unwrap_or(json!(0)),
     })
 }

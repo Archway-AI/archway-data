@@ -1432,8 +1432,9 @@ fn validate_document(doc: &Obj, base: &Path) -> Result<StoreManifest, ManifestEr
         };
         let backfill = parse_backfill(item.get("backfill"), &name)?;
         let (provider, incremental) = if kind.is_native() {
-            if backfill.enabled {
-                return Err(err("native sources do not support chunked backfill"));
+            // REST sources backfill natively by date window. SQL sources have no window filter.
+            if backfill.enabled && kind != ConnectorKind::RestSource {
+                return Err(err("sql_source connectors do not support chunked backfill"));
             }
             if let Some(value) = item.get("incremental").filter(|v| !v.is_null()) {
                 closed_object(Some(value), "native source incremental", &[])?;

@@ -248,7 +248,7 @@ async fn refuses_malformed_rows_and_oversized_downloads() {
             .route("/download", get(move || async move { payload }));
         let spec = source(router, format).await;
         let opts = ExecutionOptions {
-            max_response_bytes: 64,
+            max_async_download_bytes: 64,
             ..options()
         };
         let err = RestSourceExecutor::probe(&spec, &BTreeMap::new(), opts)
@@ -263,6 +263,63 @@ async fn refuses_malformed_rows_and_oversized_downloads() {
             assert!(
                 matches!(err, RestError::Response(reason) if reason != "response exceeds byte limit")
             );
+        }
+    }
+}
+
+/// JSON and CSV exports obey `max_async_download_bytes` like NDJSON: a download under the
+/// cap loads even when it exceeds the per-page response cap, and one over it is refused.
+#[tokio::test]
+async fn json_and_csv_downloads_obey_the_async_download_cap() {
+    const MIB: usize = 1024 * 1024;
+    let note = "x".repeat(1000);
+    for format in ["json", "csv"] {
+        for (rows, fits) in [(700, true), (1100, false)] {
+            let payload = if format == "json" {
+                let data: Vec<Value> = (0..rows)
+                    .map(|id| json!({"id": id.to_string(), "note": note}))
+                    .collect();
+                json!({"data": data}).to_string()
+            } else {
+                let mut csv = String::from("id,note\n");
+                for id in 0..rows {
+                    csv.push_str(&format!("{id},{note}\n"));
+                }
+                csv
+            };
+            assert_eq!(payload.len() <= MIB, fits);
+            let router = Router::new()
+                .route(
+                    "/api/jobs/42",
+                    get(|| async {
+                        Json(json!({"job":{"state":"done"}, "result":{"url":"/download"}}))
+                    }),
+                )
+                .route("/download", get(move || async move { payload }));
+            let mut spec = source(router, format).await;
+            if format == "json" {
+                spec.streams[0].records_path = "data".into();
+            }
+            let opts = ExecutionOptions {
+                max_response_bytes: 64 * 1024,
+                max_async_download_bytes: MIB,
+                ..options()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().canonicalize().unwrap().join("export.duckdb");
+            let result =
+                RestSourceExecutor::sync(&spec, &BTreeMap::new(), &path, "reports", opts).await;
+            if fits {
+                assert_eq!(result.unwrap().rows_loaded, rows, "{format}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(RestError::Response("response exceeds byte limit"))
+                    ),
+                    "{format}"
+                );
+            }
         }
     }
 }

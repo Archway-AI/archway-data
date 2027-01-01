@@ -225,3 +225,23 @@ fn destination_validation_runs_before_routing() {
         assert!(load_manifest(&stage_doc(&doc, &root)).is_err(), "{key}");
     }
 }
+
+#[test]
+fn rest_sources_accept_date_window_backfill_but_sql_sources_refuse_it() {
+    let (_dir, root) = temp_root();
+    fs::create_dir(root.join("sources")).unwrap();
+    fs::write(root.join("sources/hubspot.rest.json"), "{}").unwrap();
+    let backfill = json!({"enabled": true, "start_date": "2024-01-01", "chunk_days": 7});
+    for (kind, accepted) in [("rest_source", true), ("sql_source", false)] {
+        let mut doc = native();
+        doc["connectors"][0]["kind"] = json!(kind);
+        doc["connectors"][0]["backfill"] = backfill.clone();
+        let loaded = load_manifest(&stage_doc(&doc, &root));
+        assert_eq!(loaded.is_ok(), accepted, "{kind}");
+        if let Ok(m) = loaded {
+            let spec = &m.connectors[0].backfill;
+            assert!(spec.enabled);
+            assert_eq!(spec.chunk_days, 7);
+        }
+    }
+}
