@@ -6,11 +6,14 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use archway_data_core::{atomic_write_0600, read_regular_file_bounded, refuse_symlink_components};
+use archway_data_ledger::{LEDGER_FILENAME, SyncLedger};
 use archway_data_manifest::{
     Provider, canonical_connector_scope, load_manifest, parse_strict_json,
 };
 use archway_data_ops::NativeSpec;
-use archway_data_rest::{AuthSpec, SOURCE_SCHEMA, builtin_pack};
+use archway_data_rest::{
+    AuthSpec, RestSourceSpec, SOURCE_SCHEMA, builtin_pack_names, env_example, project_pack,
+};
 use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -69,20 +72,24 @@ impl Source {
             .next()
             .unwrap_or_default()
             .trim_end_matches('_');
+        let label = match label {
+            "hub_spot" => "hubspot",
+            "git_hub" => "github",
+            "post_hog" => "posthog",
+            "tiktok" | "tik_tok_ads" | "tiktok_marketing" => "tiktok_ads",
+            "facebook_ads" | "facebook_marketing" | "facebook" => "meta_ads",
+            "google_adwords" | "adwords" => "google_ads",
+            "google_analytics_4" | "google_analytics" | "google_analytics_data_api" => "ga4",
+            other => other,
+        };
+        if let Some(pack) = builtin_pack_names().find(|name| *name == label) {
+            return Self::Rest(pack);
+        }
         match label {
-            "hubspot" | "hub_spot" => Self::Rest("hubspot"),
-            "github" | "git_hub" => Self::Rest("github"),
-            "linear" => Self::Rest("linear"),
-            "posthog" | "post_hog" => Self::Rest("posthog"),
-            "tiktok" | "tiktok_ads" | "tik_tok_ads" | "tiktok_marketing" => {
-                Self::Rest("tiktok_ads")
-            }
             "postgres" | "postgresql" | "postgre_sql" | "postgres_rds" => Self::Sql("postgres"),
             "mysql" | "my_sql" => Self::Sql("mysql"),
             "mariadb" | "maria_db" => Self::Sql("mariadb"),
-            "facebook_ads" | "facebook_marketing" | "facebook" => Self::Package(Provider::MetaAds),
             "google_search_console" => Self::Package(Provider::SearchConsole),
-            "google_adwords" | "adwords" => Self::Package(Provider::GoogleAds),
             "bigquery" | "google_bigquery" => Self::Package(Provider::BigQueryExport),
             "judge_me" => Self::Package(Provider::Judgeme),
             other => match Provider::parse(other) {
@@ -249,33 +256,22 @@ fn inventory(args: &Args) -> Result<(Vec<Source>, usize)> {
 // Use synthetic account settings. The manifest validator enforces canonical
 // pipeline and dataset names even on disabled package connectors.
 fn package(connector: &mut Value, provider: Provider, name: &str) -> Result<()> {
-    let account = match provider {
-        Provider::GoogleAds | Provider::MetaAds => "0000000000",
-        _ => name,
-    };
     let env = match provider {
         Provider::SearchConsole => &["GSC_ACCESS_TOKEN"][..],
         Provider::BigQueryExport => &["BIGQUERY_EXPORT_ACCESS_TOKEN"][..],
         _ => provider.required_env(),
     };
-    let (pipeline, dataset) = canonical_connector_scope(provider.as_str(), "store", account, None)
-        .map_err(|_| INVALID)?;
+    let (pipeline, dataset) =
+        canonical_connector_scope(provider.as_str(), "store", name, None).map_err(|_| INVALID)?;
     connector["kind"] = json!("archway_package");
     connector["consumer_id"] = json!("store");
-    connector["account_id"] = json!(account);
+    connector["account_id"] = json!(name);
     connector["pipeline_name"] = json!(pipeline);
     if let Some(dataset) = dataset {
         connector["dataset_name"] = json!(dataset);
     }
     connector["required_env"] = json!(env);
     connector["incremental"] = match provider {
-        Provider::Shopify => {
-            json!({"shop_id":"store","shop_url":"https://example.myshopify.com/","admin_api_version":"2025-10"})
-        }
-        Provider::Klaviyo => json!({"api_revision":"2025-07-15"}),
-        Provider::MetaAds => json!({"api_version":"v24.0"}),
-        Provider::GoogleAds => json!({"customer_id":account,"api_version":"v21"}),
-        Provider::Recharge => json!({"api_version":"2021-11"}),
         Provider::Gorgias => json!({"base_url":"https://example.gorgias.com/"}),
         Provider::Judgeme => json!({"shop_domain":"example.myshopify.com"}),
         Provider::SearchConsole => json!({"site_urls":["sc-domain:example.com"]}),
@@ -287,35 +283,60 @@ fn package(connector: &mut Value, provider: Provider, name: &str) -> Result<()> 
     Ok(())
 }
 
-fn native(source: Source, name: &str) -> Result<Value> {
-    let prefix = name.to_ascii_uppercase();
-    match source {
-        Source::Rest(pack) => {
-            let mut spec = builtin_pack(pack).ok_or(INVALID)?;
-            spec.name = name.to_owned();
-            if name != pack {
-                match &mut spec.auth {
-                    AuthSpec::Bearer { env } | AuthSpec::ApiKeyHeader { env, .. } => {
-                        *env = env.replacen(&pack.to_ascii_uppercase(), &prefix, 1);
-                    }
-                    _ => return Err(INVALID),
-                }
-            }
-            Ok(json!(spec))
+// Keep duplicate connections independent, including tenant settings and optional headers.
+fn scope_env(spec: &mut RestSourceSpec, provider: &str) {
+    let prefix = format!("{}_", provider.to_ascii_uppercase());
+    let target = spec.name.to_ascii_uppercase();
+    let rename = |key: &mut String| {
+        *key = format!("{target}_{}", key.strip_prefix(&prefix).unwrap_or(key));
+    };
+    for var in spec.vars.values_mut() {
+        rename(&mut var.env);
+    }
+    if let AuthSpec::OAuth2RefreshToken {
+        refresh_token_env, ..
+    } = &mut spec.auth
+    {
+        rename(refresh_token_env);
+    }
+    match &mut spec.auth {
+        AuthSpec::None => {}
+        AuthSpec::Bearer { env } | AuthSpec::ApiKeyHeader { env, .. } => rename(env),
+        AuthSpec::Basic {
+            username_env: env,
+            password_env: other,
         }
-        Source::Sql(provider) => Ok(json!({
-            "schema":"archway.sql-source/1","name":name,
-            "engine": if provider == "mariadb" {"mysql"} else {provider},
-            "dsn_env":format!("{prefix}_READONLY_DSN"),"require_readonly":true,
-            "tables":[{"table":"items","primary_key":["id"],"write_disposition":"merge"}]
-        })),
-        Source::Stub => Ok(json!({
-            "schema":SOURCE_SCHEMA,"name":name,"base_url":"https://api.example.com",
-            "auth":{"type":"bearer","env":format!("{prefix}_ACCESS_TOKEN")},
-            "streams":[{"name":"items","path":"/items","records_path":"results",
-                "primary_key":["id"],"write_disposition":"merge"}]
-        })),
-        Source::Package(_) => unreachable!(),
+        | AuthSpec::BearerWithHeader {
+            env,
+            header_env: other,
+            ..
+        } => {
+            rename(env);
+            rename(other);
+        }
+        AuthSpec::OAuth2ClientCredentials {
+            client_id_env,
+            client_secret_env,
+            extra_headers,
+            optional_extra_headers,
+            ..
+        }
+        | AuthSpec::OAuth2RefreshToken {
+            client_id_env,
+            client_secret_env,
+            extra_headers,
+            optional_extra_headers,
+            ..
+        } => {
+            rename(client_id_env);
+            rename(client_secret_env);
+            for key in extra_headers
+                .values_mut()
+                .chain(optional_extra_headers.values_mut())
+            {
+                rename(key);
+            }
+        }
     }
 }
 
@@ -358,7 +379,6 @@ pub fn run(args: Args) -> Result<Value> {
     let mut counts = BTreeMap::new();
     let mut followups = vec![
         "Review the store ID, UTC timezone and hourly schedules. Set the listed environment variables before enabling connectors.".to_owned(),
-        "The ledger is created on first sync. Doctor will report it missing until then.".to_owned(),
     ];
     let mut packages = 0;
     let mut stubs = 0;
@@ -376,40 +396,72 @@ pub fn run(args: Args) -> Result<Value> {
             "database_filename":format!("{name}_raw.duckdb"),
             "dataset_name":format!("src_{name}"),"schedule":{"interval_seconds":3600}
         });
-        if let Source::Package(p) = source {
-            packages += 1;
-            package(&mut connector, p, &name)?;
-        } else {
-            let (kind, extension, action) = match source {
-                Source::Sql(_) => ("sql_source", "sql", "Set tables, primary keys and cursors"),
-                Source::Stub => {
-                    stubs += 1;
-                    (
-                        "rest_source",
-                        "rest",
-                        "Replace the example URL, auth and streams",
-                    )
+        match source {
+            Source::Package(p) => {
+                packages += 1;
+                package(&mut connector, p, &name)?;
+                followups.push(format!(
+                    "{name} requires an external Python runtime or a custom dlt_source."
+                ));
+            }
+            Source::Rest(pack) => {
+                let mut project = project_pack(pack, &name).map_err(|_| INVALID)?;
+                if name != pack {
+                    scope_env(&mut project.spec, pack);
                 }
-                _ => (
-                    "rest_source",
-                    "rest",
-                    "Check the region, streams and path placeholders",
-                ),
-            };
-            let path = format!("sources/{name}.{extension}.json");
-            let spec = native(source, &name)?;
-            connector["kind"] = json!(kind);
-            connector["spec_path"] = json!(path);
-            connector["required_env"] = if extension == "sql" {
-                json!([spec["dsn_env"]])
-            } else {
-                let rest: archway_data_rest::RestSourceSpec =
-                    serde_json::from_value(spec.clone()).map_err(|_| INVALID)?;
-                json!(rest.required_env_names())
-            };
-            write_json(&dir.join(&path), &spec)?;
-            followups.push(format!("{action} in {path}."));
-            files.push(path);
+                let folder = format!("sources/{name}");
+                directory(&dir.join(&folder))?;
+                for (file, contents) in project.files {
+                    let path = format!("{folder}/{file}");
+                    atomic_write_0600(&dir.join(&path), contents.as_bytes())
+                        .map_err(|_| IO_ERROR)?;
+                    files.push(path);
+                }
+                let path = format!("{folder}/source.rest.json");
+                connector["kind"] = json!("rest_source");
+                connector["spec_path"] = json!(path);
+                connector["required_env"] = json!(project.spec.required_env_names());
+                write_json(&dir.join(&path), &json!(project.spec))?;
+                followups.push(format!(
+                    "Check the region, streams and path placeholders in {path}."
+                ));
+                files.push(path);
+            }
+            Source::Sql(engine) => {
+                let path = format!("sources/{name}.sql.json");
+                let dsn = format!("{}_READONLY_DSN", name.to_ascii_uppercase());
+                let spec = json!({
+                    "schema":"archway.sql-source/1","name":name,
+                    "engine": if engine == "mariadb" {"mysql"} else {engine},
+                    "dsn_env":dsn,"require_readonly":true,
+                    "tables":[{"table":"items","primary_key":["id"],"write_disposition":"merge"}]
+                });
+                connector["kind"] = json!("sql_source");
+                connector["spec_path"] = json!(path);
+                connector["required_env"] = json!([dsn]);
+                write_json(&dir.join(&path), &spec)?;
+                followups.push(format!("Set tables, primary keys and cursors in {path}."));
+                files.push(path);
+            }
+            Source::Stub => {
+                stubs += 1;
+                let path = format!("sources/{name}.rest.json");
+                let key = format!("{}_ACCESS_TOKEN", name.to_ascii_uppercase());
+                let spec = json!({
+                    "schema":SOURCE_SCHEMA,"name":name,"base_url":"https://api.example.com",
+                    "auth":{"type":"bearer","env":key},
+                    "streams":[{"name":"items","path":"/items","records_path":"results",
+                        "primary_key":["id"],"write_disposition":"merge"}]
+                });
+                connector["kind"] = json!("rest_source");
+                connector["spec_path"] = json!(path);
+                connector["required_env"] = json!([key]);
+                write_json(&dir.join(&path), &spec)?;
+                followups.push(format!(
+                    "Replace the example URL, auth and streams in {path}."
+                ));
+                files.push(path);
+            }
         }
         migrated.push(json!({
             "input_index":i, "name":name, "kind":connector["kind"],
@@ -436,17 +488,29 @@ pub fn run(args: Args) -> Result<Value> {
     }
     write_json(&dir.join(MANIFEST), &manifest)?;
     let validated = load_manifest(&dir.join(MANIFEST)).map_err(|_| INVALID)?;
-    let mut env = BTreeSet::new();
+    let mut all = BTreeSet::new();
+    let mut required = BTreeSet::new();
     for connector in &validated.connectors {
-        NativeSpec::load(connector).map_err(|_| INVALID)?;
-        env.extend(connector.required_env.iter().map(|key| format!("{key}\n")));
+        required.extend(connector.required_env.iter().cloned());
+        if let Some(spec) = NativeSpec::load(connector).map_err(|_| INVALID)? {
+            all.extend(spec.all_env_names().into_iter().map(str::to_owned));
+        }
     }
+    let readme = format!(
+        "# Migrated project\n\nAll connectors start disabled. See `.env.example` for environment settings.\n\n- {}\n",
+        followups.join("\n- ")
+    );
+    atomic_write_0600(&dir.join("README.md"), readme.as_bytes()).map_err(|_| IO_ERROR)?;
     atomic_write_0600(
         &dir.join(".env.example"),
-        env.into_iter().collect::<String>().as_bytes(),
+        env_example(&all, &required).as_bytes(),
     )
     .map_err(|_| IO_ERROR)?;
-    files.extend([".env.example".to_owned(), MANIFEST.to_owned()]);
+    files.extend([
+        "README.md".to_owned(),
+        ".env.example".to_owned(),
+        MANIFEST.to_owned(),
+    ]);
     install(&args.input, &root, dir, files)?;
     Ok(json!({
         "schema":"archway.migrate-report/1","source_platform":args.from,
@@ -471,8 +535,27 @@ fn install(input: &Path, root: &Path, dir: &Path, files: Vec<String>) -> Result<
     for name in ["sources", "work", "state", "receipts"] {
         directory(&root.join(name))?;
     }
+    let state = root.join("state");
+    let ledger = state.join(LEDGER_FILENAME);
+    safe_path(&ledger)?;
+    if !ledger.try_exists().map_err(|_| IO_ERROR)? {
+        for suffix in [
+            "-wal",
+            "-shm",
+            "-journal",
+            archway_data_core::LOCK_SIDECAR_SUFFIX,
+        ] {
+            let sidecar = state.join(format!("{LEDGER_FILENAME}{suffix}"));
+            safe_path(&sidecar)?;
+            if sidecar == input || sidecar.try_exists().map_err(|_| IO_ERROR)? {
+                return Err("cannot initialize ledger over existing sidecars");
+            }
+        }
+        SyncLedger::open(state).map_err(|_| IO_ERROR)?;
+    }
     for file in files {
         let path = root.join(&file);
+        directory(path.parent().ok_or(IO_ERROR)?)?;
         safe_path(&path)?;
         fs::rename(dir.join(file), path).map_err(|_| IO_ERROR)?;
     }
