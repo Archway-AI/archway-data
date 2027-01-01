@@ -9,11 +9,23 @@
 //! currencies are never added together. Every amount is a `DECIMAL(18,4)` rendered as an
 //! exact decimal string, so no value ever passes through a JSON float.
 //!
-//! Meta Ads and Google Ads spend is blended only into rows of the single currency its
-//! ad accounts report; an ad source without exactly one known currency is listed but
-//! never blended. Every database is opened `READ_ONLY` through the same pinned,
-//! symlink-refusing path as `data_query_analytics`, and the ledger only through
-//! [`SyncLedger::open_read_only`].
+//! Meta Ads and Google Ads spend is blended only when every account of the ad source
+//! reports the same, known currency; any account with a null or blank currency, or two
+//! distinct currencies, keeps the whole source out (`ad_blending_skipped`). Rows are the
+//! FULL OUTER union of `(event_date, currency)` over Shopify events and blended ad
+//! days, as in `fct_daily_commerce`, so the daily rows of a currency always sum to its
+//! summary row. Each database is its own DuckDB file, so the union is taken here, and
+//! `sql_provenance` returns every query that ran with its bound parameters plus the
+//! blending formula.
+//!
+//! Precision: Shopify amounts are `DECIMAL(18,4)` and ad spend is exact (Meta decimal
+//! spend, Google Ads integer `cost_micros`), so every total and `mer` is exact. Google
+//! Ads `conversions_value` is a `DOUBLE` upstream; it is cast to `DECIMAL(18,4)` per row,
+//! so `attributed_ad_revenue` and `blended_roas` carry that column's precision whenever
+//! a Google Ads source is blended. The response says so in `approximate_source_fields`.
+//!
+//! Every database is opened `READ_ONLY` through the same pinned, symlink-refusing path
+//! as `data_query_analytics`, and the ledger only through [`SyncLedger::open_read_only`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,6 +72,16 @@ const MONEY_COLUMNS: &[&str] = &[
     "other_adjustments",
     "total_sales",
 ];
+/// Columns every row carries that are exact whatever ad source is blended.
+const EXACT_BLEND_COLUMNS: &[&str] = &["order_count", "refund_count", "ad_spend", "mer"];
+/// Columns that include Google Ads `conversions_value` once a Google Ads source blends.
+const REVENUE_COLUMNS: &[&str] = &["attributed_ad_revenue", "blended_roas"];
+/// The one upstream column that is not an exact integer or decimal.
+const GOOGLE_ADS_DOUBLE: &str = "google_ads.conversions_value";
+const GOOGLE_ADS_PROVIDER: &str = "google_ads";
+/// Catalog probe run against every database before its tables are read.
+const TABLE_CHECK_SQL: &str =
+    "SELECT table_name FROM information_schema.tables WHERE table_schema = ?";
 /// First second after the store calendar (`2101-01-01T00:00:00Z`).
 const CALENDAR_END: i64 = 4_133_980_800;
 /// Sampling step used to find UTC offset transitions (6 hours).
@@ -70,7 +92,7 @@ pub(crate) fn descriptor() -> Value {
     let date = |what: &str| json!({"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "description": format!("{what} event date (YYYY-MM-DD, store calendar), inclusive.")});
     json!({
         "name": "data_commerce_metrics",
-        "description": "Read-only exact Shopify commerce metrics (archway.commerce-metrics/1, accounting contract event_date_decimal_18_4). Reproduces the certified event-based accounting over the raw Shopify tables: sales on their processed date, refunds on their own processed date, test orders excluded, gift cards never merchandise. Rows are grouped strictly by (event_date, currency), or by currency for granularity \"summary\"; currencies are never summed together. Money is exact DECIMAL(18,4) strings. Meta/Google Ads spend, blended ROAS and MER are added only to rows of the ad accounts' currency. Returns the canonical SQL provenance and the ledger's last parity status.",
+        "description": "Read-only exact Shopify commerce metrics (archway.commerce-metrics/1, accounting contract event_date_decimal_18_4). Reproduces the certified event-based accounting over the raw Shopify tables: sales on their processed date, refunds on their own processed date, test orders excluded, gift cards never merchandise. Rows are grouped strictly by (event_date, currency), or by currency for granularity \"summary\"; currencies are never summed together. Money is exact DECIMAL(18,4) strings. Meta/Google Ads spend, blended ROAS and MER are added only in the ad accounts' currency, and only when every account of the ad source reports that one currency (otherwise ad_blending_skipped). A day with ad spend and no Shopify event is its own row (has_shopify_events false), so daily rows sum to the summary. Precision: all totals, ad_spend and mer are exact; attributed_ad_revenue and blended_roas include Google Ads conversions_value, an upstream DOUBLE, when a Google Ads source is blended (approximate_source_fields). sql_provenance returns every query run (shopify_sql, meta_ads_sql, google_ads_sql) with its parameters and the blending formula; also returns the ledger's last parity status.",
         "inputSchema": {"type": "object", "properties": {
             "start_date": date("First"),
             "end_date": date("Last"),
@@ -510,25 +532,54 @@ const AD_PROVIDERS: &[AdProvider] = &[
         daily: meta_daily,
     },
     AdProvider {
-        provider: "google_ads",
+        provider: GOOGLE_ADS_PROVIDER,
         spend_table: "campaign_stats",
         currency_column: "currency_code",
         daily: google_daily,
     },
 ];
 
-/// One ad connector's daily spend and attributed revenue, in ten-thousandths.
-struct AdSource {
-    report: Value,
-    currency: Option<String>,
-    days: BTreeMap<String, (i128, i128)>,
+/// Every account of the ad source grouped by currency, unknown (null or blank) first.
+/// The source is attributable only when this returns exactly one row with a currency.
+fn currency_sql(schema: &str, column: &str) -> String {
+    format!(
+        "SELECT nullif(trim(CAST({col} AS VARCHAR)), '') AS currency, count(*) AS accounts \
+         FROM {schema}.\"accounts\" GROUP BY 1 ORDER BY 1 NULLS FIRST LIMIT 3",
+        col = quote_ident(column)
+    )
 }
 
-fn ad_status(connector: &ConnectorSpec, provider: &str, status: &str) -> AdSource {
-    AdSource {
-        report: json!({"connector": connector.name, "provider": provider, "currency": null, "status": status}),
-        currency: None,
-        days: BTreeMap::new(),
+/// One ad connector: its report, the queries that ran, and, only when it is blended,
+/// its single currency with daily spend and attributed revenue in ten-thousandths.
+struct AdSource {
+    provider: &'static str,
+    connector: String,
+    status: &'static str,
+    /// The single currency every account reports, when there is one.
+    currency: Option<String>,
+    /// Why the source is not blended; `None` when it is.
+    skipped: Option<&'static str>,
+    days: BTreeMap<String, (i128, i128)>,
+    /// Every query run against this source, in order; `None` when none ran.
+    queries: Option<Value>,
+}
+
+impl AdSource {
+    fn report(&self) -> Value {
+        json!({
+            "connector": self.connector,
+            "provider": self.provider,
+            "currency": self.currency,
+            "status": self.status,
+            "ad_blending_skipped": self.skipped.is_some(),
+            "ad_blending_skipped_reason": self.skipped,
+            "days_with_spend": self.skipped.is_none().then_some(self.days.len()),
+        })
+    }
+
+    /// The currency this source is blended into, if it is blended.
+    fn blended_currency(&self) -> Option<&str> {
+        self.currency.as_deref().filter(|_| self.skipped.is_none())
     }
 }
 
@@ -537,8 +588,7 @@ fn missing_tables(
     schema: &str,
     tables: &[&str],
 ) -> Result<Vec<String>, duckdb::Error> {
-    let mut stmt =
-        con.prepare("SELECT table_name FROM information_schema.tables WHERE table_schema = ?")?;
+    let mut stmt = con.prepare(TABLE_CHECK_SQL)?;
     let present: BTreeSet<String> = stmt
         .query_map([schema], |r| r.get::<_, String>(0))?
         .collect::<Result<_, _>>()?;
@@ -555,56 +605,78 @@ fn load_ad_source(
     provider: &AdProvider,
     req: &Request<'_>,
     secrets: &[String],
-    provenance: &mut Vec<Value>,
 ) -> AdSource {
+    let mut source = AdSource {
+        provider: provider.provider,
+        connector: connector.name.clone(),
+        status: "ok",
+        currency: None,
+        skipped: None,
+        days: BTreeMap::new(),
+        queries: None,
+    };
+    let refuse = |mut source: AdSource, status: &'static str| {
+        source.status = status;
+        source.skipped = Some(status);
+        source
+    };
     let Ok(schema) = raw_schema(connector) else {
-        return ad_status(connector, provider.provider, "target_unsupported");
+        return refuse(source, "target_unsupported");
     };
-    let con = match resolve_target(manifest, &format!("{RAW_TARGET_PREFIX}{}", connector.name))
-        .and_then(|t| open_readonly(&t.path))
-    {
+    let database = format!("{RAW_TARGET_PREFIX}{}", connector.name);
+    let con = match resolve_target(manifest, &database).and_then(|t| open_readonly(&t.path)) {
         Ok(con) => con,
-        Err(e) => return ad_status(connector, provider.provider, e.code),
+        Err(e) => return refuse(source, e.code),
     };
-    match missing_tables(
+    let mut queries = json!({
+        "connector": connector.name,
+        "provider": provider.provider,
+        "database": database,
+        "table_check_sql": TABLE_CHECK_SQL,
+        "table_check_parameters": [connector.dataset_name],
+    });
+    let tables = missing_tables(
         &con,
         &connector.dataset_name,
         &[provider.spend_table, "accounts"],
-    ) {
-        Ok(missing) if missing.is_empty() => {}
-        Ok(_) => return ad_status(connector, provider.provider, "tables_missing"),
-        Err(_) => return ad_status(connector, provider.provider, "query_failed"),
-    }
-    let currency_sql = format!(
-        "SELECT DISTINCT CAST({col} AS VARCHAR) FROM {schema}.\"accounts\" \
-         WHERE {col} IS NOT NULL ORDER BY 1 LIMIT 2",
-        col = quote_ident(provider.currency_column)
     );
+    source.queries = Some(queries.clone());
+    match tables {
+        Ok(missing) if missing.is_empty() => {}
+        Ok(_) => return refuse(source, "tables_missing"),
+        Err(_) => return refuse(source, "query_failed"),
+    }
+    let currency_sql = currency_sql(&schema, provider.currency_column);
+    queries["currency_sql"] = json!(currency_sql);
+    queries["currency_parameters"] = json!([]);
+    source.queries = Some(queries.clone());
+    let watchdog = Watchdog::start(&con);
+    let accounts: Result<Vec<Option<String>>, duckdb::Error> =
+        con.prepare(&currency_sql).and_then(|mut stmt| {
+            stmt.query_map([], |r| r.get::<_, Option<String>>(0))?
+                .collect()
+        });
+    let currency = match accounts.as_deref() {
+        Ok([Some(one)]) => scrub_str(one, secrets),
+        Ok([]) => return refuse(source, "currency_unknown"),
+        // An account without a currency: its share of the spend cannot be attributed.
+        Ok([None, ..]) => return refuse(source, "currency_incomplete"),
+        Ok(_) => return refuse(source, "currency_ambiguous"),
+        Err(_) => return refuse(source, "query_failed"),
+    };
+    source.currency = Some(currency.clone());
+    if req.currency.is_some_and(|wanted| wanted != currency) {
+        source.skipped = Some("outside_currency_filter");
+        return source;
+    }
     let (filter, params) = filters(req, "event_date", false);
     let daily_sql = format!(
         "{}{filter} GROUP BY event_date ORDER BY event_date",
         (provider.daily)(&schema)
     );
-    provenance.push(json!({
-        "connector": connector.name,
-        "provider": provider.provider,
-        "database": format!("{RAW_TARGET_PREFIX}{}", connector.name),
-        "currency_sql": currency_sql,
-        "sql": daily_sql,
-        "parameters": params,
-    }));
-    let watchdog = Watchdog::start(&con);
-    let currencies: Result<Vec<String>, duckdb::Error> =
-        con.prepare(&currency_sql).and_then(|mut stmt| {
-            stmt.query_map([], |r| r.get::<_, String>(0))?
-                .collect::<Result<_, _>>()
-        });
-    let currency = match currencies.as_deref() {
-        Ok([one]) => one.clone(),
-        Ok([]) => return ad_status(connector, provider.provider, "currency_unknown"),
-        Ok(_) => return ad_status(connector, provider.provider, "currency_ambiguous"),
-        Err(_) => return ad_status(connector, provider.provider, "query_failed"),
-    };
+    queries["sql"] = json!(daily_sql);
+    queries["parameters"] = json!(params);
+    source.queries = Some(queries);
     let days: Result<Vec<(String, String, String)>, duckdb::Error> =
         con.prepare(&daily_sql).and_then(|mut stmt| {
             stmt.query_map(duckdb::params_from_iter(params.iter()), |r| {
@@ -622,21 +694,14 @@ fn load_ad_source(
             .map(|(date, spend, revenue)| Some((date, (units(&spend)?, units(&revenue)?))))
             .collect()
     });
-    let Some(days) = days else {
-        return ad_status(connector, provider.provider, "query_failed");
-    };
-    let currency = scrub_str(&currency, secrets);
-    AdSource {
-        report: json!({
-            "connector": connector.name,
-            "provider": provider.provider,
-            "currency": currency,
-            "status": "ok",
-            "days_with_spend": days.len(),
-        }),
-        currency: Some(currency),
-        days,
+    match days {
+        Some(days) => source.days = days,
+        None => {
+            source.currency = None;
+            return refuse(source, "query_failed");
+        }
     }
+    source
 }
 
 /// Text of a scalar cell: exact decimal text, ISO dates, scrubbed strings.
@@ -720,47 +785,193 @@ fn ratio(numerator: i128, denominator: i128) -> Option<String> {
     Some(format!("{sign}{}.{:02}", abs / 100, abs % 100))
 }
 
-/// Add `ad_spend`, `attributed_ad_revenue`, `blended_roas` and `mer` to `row`. Only ad
-/// sources whose single known currency equals the row's currency contribute; a row of a
-/// currency no ad source reports gets nulls.
-fn blend(row: &mut Map<String, Value>, sources: &[AdSource], date: Option<&str>) {
-    let currency = row
-        .get("currency")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let matching: Vec<&AdSource> = sources
-        .iter()
-        .filter(|s| s.currency.as_deref() == Some(currency))
-        .collect();
-    let (spend, revenue) = if matching.is_empty() {
-        (None, None)
-    } else {
-        let totals = matching
-            .iter()
-            .flat_map(|s| {
-                s.days
-                    .iter()
-                    .filter(|(d, _)| date.is_none_or(|want| d.as_str() == want))
-                    .map(|(_, v)| *v)
-            })
-            .fold((0i128, 0i128), |(a, b), (s, r)| (a + s, b + r));
-        (Some(totals.0), Some(totals.1))
-    };
-    let net = row.get("net_sales").and_then(Value::as_str).and_then(units);
-    row.insert("ad_spend".into(), json!(spend.map(format_units)));
-    row.insert(
-        "attributed_ad_revenue".into(),
-        json!(revenue.map(format_units)),
-    );
-    row.insert(
-        "blended_roas".into(),
-        json!(spend.zip(revenue).and_then(|(s, r)| ratio(r, s))),
-    );
-    row.insert(
-        "mer".into(),
-        json!(spend.zip(net).and_then(|(s, n)| ratio(n, s))),
-    );
+/// Blended ad spend and attributed revenue per row key, in ten-thousandths.
+struct AdTotals {
+    /// Currencies at least one blended source reports.
+    currencies: BTreeSet<String>,
+    /// `(event_date, currency)` totals; the date is empty for a summary.
+    totals: BTreeMap<(String, String), (i128, i128)>,
+    /// First and last ad day per key.
+    span: BTreeMap<(String, String), (String, String)>,
 }
+
+fn ad_totals(sources: &[AdSource], summary: bool) -> AdTotals {
+    let mut out = AdTotals {
+        currencies: BTreeSet::new(),
+        totals: BTreeMap::new(),
+        span: BTreeMap::new(),
+    };
+    for source in sources {
+        let Some(currency) = source.blended_currency() else {
+            continue;
+        };
+        out.currencies.insert(currency.to_owned());
+        for (date, (spend, revenue)) in &source.days {
+            let key = (
+                if summary { String::new() } else { date.clone() },
+                currency.to_owned(),
+            );
+            let total = out.totals.entry(key.clone()).or_default();
+            total.0 += spend;
+            total.1 += revenue;
+            let span = out
+                .span
+                .entry(key)
+                .or_insert_with(|| (date.clone(), date.clone()));
+            if *date < span.0 {
+                span.0 = date.clone();
+            }
+            if *date > span.1 {
+                span.1 = date.clone();
+            }
+        }
+    }
+    out
+}
+
+fn row_text<'r>(row: &'r Map<String, Value>, key: &str) -> Option<&'r str> {
+    row.get(key).and_then(Value::as_str)
+}
+
+/// `(event_date, currency)` of a row; the date is empty for a summary row.
+fn row_key(row: &Map<String, Value>) -> (String, String) {
+    let text = |key| row_text(row, key).unwrap_or_default().to_owned();
+    (text("event_date"), text("currency"))
+}
+
+/// A row for a key that has ad spend but no Shopify financial event.
+fn ad_only_row(
+    key: &(String, String),
+    span: &(String, String),
+    summary: bool,
+) -> Map<String, Value> {
+    let mut row = Map::new();
+    if summary {
+        row.insert("currency".into(), json!(key.1));
+        row.insert("first_event_date".into(), json!(span.0));
+        row.insert("last_event_date".into(), json!(span.1));
+    } else {
+        row.insert("event_date".into(), json!(key.0));
+        row.insert("currency".into(), json!(key.1));
+    }
+    for column in MONEY_COLUMNS {
+        row.insert((*column).into(), json!(format_units(0)));
+    }
+    row.insert("order_count".into(), json!(0));
+    row.insert("refund_count".into(), json!(0));
+    row
+}
+
+/// The FULL OUTER union of the Shopify rows and the blended ad keys, each row carrying
+/// `has_shopify_events`, `ad_spend`, `attributed_ad_revenue`, `blended_roas` and `mer`.
+/// A row of a currency no blended source reports gets null ad fields; a row without
+/// Shopify events has no `mer`.
+fn blend(shopify: Vec<Map<String, Value>>, ads: &AdTotals, summary: bool) -> Vec<Value> {
+    let mut rows: Vec<(Map<String, Value>, bool)> =
+        shopify.into_iter().map(|row| (row, true)).collect();
+    let present: BTreeSet<(String, String)> = rows.iter().map(|(row, _)| row_key(row)).collect();
+    let before = rows.len();
+    for (key, span) in &ads.span {
+        if !present.contains(key) {
+            rows.push((ad_only_row(key, span, summary), false));
+        }
+    }
+    if rows.len() > before {
+        // Missing dates and currencies keep sorting last, as in the canonical SQL.
+        rows.sort_by_cached_key(|(row, _)| {
+            let part = |key| row_text(row, key).map(str::to_owned);
+            let date = part("event_date");
+            let currency = part("currency");
+            (date.is_none(), date, currency.is_none(), currency)
+        });
+    }
+    rows.into_iter()
+        .map(|(mut row, has_shopify_events)| {
+            let key = row_key(&row);
+            if summary && let Some(span) = ads.span.get(&key) {
+                for (column, day, earlier) in [
+                    ("first_event_date", &span.0, true),
+                    ("last_event_date", &span.1, false),
+                ] {
+                    let widen = row_text(&row, column).is_none_or(|have| {
+                        if earlier {
+                            day.as_str() < have
+                        } else {
+                            day.as_str() > have
+                        }
+                    });
+                    if widen {
+                        row.insert(column.into(), json!(day));
+                    }
+                }
+            }
+            let (spend, revenue) = if ads.currencies.contains(&key.1) {
+                let (spend, revenue) = ads.totals.get(&key).copied().unwrap_or_default();
+                (Some(spend), Some(revenue))
+            } else {
+                (None, None)
+            };
+            let net = row_text(&row, "net_sales")
+                .and_then(units)
+                .filter(|_| has_shopify_events);
+            row.insert("has_shopify_events".into(), json!(has_shopify_events));
+            row.insert("ad_spend".into(), json!(spend.map(format_units)));
+            row.insert(
+                "attributed_ad_revenue".into(),
+                json!(revenue.map(format_units)),
+            );
+            row.insert(
+                "blended_roas".into(),
+                json!(spend.zip(revenue).and_then(|(s, r)| ratio(r, s))),
+            );
+            row.insert(
+                "mer".into(),
+                json!(spend.zip(net).and_then(|(s, n)| ratio(n, s))),
+            );
+            Value::Object(row)
+        })
+        .collect()
+}
+
+/// How the ad fields of every row derive from the provenance queries.
+fn blending_formula(sources: &[AdSource]) -> Value {
+    json!({
+        "blended_sources": sources.iter().filter_map(|s| s.blended_currency().map(|currency| json!({
+            "provider": s.provider, "connector": s.connector, "currency": currency,
+        }))).collect::<Vec<_>>(),
+        "eligibility": "An ad source is blended only when its currency_sql returns exactly one row and that row's currency is not null (every account reports the same non-blank currency), and that currency passes the currency filter. Its daily sql runs only then.",
+        "row_keys": "FULL OUTER union of (event_date, currency) over the shopify_sql rows and every blended source's sql rows taken in that source's currency; granularity \"summary\" unions by currency and widens first_event_date/last_event_date to the ad days. A key without a shopify_sql row has zero Shopify amounts and counts and has_shopify_events false. Ad days are the ad platform's own reporting dates, not converted to store_timezone.",
+        "ad_spend": "Sum of spend over the blended sources' sql rows of the row's currency on its event_date (every date for a summary); 0.0000 when none; null when no blended source reports the row's currency.",
+        "attributed_ad_revenue": "Sum of revenue over the same rows, with the same nulls.",
+        "blended_roas": "attributed_ad_revenue / ad_spend; null when ad_spend is null or zero.",
+        "mer": "net_sales / ad_spend; null when ad_spend is null or zero, or when has_shopify_events is false.",
+        "rounding": "Ratios are the exact quotient rounded to two decimal places, ties to even (DuckDB decimal_division(numerator, denominator, 2)).",
+    })
+}
+
+/// `(exact_decimal_fields, approximate_source_fields, approximate_fields)`.
+fn precision(sources: &[AdSource]) -> (Vec<&'static str>, Vec<&'static str>, Vec<&'static str>) {
+    let google = sources
+        .iter()
+        .any(|s| s.provider == GOOGLE_ADS_PROVIDER && s.blended_currency().is_some());
+    let mut exact: Vec<&str> = MONEY_COLUMNS
+        .iter()
+        .chain(EXACT_BLEND_COLUMNS)
+        .copied()
+        .collect();
+    if google {
+        (exact, vec![GOOGLE_ADS_DOUBLE], REVENUE_COLUMNS.to_vec())
+    } else {
+        exact.extend(REVENUE_COLUMNS);
+        (exact, Vec::new(), Vec::new())
+    }
+}
+
+/// The precision contract, stated in every response.
+const PRECISION_NOTES: &[&str] = &[
+    "Shopify amounts are DECIMAL(18,4), Meta Ads spend is decimal and Google Ads spend is integer cost_micros: every Shopify total, ad_spend and mer is exact decimal arithmetic.",
+    "Google Ads conversions_value is a DOUBLE upstream. It is cast to DECIMAL(18,4) per campaign_stats row before summing, so attributed_ad_revenue and blended_roas inherit that column's floating-point precision whenever a Google Ads source is blended; approximate_source_fields and approximate_fields list this for the current response.",
+];
 
 fn run_metrics(
     con: &Connection,
@@ -841,7 +1052,6 @@ pub(crate) fn data_commerce_metrics(
     };
     drop(con);
 
-    let mut ad_provenance = Vec::new();
     let sources: Vec<AdSource> = manifest
         .connectors
         .iter()
@@ -850,23 +1060,11 @@ pub(crate) fn data_commerce_metrics(
             AD_PROVIDERS
                 .iter()
                 .find(|p| p.provider == c.provider)
-                .map(|p| load_ad_source(manifest, c, p, &req, secrets, &mut ad_provenance))
+                .map(|p| load_ad_source(manifest, c, p, &req, secrets))
         })
         .collect();
-    let rows: Vec<Value> = rows
-        .into_iter()
-        .map(|mut row| {
-            let date = (!req.summary)
-                .then(|| {
-                    row.get("event_date")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .flatten();
-            blend(&mut row, &sources, date.as_deref());
-            Value::Object(row)
-        })
-        .collect();
+    let rows = blend(rows, &ad_totals(&sources, req.summary), req.summary);
+    let (exact, approximate_sources, approximate) = precision(&sources);
 
     let (ledger_present, parity, checked) = parity_status(manifest, &connector.name);
     let mut doc = json!({
@@ -884,22 +1082,40 @@ pub(crate) fn data_commerce_metrics(
             "currency": req.currency,
         },
         "money_columns": MONEY_COLUMNS,
+        "exact_decimal_fields": exact,
+        "approximate_source_fields": approximate_sources,
+        "approximate_fields": approximate,
+        "precision_notes": PRECISION_NOTES,
         "rows": [],
         "row_count": 0,
         "row_count_total": rows.len(),
         "truncated": false,
-        "ad_sources": sources.iter().map(|s| s.report.clone()).collect::<Vec<_>>(),
+        "ad_sources": sources.iter().map(AdSource::report).collect::<Vec<_>>(),
         "ledger_present": ledger_present,
         "latest_parity_status": parity,
         "latest_parity_checked_utc": checked,
     });
     if req.include_sql {
+        let ad_sql = |provider: &str| {
+            sources
+                .iter()
+                .filter(|s| s.provider == provider)
+                .filter_map(|s| s.queries.clone())
+                .collect::<Vec<_>>()
+        };
         doc["sql_provenance"] = json!({
             "dialect": "duckdb",
-            "database": database,
-            "sql": sql,
-            "parameters": params,
-            "ad_sources": ad_provenance,
+            "shopify_sql": {
+                "connector": connector.name,
+                "database": database,
+                "table_check_sql": TABLE_CHECK_SQL,
+                "table_check_parameters": [connector.dataset_name],
+                "sql": sql,
+                "parameters": params,
+            },
+            "meta_ads_sql": ad_sql("meta_ads"),
+            "google_ads_sql": ad_sql(GOOGLE_ADS_PROVIDER),
+            "blending_formula": blending_formula(&sources),
         });
     }
     Ok(fit_rows(budget, doc, rows))
@@ -1011,6 +1227,12 @@ mod tests {
         }
         for provider in AD_PROVIDERS {
             validate_readonly_query(&(provider.daily)("\"src_ads\""), SqlDialect::DuckDb).unwrap();
+            validate_readonly_query(
+                &currency_sql("\"src_ads\"", provider.currency_column),
+                SqlDialect::DuckDb,
+            )
+            .unwrap();
         }
+        validate_readonly_query(TABLE_CHECK_SQL, SqlDialect::DuckDb).unwrap();
     }
 }

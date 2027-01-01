@@ -271,6 +271,45 @@ fn sql_jsonl_emits_one_object_per_row() {
 }
 
 #[test]
+fn sql_duplicate_column_names_are_disambiguated_in_every_format() {
+    let fx = fixture();
+    // The second `a` cannot become `a_2` (a later column already has that name), and the
+    // secret-named columns collide only after scrubbing.
+    let query =
+        format!("SELECT 1 AS a, 2 AS a, 3 AS a_2, 4 AS a, 5 AS \"{SECRET}\", 6 AS \"{SECRET}\"");
+    let run = |format: &str| {
+        fx.ok(&[
+            "sql",
+            "--manifest",
+            "manifest.json",
+            "--connector",
+            "shop",
+            "--query",
+            &query,
+            "--format",
+            format,
+        ])
+    };
+    let columns = ["a", "a_3", "a_2", "a_4", "[REDACTED]", "[REDACTED]_2"];
+    let stdout = run("jsonl");
+    assert_eq!(
+        stdout,
+        "{\"a\":1,\"a_3\":2,\"a_2\":3,\"a_4\":4,\"[REDACTED]\":5,\"[REDACTED]_2\":6}\n"
+    );
+    let doc: Value = serde_json::from_str(&run("json")).unwrap();
+    assert_eq!(doc["columns"], json!(columns));
+    assert_eq!(doc["rows"], json!([[1, 2, 3, 4, 5, 6]]));
+    assert_eq!(
+        run("csv"),
+        "a,a_3,a_2,a_4,[REDACTED],[REDACTED]_2\r\n1,2,3,4,5,6\r\n"
+    );
+    assert_eq!(
+        run("table").lines().nth(1).unwrap(),
+        "| a | a_3 | a_2 | a_4 | [REDACTED] | [REDACTED]_2 |"
+    );
+}
+
+#[test]
 fn sql_csv_quotes_per_rfc_4180() {
     let fx = fixture();
     assert_eq!(
@@ -521,6 +560,146 @@ fn tables_reports_missing_databases_without_failing_other_connectors() {
         json!([{"connector": "pay", "reason": "database_missing"}])
     );
     assert!(!fx.raw("pay_raw.duckdb").exists());
+}
+
+#[test]
+fn tables_fails_when_the_requested_connector_cannot_be_inspected() {
+    let fx = fixture();
+    let raw = fx.raw("pay_raw.duckdb");
+    let moved = fx.root.join("elsewhere.duckdb");
+    fs::rename(&raw, &moved).unwrap();
+    let before = tree(&fx.root);
+    let requested = |format: &str| {
+        fx.fail(&[
+            "tables",
+            "--manifest",
+            "manifest.json",
+            "--connector",
+            "pay",
+            "--format",
+            format,
+        ])
+    };
+    for format in ["json", "table"] {
+        let e = requested(format);
+        let message = e["error"].as_str().unwrap();
+        assert!(message.contains("pay"), "{e}");
+        assert!(message.contains("database_missing"), "{e}");
+    }
+    symlink(&moved, &raw).unwrap();
+    for format in ["json", "table"] {
+        let e = requested(format);
+        assert!(
+            e["error"].as_str().unwrap().contains("symlink_refused"),
+            "{e}"
+        );
+    }
+    fs::remove_file(&raw).unwrap();
+    assert_eq!(tree(&fx.root), before);
+    // Without --connector the same database is only skipped, and the text says so.
+    let text = fx.ok(&["tables", "--manifest", "manifest.json"]);
+    assert!(text.contains("skipped pay: database_missing\n"), "{text}");
+    assert!(
+        text.ends_with("warning: 1 connector skipped; the listing is incomplete\n"),
+        "{text}"
+    );
+    // A complete listing carries no warning.
+    fs::rename(&moved, &raw).unwrap();
+    let text = fx.ok(&["tables", "--manifest", "manifest.json"]);
+    assert!(text.ends_with("(3 relations)\n"), "{text}");
+    let doc = fx.json(&["tables", "--manifest", "manifest.json"]);
+    assert_eq!(doc["truncated"], false);
+    assert_eq!(doc["timed_out"], false);
+}
+
+#[test]
+fn tables_says_when_the_listing_is_truncated() {
+    let fx = fixture();
+    let many: String = (0..1001)
+        .map(|i| format!("CREATE TABLE src_pay.t{i:04} (id INTEGER);"))
+        .collect();
+    duckdb::Connection::open(fx.raw("pay_raw.duckdb"))
+        .unwrap()
+        .execute_batch(&format!("{many} CHECKPOINT;"))
+        .unwrap();
+    let args = [
+        "tables",
+        "--manifest",
+        "manifest.json",
+        "--connector",
+        "pay",
+    ];
+    let doc = fx.json(&args);
+    assert_eq!(doc["truncated"], true);
+    assert_eq!(doc["tables"].as_array().unwrap().len(), 1000);
+    let text = fx.ok(&args);
+    assert!(
+        text.ends_with(
+            "(1000 relations)\nwarning: listing truncated at 1000 relations per database\n"
+        ),
+        "{}",
+        &text[text.len().saturating_sub(200)..]
+    );
+}
+
+#[test]
+fn tables_stops_at_its_deadline_and_reports_the_timeout() {
+    let fx = fixture();
+    // Counting this view takes far longer than the one-second budget.
+    duckdb::Connection::open(fx.raw("pay_raw.duckdb"))
+        .unwrap()
+        .execute_batch(
+            "CREATE VIEW src_pay.slow AS
+               SELECT a.range AS x FROM range(100000000) AS a, range(100000000) AS b;
+             CREATE TABLE src_pay.zz_after AS SELECT 1 AS id;
+             CHECKPOINT;",
+        )
+        .unwrap();
+    let started = std::time::Instant::now();
+    let out = fx.run(&[
+        "tables",
+        "--manifest",
+        "manifest.json",
+        "--timeout-seconds",
+        "1",
+        "--format",
+        "json",
+    ]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    assert_eq!(out.code, 2, "{out:?}");
+    let doc: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(doc["status"], "timed_out");
+    assert_eq!(doc["timed_out"], true);
+    assert_eq!(doc["timeout_seconds"], 1);
+    let rows = |name: &str| {
+        doc["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("{name}: {doc}"))["rows"]
+            .clone()
+    };
+    // Counted before the deadline; the interrupted and the never-started counts are
+    // unknown, not zero.
+    assert_eq!(rows("orders"), 3);
+    assert_eq!(rows("charges"), 1);
+    assert_eq!(rows("slow"), Value::Null);
+    assert_eq!(rows("zz_after"), Value::Null);
+
+    let out = fx.run(&[
+        "tables",
+        "--manifest",
+        "manifest.json",
+        "--timeout-seconds",
+        "1",
+    ]);
+    assert_eq!(out.code, 2, "{out:?}");
+    assert!(
+        out.stdout
+            .ends_with("error: inspection timed out after 1s; the listing is incomplete\n"),
+        "{out:?}"
+    );
 }
 
 // ---------------------------------------------------------------- generations

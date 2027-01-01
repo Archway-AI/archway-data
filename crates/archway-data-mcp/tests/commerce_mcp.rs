@@ -2,10 +2,11 @@
 //! commerce metrics per `(event_date, currency)` and governed OpenAPI pack generation.
 //! All data is synthetic.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use archway_data_ledger::SyncLedger;
 use archway_data_mcp::{McpServer, McpServerConfig};
@@ -39,7 +40,12 @@ struct Fx {
     _tmp: tempfile::TempDir,
     root: PathBuf,
     manifest: PathBuf,
+    /// Held by every OpenAPI test, so a test can count this process's preview staging
+    /// directories without seeing another test's.
+    _openapi: Option<MutexGuard<'static, ()>>,
 }
+
+static OPENAPI_TESTS: Mutex<()> = Mutex::new(());
 
 impl Fx {
     fn raw(&self, file: &str) -> PathBuf {
@@ -156,6 +162,7 @@ fn fixture_with(timezone: &str) -> Fx {
         _tmp: tmp,
         root,
         manifest,
+        _openapi: None,
     }
 }
 
@@ -525,55 +532,647 @@ fn date_filters_apply_to_the_event_date_not_the_order_date() {
     );
 }
 
-#[test]
-fn sql_provenance_reproduces_the_rows_exactly_and_is_read_only_guard_clean() {
-    let fx = fixture();
-    let server = fx.server();
-    let args = json!({"currency": "EUR", "start_date": "2026-01-01"});
-    let doc = metrics(&server, args.clone());
-    let provenance = &doc["sql_provenance"];
-    assert_eq!(provenance["dialect"], "duckdb");
-    assert_eq!(provenance["database"], "raw:shop");
-    assert_eq!(provenance["parameters"], json!(["2026-01-01", "EUR"]));
-    let sql = provenance["sql"].as_str().unwrap();
-    assert!(sql.contains("\"src_shop\".\"orders\""), "{sql}");
-    assert!(sql.contains("GROUP BY event_date, currency"), "{sql}");
-    archway_data_engine::sql_guard::validate_readonly_query(
-        sql,
-        archway_data_engine::sql_guard::Dialect::DuckDb,
-    )
-    .unwrap();
-    assert_eq!(provenance["ad_sources"].as_array().unwrap().len(), 2);
-
-    // Replaying the exact provenance SQL and parameters gives the same decimals.
-    let con = duckdb::Connection::open_with_flags(
-        fx.raw("shop_raw.duckdb"),
+fn read_only(path: &Path) -> duckdb::Connection {
+    duckdb::Connection::open_with_flags(
+        path,
         duckdb::Config::default()
             .access_mode(duckdb::AccessMode::ReadOnly)
             .unwrap(),
     )
-    .unwrap();
-    let replay = format!(
-        "SELECT currency, CAST(net_sales AS VARCHAR) AS net FROM ({sql}) AS m \
-         ORDER BY event_date, currency"
-    );
-    let mut stmt = con.prepare(&replay).unwrap();
-    let replayed: Vec<String> = stmt
-        .query_map(["2026-01-01", "EUR"], |r| {
-            Ok(format!(
-                "{}|{}",
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?
-            ))
-        })
+    .unwrap()
+}
+
+/// Run one provenance query with its bound parameters: column names and text cells.
+fn replay_sql(
+    con: &duckdb::Connection,
+    sql: &Value,
+    parameters: &Value,
+) -> (Vec<String>, Vec<Vec<Option<String>>>) {
+    use duckdb::types::Value as Duck;
+    let sql = sql.as_str().unwrap();
+    archway_data_engine::sql_guard::validate_readonly_query(
+        sql,
+        archway_data_engine::sql_guard::Dialect::DuckDb,
+    )
+    .unwrap_or_else(|e| panic!("{e}: {sql}"));
+    let parameters: Vec<&str> = parameters
+        .as_array()
         .unwrap()
-        .map(Result::unwrap)
+        .iter()
+        .map(|p| p.as_str().unwrap())
         .collect();
-    assert_eq!(replayed, lines(&doc, &["currency", "net_sales"]));
-    assert_eq!(replayed.len(), 3);
+    let mut stmt = con.prepare(sql).unwrap();
+    let mut rows = stmt
+        .query(duckdb::params_from_iter(parameters.iter()))
+        .unwrap();
+    let names = rows.as_ref().unwrap().column_names();
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().unwrap() {
+        out.push(
+            (0..names.len())
+                .map(|i| match row.get::<_, Duck>(i).unwrap() {
+                    Duck::Null => None,
+                    Duck::Decimal(d) => Some(d.to_string()),
+                    Duck::Text(s) => Some(s),
+                    Duck::BigInt(v) => Some(v.to_string()),
+                    Duck::Date32(days) => Some(
+                        (chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()
+                            + chrono::Duration::days(i64::from(days)))
+                        .to_string(),
+                    ),
+                    other => panic!("unexpected cell {other:?}"),
+                })
+                .collect(),
+        );
+    }
+    (names, out)
+}
+
+/// Ten-thousandths of an exact decimal string.
+fn units(text: &str) -> i128 {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    assert!(fraction.len() <= 4, "{text}");
+    format!("{whole}{fraction:0<4}").parse().unwrap()
+}
+
+fn decimal(units: i128) -> String {
+    let sign = if units < 0 { "-" } else { "" };
+    let abs = units.unsigned_abs();
+    format!("{sign}{}.{:04}", abs / 10_000, abs % 10_000)
+}
+
+/// Rebuild every row of `doc` from nothing but its `sql_provenance`: replay each
+/// returned query with its bound parameters against the raw DuckDB files, apply the
+/// documented blending, and require every financial field to match exactly.
+fn assert_provenance_reproduces(fx: &Fx, doc: &Value) -> usize {
+    let provenance = &doc["sql_provenance"];
+    assert_eq!(provenance["dialect"], "duckdb");
+    let database = |entry: &Value| {
+        let name = entry["database"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("raw:")
+            .unwrap();
+        assert_eq!(entry["connector"], name);
+        let con = read_only(&fx.raw(&format!("{name}_raw.duckdb")));
+        let (_, tables) = replay_sql(
+            &con,
+            &entry["table_check_sql"],
+            &entry["table_check_parameters"],
+        );
+        assert!(!tables.is_empty(), "{entry}");
+        con
+    };
+    let summary = doc["granularity"] == "summary";
+    let filter = doc["filters"]["currency"].as_str();
+
+    let shop = &provenance["shopify_sql"];
+    let (names, cells) = replay_sql(&database(shop), &shop["sql"], &shop["parameters"]);
+    let mut rows: BTreeMap<(String, String), (BTreeMap<String, String>, bool)> = BTreeMap::new();
+    for cells in cells {
+        let row: BTreeMap<String, String> = names
+            .iter()
+            .cloned()
+            .zip(
+                cells
+                    .into_iter()
+                    .map(|c| c.unwrap_or_else(|| "null".into())),
+            )
+            .collect();
+        let date = row.get("event_date").cloned().unwrap_or_default();
+        rows.insert((date, row["currency"].clone()), (row, true));
+    }
+
+    let mut blended = BTreeSet::new();
+    let mut currencies = BTreeSet::new();
+    let mut ads: BTreeMap<(String, String), (i128, i128)> = BTreeMap::new();
+    for provider in ["meta_ads", "google_ads"] {
+        for entry in provenance[format!("{provider}_sql")].as_array().unwrap() {
+            let con = database(entry);
+            let (_, accounts) =
+                replay_sql(&con, &entry["currency_sql"], &entry["currency_parameters"]);
+            // Blended only with one row, a known currency, inside the currency filter.
+            let currency = match accounts.as_slice() {
+                [only] => only[0].clone().filter(|c| !c.trim().is_empty()),
+                _ => None,
+            }
+            .filter(|c| filter.is_none_or(|f| f == c));
+            let Some(currency) = currency else {
+                assert!(entry.get("sql").is_none(), "{entry}");
+                continue;
+            };
+            blended.insert(
+                json!({"provider": provider, "connector": entry["connector"], "currency": currency})
+                    .to_string(),
+            );
+            currencies.insert(currency.clone());
+            let (_, days) = replay_sql(&con, &entry["sql"], &entry["parameters"]);
+            for day in days {
+                let text = |i: usize| day[i].clone().unwrap();
+                let total = ads.entry((text(0), currency.clone())).or_default();
+                total.0 += units(&text(1));
+                total.1 += units(&text(2));
+            }
+        }
+    }
+    let formula = &provenance["blending_formula"];
+    assert_eq!(
+        formula["blended_sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(Value::to_string)
+            .collect::<BTreeSet<_>>(),
+        blended
+    );
+    for key in [
+        "row_keys",
+        "ad_spend",
+        "attributed_ad_revenue",
+        "blended_roas",
+        "mer",
+    ] {
+        assert!(formula[key].is_string(), "{key}: {formula}");
+    }
+
+    // FULL OUTER union of (event_date, currency): ad-only keys get a zero Shopify row.
+    let mut totals: BTreeMap<(String, String), (i128, i128)> = BTreeMap::new();
+    for ((date, currency), (spend, revenue)) in &ads {
+        let key = if summary {
+            (String::new(), currency.clone())
+        } else {
+            (date.clone(), currency.clone())
+        };
+        let total = totals.entry(key.clone()).or_default();
+        total.0 += spend;
+        total.1 += revenue;
+        let (row, _) = rows.entry(key).or_insert_with(|| {
+            let zero = names
+                .iter()
+                .map(|name| {
+                    let value = match name.as_str() {
+                        "event_date" | "first_event_date" | "last_event_date" => date.clone(),
+                        "currency" => currency.clone(),
+                        "order_count" | "refund_count" => "0".into(),
+                        _ => "0.0000".into(),
+                    };
+                    (name.clone(), value)
+                })
+                .collect();
+            (zero, false)
+        });
+        if summary {
+            let first = row["first_event_date"].clone().min(date.clone());
+            let last = row["last_event_date"].clone().max(date.clone());
+            row.insert("first_event_date".into(), first);
+            row.insert("last_event_date".into(), last);
+        }
+    }
+
+    let calc = duckdb::Connection::open_in_memory().unwrap();
+    let ratio = |numerator: i128, denominator: i128| -> String {
+        if denominator == 0 {
+            return "null".into();
+        }
+        calc.query_row(
+            "SELECT CAST(CAST(decimal_division(CAST(? AS DECIMAL(36,4)), \
+             CAST(? AS DECIMAL(36,4)), 2) AS DECIMAL(18,2)) AS VARCHAR)",
+            [decimal(numerator), decimal(denominator)],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let expected: Vec<String> = rows
+        .iter()
+        .map(|(key, (row, has_shopify_events))| {
+            let mut fields: Vec<String> = names.iter().map(|n| row[n].clone()).collect();
+            fields.push(has_shopify_events.to_string());
+            match currencies
+                .contains(&key.1)
+                .then(|| totals.get(key).copied().unwrap_or_default())
+            {
+                None => fields.extend(["null"; 4].map(String::from)),
+                Some((spend, revenue)) => fields.extend([
+                    decimal(spend),
+                    decimal(revenue),
+                    ratio(revenue, spend),
+                    if *has_shopify_events {
+                        ratio(units(&row["net_sales"]), spend)
+                    } else {
+                        "null".into()
+                    },
+                ]),
+            }
+            fields.join("|")
+        })
+        .collect();
+    let mut keys: Vec<&str> = names.iter().map(String::as_str).collect();
+    keys.extend([
+        "has_shopify_events",
+        "ad_spend",
+        "attributed_ad_revenue",
+        "blended_roas",
+        "mer",
+    ]);
+    for field in [
+        "gross_sales",
+        "discounts",
+        "returns",
+        "net_sales",
+        "shipping",
+        "taxes",
+        "total_sales",
+        "order_count",
+        "refund_count",
+        "ad_spend",
+        "blended_roas",
+        "mer",
+    ] {
+        assert!(keys.contains(&field), "{field} is not replayed");
+    }
+    assert_eq!(lines(doc, &keys), expected);
+    assert_eq!(doc["truncated"], false);
+    expected.len()
+}
+
+/// A Meta (USD) day and a Google Ads (EUR) day on which Shopify booked nothing.
+fn add_ad_only_days(fx: &Fx) {
+    duckdb::Connection::open(fx.raw("meta_raw.duckdb"))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO src_meta.insights VALUES ('2026-02-20', 'a1', 12.5000, \
+             '[{\"action_type\":\"purchase\",\"value\":\"5\"}]'); CHECKPOINT;",
+        )
+        .unwrap();
+    duckdb::Connection::open(fx.raw("gads_raw.duckdb"))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO src_gads.campaign_stats VALUES ('2026-05-01', 7, 3330000, 1.11); \
+             CHECKPOINT;",
+        )
+        .unwrap();
+}
+
+#[test]
+fn sql_provenance_replays_every_query_to_every_financial_field() {
+    let fx = fixture();
+    add_ad_only_days(&fx);
+    let server = fx.server();
+    let doc = metrics(
+        &server,
+        json!({"currency": "EUR", "start_date": "2026-01-01"}),
+    );
+    let provenance = &doc["sql_provenance"];
+    let shop = &provenance["shopify_sql"];
+    assert_eq!(shop["database"], "raw:shop");
+    assert_eq!(shop["parameters"], json!(["2026-01-01", "EUR"]));
+    let sql = shop["sql"].as_str().unwrap();
+    assert!(sql.contains("\"src_shop\".\"orders\""), "{sql}");
+    assert!(sql.contains("GROUP BY event_date, currency"), "{sql}");
+    // Meta reports USD, so under the EUR filter only its currency query ran.
+    let meta = &provenance["meta_ads_sql"][0];
+    assert_eq!(meta["database"], "raw:meta");
+    assert!(meta["currency_sql"].is_string() && meta.get("sql").is_none());
+    let gads = &provenance["google_ads_sql"][0];
+    assert_eq!(gads["database"], "raw:gads");
+    assert_eq!(gads["parameters"], json!(["2026-01-01"]));
+    assert_eq!(
+        provenance["blending_formula"]["blended_sources"],
+        json!([{"provider": "google_ads", "connector": "gads", "currency": "EUR"}])
+    );
+    // Three Shopify EUR days plus the Google Ads day without any Shopify event.
+    assert_eq!(assert_provenance_reproduces(&fx, &doc), 4);
+
+    for (args, rows) in [
+        (json!({}), 17),
+        (json!({"granularity": "summary"}), 4),
+        (json!({"currency": "USD"}), 9),
+        (
+            json!({"granularity": "summary", "currency": "USD",
+                   "start_date": "2026-02-01", "end_date": "2026-03-31"}),
+            1,
+        ),
+        (
+            json!({"start_date": "2026-02-20", "end_date": "2026-02-20"}),
+            1,
+        ),
+        (
+            json!({"granularity": "summary", "start_date": "2026-05-01"}),
+            1,
+        ),
+        (json!({"currency": "JPY"}), 0),
+    ] {
+        let doc = metrics(&server, args.clone());
+        assert_eq!(assert_provenance_reproduces(&fx, &doc), rows, "{args}");
+    }
 
     let bare = metrics(&server, json!({"include_sql": false}));
     assert!(bare.get("sql_provenance").is_none(), "{bare}");
+}
+
+#[test]
+fn ad_spend_only_days_are_rows_and_daily_rows_reconcile_to_the_summary() {
+    let fx = fixture();
+    add_ad_only_days(&fx);
+    let server = fx.server();
+    let daily = metrics(&server, json!({}));
+    let keys = [
+        "event_date",
+        "currency",
+        "gross_sales",
+        "net_sales",
+        "total_sales",
+        "order_count",
+        "refund_count",
+        "has_shopify_events",
+        "ad_spend",
+        "attributed_ad_revenue",
+        "blended_roas",
+        "mer",
+    ];
+    let ad_only: Vec<String> = daily["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["has_shopify_events"] == false)
+        .map(|r| line(r, &keys))
+        .collect();
+    assert_eq!(
+        ad_only,
+        [
+            // 5 / 12.5; no Shopify event, so no MER.
+            "2026-02-20|USD|0.0000|0.0000|0.0000|0|0|false|12.5000|5.0000|0.40|null",
+            // 1.11 / 3.33 = 0.3333...
+            "2026-05-01|EUR|0.0000|0.0000|0.0000|0|0|false|3.3300|1.1100|0.33|null",
+        ]
+    );
+    assert_eq!(daily["row_count"], 17);
+
+    // Summing the daily rows of a currency gives exactly its summary row.
+    let summed = [
+        "gross_sales",
+        "discounts",
+        "returns",
+        "net_sales",
+        "shipping",
+        "taxes",
+        "total_sales",
+        "ad_spend",
+    ];
+    for filters in [
+        json!({}),
+        json!({"currency": "USD"}),
+        json!({"start_date": "2026-02-01", "end_date": "2026-02-28"}),
+        json!({"start_date": "2026-02-20", "end_date": "2026-02-20"}),
+        json!({"currency": "EUR", "start_date": "2026-05-01"}),
+    ] {
+        let daily = metrics(&server, filters.clone());
+        let mut args = filters.clone();
+        args["granularity"] = json!("summary");
+        let summary = metrics(&server, args);
+        let mut totals: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for currency in daily["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["currency"].as_str().unwrap())
+            .collect::<BTreeSet<_>>()
+        {
+            let of = daily["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["currency"] == currency)
+                .collect::<Vec<_>>();
+            let mut total: Vec<String> = summed
+                .iter()
+                .map(|key| {
+                    if of.iter().all(|r| r[*key].is_null()) {
+                        return "null".into();
+                    }
+                    decimal(of.iter().map(|r| units(r[*key].as_str().unwrap())).sum())
+                })
+                .collect();
+            for key in ["order_count", "refund_count"] {
+                let count: u64 = of.iter().map(|r| r[key].as_u64().unwrap()).sum();
+                total.push(count.to_string());
+            }
+            totals.insert(currency.to_owned(), total);
+        }
+        let mut keys = summed.to_vec();
+        keys.extend(["order_count", "refund_count"]);
+        let expected: BTreeMap<String, Vec<String>> = summary["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let total = line(r, &keys).split('|').map(str::to_owned).collect();
+                (r["currency"].as_str().unwrap().to_owned(), total)
+            })
+            .collect();
+        assert!(!expected.is_empty(), "{filters}");
+        assert_eq!(totals, expected, "{filters}");
+    }
+
+    // A window holding nothing but the ad-spend day still reports it in both shapes.
+    let only = json!({"start_date": "2026-02-20", "end_date": "2026-02-20"});
+    let mut summary = only.clone();
+    summary["granularity"] = json!("summary");
+    assert_eq!(
+        lines(
+            &metrics(&server, summary),
+            &[
+                "currency",
+                "first_event_date",
+                "last_event_date",
+                "net_sales",
+                "order_count",
+                "has_shopify_events",
+                "ad_spend",
+                "mer"
+            ]
+        ),
+        ["USD|2026-02-20|2026-02-20|0.0000|0|false|12.5000|null"]
+    );
+}
+
+#[test]
+fn an_ad_source_with_an_unattributed_account_currency_is_refused_from_blending() {
+    let fx = fixture();
+    let meta = duckdb::Connection::open(fx.raw("meta_raw.duckdb")).unwrap();
+    let report = |doc: &Value| -> Vec<String> {
+        doc["ad_sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                line(
+                    s,
+                    &[
+                        "connector",
+                        "currency",
+                        "status",
+                        "ad_blending_skipped",
+                        "ad_blending_skipped_reason",
+                    ],
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        report(&metrics(&fx.server(), json!({}))),
+        ["meta|USD|ok|false|null", "gads|EUR|ok|false|null"]
+    );
+    // One USD account plus one account whose currency is unknown: the spend of the
+    // second cannot be attributed, so the whole source stays out of the USD rows.
+    for unattributed in ["NULL", "''", "'  '"] {
+        meta.execute_batch(&format!(
+            "DELETE FROM src_meta.accounts WHERE id = 'act_2';
+             INSERT INTO src_meta.accounts VALUES ('act_2', {unattributed}); CHECKPOINT;"
+        ))
+        .unwrap();
+        let doc = metrics(&fx.server(), json!({}));
+        assert_eq!(
+            report(&doc),
+            [
+                "meta|null|currency_incomplete|true|currency_incomplete",
+                "gads|EUR|ok|false|null"
+            ],
+            "{unattributed}"
+        );
+        for r in doc["rows"].as_array().unwrap() {
+            if r["currency"] == "USD" {
+                assert_eq!(r["ad_spend"], Value::Null, "{r}");
+                assert_eq!(r["blended_roas"], Value::Null, "{r}");
+                assert_eq!(r["mer"], Value::Null, "{r}");
+            }
+        }
+        assert_eq!(
+            doc["sql_provenance"]["blending_formula"]["blended_sources"],
+            json!([{"provider": "google_ads", "connector": "gads", "currency": "EUR"}])
+        );
+        assert_provenance_reproduces(&fx, &doc);
+    }
+    drop(meta);
+    duckdb::Connection::open(fx.raw("gads_raw.duckdb"))
+        .unwrap()
+        .execute_batch("INSERT INTO src_gads.accounts VALUES (2, NULL); CHECKPOINT;")
+        .unwrap();
+    let doc = metrics(&fx.server(), json!({"granularity": "summary"}));
+    assert_eq!(
+        report(&doc),
+        [
+            "meta|null|currency_incomplete|true|currency_incomplete",
+            "gads|null|currency_incomplete|true|currency_incomplete"
+        ]
+    );
+    for r in doc["rows"].as_array().unwrap() {
+        assert_eq!(r["ad_spend"], Value::Null, "{r}");
+    }
+    // A source outside the currency filter is skipped for that reason alone.
+    let fx = fixture();
+    assert_eq!(
+        report(&metrics(&fx.server(), json!({"currency": "USD"}))),
+        [
+            "meta|USD|ok|false|null",
+            "gads|EUR|ok|true|outside_currency_filter"
+        ]
+    );
+}
+
+#[test]
+fn precision_scope_names_the_google_ads_double_revenue_column() {
+    let fx = fixture();
+    let server = fx.server();
+    let money = [
+        "gross_sales",
+        "discounts",
+        "returns",
+        "net_sales",
+        "shipping",
+        "taxes",
+        "total_sales",
+        "ad_spend",
+        "mer",
+    ];
+    let fields = |doc: &Value, key: &str| -> Vec<String> {
+        doc[key]
+            .as_array()
+            .unwrap_or_else(|| panic!("{key}: {doc}"))
+            .iter()
+            .map(|f| f.as_str().unwrap().to_owned())
+            .collect()
+    };
+    // Google Ads is blended: its DOUBLE conversions_value reaches revenue and ROAS.
+    for args in [json!({}), json!({"include_sql": false})] {
+        let doc = metrics(&server, args);
+        assert_eq!(
+            doc["approximate_source_fields"],
+            json!(["google_ads.conversions_value"])
+        );
+        assert_eq!(
+            doc["approximate_fields"],
+            json!(["attributed_ad_revenue", "blended_roas"])
+        );
+        let exact = fields(&doc, "exact_decimal_fields");
+        for field in money {
+            assert!(exact.iter().any(|f| f == field), "{field}: {exact:?}");
+        }
+        assert!(!exact.iter().any(|f| f == "blended_roas"), "{exact:?}");
+        assert!(!exact.iter().any(|f| f == "attributed_ad_revenue"));
+        let notes = fields(&doc, "precision_notes").join(" ");
+        for word in [
+            "DOUBLE",
+            "conversions_value",
+            "cost_micros",
+            "blended_roas",
+            "mer",
+        ] {
+            assert!(notes.contains(word), "{word}: {notes}");
+        }
+    }
+    // The upstream double really is what ROAS is computed from: 0.1 + 0.2 is stored as
+    // 0.30000000000000004 and only then cast to DECIMAL(18,4).
+    duckdb::Connection::open(fx.raw("gads_raw.duckdb"))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO src_gads.campaign_stats VALUES
+               ('2026-03-01', 8, 0, 0.1::DOUBLE + 0.2::DOUBLE); CHECKPOINT;",
+        )
+        .unwrap();
+    let doc = metrics(
+        &server,
+        json!({"currency": "EUR", "start_date": "2026-03-01"}),
+    );
+    assert_eq!(
+        lines(
+            &doc,
+            &["ad_spend", "attributed_ad_revenue", "blended_roas", "mer"]
+        ),
+        ["20.0000|30.3000|1.52|2.92"]
+    );
+
+    // Without a blended Google Ads source every reported field is exact.
+    let usd = metrics(&server, json!({"currency": "USD"}));
+    assert_eq!(usd["approximate_source_fields"], json!([]));
+    assert_eq!(usd["approximate_fields"], json!([]));
+    let exact = fields(&usd, "exact_decimal_fields");
+    assert!(exact.iter().any(|f| f == "blended_roas"), "{exact:?}");
+    assert!(fields(&usd, "precision_notes").join(" ").contains("DOUBLE"));
+
+    let response = server
+        .handle_value(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .unwrap();
+    let description = response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "data_commerce_metrics")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(description.contains("DOUBLE"), "{description}");
 }
 
 #[test]
@@ -582,13 +1181,18 @@ fn store_timezone_dates_events_on_the_local_calendar() {
     let doc = metrics(&fx.server(), json!({"currency": "EUR"}));
     assert_eq!(doc["store_timezone"], "America/New_York");
     // Midnight UTC is the previous evening in New York; the exchange sold at 00:05 UTC
-    // on March 1 belongs to February 28.
+    // on March 1 belongs to February 28. Google Ads reports its spend on its own
+    // March 1, which is now a day without any Shopify event.
     assert_eq!(
-        lines(&doc, &["event_date", "net_sales"]),
+        lines(
+            &doc,
+            &["event_date", "net_sales", "has_shopify_events", "ad_spend"]
+        ),
         [
-            "2026-01-30|100.0000",
-            "2026-02-01|-50.0000",
-            "2026-02-28|58.3125"
+            "2026-01-30|100.0000|true|0.0000",
+            "2026-02-01|-50.0000|true|0.0000",
+            "2026-02-28|58.3125|true|0.0000",
+            "2026-03-01|0.0000|false|20.0000"
         ]
     );
 }
@@ -768,8 +1372,21 @@ fn catalog_openapi() -> Value {
     })
 }
 
+/// Preview staging directories of this process still on disk.
+fn staging_dirs() -> Vec<PathBuf> {
+    let prefix = format!("archway-mcp-openapi-{}-", std::process::id());
+    fs::read_dir(fs::canonicalize(std::env::temp_dir()).unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
+        .collect()
+}
+
 fn openapi_fixture() -> Fx {
-    let fx = fixture();
+    let lock = OPENAPI_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut fx = fixture();
+    fx._openapi = Some(lock);
     fs::create_dir_all(fx.root.join("specs")).unwrap();
     fs::create_dir_all(fx.root.join("drafts")).unwrap();
     fs::write(
@@ -808,6 +1425,9 @@ fn openapi_dry_run_previews_and_verifies_offline_without_writing() {
             .any(|f| f == "source.rest.json")
     );
     assert_eq!(tree(&fx.root), before, "dry run wrote files");
+    // The private staging directory of the replay is gone, and the report says so.
+    assert_eq!(doc["verification"]["staging_removed"], true, "{doc}");
+    assert_eq!(staging_dirs(), Vec::<PathBuf>::new());
 
     let named = ok(
         &fx.server(),
@@ -865,6 +1485,8 @@ fn openapi_writes_only_when_scaffolding_is_enabled_and_confined() {
         ok(&server, "data_generate_from_openapi", forced)["status"],
         "generated"
     );
+    // Verified writes and refused calls alike leave no staging directory behind.
+    assert_eq!(staging_dirs(), Vec::<PathBuf>::new());
 
     // The tool writes files, so it is never accepted inside a batch.
     let batch = server
@@ -931,7 +1553,7 @@ fn openapi_paths_are_confined_to_the_manifest_directory() {
         ),
         (
             json!({"openapi_path": "specs/catalog.json", "output_dir": "specs"}),
-            "generate_refused",
+            "path_refused",
         ),
         (
             json!({"openapi_path": "specs/catalog.json", "name": "Bad-Name"}),
@@ -952,6 +1574,7 @@ fn openapi_paths_are_confined_to_the_manifest_directory() {
     }
     assert_eq!(tree(&fx.root), before);
     assert_eq!(fs::read_dir(&outside_root).unwrap().count(), 1);
+    assert_eq!(staging_dirs(), Vec::<PathBuf>::new());
 
     // Oversized (> 2 MiB) inputs are refused.
     let mut big = catalog_openapi();
@@ -985,5 +1608,96 @@ fn openapi_force_never_overwrites_its_own_input() {
     assert_eq!(
         fs::read(fx.root.join("drafts/self/source.rest.json")).unwrap(),
         input
+    );
+}
+
+#[test]
+fn openapi_writes_are_confined_to_the_scaffold_root_before_any_generation() {
+    let fx = openapi_fixture();
+    // Not an OpenAPI document: generating from it fails, so a refusal with another code
+    // proves the write boundary is checked before any generation.
+    fs::write(fx.root.join("specs/broken.json"), "{\"openapi\": 7}").unwrap();
+    fs::create_dir_all(fx.root.join("elsewhere")).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_root = fs::canonicalize(outside.path()).unwrap();
+    symlink(fx.root.join("drafts"), fx.root.join("linked_root")).unwrap();
+    let before = tree(&fx.root);
+    let refused = |server: &McpServer, output: &str, code: &str| {
+        for input in ["specs/catalog.json", "specs/broken.json"] {
+            let e = err(
+                server,
+                "data_generate_from_openapi",
+                json!({"openapi_path": input, "output_dir": output, "force": true}),
+            );
+            assert_eq!(e["error"], code, "{output} from {input}: {e}");
+        }
+    };
+
+    // allow_scaffold_root is a subdirectory of the manifest directory.
+    let server = fx.scaffold_server();
+    for output in [
+        "elsewhere/catalog",
+        "catalog",
+        "specs/out",
+        "draftsx/catalog",
+        "drafts",
+    ] {
+        refused(&server, output, "path_refused");
+    }
+    let e = err(
+        &server,
+        "data_generate_from_openapi",
+        json!({"openapi_path": "specs/catalog.json", "output_dir": "elsewhere/catalog"}),
+    );
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains("allow_scaffold_root"),
+        "{e}"
+    );
+    // Inside the root the same broken input does reach generation.
+    let e = err(
+        &server,
+        "data_generate_from_openapi",
+        json!({"openapi_path": "specs/broken.json", "output_dir": "drafts/catalog"}),
+    );
+    assert_eq!(e["error"], "openapi_invalid", "{e}");
+
+    // allow_scaffold_root and the manifest directory are distinct directories: no
+    // output_dir can satisfy both boundaries.
+    let mut config = fx.config();
+    config.allow_scaffold_root = Some(outside_root.clone());
+    let server = McpServer::new(config).unwrap();
+    for output in ["drafts/catalog", "elsewhere/catalog", "catalog"] {
+        refused(&server, output, "path_refused");
+    }
+    refused(
+        &server,
+        outside_root.join("catalog").to_str().unwrap(),
+        "path_refused",
+    );
+
+    // A symlinked scaffold root is refused like data_scaffold_source refuses it.
+    let mut config = fx.config();
+    config.allow_scaffold_root = Some(fx.root.join("linked_root"));
+    let server = McpServer::new(config).unwrap();
+    refused(&server, "drafts/catalog", "scaffold_root_unsafe");
+
+    assert_eq!(tree(&fx.root), before);
+    assert_eq!(fs::read_dir(&outside_root).unwrap().count(), 0);
+    assert_eq!(staging_dirs(), Vec::<PathBuf>::new());
+
+    // The boundary still admits a directory inside both.
+    let doc = ok(
+        &fx.scaffold_server(),
+        "data_generate_from_openapi",
+        json!({"openapi_path": "specs/catalog.json", "output_dir": "drafts/nested/catalog"}),
+    );
+    assert_eq!(doc["output_dir"], "drafts/nested/catalog");
+    assert!(
+        fx.root
+            .join("drafts/nested/catalog/source.rest.json")
+            .is_file()
     );
 }

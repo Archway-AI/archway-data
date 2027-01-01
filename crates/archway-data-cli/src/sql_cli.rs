@@ -8,12 +8,14 @@
 //! [`SyncLedger::open_read_only`], and never when it does not exist. Every value printed
 //! is scrubbed against the manifest's credential values.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use archway_data_core::{refuse_symlink, refuse_symlink_components, scrub_str};
 use archway_data_engine::sql_guard::{Dialect, validate_readonly_query};
@@ -40,6 +42,8 @@ const MAX_GENERATION_LIMIT: u64 = 1000;
 const MAX_SQL_BYTES: usize = 64 * 1024;
 /// Wall-clock budget for one statement.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default and largest `tables --timeout-seconds`: one budget for the whole inspection.
+const MAX_TABLES_TIMEOUT_SECS: u64 = 60;
 /// Most relations `tables` lists per database.
 const MAX_RELATIONS: usize = 1000;
 /// Longest driver error text surfaced.
@@ -101,6 +105,9 @@ pub(crate) struct TablesArgs {
     connector: Option<String>,
     #[arg(long, value_enum, default_value_t)]
     format: ListFormat,
+    /// Wall-clock budget for the whole inspection, clamped to [1, 60] (default 60).
+    #[arg(long)]
+    timeout_seconds: Option<u64>,
 }
 
 #[derive(clap::Args)]
@@ -268,25 +275,36 @@ fn open_readonly(path: &Path) -> Result<Connection, Unavailable> {
     Ok(con)
 }
 
-/// Interrupts the connection's running statement after [`QUERY_TIMEOUT`].
+/// Interrupts the connection's running statement once `deadline` passes.
 struct Watchdog {
     done: Option<mpsc::Sender<()>>,
+    fired: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Watchdog {
-    fn start(con: &Connection) -> Self {
+    fn start(con: &Connection, deadline: Instant) -> Self {
         let handle = con.interrupt_handle();
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&fired);
         let (done, rx) = mpsc::channel::<()>();
         let thread = std::thread::spawn(move || {
-            if rx.recv_timeout(QUERY_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if rx.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
+                flag.store(true, Ordering::SeqCst);
                 handle.interrupt();
             }
         });
         Watchdog {
             done: Some(done),
+            fired,
             thread: Some(thread),
         }
+    }
+
+    /// Whether the deadline passed and the connection was interrupted.
+    fn fired(&self) -> bool {
+        self.fired.load(Ordering::SeqCst)
     }
 }
 
@@ -391,13 +409,36 @@ struct QueryResult {
     truncated: bool,
 }
 
+/// Output column names made unique, in order: a repeated name gets the first `_2`,
+/// `_3`, ... suffix that no other column uses, so no format ever merges two columns.
+fn unique_columns(names: Vec<String>) -> Vec<String> {
+    let original: HashSet<String> = names.iter().cloned().collect();
+    let mut used = HashSet::new();
+    names
+        .into_iter()
+        .map(|name| {
+            let mut unique = name.clone();
+            let mut n = 1u64;
+            while !used.insert(unique.clone()) {
+                n += 1;
+                unique = format!("{name}_{n}");
+                while original.contains(&unique) {
+                    n += 1;
+                    unique = format!("{name}_{n}");
+                }
+            }
+            unique
+        })
+        .collect()
+}
+
 fn execute(
     con: &Connection,
     sql: &str,
     limit: usize,
     secrets: &[String],
 ) -> Result<QueryResult, duckdb::Error> {
-    let _watchdog = Watchdog::start(con);
+    let _watchdog = Watchdog::start(con, Instant::now() + QUERY_TIMEOUT);
     let mut stmt = con.prepare(sql)?;
     let mut rows = stmt.query([])?;
     let (columns, ncol) = match rows.as_ref() {
@@ -418,7 +459,8 @@ fn execute(
         out.push(cells);
     }
     Ok(QueryResult {
-        columns: columns.iter().map(|c| scrub_str(c, secrets)).collect(),
+        // Scrubbed first: two names may only collide once their secrets are redacted.
+        columns: unique_columns(columns.iter().map(|c| scrub_str(c, secrets)).collect()),
         rows: out,
         truncated,
     })
@@ -599,57 +641,110 @@ fn quote_ident(name: &str) -> String {
 /// `(schema, name, is_view, columns, rows)` of every non-internal relation.
 type Relation = (String, String, bool, i64, Option<i64>);
 
-fn relations(con: &Connection) -> Result<(Vec<Relation>, bool), duckdb::Error> {
-    let _watchdog = Watchdog::start(con);
+/// One database's relations. `timed_out` means the deadline passed before every row
+/// count was taken: the counts not reached stay `None`.
+struct Listing {
+    relations: Vec<Relation>,
+    truncated: bool,
+    timed_out: bool,
+}
+
+fn catalog(con: &Connection) -> Result<(Vec<Relation>, bool), duckdb::Error> {
     let mut out = Vec::new();
-    let mut truncated = false;
-    {
-        let mut stmt = con.prepare(RELATIONS_SQL)?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let (schema, name): (String, String) = (row.get(0)?, row.get(1)?);
-            if schema.starts_with(INTERNAL_PREFIX) || name.starts_with(INTERNAL_PREFIX) {
-                continue;
-            }
-            if out.len() >= MAX_RELATIONS {
-                truncated = true;
-                break;
-            }
-            let kind: String = row.get(2)?;
-            out.push((schema, name, kind == "VIEW", row.get(3)?, None));
+    let mut stmt = con.prepare(RELATIONS_SQL)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let (schema, name): (String, String) = (row.get(0)?, row.get(1)?);
+        if schema.starts_with(INTERNAL_PREFIX) || name.starts_with(INTERNAL_PREFIX) {
+            continue;
         }
+        if out.len() >= MAX_RELATIONS {
+            return Ok((out, true));
+        }
+        let kind: String = row.get(2)?;
+        out.push((schema, name, kind == "VIEW", row.get(3)?, None));
     }
-    for relation in &mut out {
+    Ok((out, false))
+}
+
+fn relations(con: &Connection, deadline: Instant) -> Result<Listing, duckdb::Error> {
+    let watchdog = Watchdog::start(con, deadline);
+    let expired = || watchdog.fired() || Instant::now() >= deadline;
+    let (mut relations, truncated) = match catalog(con) {
+        Ok(found) => found,
+        Err(_) if watchdog.fired() => (Vec::new(), false),
+        Err(e) => return Err(e),
+    };
+    let mut timed_out = watchdog.fired();
+    for relation in &mut relations {
+        if timed_out || expired() {
+            timed_out = true;
+            break;
+        }
         let count = format!(
             "SELECT count(*) FROM {}.{}",
             quote_ident(&relation.0),
             quote_ident(&relation.1)
         );
-        if validate_readonly_query(&count, Dialect::DuckDb).is_ok() {
-            relation.4 = con.query_row(&count, [], |r| r.get::<_, i64>(0)).ok();
+        if validate_readonly_query(&count, Dialect::DuckDb).is_err() {
+            continue;
+        }
+        match con.query_row(&count, [], |r| r.get::<_, i64>(0)) {
+            Ok(rows) => relation.4 = Some(rows),
+            // Interrupted by the deadline: a timeout, not an uncountable relation.
+            Err(_) if watchdog.fired() => timed_out = true,
+            // A relation that cannot be counted (a view over a dropped table).
+            Err(_) => {}
         }
     }
-    Ok((out, truncated))
+    Ok(Listing {
+        relations,
+        truncated,
+        timed_out,
+    })
 }
 
 /// `archway-data tables`.
 pub(crate) fn tables(args: TablesArgs, env: &HashMap<String, String>) -> Result<i32, CliError> {
     let manifest = load(&args.manifest)?;
     let secrets = collect_secrets(&manifest, env);
+    let timeout = args
+        .timeout_seconds
+        .unwrap_or(MAX_TABLES_TIMEOUT_SECS)
+        .clamp(1, MAX_TABLES_TIMEOUT_SECS);
+    let deadline = Instant::now() + Duration::from_secs(timeout);
     let mut listed = Vec::new();
     let mut skipped = Vec::new();
     let mut truncated = false;
+    let mut timed_out = false;
     for spec in selected(&manifest, args.connector.as_deref())? {
+        if timed_out || Instant::now() >= deadline {
+            timed_out = true;
+            skipped.push(json!({"connector": spec.name, "reason": "timed_out"}));
+            continue;
+        }
         let con = match database_path(&manifest, spec, false).and_then(|p| open_readonly(&p)) {
             Ok(con) => con,
+            // A connector asked for by name must be inspectable; only the default
+            // every-connector listing skips.
+            Err(u) if args.connector.is_some() => {
+                return Err(CliError::failure(scrub_str(
+                    &format!(
+                        "connector {} cannot be inspected ({}): {}",
+                        spec.name, u.reason, u.message
+                    ),
+                    &secrets,
+                )));
+            }
             Err(u) => {
                 skipped.push(json!({"connector": spec.name, "reason": u.reason}));
                 continue;
             }
         };
-        let (found, cut) = relations(&con).map_err(|e| driver_error(&e, &secrets))?;
-        truncated |= cut;
-        for (schema, name, view, columns, rows) in found {
+        let found = relations(&con, deadline).map_err(|e| driver_error(&e, &secrets))?;
+        truncated |= found.truncated;
+        timed_out |= found.timed_out;
+        for (schema, name, view, columns, rows) in found.relations {
             let schema = scrub_str(&schema, &secrets);
             listed.push(json!({
                 "connector": spec.name,
@@ -665,11 +760,13 @@ pub(crate) fn tables(args: TablesArgs, env: &HashMap<String, String>) -> Result<
     }
     match args.format {
         ListFormat::Json => print(&json!({
-            "status": "ok",
+            "status": if timed_out { "timed_out" } else { "ok" },
             "command": "tables",
             "tables": listed,
             "skipped": skipped,
             "truncated": truncated,
+            "timed_out": timed_out,
+            "timeout_seconds": timeout,
         })),
         ListFormat::Table => {
             let columns = ["connector", "schema", "name", "kind", "columns", "rows"];
@@ -679,17 +776,46 @@ pub(crate) fn tables(args: TablesArgs, env: &HashMap<String, String>) -> Result<
                 .collect();
             let mut out = render_table(&columns.map(String::from), &rows);
             out.push_str(&footer(rows.len(), ("relation", "relations"), None));
-            for s in &skipped {
-                out.push_str(&format!(
-                    "skipped {}: {}\n",
-                    display(&s["connector"]),
-                    display(&s["reason"])
-                ));
-            }
+            out.push_str(&incomplete_notice(&skipped, truncated, timed_out, timeout));
             emit(&out, &secrets);
         }
     }
-    Ok(0)
+    // A listing cut short by the deadline is a failure, with what was read still shown.
+    Ok(if timed_out { 2 } else { 0 })
+}
+
+/// What `tables --format table` prints below a listing that is not the whole picture.
+fn incomplete_notice(skipped: &[Value], truncated: bool, timed_out: bool, timeout: u64) -> String {
+    let mut out = String::new();
+    for s in skipped {
+        out.push_str(&format!(
+            "skipped {}: {}\n",
+            display(&s["connector"]),
+            display(&s["reason"])
+        ));
+    }
+    if truncated {
+        out.push_str(&format!(
+            "warning: listing truncated at {MAX_RELATIONS} relations per database\n"
+        ));
+    }
+    if !skipped.is_empty() {
+        let noun = if skipped.len() == 1 {
+            "connector"
+        } else {
+            "connectors"
+        };
+        out.push_str(&format!(
+            "warning: {} {noun} skipped; the listing is incomplete\n",
+            skipped.len()
+        ));
+    }
+    if timed_out {
+        out.push_str(&format!(
+            "error: inspection timed out after {timeout}s; the listing is incomplete\n"
+        ));
+    }
+    out
 }
 
 fn prefix(digest: &str) -> String {
@@ -803,6 +929,36 @@ mod tests {
         assert_eq!(csv_field(&json!("two\nlines")), "\"two\nlines\"");
         assert_eq!(csv_field(&Value::Null), "");
         assert_eq!(csv_field(&json!(1.5)), "1.5");
+    }
+
+    #[test]
+    fn duplicate_column_names_get_the_first_free_suffix() {
+        let unique = |names: &[&str]| unique_columns(names.iter().map(|n| (*n).into()).collect());
+        assert_eq!(unique(&["a", "b"]), ["a", "b"]);
+        assert_eq!(unique(&["a", "a", "a"]), ["a", "a_2", "a_3"]);
+        assert_eq!(unique(&["a", "a", "a_2", "a"]), ["a", "a_3", "a_2", "a_4"]);
+        assert_eq!(unique(&["a_2", "a", "a"]), ["a_2", "a", "a_3"]);
+        assert_eq!(unique(&["", ""]), ["", "_2"]);
+    }
+
+    #[test]
+    fn incomplete_listings_are_announced() {
+        assert_eq!(incomplete_notice(&[], false, false, 60), "");
+        assert_eq!(
+            incomplete_notice(
+                &[
+                    json!({"connector": "a", "reason": "database_missing"}),
+                    json!({"connector": "b", "reason": "timed_out"})
+                ],
+                true,
+                true,
+                5
+            ),
+            "skipped a: database_missing\nskipped b: timed_out\n\
+             warning: listing truncated at 1000 relations per database\n\
+             warning: 2 connectors skipped; the listing is incomplete\n\
+             error: inspection timed out after 5s; the listing is incomplete\n"
+        );
     }
 
     #[test]
