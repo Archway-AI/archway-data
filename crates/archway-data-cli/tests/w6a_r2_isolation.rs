@@ -700,19 +700,22 @@ fn a_mid_run_spec_edit_never_changes_the_recorded_spec_digest() {
     let url = api.serve();
     let (_tmp, root) = project(&url, "duckdb");
     let spec_path = root.join("source.json");
-    // The executed spec enables warehouse compatibility views, and the connector
-    // automatically publishes to an opted-in (offline) PostgreSQL target.
-    let mut spec: Value = serde_json::from_slice(&fs::read(&spec_path).unwrap()).unwrap();
-    spec["compat_views"] = json!({"enabled": true});
+    // The executed spec maps both streams to warehouse compatibility views of a
+    // registered ERD pack provider, and the connector automatically publishes to an
+    // opted-in (offline) PostgreSQL target.
+    let spec = compat_spec(&spec_path, "charge");
     fs::write(&spec_path, spec.to_string()).unwrap();
-    let mut doc: Value = serde_json::from_slice(&fs::read(root.join(MANIFEST)).unwrap()).unwrap();
-    doc["connectors"][0]["publish_targets"] = json!([{
-        "name": "views", "write_mode": "replace", "required": false, "live": false,
-        "apply_compat_views": true,
-        "destination": {"kind": "postgres", "dsn_env": "W6A_PG_DSN", "schema_prefix": "raw"}
-    }]);
-    fs::write(root.join(MANIFEST), doc.to_string()).unwrap();
+    edit_manifest(&root, |doc| {
+        doc["connectors"][0]["provider"] = json!(COMPAT_PROVIDER);
+        doc["connectors"][0]["publish_targets"] = json!([{
+            "name": "views", "write_mode": "replace", "required": false, "live": false,
+            "apply_compat_views": true,
+            "destination": {"kind": "postgres", "dsn_env": "W6A_PG_DSN", "schema_prefix": "raw"}
+        }]);
+    });
     let executed = fs::read(&spec_path).unwrap();
+    // What the target compiles from that snapshot: a non-empty plan, not `None`.
+    assert_eq!(compat_view_count(&executed), 2);
     api.take_children();
     api.hang_from.store(20, Ordering::SeqCst);
     let child = command(&root, &["sync", "--manifest", MANIFEST, "--force"])
@@ -729,11 +732,15 @@ fn a_mid_run_spec_edit_never_changes_the_recorded_spec_digest() {
         thread::sleep(Duration::from_millis(20));
     }
     // The spec file changes while the sync runs with the bytes it loaded: the edited
-    // file no longer even parses as a source spec, so compatibility views compiled from
-    // it (rather than from the executed snapshot) would fail the publish target.
-    let mut edited = spec.clone();
-    edited["compat_views"] = json!({"enabled": true, "edited_mid_run": true});
-    fs::write(&spec_path, edited.to_string()).unwrap();
+    // file is a valid source spec, but its 64-byte view name exceeds PostgreSQL's limit,
+    // so compatibility views compiled from it (rather than from the executed snapshot)
+    // would fail the publish target.
+    let edited = compat_spec(&spec_path, &"v".repeat(64)).to_string();
+    assert!(
+        compat_plan(edited.as_bytes()).is_err(),
+        "the edited spec compiles"
+    );
+    fs::write(&spec_path, &edited).unwrap();
     api.hang_from.store(u64::MAX, Ordering::SeqCst);
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
@@ -747,6 +754,8 @@ fn a_mid_run_spec_edit_never_changes_the_recorded_spec_digest() {
         !error.contains("compatibility views"),
         "automatic publishing compiled views from the edited spec on disk: {row}"
     );
+    // The target failed only after its views compiled: at its credential preflight.
+    assert!(error.contains("W6A_PG_DSN"), "{row}");
     let recorded = raw_generation(&root);
     assert!(recorded.complete_sync_verified);
     assert_eq!(
@@ -764,6 +773,61 @@ fn a_mid_run_spec_edit_never_changes_the_recorded_spec_digest() {
     );
     fs::write(&spec_path, &executed).unwrap();
     publish(&root, &[], 0);
+    // Control: when the executed snapshot itself cannot compile, the same target fails
+    // at view compilation. So the run above compiled its views, from its snapshot.
+    set_destination(&root, json!({"kind": "duckdb", "raw_subdir": "duckdb"}));
+    fs::write(&spec_path, &edited).unwrap();
+    let result = cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    let target = &result["connectors"][0]["auto_publish"]["results"][0];
+    assert!(
+        target["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cannot compile warehouse compatibility views"),
+        "{result}"
+    );
+}
+
+const COMPAT_PROVIDER: &str = "stripe";
+
+/// The spec at `path` with compatibility views enabled, both streams projected, the
+/// parent stream mapped to the view `parent` and the child stream to `charge_line`.
+fn compat_spec(path: &Path, parent: &str) -> Value {
+    let mut spec: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    spec["compat_views"] = json!({"enabled": true});
+    for (stream, view, column) in [(0, parent, "amount"), (1, "charge_line", "qty")] {
+        let stream = &mut spec["streams"][stream];
+        stream["projection"] = json!({});
+        stream["column_map"] = json!({"id": "id", column: column});
+        stream["compat_view"] = json!(view);
+    }
+    spec
+}
+
+/// The compatibility-view plan the offline PostgreSQL target compiles from `spec`.
+fn compat_plan(spec: &[u8]) -> Result<archway_data_rest::CompatViewStatements, String> {
+    assert!(archway_data_rest::list_erd_packs().contains(&COMPAT_PROVIDER));
+    let spec: archway_data_rest::RestSourceSpec =
+        serde_json::from_slice(spec).map_err(|e| e.to_string())?;
+    let options = archway_data_rest::CompatViewOptions {
+        dialect: archway_data_rest::SqlDialect::Postgres,
+        source_schema: "raw_sales".into(),
+        view_schema: format!("{COMPAT_PROVIDER}_fivetran"),
+        catalog: None,
+    };
+    archway_data_rest::render_source_compat_view_statements(&spec, &options)
+        .map_err(|e| e.to_string())
+}
+
+fn compat_view_count(spec: &[u8]) -> usize {
+    let plan = compat_plan(spec).unwrap();
+    assert!(
+        plan.view_statements
+            .iter()
+            .any(|sql| sql.starts_with("CREATE VIEW")),
+        "{plan:?}"
+    );
+    plan.view_count
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1094,4 +1158,121 @@ fn a_spec_edited_after_it_was_loaded_never_splits_secret_discovery_from_executio
         Some(format!("{:x}", Sha256::digest(&loaded)).as_str()),
         "the second sync executed bytes other than the snapshot it loaded"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Wave 6A round 7.
+
+/// `base` (a valid intent) led by a decoy member repeating one of its keys: a last-wins
+/// parse reads exactly `base`, so only duplicate-key rejection keeps the intent.
+fn duplicate_key_intents(base: &Value) -> Vec<(&'static str, String)> {
+    let rest = base.to_string();
+    let rest = rest.strip_prefix('{').unwrap().to_owned();
+    let decoys = [
+        (
+            "duplicate sha256",
+            format!(r#""sha256":"{}""#, "0".repeat(64)),
+        ),
+        (
+            "duplicate account_id",
+            r#""account_id":"another-account""#.into(),
+        ),
+        (
+            "duplicate spec_sha256",
+            format!(r#""spec_sha256":"{}""#, "f".repeat(64)),
+        ),
+        // `\u0073ha256` decodes to `sha256`: keys are compared decoded, not as written.
+        (
+            "escaped duplicate sha256",
+            format!(r#""\u0073ha256":"{}""#, "0".repeat(64)),
+        ),
+    ];
+    decoys
+        .into_iter()
+        .map(|(label, decoy)| (label, format!("{{{decoy},{rest}")))
+        .collect()
+}
+
+#[test]
+fn every_entry_point_keeps_a_duplicate_key_promotion_intent_and_fails() {
+    let api = Api::new(30);
+    let url = api.serve();
+    let (_tmp, root) = project(&url, "duckdb");
+    let sync = ["sync", "--manifest", MANIFEST, "--force"];
+    cli(&root, &sync, 0);
+    let before = raw_generation(&root);
+    let prod = root.join("work/duckdb/sales.duckdb");
+    let generation = sha256(&prod);
+    let intent = root.join("work/duckdb/sales.promote-intent.json");
+    // Naming production's exact digest, `base` alone would reconcile and clear.
+    let base = json!({
+        "connector": "sales", "source": "sync", "run_id": "crashed-run",
+        "sha256": generation, "account_id": before.account_id,
+        "spec_sha256": before.spec_sha256, "complete_sync_verified": true,
+    });
+    let cases = duplicate_key_intents(&base);
+    let unchanged = |label: &str, bytes: &str, entry: &str| {
+        assert_eq!(
+            fs::read_to_string(&intent).unwrap(),
+            bytes,
+            "{label}: {entry} dropped the intent"
+        );
+        assert_eq!(sha256(&prod), generation, "{label}: {entry}");
+        assert_eq!(raw_generation(&root), before, "{label}: {entry}");
+    };
+    for (label, bytes) in &cases {
+        fs::write(&intent, bytes).unwrap();
+        let failed = cli(&root, &sync, 1);
+        assert_eq!(
+            failed["connectors"][0]["status"], "failed",
+            "{label}: {failed}"
+        );
+        unchanged(label, bytes, "sync");
+        set_destination(&root, lake(&root));
+        let refused = publish(&root, &[], 2);
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("kept for recovery"),
+            "{label}: {refused}"
+        );
+        set_destination(&root, json!({"kind": "duckdb", "raw_subdir": "duckdb"}));
+        unchanged(label, bytes, "publish");
+    }
+    // A backfill-capable spec and range: a backfill reconciles the intent first too.
+    let spec_path = root.join("source.json");
+    let executed = fs::read(&spec_path).unwrap();
+    let mut spec: Value = serde_json::from_slice(&executed).unwrap();
+    spec["streams"][0]["incremental"] = json!({"cursor_field": "updated_at",
+        "cursor_param": "updated_at_min", "cursor_format": "iso8601"});
+    fs::write(&spec_path, spec.to_string()).unwrap();
+    edit_manifest(&root, |doc| {
+        doc["connectors"][0]["backfill"] = json!({"enabled": true,
+            "start_date": "2024-01-01", "end_date": "2024-01-03",
+            "chunk_days": 1, "order": "newest_first"});
+    });
+    cli(&root, &["validate", "--manifest", MANIFEST], 0);
+    for (label, bytes) in &cases {
+        fs::write(&intent, bytes).unwrap();
+        let failed = cli(&root, &["backfill", "--manifest", MANIFEST], 1);
+        let row = &failed["connectors"][0];
+        assert_eq!(row["status"], "failed", "{label}: {failed}");
+        assert!(
+            row["error"].as_str().unwrap().contains("kept for recovery"),
+            "{label}: {failed}"
+        );
+        unchanged(label, bytes, "backfill");
+    }
+    // The valid intent itself reconciles and clears.
+    fs::write(&intent, base.to_string()).unwrap();
+    fs::write(&spec_path, executed).unwrap();
+    edit_manifest(&root, |doc| {
+        doc["connectors"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("backfill");
+    });
+    cli(&root, &sync, 0);
+    assert!(!intent.exists());
 }

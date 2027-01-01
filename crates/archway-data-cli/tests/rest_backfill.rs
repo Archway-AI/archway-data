@@ -1531,7 +1531,7 @@ fn stage_one_chunk(root: &Path) {
 #[test]
 fn an_untrusted_staging_token_never_lets_a_staged_only_chunk_survive_its_discard() {
     type Corrupt = fn(&Path);
-    let corruptions: [(&str, Corrupt); 6] = [
+    let corruptions: [(&str, Corrupt); 9] = [
         ("malformed", |token| fs::write(token, b"{not json").unwrap()),
         ("not a token", |token| {
             fs::write(token, b"[1, 2, 3]").unwrap()
@@ -1552,6 +1552,18 @@ fn an_untrusted_staging_token_never_lets_a_staged_only_chunk_survive_its_discard
             doc["spec_sha256"] = json!(42);
             fs::write(token, doc.to_string()).unwrap();
         }),
+        // A complete, exactly typed token whose `chunks` key repeats: a last-wins parse
+        // would trust the empty list and never reset chunk A.
+        ("duplicate chunks", |token| {
+            duplicate_key(token, r#""chunks":[1],"chunks":[]"#)
+        }),
+        ("duplicate staged chunks", |token| {
+            let doc: Value = serde_json::from_slice(&fs::read(token).unwrap()).unwrap();
+            duplicate_key(token, &format!(r#""chunks":{},"chunks":[]"#, doc["chunks"]))
+        }),
+        ("escaped duplicate chunks", |token| {
+            duplicate_key(token, r#""chunks":[1],"\u0063hunks":[]"#)
+        }),
     ];
     for (label, corrupt) in corruptions {
         let (_shop, _tmp, root) = three_days();
@@ -1563,6 +1575,11 @@ fn an_untrusted_staging_token_never_lets_a_staged_only_chunk_survive_its_discard
         //    ledger's staged-only completion of chunk A either.
         let done = cli(&root, &["backfill", "--manifest", MANIFEST], 0);
         assert_eq!(done["connectors"][0]["status"], "ok", "{label}: {done}");
+        // Every chunk, chunk A included, was reset to pending and loaded again.
+        assert_eq!(
+            done["connectors"][0]["chunks_completed_this_run"], 3,
+            "{label}: {done}"
+        );
         // 4. Production is promoted with chunk A's rows, never without them.
         assert_eq!(
             scalar(&db(&root), "SELECT count(DISTINCT id) FROM src_shop.orders"),
@@ -1572,6 +1589,17 @@ fn an_untrusted_staging_token_never_lets_a_staged_only_chunk_survive_its_discard
         assert!(chunks(&root).iter().all(|c| c.2 == "completed"), "{label}");
         assert_eq!(generation(&root).source, "backfill", "{label}");
     }
+}
+
+/// Rewrite the staging token so it starts with `pairs` (members repeating a key) and
+/// otherwise keeps every binding field, exactly typed, minus its own `chunks`.
+fn duplicate_key(token: &Path, pairs: &str) {
+    let mut doc: Value = serde_json::from_slice(&fs::read(token).unwrap()).unwrap();
+    doc.as_object_mut().unwrap().remove("chunks");
+    let rest = doc.to_string();
+    let rest = rest.strip_prefix('{').unwrap();
+    assert_ne!(rest, "}", "the token carries binding fields");
+    fs::write(token, format!("{{{pairs},{rest}")).unwrap();
 }
 
 #[test]

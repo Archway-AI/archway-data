@@ -66,6 +66,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use archway_data_core::json_strict::{StrictJsonError, parse_unique_json};
 use archway_data_core::{
     OperationLock, read_regular_file_bounded, refuse_symlink_components, resolve_lenient,
 };
@@ -1246,7 +1247,9 @@ enum TokenRead<T> {
 }
 
 /// Read a JSON object token without ever conflating "unreadable" or "malformed" with
-/// "absent". Diagnostics carry an error kind or a parse position, never token contents.
+/// "absent". A key repeated in any object, at any depth and however it is escaped, is
+/// malformed: a last-wins parse would trust whichever copy came last. Diagnostics carry
+/// an error kind or a parse position, never token contents.
 fn read_token(path: &Path) -> TokenRead<serde_json::Map<String, serde_json::Value>> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TokenRead::Absent,
@@ -1263,10 +1266,19 @@ fn read_token(path: &Path) -> TokenRead<serde_json::Map<String, serde_json::Valu
             return TokenRead::Unreadable(std::io::Error::from(std::io::ErrorKind::InvalidData));
         }
     };
-    match serde_json::from_slice(&bytes) {
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return TokenRead::Malformed("not UTF-8".into());
+    };
+    match parse_unique_json(text) {
         Ok(serde_json::Value::Object(doc)) => TokenRead::Valid(doc),
         Ok(_) => TokenRead::Malformed("not a JSON object".into()),
-        Err(e) => TokenRead::Malformed(format!("line {} column {}", e.line(), e.column())),
+        Err(StrictJsonError::DuplicateKey(_)) => {
+            TokenRead::Malformed("duplicate object key".into())
+        }
+        Err(StrictJsonError::Syntax(msg)) => TokenRead::Malformed(
+            msg.rsplit_once(" at ")
+                .map_or_else(|| "invalid JSON".into(), |(_, at)| at.to_owned()),
+        ),
     }
 }
 
@@ -1999,6 +2011,43 @@ mod tests {
             assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
         }
         fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn a_token_repeating_any_key_at_any_depth_is_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(dir.path()).unwrap();
+        let token = dir.join("raw.promote-intent.json");
+        let read = |text: &str| {
+            fs::write(&token, text).unwrap();
+            read_token(&token)
+        };
+        assert!(matches!(read(r#"{"chunks":[1]}"#), TokenRead::Valid(_)));
+        for text in [
+            r#"{"chunks":[1],"chunks":[]}"#,
+            r#"{"chunks":[1],"\u0063hunks":[]}"#,
+            r#"{"\u0073ha256":"a","s\u0068a256":"b"}"#,
+            r#"{"outer":{"inner":{"k":1,"k":1}}}"#,
+            r#"{"list":[{"a":1},{"b":2,"\u0062":3}]}"#,
+        ] {
+            let TokenRead::Malformed(why) = read(text) else {
+                panic!("{text} was trusted");
+            };
+            assert_eq!(why, "duplicate object key", "{text}");
+        }
+        // Distinct keys that only look alike are accepted.
+        assert!(matches!(
+            read(r#"{"a":{"k":1},"b":{"k":1}}"#),
+            TokenRead::Valid(_)
+        ));
+        // Syntax diagnostics name a position, never token contents.
+        let TokenRead::Malformed(why) = read(r#"{"secret-looking-key" 1}"#) else {
+            panic!("invalid JSON was trusted");
+        };
+        assert!(why.starts_with("line 1 column"), "{why}");
+        assert!(!why.contains("secret"), "{why}");
+        fs::write(&token, b"{\"k\":\"\xff\"}").unwrap();
+        assert!(matches!(read_token(&token), TokenRead::Malformed(_)));
     }
 
     #[test]
