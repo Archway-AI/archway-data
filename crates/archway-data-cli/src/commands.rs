@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, HashMap};
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use archway_data_core::{OperationLock, read_regular_file_bounded, refuse_symlink_components};
 use archway_data_ops::{HealthOptions, aggregate_fleet_health, sync_pg_cdc_to_path};
 use archway_data_rest::{
-    CompatViewOptions, GeneratedPack, SqlDialect, builtin_pack, builtin_pack_names, erd_blueprint,
-    generate_erd_pack, generate_with_view_options, list_erd_packs, scaffold_rest_source_at,
-    test_rest_source_offline, verify_erd_pack_offline, write_generated_pack,
+    CompatViewOptions, GeneratedPack, OfflineTestReport, SqlDialect, builtin_pack,
+    builtin_pack_names, erd_blueprint, generate_erd_pack, generate_openapi_pack_with_views,
+    generate_with_view_options, list_erd_packs, scaffold_rest_source_at, test_rest_source_offline,
+    verify_erd_pack_offline, write_generated_pack,
 };
 use archway_data_sql_source::{CdcSnapshotMode, PgCdcSpec};
 use clap::Subcommand;
@@ -41,9 +42,15 @@ pub(super) enum Commands {
     GenerateSource {
         #[arg(long, conflicts_with_all = ["provider", "output_dir", "force", "verify", "dialect", "source_schema", "view_schema"])]
         list: bool,
-        #[arg(long, required_unless_present = "list")]
+        #[arg(long, required_unless_present_any = ["list", "from_openapi"])]
         provider: Option<String>,
-        #[arg(long, required_unless_present = "list")]
+        /// Generate a connector from a local OpenAPI 3.0 or 3.1 JSON or YAML document.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["list", "provider"])]
+        from_openapi: Option<PathBuf>,
+        /// Override the inferred OpenAPI connector name with a snake_case identifier.
+        #[arg(long, requires = "from_openapi")]
+        name: Option<String>,
+        #[arg(long, visible_alias = "out", required_unless_present = "list")]
         output_dir: Option<PathBuf>,
         /// SQL dialect for compat_views.sql.
         #[arg(long, value_name = "duckdb|postgres|bigquery|snowflake")]
@@ -123,12 +130,20 @@ fn v1_summary(name: &str) -> Result<Value, CliError> {
     }))
 }
 
-fn generate_v1(
-    name: &str,
-    dir: &std::path::Path,
-    verify: bool,
-    force: bool,
-) -> Result<Value, CliError> {
+fn replay_fixtures(root: &Path) -> Result<OfflineTestReport, CliError> {
+    let report = runtime()?
+        .block_on(test_rest_source_offline(
+            &root.join("source.rest.json"),
+            &root.join("fixtures"),
+        ))
+        .map_err(cli_error)?;
+    if !report.passed {
+        return Err(CliError::failure("REST fixture replay failed"));
+    }
+    Ok(report)
+}
+
+fn generate_v1(name: &str, dir: &Path, verify: bool, force: bool) -> Result<Value, CliError> {
     let mut report = v1_summary(name)?;
     refuse_symlink_components(dir).map_err(cli_error)?;
     if !force && dir.exists() && std::fs::read_dir(dir).map_err(cli_error)?.next().is_some() {
@@ -138,19 +153,75 @@ fn generate_v1(
         let tmp = tempfile::tempdir().map_err(cli_error)?;
         let root = tmp.path().canonicalize().map_err(cli_error)?;
         scaffold_rest_source_at(name, Some(name), &root, false).map_err(cli_error)?;
-        let offline = runtime()?
-            .block_on(test_rest_source_offline(
-                &root.join("source.rest.json"),
-                &root.join("fixtures"),
-            ))
-            .map_err(cli_error)?;
-        if !offline.passed {
-            return Err(CliError::failure("REST fixture replay failed"));
-        }
+        let offline = replay_fixtures(&root)?;
         report["verification"] = json!({"provider":name, "offline":offline});
     }
     scaffold_rest_source_at(name, Some(name), dir, force).map_err(cli_error)?;
     Ok(report)
+}
+
+fn view_options(
+    provider: &str,
+    dialect: Option<SqlDialect>,
+    source_schema: Option<String>,
+    view_schema: Option<String>,
+) -> CompatViewOptions {
+    let defaults = CompatViewOptions::for_provider(provider);
+    CompatViewOptions {
+        dialect: dialect.unwrap_or(defaults.dialect),
+        source_schema: source_schema.unwrap_or(defaults.source_schema),
+        view_schema: view_schema.unwrap_or(defaults.view_schema),
+        catalog: None,
+    }
+}
+
+fn write_openapi(
+    pack: &GeneratedPack,
+    dir: &Path,
+    verify: bool,
+    force: bool,
+) -> Result<Value, CliError> {
+    let mut report = summary(pack);
+    if verify {
+        let staging = tempfile::tempdir().map_err(cli_error)?;
+        let root = staging.path().canonicalize().map_err(cli_error)?;
+        write_generated_pack(pack, &root, false).map_err(cli_error)?;
+        let offline = replay_fixtures(&root)?;
+        if offline
+            .first_sync
+            .streams
+            .iter()
+            .chain(&offline.second_sync.streams)
+            .any(|stream| stream.truncated || stream.rows_loaded == 0)
+        {
+            return Err(CliError::failure("incomplete OpenAPI fixture replay"));
+        }
+        report["verification"] = json!({"provider": pack.spec.name, "offline": offline});
+    }
+    write_generated_pack(pack, dir, force).map_err(cli_error)?;
+    Ok(report)
+}
+
+fn protect_openapi_input(input: &Path, dir: &Path, pack: &GeneratedPack) -> Result<(), CliError> {
+    let source = input.metadata().map_err(cli_error)?;
+    let fixtures = dir.join("fixtures");
+    let outputs = ["source.rest.json", "erd-audit.json", "compat_views.sql"]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .chain(pack.fixtures.keys().map(|name| fixtures.join(name)));
+    for path in outputs {
+        match path.symlink_metadata() {
+            Ok(meta) if (meta.dev(), meta.ino()) == (source.dev(), source.ino()) => {
+                return Err(CliError::failure(
+                    "generated output would replace its OpenAPI input",
+                ));
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(cli_error(e)),
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn run(command: Commands, env: &HashMap<String, String>) -> Result<i32, CliError> {
@@ -213,6 +284,8 @@ pub(super) fn run(command: Commands, env: &HashMap<String, String>) -> Result<i3
         Commands::GenerateSource {
             list,
             provider,
+            from_openapi,
+            name,
             output_dir,
             dialect,
             source_schema,
@@ -232,6 +305,16 @@ pub(super) fn run(command: Commands, env: &HashMap<String, String>) -> Result<i3
                     });
                 }
                 json!({"providers":providers})
+            } else if let Some(path) = from_openapi {
+                let dir = output_dir.ok_or_else(|| CliError::failure("provide --out"))?;
+                let pack = generate_openapi_pack_with_views(&path, name.as_deref(), |name| {
+                    view_options(name, dialect, source_schema, view_schema)
+                })
+                .map_err(cli_error)?;
+                if force {
+                    protect_openapi_input(&path, &dir, &pack)?;
+                }
+                write_openapi(&pack, &dir, verify, force)?
             } else {
                 let (Some(name), Some(dir)) = (provider, output_dir) else {
                     return Err(CliError::failure("provide --provider and --output-dir"));
@@ -244,13 +327,7 @@ pub(super) fn run(command: Commands, env: &HashMap<String, String>) -> Result<i3
                     }
                     generate_v1(&name, &dir, verify, force)?
                 } else {
-                    let defaults = CompatViewOptions::for_provider(&name);
-                    let options = CompatViewOptions {
-                        dialect: dialect.unwrap_or_default(),
-                        source_schema: source_schema.unwrap_or(defaults.source_schema),
-                        view_schema: view_schema.unwrap_or(defaults.view_schema),
-                        catalog: None,
-                    };
+                    let options = view_options(&name, dialect, source_schema, view_schema);
                     let pack = generate_with_view_options(
                         &erd_blueprint(&name).map_err(cli_error)?,
                         options,

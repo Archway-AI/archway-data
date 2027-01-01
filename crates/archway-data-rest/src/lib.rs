@@ -9,6 +9,7 @@ pub mod executor;
 mod http;
 mod job;
 mod loader;
+pub mod openapi;
 pub mod packs;
 mod page;
 pub mod spec;
@@ -17,6 +18,7 @@ pub mod vars;
 
 pub use erd_generator::*;
 pub use executor::*;
+pub use openapi::{generate_openapi_pack, generate_openapi_pack_with_views};
 pub use packs::*;
 pub use spec::*;
 pub use studio::*;
