@@ -29,7 +29,12 @@ fn klaviyo_entity(view: &str, grain: &str, columns: &[(&str, &str)]) -> EntityBl
         .alias("updated_at", "updated")
 }
 
-fn klaviyo_incremental(stream: StreamBlueprint, field: &str, operator: &str) -> StreamBlueprint {
+fn klaviyo_incremental(
+    stream: StreamBlueprint,
+    field: &str,
+    operator: &str,
+    initial_value: Option<&str>,
+) -> StreamBlueprint {
     stream
         .query(&[("sort", field)])
         .incremental(IncrementalSpec {
@@ -39,41 +44,37 @@ fn klaviyo_incremental(stream: StreamBlueprint, field: &str, operator: &str) -> 
             cursor_location: CursorLocation::QueryParam,
             cursor_format: CursorFormat::Iso8601,
             lookback_seconds: 300,
-            initial_value: Some("1970-01-01T00:00:00Z".into()),
+            initial_value: initial_value.map(str::to_owned),
         })
 }
 
-fn klaviyo_campaigns(name: &str, view: &str, channel: &str) -> StreamBlueprint {
+fn klaviyo_campaigns() -> StreamBlueprint {
     klaviyo_stream(
-        name,
+        "campaigns",
         "/api/campaigns",
         klaviyo_entity(
-            view,
+            "campaign",
             "One marketing campaign",
             &[
                 ("id", "id"),
-                ("attributes.name", "name"),
-                ("attributes.status", "status"),
-                ("attributes.archived", "archived"),
-                ("attributes.send_time", "send_time"),
-                ("attributes.scheduled_at", "scheduled_at"),
                 ("attributes.created_at", "created_at"),
                 ("attributes.updated_at", "updated_at"),
+                ("attributes.definition.name", "name"),
+                ("attributes.definition.archived", "archived"),
+                ("attributes.definition.builder", "builder"),
+                ("attributes.definition.send_settings", "send_settings"),
             ],
         )
         .types(&[
             ("archived", ColumnType::Boolean),
-            ("send_time", ColumnType::Timestamptz),
-            ("scheduled_at", ColumnType::Timestamptz),
+            ("send_settings", ColumnType::Json),
         ])
-        .alias("send_time", "sent_at")
         .deletes("Keep the archive flag on returned campaigns. Absence does not imply deletion."),
-        json!({"type":"campaign","id":format!("{view}_demo"),"attributes":{
-            "name":"Summer","status":"Sent","archived":false,
-            "send_time":"2025-01-02T08:00:00Z","scheduled_at":"2025-01-01T20:00:00Z",
-            "created_at":"2025-01-01T00:00:00Z","updated_at":"2025-01-02T08:00:00Z"}}),
+        json!({"type":"campaign","id":"campaign_demo","attributes":{
+            "created_at":"2025-01-01T00:00:00Z","updated_at":"2025-01-02T08:00:00Z",
+            "definition":{"name":"Summer","archived":false,"builder":"email",
+                          "send_settings":{"is_smart_sending":true}}}}),
     )
-    .query(&[("filter", &format!("equals(messages.channel,'{channel}')"))])
 }
 
 pub(super) fn klaviyo() -> ErdBlueprint {
@@ -251,13 +252,12 @@ pub(super) fn klaviyo() -> ErdBlueprint {
         },
         vec![
             metrics,
-            klaviyo_incremental(profiles, "updated", "greater-than"),
-            klaviyo_campaigns("campaigns", "campaign", "email"),
-            klaviyo_campaigns("sms_campaigns", "sms_campaign", "sms"),
+            klaviyo_incremental(profiles, "updated", "greater-than", Some("1970-01-01T00:00:00Z")),
+            klaviyo_campaigns(),
             flows,
             lists,
             segments,
-            klaviyo_incremental(events, "datetime", "greater-or-equal"),
+            klaviyo_incremental(events, "datetime", "greater-or-equal", None),
         ],
         vec![
             improvement(

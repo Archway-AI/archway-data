@@ -241,10 +241,7 @@ impl Transport {
     ) -> Result<(HeaderMap, Vec<u8>)> {
         let limit = self.options.max_response_bytes.min(MAX_RESPONSE_BYTES);
         self.send(request, retries, limit, None, async |mut download| {
-            let mut bytes = Vec::new();
-            while let Some(chunk) = download.chunk().await? {
-                bytes.extend_from_slice(&chunk);
-            }
+            let bytes = download.bytes().await?;
             Ok((std::mem::take(download.response.headers_mut()), bytes))
         })
         .await
@@ -308,21 +305,36 @@ impl Transport {
                     result => return result,
                 }
             }
-            if *retries >= self.options.max_retries
-                || !matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
-            {
-                return Err(RestError::Http(status.as_u16()));
+            let status = status.as_u16();
+            if *retries >= self.options.max_retries {
+                return Err(RestError::Http(status));
             }
-            let retry_after = if matches!(status.as_u16(), 429 | 503) {
-                response
+            let retry_after = match status {
+                400 | 403 | 429 | 503 => response
                     .headers()
                     .get(RETRY_AFTER)
                     .and_then(|value| value.to_str().ok())
-                    .and_then(|value| retry_delay(value, SystemTime::now()))
-            } else {
-                None
+                    .and_then(|value| retry_delay(value, SystemTime::now())),
+                500 | 502 | 504 => None,
+                _ => return Err(RestError::Http(status)),
             };
-            drop(response);
+            if matches!(status, 400 | 403) {
+                let mut error = Download {
+                    response,
+                    remaining: limit
+                        .min(self.options.max_response_bytes)
+                        .min(MAX_RESPONSE_BYTES),
+                };
+                if !error
+                    .bytes()
+                    .await
+                    .is_ok_and(|bytes| is_meta_throttle(&bytes))
+                {
+                    return Err(RestError::Http(status));
+                }
+            } else {
+                drop(response);
+            }
             self.backoff(retries, retry_after).await;
         }
     }
@@ -336,6 +348,14 @@ pub(crate) struct Download {
 }
 
 impl Download {
+    async fn bytes(&mut self) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = self.chunk().await? {
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
     pub(crate) fn at_known_end(&self) -> bool {
         self.response.content_length() == Some(0)
     }
@@ -356,6 +376,16 @@ impl Download {
 pub(crate) fn has_errors(json: &Value) -> bool {
     json.get("errors")
         .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+}
+
+fn is_meta_throttle(bytes: &[u8]) -> bool {
+    let Ok(json) = decode_json(bytes) else {
+        return false;
+    };
+    let error = &json["error"];
+    matches!(error["code"].as_u64(), Some(4 | 17 | 32 | 613 | 80004))
+        || error["error_subcode"] == 2446079
+        || error["is_transient"] == true
 }
 
 fn is_throttle(error: &Value) -> bool {

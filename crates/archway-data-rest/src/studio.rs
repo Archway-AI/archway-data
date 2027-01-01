@@ -476,18 +476,26 @@ async fn serve_fixture(
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 }
 
-type ChildCounts = BTreeMap<String, (u64, u64)>;
+#[derive(PartialEq)]
+struct TableCounts {
+    total: u64,
+    current: u64,
+    distinct: u64,
+}
+
+type ChildCounts = BTreeMap<String, TableCounts>;
 
 fn append_children_match(first: &ChildCounts, second: &ChildCounts) -> bool {
     first.len() == second.len()
-        && first
-            .iter()
-            .all(|(name, &(rows, keys))| second.get(name) == Some(&(2 * rows, keys)))
+        && first.iter().all(|(name, a)| {
+            second
+                .get(name)
+                .is_some_and(|b| b.total == 2 * a.total && a.distinct == b.distinct)
+        })
 }
 
 struct Snapshot {
-    count: u64,
-    distinct: u64,
+    rows: TableCounts,
     cursor: Option<String>,
     state_rows: u64,
     child_counts: ChildCounts,
@@ -505,7 +513,7 @@ async fn snapshot(path: &Path, spec: &RestSourceSpec, dataset: &str) -> Result<V
                 .iter()
                 .map(|child| child.name.clone())
                 .collect();
-            (s.name.clone(), children)
+            (s.name.clone(), children, s.write_disposition)
         })
         .collect();
     tokio::task::spawn_blocking(move || {
@@ -515,17 +523,23 @@ async fn snapshot(path: &Path, spec: &RestSourceSpec, dataset: &str) -> Result<V
             .enable_external_access(false)?
             .enable_autoload_extension(false)?;
         let db = duckdb::Connection::open_with_flags(path, config)?;
-        let counts = |name: &str| {
-            db.query_row(
-                &format!("SELECT count(*), count(DISTINCT _archway_pk) FROM \"{dataset}\".\"{name}\""),
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-        };
         names
             .into_iter()
-            .map(|(name, children)| {
-                let (count, distinct) = counts(&name)?;
+            .map(|(name, children, disposition)| {
+                let current = if disposition == WriteDisposition::Scd2 {
+                    " FILTER (WHERE _archway_is_current)"
+                } else {
+                    ""
+                };
+                let counts = |name: &str| {
+                    db.query_row(
+                        &format!("SELECT count(*), count(*){current}, count(DISTINCT _archway_pk){current}
+                                  FROM \"{dataset}\".\"{name}\""),
+                        [],
+                        |r| Ok(TableCounts { total: r.get(0)?, current: r.get(1)?, distinct: r.get(2)? }),
+                    )
+                };
+                let rows = counts(&name)?;
                 let child_counts = children
                     .into_iter()
                     .map(|child| counts(&child).map(|pair| (child, pair)))
@@ -536,8 +550,7 @@ async fn snapshot(path: &Path, spec: &RestSourceSpec, dataset: &str) -> Result<V
                     |r| r.get(0),
                 )?;
                 Ok(Snapshot {
-                    count,
-                    distinct,
+                    rows,
                     cursor: loader::cursor(&db, &dataset, &name)?,
                     state_rows,
                     child_counts,
@@ -656,36 +669,42 @@ pub(crate) async fn test_rest_source_offline_at(
     let mut streams = Vec::new();
     for (idx, (a, b)) in first.iter().zip(&second).enumerate() {
         let stream = &spec.streams[idx];
-        let merge = stream.write_disposition == WriteDisposition::Merge;
-        let duplicate_merge_keys = if merge { b.count - b.distinct } else { 0 };
+        let keyed = stream.write_disposition.requires_primary_key();
+        let duplicate_merge_keys = if keyed {
+            b.rows.current - b.rows.distinct
+        } else {
+            0
+        };
         let expected = match stream.write_disposition {
-            WriteDisposition::Append => a.count + second_sync.streams[idx].rows_loaded,
+            WriteDisposition::Append => a.rows.total + second_sync.streams[idx].rows_loaded,
             WriteDisposition::Replace => second_sync.streams[idx].rows_loaded,
-            WriteDisposition::Merge | WriteDisposition::InsertOnly => a.count,
+            WriteDisposition::Merge | WriteDisposition::InsertOnly | WriteDisposition::Scd2 => {
+                a.rows.total
+            }
         };
         let cursor_persisted = stream.incremental.as_ref().map(|_| {
-            let complete = !first_sync.streams[idx].truncated && a.count > 0;
+            let complete = !first_sync.streams[idx].truncated && a.rows.total > 0;
             a.cursor.is_some() == complete && a.cursor == b.cursor
         });
         let children_passed = match stream.write_disposition {
             WriteDisposition::Append => append_children_match(&a.child_counts, &b.child_counts),
             _ => {
                 a.child_counts == b.child_counts
-                    && (!merge || b.child_counts.values().all(|(rows, keys)| rows == keys))
+                    && (!keyed || b.child_counts.values().all(|c| c.current == c.distinct))
             }
         };
-        let passed = a.count == first_sync.streams[idx].rows_loaded
-            && a.state_rows == a.count
-            && b.state_rows == b.count
-            && b.count == expected
-            && (!merge || a.count == a.distinct)
+        let passed = a.rows.total == first_sync.streams[idx].rows_loaded
+            && a.state_rows == a.rows.total
+            && b.state_rows == b.rows.total
+            && b.rows.total == expected
+            && (!keyed || a.rows.current == a.rows.distinct)
             && children_passed
             && duplicate_merge_keys == 0
             && cursor_persisted != Some(false);
         streams.push(OfflineStreamReport {
             stream_name: first_sync.streams[idx].stream_name.clone(),
-            rows_after_first: a.count,
-            rows_after_second: b.count,
+            rows_after_first: a.rows.total,
+            rows_after_second: b.rows.total,
             duplicate_merge_keys,
             cursor_persisted,
             passed,
@@ -720,10 +739,15 @@ mod tests {
 
     #[test]
     fn append_replay_requires_the_same_child_tables() {
-        let first = ChildCounts::from([("items".into(), (3, 2))]);
-        let mut second = ChildCounts::from([("items".into(), (6, 2))]);
+        let counts = |total| TableCounts {
+            total,
+            current: total,
+            distinct: 2,
+        };
+        let first = ChildCounts::from([("items".into(), counts(3))]);
+        let mut second = ChildCounts::from([("items".into(), counts(6))]);
         assert!(append_children_match(&first, &second));
-        second.insert("extras".into(), (6, 2));
+        second.insert("extras".into(), counts(6));
         assert!(!append_children_match(&first, &second));
         second.remove("items");
         assert!(!append_children_match(&first, &second));

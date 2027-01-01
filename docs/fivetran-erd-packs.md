@@ -31,7 +31,15 @@ The writer rejects symlinks and non-empty directories. With `force = true`, it r
 | `erd-audit.json` | Baseline URL, design choices, and one contract per physical table |
 | `compat_views.sql` | View definitions for the selected dialect. Defaults to DuckDB views in `<provider>_fivetran` over tables in `src_<provider>`. |
 
-For in-memory use, call `generate_erd_pack("stripe")`. To adapt a source, start with `erd_blueprint("stripe")?`, edit the owned `ErdBlueprint`, and call `generate_erd_pack_from_blueprint(&blueprint)?`. A stream blueprint holds its REST request, ordered entity contracts (parent first), and fixture responses. The compiler sets merge mode and derives the projection watermark, fixture names, audit, and SQL. Keep the column map, keys, and contracts in sync when adding a field.
+For in-memory use, call `generate_erd_pack("stripe")`. To adapt a source, start with `erd_blueprint("stripe")?`, edit the owned `ErdBlueprint`, and call `generate_erd_pack_from_blueprint(&blueprint)?`. A stream blueprint holds its REST request, ordered entity contracts (parent first), and fixture responses. The compiler defaults to merge mode and derives the projection watermark, fixture names, audit, and SQL. Keep the column map, keys, and contracts in sync when adding a field.
+
+## Keep row history
+
+Set `"write_disposition": "scd2"` on a stream in an `archway.rest-source/2` spec. Give the stream and each inline child table a primary key. For a Rust blueprint, set `stream.spec.write_disposition` to `WriteDisposition::Scd2` before compiling.
+
+The loader keeps the last occurrence of each key in a sync. A change to projected fields closes the current version and starts a new one at extraction time. An identical replay adds no versions. A refreshed child array closes missing items, including all items when the array is empty. Parents absent from the response keep their current versions.
+
+Use `WHERE _archway_is_current` on the table or `WHERE _fivetran_active` on its compatibility view to read current rows. The view exposes each version's start and end as `_fivetran_start` and `_fivetran_end`. Current rows have a null end.
 
 ## Read the audit before connecting
 
@@ -47,7 +55,7 @@ Each entity records its grain, ordered primary key, local foreign keys mapped to
 
 ## Shopify setup and accounting
 
-Set `SHOPIFY_SHOP_DOMAIN` to the tenant host, such as `example-shop.myshopify.com`. For existing custom apps, `shopify` reads `SHOPIFY_ACCESS_TOKEN`. For eligible apps using [client credentials](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens/client-credentials-grant), set `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET`. Use the `shopify_bulk` auth block in either pack. Confirm access to protected customer fields and request `read_all_orders` for history beyond the default order window.
+Set `SHOPIFY_SHOP_DOMAIN` to the tenant host, such as `example-shop.myshopify.com`. For existing custom apps, `shopify` reads `SHOPIFY_ACCESS_TOKEN`. For eligible apps using [client credentials](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens/client-credentials-grant), set `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET`. Use the `shopify_bulk` auth block in either pack. Request `read_locations` for the `locations` stream. Confirm access to protected customer fields and request `read_all_orders` for history beyond the default order window.
 
 The `shopify` pack syncs orders incrementally. It filters by `updated_at` and requests GraphQL pages of ten orders with `orders(first: 10)`. For each returned order, it pages through line items 50 at a time and fetches refunds separately.
 
@@ -84,7 +92,7 @@ The links point to the Fivetran schema for each pack. Before a live sync, set th
 | [stripe](https://fivetran.com/docs/connectors/applications/stripe/connector-schema.md) | customers, products, prices, balance_transactions, balance_transaction_fees, payment_intents, charges, refunds, payouts, disputes, invoices, invoice_line_items, subscriptions, subscription_items, credit_notes | Page by [last object ID](https://docs.stripe.com/api/pagination) in batches of 100. Only balance_transactions, refunds and credit_notes use `created[gte]` with a five-minute lookback. Refresh the other lists and their items each sync so later cancellations and payments reach the views. |
 | [shopify](https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md) | orders, order_line_items, order_shipping_lines, order_discount_codes, transactions, fulfillments, refunds, order_line_refunds, order_adjustments, customers, products, product_variants, locations, inventory_items, inventory_levels, collections, abandoned_checkouts | Admin GraphQL 2026-10. Five streams use a ten-minute lookback on `updatedAt`. Locations and inventory refresh in full. `order_line_items` and `refunds` each cover up to 10,000 orders per sync. If either truncates, `orders` keeps its previous cursor. Use `shopify_bulk` for initial backfills over 10,000 orders. |
 | [shopify_bulk](https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md) | orders, order_line_items | Export historical orders and lines via Bulk Operations. The loader joins NDJSON by GraphQL ID before projecting numeric order IDs. |
-| [klaviyo](https://fivetran.com/docs/connectors/applications/klaviyo/connector-schema.md) | metrics, profiles, campaigns, sms_campaigns, flows, lists, segments, events | Use revision `2026-10-15` and follow JSON API links. Keep profile and event properties in raw JSON. Avoid inferring a campaign from a message ID. |
+| [klaviyo](https://fivetran.com/docs/connectors/applications/klaviyo/connector-schema.md) | metrics, profiles, campaigns, flows, lists, segments, events | Use revision `2026-10-15` and follow JSON API links. Read all channels from `campaigns`. Keep profile and event properties in raw JSON. Avoid inferring a campaign from a message ID. |
 | [salesforce](https://fivetran.com/docs/connectors/applications/salesforce/connector-schema) | accounts, contacts, opportunities, leads | Set the instance host. SOQL `queryAll` follows `nextRecordsUrl`. It retains visible `IsDeleted` flags. Purged records can disappear. |
 | [zendesk](https://fivetran.com/docs/connectors/applications/zendesk/connector-schema) | tickets, ticket_tags, users, organizations | Set the subdomain. Read tags from each ticket as scalar values. The key is ticket ID and tag. |
 | [intercom](https://fivetran.com/docs/connectors/applications/intercom/connector-schema) | contacts, conversation_index, conversations, conversation_parts, companies | The list omits parts. The index supplies IDs for [detail requests](https://developers.intercom.com/docs/references/rest-api/api.intercom.io/conversations/retrieveconversation). Check the 500-part response limit. |

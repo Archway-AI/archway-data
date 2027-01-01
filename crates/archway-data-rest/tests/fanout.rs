@@ -105,8 +105,7 @@ async fn paginates_each_parent_and_only_advances_after_a_complete_window() {
     }
 }
 
-#[tokio::test]
-async fn truncated_grandchild_retains_both_ancestor_cursors_until_replay() {
+async fn three_generations() -> RestSourceSpec {
     let router = Router::new()
         .route(
             "/api/projects",
@@ -129,6 +128,41 @@ async fn truncated_grandchild_retains_both_ancestor_cursors_until_replay() {
         }))
         .unwrap(),
     );
+    spec
+}
+
+#[tokio::test]
+async fn failed_final_cursor_update_rolls_back_all_ancestors() {
+    let spec = three_generations().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("tasks.duckdb");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE SCHEMA raw;
+         CREATE TABLE raw._archway_rest_state (
+             stream_name VARCHAR PRIMARY KEY, cursor_value VARCHAR,
+             updated_at_utc VARCHAR, rows_total BIGINT,
+             CHECK (stream_name != 'tasks' OR cursor_value IS NULL)
+         )",
+    )
+    .unwrap();
+    drop(db);
+    let result = RestSourceExecutor::sync(&spec, &Params::new(), &path, "raw", options()).await;
+    assert!(matches!(result, Err(RestError::Database)));
+    let db = Connection::open(&path).unwrap();
+    let state: (u64, u64) = db
+        .query_row(
+            "SELECT count(*), count(cursor_value) FROM raw._archway_rest_state",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state, (3, 0));
+}
+
+#[tokio::test]
+async fn truncated_grandchild_retains_both_ancestor_cursors_until_replay() {
+    let mut spec = three_generations().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("tasks.duckdb");
     for (pages, projects, tasks) in [(2, "1", "2"), (1, "1", "2"), (2, "2", "4")] {
@@ -301,4 +335,67 @@ async fn repeated_parent_ids_request_each_child_once_in_first_seen_order() {
     assert_eq!(receipt.streams[1].requests_made, 2);
     assert!(!receipt.streams[1].truncated);
     assert_eq!(*seen.lock().unwrap(), ["2", "1"]);
+}
+
+#[tokio::test]
+async fn failed_child_replays_the_same_parent_before_advancing_its_cursor() {
+    use axum::http::StatusCode;
+    use std::sync::{Arc, Mutex};
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let requests = seen.clone();
+    let router = Router::new()
+        .route(
+            "/api/projects",
+            get(|Query(q): Query<Params>| async move {
+                let id = q.get("since").map_or(1, |s| s.parse::<u64>().unwrap() + 1);
+                Json(json!([{"meta":{"id":id},"ts":id}]))
+            }),
+        )
+        .route(
+            "/api/projects/{id}/tasks",
+            post(move |Path(id): Path<u64>| async move {
+                let mut requests = requests.lock().unwrap();
+                requests.push(id);
+                if requests.len() == 2 {
+                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+                Ok(Json(json!({"items":[{"id":42,"ts":id}]})))
+            }),
+        );
+    let mut spec = source(router).await;
+    spec.streams[0].incremental = spec.streams[1].incremental.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("tasks.duckdb");
+    let options = ExecutionOptions {
+        max_retries: 0,
+        checkpoint_every_pages: Some(1),
+        ..options()
+    };
+    for (fail, expected) in [(false, "1"), (true, "1"), (false, "2")] {
+        let result = RestSourceExecutor::sync(&spec, &Params::new(), &path, "raw", options).await;
+        if fail {
+            assert!(matches!(result, Err(RestError::Http(500))));
+        } else {
+            result.unwrap();
+        }
+        let db = Connection::open(&path).unwrap();
+        let cursor: String = db
+            .query_row(
+                "SELECT cursor_value FROM raw._archway_rest_state WHERE stream_name='projects'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cursor, expected);
+        let children: i64 = db
+            .query_row(
+                "SELECT count(DISTINCT project_id) FROM raw.tasks WHERE id=42",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(children, expected.parse::<i64>().unwrap());
+    }
+    assert_eq!(*seen.lock().unwrap(), [1, 2, 2]);
 }

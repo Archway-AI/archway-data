@@ -207,9 +207,13 @@ pub async fn sync_to_path(
     }
     db.execute_batch("SET enable_external_access = false; SET lock_configuration = true;")?;
     let result = sync_in(spec, env, &mut db, dataset, &staging_root).await;
-    drop(db);
+    let checkpoint = db.execute_batch("CHECKPOINT;");
+    let close = db.close().map_err(|(_, error)| error);
     protect()?;
-    result
+    let receipt = result?;
+    checkpoint?;
+    close?;
+    Ok(receipt)
 }
 
 /// Extract each table in its own DuckDB transaction. Retrying a merge re-reads the watermark.

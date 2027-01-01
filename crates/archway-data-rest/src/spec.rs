@@ -35,7 +35,7 @@ pub struct CompatViewsSpec {
 }
 
 impl CompatViewsSpec {
-    pub(crate) fn view_schema(&self, source_name: &str) -> String {
+    pub fn view_schema(&self, source_name: &str) -> String {
         self.view_schema
             .clone()
             .unwrap_or_else(|| format!("{source_name}_fivetran"))
@@ -184,6 +184,7 @@ impl TryFrom<SourceWire> for RestSourceSpec {
                     .incremental
                     .as_ref()
                     .is_some_and(|inc| inc.cursor_template.is_some())
+                    || wire.common.write_disposition == WriteDisposition::Scd2
                     || wire.common.pagination.omit_incremental_on_next_page()
                     || wire.projection.is_some()
                     || wire.parent_stream.is_some()
@@ -482,7 +483,15 @@ pub enum WriteDisposition {
     Append,
     #[serde(rename = "insert_only")]
     InsertOnly,
+    #[serde(rename = "scd2")]
+    Scd2,
     Replace,
+}
+
+impl WriteDisposition {
+    pub(crate) fn requires_primary_key(self) -> bool {
+        matches!(self, Self::Merge | Self::Scd2)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1022,7 +1031,10 @@ impl RestSourceSpec {
                     .is_some_and(|inc| inc.cursor_template.is_some())
                     || s.pagination.omit_incremental_on_next_page()
                     || s.projection.is_some()
-                    || s.write_disposition == WriteDisposition::InsertOnly
+                    || matches!(
+                        s.write_disposition,
+                        WriteDisposition::InsertOnly | WriteDisposition::Scd2
+                    )
                     || matches!(s.pagination, PaginationSpec::Stripe)
                     || s.parent_stream.is_some()
                     || s.async_job.is_some()
@@ -1300,8 +1312,8 @@ impl ChildTableSpec {
             stream.projection.is_some(),
             true,
         )?;
-        if stream.write_disposition == WriteDisposition::Merge && self.primary_key.is_empty() {
-            return Err(Invalid("child merge requires a primary key"));
+        if stream.write_disposition.requires_primary_key() && self.primary_key.is_empty() {
+            return Err(Invalid("child merge or scd2 requires a primary key"));
         }
         let mut keys = BTreeSet::new();
         for key in &self.primary_key {
@@ -1401,8 +1413,8 @@ impl RestStreamSpec {
         if !(1..=10_000).contains(&self.max_pages) || self.max_records == Some(0) {
             return Err(Invalid("page or record limit"));
         }
-        if self.write_disposition == WriteDisposition::Merge && self.primary_key.is_empty() {
-            return Err(Invalid("merge requires a primary key"));
+        if self.write_disposition.requires_primary_key() && self.primary_key.is_empty() {
+            return Err(Invalid("merge or scd2 requires a primary key"));
         }
         for key in &self.primary_key {
             dotted(key)?

@@ -489,6 +489,73 @@ async fn refuses_redirects_does_not_retry_client_errors_and_limits_retries() {
 }
 
 #[tokio::test]
+async fn retry_meta_limits_on_bad_request_and_forbidden() {
+    for (status, error) in [
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"code":17, "message":"User request limit reached"}),
+        ),
+        (StatusCode::FORBIDDEN, json!({"error_subcode":2446079})),
+        (StatusCode::BAD_REQUEST, json!({"is_transient":true})),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let spec = serve(Router::new().route(
+            "/records",
+            get(move || async move {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (
+                        status,
+                        [("retry-after", "0")],
+                        Json(json!({"error": error})),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        [("retry-after", "0")],
+                        Json(json!([{"id":1}])),
+                    )
+                }
+            }),
+        ))
+        .await;
+        let result = RestSourceExecutor::probe(&spec, &BTreeMap::new(), options())
+            .await
+            .unwrap();
+        assert_eq!(result.requests_made, 2);
+        assert_eq!(result.records_found, 1);
+    }
+}
+
+#[tokio::test]
+async fn meta_errors_are_bounded_and_do_not_leak_the_body() {
+    for (code, expected_calls) in [(17, 2), (100, 1)] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let spec = serve(Router::new().route(
+            "/records",
+            get(move || async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":{"code":code,"message":"body-placeholder"}})),
+                )
+            }),
+        ))
+        .await;
+        let opts = ExecutionOptions {
+            max_retries: 1,
+            ..options()
+        };
+        let err = RestSourceExecutor::probe(&spec, &BTreeMap::new(), opts)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RestError::Http(400)));
+        assert!(!format!("{err:?} {err}").contains("body-placeholder"));
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+    }
+}
+
+#[tokio::test]
 async fn loopback_requires_opt_in_and_response_bytes_are_bounded() {
     let spec = serve(Router::new().route("/records", get(|| async { "[{}]" }))).await;
     let env = BTreeMap::new();

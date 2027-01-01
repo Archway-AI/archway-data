@@ -40,8 +40,8 @@ async fn sync_pack(provider: &str, app: Router<Fixtures>, env: Params, path: &Pa
 }
 
 #[tokio::test]
-async fn klaviyo_filters_both_channels_and_resumes_each_cursor_with_lookback() {
-    let filters = Arc::new(Mutex::new(BTreeMap::<String, Vec<String>>::new()));
+async fn klaviyo_reads_all_campaigns_and_resumes_each_cursor_with_lookback() {
+    let filters = Arc::new(Mutex::new(BTreeMap::<String, Vec<Option<String>>>::new()));
     let seen = filters.clone();
     let app = Router::new().route(
         "/api/{resource}",
@@ -58,12 +58,8 @@ async fn klaviyo_filters_both_channels_and_resumes_each_cursor_with_lookback() {
                         .starts_with(b"Klaviyo-API-Key ")
                 );
                 let name = uri.path().strip_prefix("/api/").unwrap();
-                let stream = match name {
-                    "campaigns" => match q["filter"].as_str() {
-                        "equals(messages.channel,'email')" => "campaigns",
-                        "equals(messages.channel,'sms')" => "sms_campaigns",
-                        _ => panic!("unexpected campaign filter"),
-                    },
+                match name {
+                    "campaigns" => assert!(q.is_empty()),
                     "profiles" | "events" => {
                         assert_eq!(
                             q["sort"],
@@ -73,17 +69,16 @@ async fn klaviyo_filters_both_channels_and_resumes_each_cursor_with_lookback() {
                                 "datetime"
                             }
                         );
-                        seen.lock()
-                            .unwrap()
-                            .entry(name.to_owned())
-                            .or_default()
-                            .push(q["filter"].clone());
-                        name
                     }
-                    "metrics" | "flows" | "lists" | "segments" => name,
+                    "metrics" | "flows" | "lists" | "segments" => (),
                     _ => panic!("unexpected Klaviyo route"),
-                };
-                Json(fixtures[&format!("{stream}_page1.json")].clone())
+                }
+                seen.lock()
+                    .unwrap()
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(q.get("filter").cloned());
+                Json(fixtures[&format!("{name}_page1.json")].clone())
             },
         ),
     );
@@ -98,18 +93,19 @@ async fn klaviyo_filters_both_channels_and_resumes_each_cursor_with_lookback() {
     )
     .await;
     let filters = filters.lock().unwrap();
+    assert_eq!(filters["campaigns"], [None, None]);
     assert_eq!(
         filters["profiles"],
         [
-            "greater-than(updated,1970-01-01T00:00:00Z)",
-            "greater-than(updated,2025-01-02T03:55:00+04:00)",
+            Some("greater-than(updated,1970-01-01T00:00:00Z)".into()),
+            Some("greater-than(updated,2025-01-02T03:55:00+04:00)".into()),
         ]
     );
     assert_eq!(
         filters["events"],
         [
-            "greater-or-equal(datetime,1970-01-01T00:00:00Z)",
-            "greater-or-equal(datetime,2025-01-02T23:55:00Z)",
+            None,
+            Some("greater-or-equal(datetime,2025-01-02T23:55:00Z)".into()),
         ]
     );
     let db = duckdb::Connection::open(path).unwrap();
@@ -120,14 +116,14 @@ async fn klaviyo_filters_both_channels_and_resumes_each_cursor_with_lookback() {
          JOIN klaviyo_fivetran.metric m ON e.metric_id = m.id
          JOIN klaviyo_fivetran.campaign c ON e.campaign_id = c.id
          JOIN klaviyo_fivetran.flow f ON e.flow_id = f.id
-         CROSS JOIN klaviyo_fivetran.sms_campaign s
          CROSS JOIN klaviyo_fivetran.list l
          CROSS JOIN klaviyo_fivetran.segment g
          WHERE p.state = 'OR' AND typeof(p.properties) = 'JSON'
            AND l.opt_in_process = 'double_opt_in' AND g.is_active AND NOT g.is_starred
-           AND m.integration_id = 'integration_demo' AND s.id = 'sms_campaign_demo'
-           AND c.name = 'Summer' AND c.status = 'Sent' AND NOT c.archived
-           AND c.sent_at = TIMESTAMPTZ '2025-01-02 08:00:00+00' AND c.scheduled_at < c.sent_at
+           AND m.integration_id = 'integration_demo'
+           AND c.name = 'Summer' AND c.builder = 'email' AND NOT c.archived
+           AND c.updated = TIMESTAMPTZ '2025-01-02 08:00:00+00' AND c.created < c.updated
+           AND typeof(c.send_settings) = 'JSON' AND (c.send_settings->>'is_smart_sending') = 'true'
            AND typeof(c.archived) = 'BOOLEAN' AND typeof(e.datetime) = 'TIMESTAMP WITH TIME ZONE'
            AND typeof(e.timestamp) = 'BIGINT' AND typeof(e.event_properties) = 'JSON'
            AND typeof(e.property_value) = 'DECIMAL(18,4)' AND e.property_value = 42.75",

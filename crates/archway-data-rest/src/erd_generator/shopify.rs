@@ -9,7 +9,7 @@ const CREATED: &str = "2026-01-01T12:00:00Z";
 const UPDATED: &str = "2026-01-02T12:00:00Z";
 
 fn pack(provider: &str, auth: AuthSpec, streams: Vec<StreamBlueprint>) -> ErdBlueprint {
-    blueprint(
+    let mut blueprint = blueprint(
         provider,
         "https://{{var.shop_domain}}",
         "https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md",
@@ -41,7 +41,17 @@ fn pack(provider: &str, auth: AuthSpec, streams: Vec<StreamBlueprint>) -> ErdBlu
         format: VarFormat::Hostname,
         normalizers: vec![Trim, StripHttps, StripTrailingSlash, Lowercase],
         secret: false,
-    })
+    });
+    blueprint.probe = Some(crate::ProbeSpec {
+        path: PATH.into(),
+        method: HttpMethod::Post,
+        body: Some(json!({
+            "query": r#"query { orders(first: 1, query: "status:any") { nodes { id } } }"#
+        })),
+        records_path: "data.orders.nodes".into(),
+        ..Default::default()
+    });
+    blueprint
 }
 
 pub(super) fn shopify() -> ErdBlueprint {
@@ -880,9 +890,13 @@ pub(super) fn shopify_bulk() -> ErdBlueprint {
     let mut orders = stream("orders", PATH, "", order(), json!([root, line]))
         .job(
             job,
-            json!({"data":{"bulkOperationRunQuery":{
-                "bulkOperation":{"id":job_id,"status":"CREATED"},"userErrors":[]
-            }}}),
+            // Studio uses page one for both the read-only probe and the job submission.
+            json!({"data":{
+                "orders":{"nodes":[{"id":"gid://shopify/Order/101"}]},
+                "bulkOperationRunQuery":{
+                    "bulkOperation":{"id":job_id,"status":"CREATED"},"userErrors":[]
+                }
+            }}),
             json!({"data":{"node":{
                 "id":job_id,"status":"COMPLETED","errorCode":null,
                 "objectCount":"2","url":"{{mock_download_url}}"
@@ -907,7 +921,7 @@ pub(super) fn shopify_bulk() -> ErdBlueprint {
 pub(super) fn dbt_query(view: &str, query: String, schema: &str) -> String {
     let replace = match view {
         "order_line" => "regexp_replace(id, '^gid://shopify/LineItem/', '') AS id",
-        "order_line_refund" => "regexp_replace(order_line_id, '^gid://shopify/LineItem/', '') AS order_line_id",
+        "order_line_refund" => "regexp_replace(order_line_id, '^gid://shopify/LineItem/', '') AS order_line_id, lower(restock_type) AS restock_type",
         "transaction" => "lower(kind) AS kind, lower(status) AS status",
         "fulfillment" | "product" => "lower(status) AS status",
         "order" => return format!(
@@ -927,10 +941,19 @@ pub(super) fn dbt_query(view: &str, query: String, schema: &str) -> String {
 
 // The REST package reads these arrays as relations, including order-wide discounts
 // allocated to individual lines. Expanding them in views keeps one row per line.
-pub(super) fn dbt_arrays(view: &str, parent: &str) -> Vec<(&'static str, String)> {
+pub(super) fn dbt_arrays(
+    view: &str,
+    parent: &str,
+    disposition: WriteDisposition,
+) -> Vec<(&'static str, String)> {
+    let metadata = if disposition == WriteDisposition::Scd2 {
+        "p._fivetran_synced, p._fivetran_start, p._fivetran_end, p._fivetran_active"
+    } else {
+        "p._fivetran_synced"
+    };
     let expand = |column: &str, fields: &str| {
         format!(
-            r#"SELECT p._fivetran_synced, j.key::BIGINT AS "index", {fields}
+            r#"SELECT {metadata}, j.key::BIGINT AS "index", {fields}
            FROM {parent} p, LATERAL json_each(p.{column}) j"#
         )
     };

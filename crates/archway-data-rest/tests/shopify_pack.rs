@@ -160,6 +160,47 @@ fn shopify_graphql_queries_stay_within_900_points() {
 }
 
 #[tokio::test]
+async fn shopify_probes_only_request_one_order_id() {
+    let app = Router::new().route(
+        "/admin/api/2026-10/graphql.json",
+        post(|Json(body): Json<Value>| async move {
+            assert_eq!(
+                body,
+                json!({
+                    "query":r#"query { orders(first: 1, query: "status:any") { nodes { id } } }"#
+                })
+            );
+            Json(json!({"data":{"orders":{"nodes":[{"id":"gid://shopify/Order/101"}]}}}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for provider in ["shopify", "shopify_bulk"] {
+        let mut spec = generate_erd_pack(provider).unwrap().spec;
+        spec.base_url = base_url.clone();
+        spec.auth = AuthSpec::None;
+        let report = RestSourceExecutor::probe(
+            &spec,
+            &BTreeMap::from([(
+                "SHOPIFY_SHOP_DOMAIN".into(),
+                "example-shop.myshopify.com".into(),
+            )]),
+            ExecutionOptions {
+                allow_loopback_http: true,
+                max_retries: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.requests_made, 1);
+        assert_eq!(report.records_found, 1);
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn truncated_line_items_hold_the_orders_cursor() {
     let mut pack = generate_erd_pack("shopify").unwrap();
     let mut spec = pack.spec;

@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-use archway_data_core::fs_safe::protect_duckdb_files;
+use archway_data_core::{fs_safe::protect_duckdb_files, pyfmt::sha256_hex};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use duckdb::{Config, Connection, OptionalExt, params, types::Value as SqlValue};
 use serde_json::Value;
@@ -72,7 +72,7 @@ pub(crate) fn set_cursor(
     conn: &Connection,
     dataset: &str,
     stream: &str,
-    cursor: Option<&str>,
+    cursor: &str,
 ) -> Result<()> {
     let schema = schema(conn, dataset)?;
     conn.execute(
@@ -270,7 +270,7 @@ impl<'a> Table<'a> {
             .collect()
     }
 
-    fn promoted(&mut self, record: &Value, v2: bool) -> Result<SqlValue> {
+    fn promoted(&mut self, record: &Value, v2: bool) -> Result<BTreeMap<String, String>> {
         let fields = record
             .as_object()
             .ok_or(RestError::Response("record must be an object"))?;
@@ -313,14 +313,7 @@ impl<'a> Table<'a> {
                 self.projected,
             )?;
         }
-        if values.is_empty() {
-            return Ok(SqlValue::Null);
-        }
-        let entries = values
-            .into_iter()
-            .map(|(key, value)| (SqlValue::Text(key), SqlValue::Text(value)))
-            .collect::<Vec<_>>();
-        Ok(SqlValue::Map(entries.into()))
+        Ok(values)
     }
 }
 
@@ -429,7 +422,8 @@ fn stage(
         "CREATE TEMP TABLE _archway_rest_stage (
            table_id BIGINT, seq BIGINT, parent_seq BIGINT, _archway_parent_pk VARCHAR,
            _archway_array_index BIGINT, _archway_pk VARCHAR, _archway_cursor VARCHAR,
-           _archway_extracted_at VARCHAR, _archway_raw_json VARCHAR, fields MAP(VARCHAR, VARCHAR)
+           _archway_extracted_at VARCHAR, _archway_raw_json VARCHAR, fields MAP(VARCHAR, VARCHAR),
+           _archway_row_hash VARCHAR, changed BOOLEAN
          )",
     )?;
     let mut appender = conn.appender_to_catalog_and_db("_archway_rest_stage", "temp", "main")?;
@@ -447,7 +441,12 @@ fn stage(
             }
         };
         let extracted = Utc::now().to_rfc3339();
-        for record in records {
+        let history = stream.write_disposition == WriteDisposition::Scd2;
+        for mut record in records {
+            if history {
+                // JSON columns can contain objects inside arrays, with arbitrary key order.
+                record.sort_all_objects();
+            }
             let parts = tables[0].key_parts(&record, v2)?;
             let parent_pk = encode_key(&parts)?;
             let parent_seq = seq;
@@ -479,8 +478,23 @@ fn stage(
                               row: &Value,
                               pk: &Option<String>,
                               index: Option<i64>,
-                              fields: SqlValue|
+                              values: BTreeMap<String, String>|
              -> Result<()> {
+                let hash = if history {
+                    let canonical = serde_json::to_vec(&values).map_err(|_| RestError::Database)?;
+                    Some(sha256_hex(&canonical))
+                } else {
+                    None
+                };
+                let fields = if values.is_empty() {
+                    SqlValue::Null
+                } else {
+                    let entries = values
+                        .into_iter()
+                        .map(|(key, value)| (SqlValue::Text(key), SqlValue::Text(value)))
+                        .collect::<Vec<_>>();
+                    SqlValue::Map(entries.into())
+                };
                 appender.append_row(params![
                     table_id as i64,
                     seq,
@@ -491,7 +505,9 @@ fn stage(
                     cursor,
                     extracted,
                     row.to_string(),
-                    fields
+                    fields,
+                    hash,
+                    true
                 ])?;
                 seq += 1;
                 Ok(())
@@ -652,13 +668,18 @@ fn write_table(
     disposition: WriteDisposition,
 ) -> Result<()> {
     let child = table_id != 0;
-    let select = evolve(tx, target, columns, child)?;
+    let mut select = evolve(tx, target, columns, child)?;
     let rows = format!("FROM _archway_rest_stage WHERE table_id = {table_id}");
     if child {
         // A discarded parent version must never contribute children.
         tx.execute_batch(&format!(
             "DELETE {rows} AND parent_seq NOT IN
              (SELECT seq FROM _archway_rest_stage WHERE table_id = 0)"
+        ))?;
+    }
+    if disposition.requires_primary_key() {
+        tx.execute_batch(&format!(
+            "DELETE {rows} AND seq NOT IN (SELECT max(seq) {rows} GROUP BY _archway_pk)"
         ))?;
     }
     match disposition {
@@ -670,9 +691,40 @@ fn write_table(
                 ))?;
             }
             tx.execute_batch(&format!(
-                "DELETE {rows} AND seq NOT IN (SELECT max(seq) {rows} GROUP BY _archway_pk);
-                 DELETE FROM {target} WHERE _archway_pk IN (SELECT _archway_pk {rows})"
+                "DELETE FROM {target} WHERE _archway_pk IN (SELECT _archway_pk {rows})"
             ))?;
+        }
+        WriteDisposition::Scd2 => {
+            // Keep unchanged parents in the stage so their child arrays still refresh.
+            tx.execute_batch(&format!(
+                "ALTER TABLE {target} ADD COLUMN IF NOT EXISTS _archway_valid_from VARCHAR;
+                 ALTER TABLE {target} ADD COLUMN IF NOT EXISTS _archway_valid_to VARCHAR;
+                 ALTER TABLE {target} ADD COLUMN IF NOT EXISTS _archway_is_current BOOLEAN;
+                 ALTER TABLE {target} ADD COLUMN IF NOT EXISTS _archway_row_hash VARCHAR;
+                 UPDATE _archway_rest_stage AS s SET changed = false
+                   FROM {target} AS t
+                  WHERE s.table_id = {table_id} AND t._archway_is_current
+                    AND t._archway_pk = s._archway_pk AND t._archway_row_hash = s._archway_row_hash;
+                 UPDATE {target} AS t SET _archway_valid_to = s._archway_extracted_at,
+                                          _archway_is_current = false
+                   FROM _archway_rest_stage AS s
+                  WHERE s.table_id = {table_id} AND s.changed
+                    AND t._archway_is_current AND t._archway_pk = s._archway_pk"
+            ))?;
+            if child {
+                tx.execute_batch(&format!(
+                    "UPDATE {target} AS t SET _archway_valid_to = p._archway_extracted_at,
+                                              _archway_is_current = false
+                       FROM _archway_rest_stage AS p
+                      WHERE p.table_id = 0 AND t._archway_parent_pk = p._archway_pk
+                        AND t._archway_is_current AND NOT EXISTS
+                          (SELECT 1 {rows} AND _archway_pk = t._archway_pk)"
+                ))?;
+            }
+            select.push_str(
+                ", _archway_extracted_at AS _archway_valid_from,
+                NULL AS _archway_valid_to, true AS _archway_is_current, _archway_row_hash",
+            );
         }
         WriteDisposition::Replace => tx.execute_batch(&format!("DELETE FROM {target}"))?,
         WriteDisposition::InsertOnly => {
@@ -685,7 +737,7 @@ fn write_table(
         WriteDisposition::Append => {}
     }
     tx.execute_batch(&format!(
-        "INSERT INTO {target} BY NAME SELECT {select} {rows}"
+        "INSERT INTO {target} BY NAME SELECT {select} {rows} AND changed"
     ))?;
     Ok(())
 }
@@ -733,7 +785,7 @@ pub(crate) fn load(
         }
         let (rows, bytes): (u64, u64) = tx.query_row(
             "SELECT count(*),coalesce(sum(strlen(_archway_raw_json)),0)::BIGINT
-             FROM _archway_rest_stage WHERE table_id = 0",
+             FROM _archway_rest_stage WHERE table_id = 0 AND changed",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
