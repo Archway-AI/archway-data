@@ -2137,3 +2137,164 @@ fn an_interrupted_history_with_an_oversized_day_resumes_promotes_and_hands_off_t
         Some(shop.orders.last().unwrap().1.clone())
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// Integration lane 39B round 2: backfill-first scheduling and blocked staging.
+
+/// The skip reasons a daemon tick summary reports.
+fn skip_reasons(run: &Value) -> Vec<String> {
+    run["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["reason"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_fresh_project_backfills_first_and_hands_off_to_live_sync() {
+    let noon = |day: i64| EPOCH_START + day * 86_400 + 43_200;
+    // History: one order at noon on each of Jan 1..3 2024. One more order (Jan 10)
+    // arrives only after the backfill finished.
+    let shop = Arc::new(Shop::at((0..3).chain([9]).map(noon)));
+    shop.visible_below.store(1003, Ordering::SeqCst);
+    let url = shop.serve();
+    let backfill = json!({"enabled": true, "start_date": "2024-01-01", "end_date": "2024-01-03",
+                          "chunk_days": 1, "order": "oldest_first"});
+    // An untouched project: no sync, no backfill, no staging, no ledger row yet. The live
+    // schedule is due from the very first tick, alongside the backfill.
+    let (_tmp, root) = project(&url, 250, 10, backfill);
+    let dir = root.join("work/duckdb");
+    assert!(!staging_exists(&root));
+    assert!(chunks(&root).is_empty());
+
+    // A scheduled `sync` defers to the unseeded backfill instead of loading the whole
+    // history in one live window.
+    let deferred = cli(&root, &["sync", "--manifest", MANIFEST], 0);
+    assert_eq!(
+        deferred["connectors"][0]["reason"], "backfill_in_progress",
+        "{deferred}"
+    );
+    assert!(shop.take_requests().is_empty());
+
+    // From tick 1 every live sync defers and the backfill drains one chunk per tick; the
+    // last chunk promotes production and its held cursor.
+    let runs = daemon_ticks(&root, 3);
+    let syncs: Vec<&Value> = runs.iter().filter(|r| r["mode"] == "sync").collect();
+    let backfills: Vec<&Value> = runs.iter().filter(|r| r["mode"] == "backfill").collect();
+    assert_eq!(syncs.len(), 3, "{runs:?}");
+    for sync in &syncs {
+        assert_eq!(sync["connectors_ok"], 0, "{runs:?}");
+        assert_eq!(skip_reasons(sync), ["backfill_in_progress"], "{runs:?}");
+    }
+    assert_eq!(backfills.len(), 3, "{runs:?}");
+    assert!(
+        backfills.iter().all(|r| r["connectors_ok"] == 1),
+        "{runs:?}"
+    );
+    let requests = shop.take_requests();
+    assert!(
+        live_windows(&requests).is_empty(),
+        "a live sync ran before the backfill: {requests:?}"
+    );
+    assert_eq!(
+        order_windows(&requests),
+        [
+            ("2024-01-01T00:00:00Z".into(), "2024-01-02T00:00:00Z".into()),
+            ("2024-01-02T00:00:00Z".into(), "2024-01-03T00:00:00Z".into()),
+            ("2024-01-03T00:00:00Z".into(), "2024-01-04T00:00:00Z".into()),
+        ]
+    );
+    let ledger = chunks(&root);
+    assert!(ledger.iter().all(|c| c.2 == "completed"), "{ledger:?}");
+    assert_eq!(
+        ledger.iter().map(|c| c.3).collect::<Vec<_>>(),
+        [1, 1, 1],
+        "no chunk was invalidated and rerun"
+    );
+    assert!(!staging_exists(&root));
+    assert!(!dir.join("shop.promote-intent.json").exists());
+    assert_eq!(generation(&root).source, "backfill");
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        3
+    );
+    assert_eq!(cursor(&root, "orders"), Some(iso(noon(2))));
+    assert_eq!(cursor(&root, "backfill:orders"), None);
+
+    // The live sync runs cleanly afterwards, incrementally from the promoted cursor.
+    shop.visible_below.store(i64::MAX, Ordering::SeqCst);
+    make_due(&root);
+    let runs = daemon_ticks(&root, 1);
+    assert!(
+        runs.iter()
+            .any(|r| r["mode"] == "sync" && r["connectors_ok"] == 1),
+        "{runs:?}"
+    );
+    assert!(runs.iter().all(|r| r["mode"] != "backfill"), "{runs:?}");
+    let live = shop.take_requests();
+    assert_eq!(live_windows(&live), [Some(iso(noon(2)))]);
+    assert!(order_windows_bounded(&live).is_empty());
+    let conn = db(&root);
+    assert_eq!(scalar(&conn, "SELECT count(*) FROM src_shop.orders"), 4);
+    assert_eq!(
+        scalar(&conn, "SELECT count(DISTINCT id) FROM src_shop.orders"),
+        4
+    );
+    drop(conn);
+    assert_eq!(cursor(&root, "orders"), Some(iso(noon(9))));
+}
+
+#[test]
+fn an_unreadable_or_oversized_staging_token_blocks_live_sync_with_an_actionable_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_shop, _tmp, root) = three_days();
+    stage_one_chunk(&root);
+    let token = root.join("work/duckdb/shop.backfill.json");
+    let original = fs::read(&token).unwrap();
+    let sync = ["sync", "--manifest", MANIFEST];
+    let blocked = |label: &str| {
+        let out = cli(&root, &sync, 0);
+        let row = &out["connectors"][0];
+        assert_eq!(row["status"], "skipped", "{label}: {row}");
+        assert_eq!(
+            row["reason"], "backfill_staging_unreadable",
+            "{label}: {row}"
+        );
+        let action = row["action"].as_str().unwrap();
+        assert!(action.contains("sync --force"), "{label}: {row}");
+        assert!(action.contains("docs/connectors.md"), "{label}: {row}");
+        let runs = daemon_ticks(&root, 1);
+        let tick = runs.iter().find(|r| r["mode"] == "sync").unwrap();
+        assert_eq!(
+            skip_reasons(tick),
+            ["backfill_staging_unreadable"],
+            "{label}: {runs:?}"
+        );
+        // Nothing was promoted or reset.
+        assert!(!root.join("work/duckdb/shop.duckdb").exists(), "{label}");
+        let statuses: Vec<String> = chunks(&root).into_iter().map(|c| c.2).collect();
+        assert_eq!(statuses, ["pending", "pending", "completed"], "{label}");
+    };
+
+    // Oversized: over the 1 MiB token bound, refused unread.
+    let mut padded = original.clone();
+    padded.extend(std::iter::repeat_n(b' ', 1 << 20));
+    fs::write(&token, &padded).unwrap();
+    blocked("oversized");
+    fs::write(&token, &original).unwrap();
+
+    // Unreadable: no read permission.
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&token).is_err() {
+        blocked("unreadable");
+    }
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Readable again: an ordinary active backfill, which the scheduled sync defers to.
+    let out = cli(&root, &sync, 0);
+    assert_eq!(
+        out["connectors"][0]["reason"], "backfill_in_progress",
+        "{out}"
+    );
+}

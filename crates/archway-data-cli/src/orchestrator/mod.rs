@@ -1067,8 +1067,9 @@ impl<'a> Orchestrator<'a> {
         let mut due = Vec::new();
         let mut results = Vec::new();
         for c in &selected {
-            if !force && self.backfill_active(c) {
-                results.push(backfill_in_progress(c));
+            let gate = if force { None } else { self.backfill_gate(c)? };
+            if let Some(row) = gate {
+                results.push(row);
             } else if force || self.ledger.is_due(&c.name, started).map_err(ledger_err)? {
                 due.push(*c);
             } else {
@@ -1088,8 +1089,8 @@ impl<'a> Orchestrator<'a> {
                         return Ok(json!({"name": c.name, "provider": c.provider, "status": "skipped", "reason": "not_due"}));
                     }
                     // A backfill staged a chunk while this sync waited for the lock.
-                    if !force && self.backfill_active(c) {
-                        return Ok(backfill_in_progress(c));
+                    if !force && let Some(row) = self.backfill_gate(c)? {
+                        return Ok(row);
                     }
                     self.sync_one(c, started, &run_id, lease)
                 });
@@ -1446,16 +1447,48 @@ impl<'a> Orchestrator<'a> {
         }))
     }
 
-    /// Whether `connector` has a staged backfill (`<stem>.backfill.json`) that a scheduled
-    /// live sync would invalidate: a sync changes production, which breaks the staging
-    /// token's binding and returns every staged-only chunk to `pending`, so a frequent
-    /// schedule would livelock a multi-tick backfill. Scheduled syncs defer to it until
-    /// the backfill promotes production and its held cursors; `--force` does not.
-    fn backfill_active(&self, connector: &ConnectorSpec) -> bool {
-        connector.kind == ConnectorKind::RestSource
-            && connector.backfill.enabled
-            && connector.backfill.start_date.is_some()
-            && crate::native::has_pending_backfill(self.manifest, connector)
+    /// The row a scheduled live sync of `connector` is deferred with, if backfill work
+    /// must run first: `None` lets the sync run.
+    ///
+    /// * `backfill_in_progress`: backfill is enabled and its history is not yet promoted:
+    ///   never seeded, chunks still `pending`, `running` or `failed`, or a staged backfill
+    ///   (`<stem>.backfill.json`) awaits promotion. A sync would either load the whole
+    ///   history in one oversized live window before the backfill ever ran, or change
+    ///   production under the staging token, which returns every staged-only chunk to
+    ///   `pending`, so a frequent schedule would livelock a multi-tick backfill. The
+    ///   daemon drains the backfill first (from its first tick) and the live sync runs
+    ///   when next due after promotion.
+    /// * `backfill_staging_unreadable`: the staging token exists but cannot be read, so
+    ///   no backfill run can make progress (each fails with staging kept) and the sync
+    ///   would otherwise defer forever. The row names the operator's recovery.
+    ///
+    /// `--force` bypasses this.
+    fn backfill_gate(&self, connector: &ConnectorSpec) -> Result<Option<Value>, CliError> {
+        let bf = &connector.backfill;
+        let Some(start) = bf.start_date.filter(|_| bf.enabled) else {
+            return Ok(None);
+        };
+        if connector.kind != ConnectorKind::RestSource {
+            return Ok(None);
+        }
+        match crate::native::backfill_staging(self.manifest, connector) {
+            crate::native::BackfillStaging::Unreadable => {
+                return Ok(Some(backfill_staging_unreadable(connector)));
+            }
+            crate::native::BackfillStaging::Staged => {
+                return Ok(Some(backfill_in_progress(connector)));
+            }
+            crate::native::BackfillStaging::Absent => {}
+        }
+        let p = self
+            .ledger
+            .backfill_progress(&connector.name, None)
+            .map_err(ledger_err)?;
+        // A range that starts after it ends never seeds a chunk (each backfill run fails
+        // with `backfill_start_after_end`): it must not block live syncs forever.
+        let seedable = start <= bf.end_date.unwrap_or_else(|| Utc::now().date_naive());
+        let pending = (p.total == 0 && seedable) || p.completed < p.total;
+        Ok(pending.then(|| backfill_in_progress(connector)))
     }
 
     /// Connectors the daemon should advance after live syncs: backfill enabled and not
@@ -1470,8 +1503,10 @@ impl<'a> Orchestrator<'a> {
             if !c.backfill.enabled || c.backfill.start_date.is_none() {
                 continue;
             }
-            // A due connector syncs first, unless its staged backfill defers that sync.
-            if self.ledger.is_due(&c.name, now).map_err(ledger_err)? && !self.backfill_active(c) {
+            // A due connector syncs first, unless pending backfill work defers that sync.
+            if self.ledger.is_due(&c.name, now).map_err(ledger_err)?
+                && self.backfill_gate(c)?.is_none()
+            {
                 continue;
             }
             // A changed spec or account must re-run the backfill (which invalidates the
@@ -1533,9 +1568,23 @@ impl<'a> Orchestrator<'a> {
     }
 }
 
-/// The row of a scheduled sync deferred to the connector's staged backfill.
+/// The row of a scheduled sync deferred to the connector's pending backfill.
 fn backfill_in_progress(c: &ConnectorSpec) -> Value {
     json!({"name": c.name, "provider": c.provider, "status": "skipped", "reason": "backfill_in_progress"})
+}
+
+/// The row of a scheduled sync blocked by an unreadable backfill staging token.
+fn backfill_staging_unreadable(c: &ConnectorSpec) -> Value {
+    json!({
+        "name": c.name,
+        "provider": c.provider,
+        "status": "skipped",
+        "reason": "backfill_staging_unreadable",
+        "action": "the backfill staging token <stem>.backfill.json cannot be read; restore \
+                   its owner and 0600 permissions (and check its size and that it is a regular \
+                   file) so the backfill resumes, or run `sync --force` to replace production, \
+                   which invalidates staged-only backfill chunks (see docs/connectors.md)",
+    })
 }
 
 /// Refuse a preview root whose receipt directory (`<root>/receipts`, resolved through

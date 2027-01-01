@@ -24,8 +24,8 @@
 //!
 //! Before any rename, committed frames of production's own WAL are merged into its file
 //! with `FORCE CHECKPOINT`; if that fails, promotion aborts with production intact. No
-//! WAL is ever set aside, renamed or deleted. Syncs and backfills then promote the same
-//! way: a durable `<stem>.promote-intent.json` (staged digest, connector, account, spec,
+//! WAL is ever set aside, renamed or deleted. Syncs, backfills and `erasure
+//! verify-legacy-key` (intent source `erasure`) then promote the same way: a durable `<stem>.promote-intent.json` (staged digest, connector, account, spec,
 //! verification) is written and fsynced and its directory fsynced (strictly: a failure
 //! aborts), the stage is renamed over production and the directory fsynced, the
 //! generation is recorded in the ledger, and only then are the intent and the run's token
@@ -447,15 +447,15 @@ fn install(staged: &Path, prod: &Path, intent: &Intent<'_>, sha: &str) -> Result
         .map_err(|_| "cannot flush raw directory".into())
 }
 
-/// Record the installed generation in the ledger, then remove the run's `token` and the
-/// intent (in that order: until the ledger write succeeded, the intent is what lets a
-/// restart record it).
+/// Record the installed generation in the ledger, then remove the run's `token` (if it
+/// has one) and the intent (in that order: until the ledger write succeeded, the intent
+/// is what lets a restart record it).
 fn record_promotion(
     ledger: &SyncLedger,
     prod: &Path,
     intent: &Intent<'_>,
     sha: String,
-    token: &Path,
+    token: Option<&Path>,
 ) -> Result<(), String> {
     record_generation(
         ledger,
@@ -466,7 +466,9 @@ fn record_promotion(
         Some(sha),
         intent.provenance,
     )?;
-    let _ = fs::remove_file(token);
+    if let Some(token) = token {
+        let _ = fs::remove_file(token);
+    }
     // A leftover intent only ever re-records this same generation.
     let _ = fs::remove_file(intent_path(prod)?);
     Ok(())
@@ -509,9 +511,11 @@ fn reconcile_promotion(ledger: &SyncLedger, connector: &str, prod: &Path) -> Res
             "{MALFORMED_INTENT} (not a complete promotion intent)"
         ));
     };
+    // `erasure`: `erasure verify-legacy-key` installs a staged copy without a run token.
     let token = match doc.source.as_str() {
-        "sync" => resume_paths(prod)?.1,
-        "backfill" => backfill_paths(prod)?.1,
+        "sync" => Some(resume_paths(prod)?.1),
+        "backfill" => Some(backfill_paths(prod)?.1),
+        "erasure" => None,
         _ => return Err(MALFORMED_INTENT.into()),
     };
     if doc.connector != connector {
@@ -531,7 +535,7 @@ fn reconcile_promotion(ledger: &SyncLedger, connector: &str, prod: &Path) -> Res
             run_id: &doc.run_id,
             provenance: &provenance,
         };
-        return record_promotion(ledger, prod, &intent, doc.sha256, &token);
+        return record_promotion(ledger, prod, &intent, doc.sha256, token.as_deref());
     }
     // Production is not the generation the intent names: its rename never happened.
     fs::remove_file(&path).map_err(|_| "cannot clear the promotion intent".into())
@@ -906,7 +910,7 @@ pub(crate) fn sync(
             return Err(e);
         }
     };
-    record_promotion(ledger, &prod, &intent, sha, &resume.meta)?;
+    record_promotion(ledger, &prod, &intent, sha, Some(&resume.meta))?;
     resume.discard();
     Ok(load)
 }
@@ -1189,12 +1193,42 @@ fn backfill_paths(prod: &Path) -> Result<(PathBuf, PathBuf), String> {
     Ok((staged, token))
 }
 
-/// Whether a backfill staging database awaits promotion (a failed or interrupted run).
-pub(crate) fn has_pending_backfill(manifest: &StoreManifest, connector: &ConnectorSpec) -> bool {
-    connector_db_path(manifest, connector)
+/// What a connector's backfill staging token (`<stem>.backfill.json`) looks like to the
+/// scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackfillStaging {
+    /// No staging token.
+    Absent,
+    /// A token exists (readable, or malformed: the next backfill run discards it and
+    /// returns its chunks to `pending` by itself).
+    Staged,
+    /// A token exists but cannot be read (permissions, I/O error, a symlink, a
+    /// non-regular file, or over the 1 MiB bound). No backfill run can use or discard it
+    /// until an operator intervenes.
+    Unreadable,
+}
+
+/// Classify the backfill staging token of `connector` without modifying anything.
+pub(crate) fn backfill_staging(
+    manifest: &StoreManifest,
+    connector: &ConnectorSpec,
+) -> BackfillStaging {
+    let Some((_, token)) = connector_db_path(manifest, connector)
         .ok()
         .and_then(|prod| backfill_paths(&prod).ok())
-        .is_some_and(|(_, token)| fs::symlink_metadata(token).is_ok())
+    else {
+        return BackfillStaging::Absent;
+    };
+    match read_token(&token) {
+        TokenRead::Absent => BackfillStaging::Absent,
+        TokenRead::Unreadable(_) => BackfillStaging::Unreadable,
+        TokenRead::Malformed(_) | TokenRead::Valid(_) => BackfillStaging::Staged,
+    }
+}
+
+/// Whether a backfill staging database awaits promotion (a failed or interrupted run).
+pub(crate) fn has_pending_backfill(manifest: &StoreManifest, connector: &ConnectorSpec) -> bool {
+    backfill_staging(manifest, connector) != BackfillStaging::Absent
 }
 
 /// A backfill's durable staging area, `<stem>.backfill.duckdb`. Every unit of work (a
@@ -1608,7 +1642,7 @@ impl BackfillStage {
             provenance: &self.provenance,
         };
         install(&self.staged, &self.prod, &intent, &sha)?;
-        record_promotion(ledger, &self.prod, &intent, sha, &self.token)?;
+        record_promotion(ledger, &self.prod, &intent, sha, Some(&self.token))?;
         self.chunks.clear();
         self.dirty = false;
         Ok(None)

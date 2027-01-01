@@ -1002,6 +1002,16 @@ fn prewarm_workers(
 }
 
 fn tick_summary(tick: u64, mode: &str, res: &Value) -> Value {
+    // Why each skipped connector was skipped (`not_due`, `backfill_in_progress`,
+    // `backfill_staging_unreadable`, ...), so a deferred or blocked sync is visible.
+    let skipped: Vec<Value> = res
+        .get("connectors")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|row| row.get("status").and_then(Value::as_str) == Some("skipped"))
+        .map(|row| json!({"name": row.get("name"), "reason": row.get("reason")}))
+        .collect();
     json!({
         "tick": tick,
         "mode": mode,
@@ -1010,14 +1020,17 @@ fn tick_summary(tick: u64, mode: &str, res: &Value) -> Value {
         "connectors_failed": res.get("connectors_failed").cloned().unwrap_or(json!(0)),
         "connectors_incomplete": res.get("connectors_incomplete").cloned().unwrap_or(json!(0)),
         "connectors_skipped": res.get("connectors_skipped").cloned().unwrap_or(json!(0)),
+        "skipped": skipped,
     })
 }
 
 /// Scheduler loop: each tick runs due live syncs first, then (unless a stop was requested)
-/// at most one bounded backfill pass for connectors that are not due. A connector with a
-/// staged backfill defers its live sync and drains one chunk per tick instead, so its
-/// schedule never invalidates the staging database; the live sync resumes on the tick
-/// after the backfill promotes. Backfills also yield to any concurrent sync through the
+/// at most one bounded backfill pass for connectors that are not due. A connector with
+/// pending backfill work (never seeded, chunks outstanding, or a staged backfill awaiting
+/// promotion) defers its live sync from the first tick and drains its backfill instead,
+/// one chunk per tick unless the manifest's `max_chunks_per_tick` says otherwise, so its
+/// schedule never runs an oversized first live sync nor invalidates the staging
+/// database; the live sync resumes when next due after the backfill promotes. Backfills also yield to any concurrent sync through the
 /// per-connector live marker.
 fn daemon(
     manifest: &StoreManifest,

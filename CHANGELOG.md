@@ -39,8 +39,9 @@ and [Semantic Versioning](https://semver.org/).
   isolated preview (`--preview-dir`, default `<work_root>/preview`) that
   never touches production data, freshness, failure counts, the ledger's
   run history or publish targets. (#38)
-- Child streams that fan out over parents keep a durable worklist and commit
-  every 250 parents. An interrupted or failed sync resumes with the
+- Child streams that fan out over parents with `write_disposition` `merge`
+  or `insert_only` (including `replace_by_parent` children) and no
+  `replace_window` keep a durable worklist and commit every 250 parents. An interrupted or failed sync resumes with the
   unfinished parents and matches an uninterrupted run. `replace_by_parent`
   replaces each parent's children in the transaction that marks it done.
   Shopify child streams set no `max_parents` limit. `max_parents` and
@@ -73,12 +74,25 @@ and [Semantic Versioning](https://semver.org/).
   nor the customer ID. A wrong secret exits 1 and leaves the database
   unchanged. Later syncs with the secret set migrate the legacy receipts
   into the salted registry. (#39)
-- While a backfill-enabled `rest_source` has a staged backfill, scheduled
-  `sync` and daemon ticks skip its live sync with
-  `"status":"skipped","reason":"backfill_in_progress"`, and the daemon loads
-  one backfill chunk per tick. After the last chunk promotes, the next tick
-  resumes the live sync from the promoted cursor. `sync --force` still runs
-  at once. (#39)
+- While a backfill-enabled `rest_source` has pending backfill work (never
+  seeded, chunks outstanding, or a staged backfill awaiting promotion),
+  scheduled `sync` and daemon ticks skip its live sync with
+  `"status":"skipped","reason":"backfill_in_progress"`, so a fresh project
+  backfills from the first tick instead of running an oversized live sync.
+  The daemon loads one backfill chunk per tick by default; the manifest's
+  `backfill.max_chunks_per_tick` overrides it. After the last chunk
+  promotes, the live sync resumes from the promoted cursor when it is next
+  due. An unreadable or oversized `<stem>.backfill.json` reports
+  `"reason":"backfill_staging_unreadable"` with a recovery hint instead.
+  Daemon tick summaries list skipped connectors with their reasons.
+  `sync --force` still runs at once, and invalidates staged-only backfill
+  chunks. (#39)
+- `erasure verify-legacy-key` succeeds for an already recorded key only when
+  the named customer's legacy receipt also verifies. It installs the
+  verifier through a staged copy and a durable `<stem>.promote-intent.json`,
+  so a crash before the ledger write is recovered by the next
+  `verify-legacy-key`, sync, backfill or `publish`, and a complete-sync
+  verified generation stays verified. (#39)
 - Klaviyo adds `campaign_messages` and `campaign_audiences`. Stripe
   `charges` and `subscriptions` project `livemode`, and balance
   transactions are revisited for 90 days to converge late settlements.

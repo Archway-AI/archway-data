@@ -1404,3 +1404,279 @@ fn a_verified_legacy_key_lets_sync_migrate_receipts_and_keep_the_customer_erased
     assert_eq!(code, 0, "{stdout} {stderr}");
     check("a sync without the key after migration");
 }
+
+// ---------------------------------------------------------------------------------------
+// Integration lane 39B round 2.
+
+/// Parsed `erasure verify-legacy-key` arguments for customer 301 of `shop`.
+fn verify_301(shop: &Shop) -> webhooks::VerifyLegacyKeyArgs {
+    let cli = ErasureCli::parse_from([
+        "erasure",
+        "verify-legacy-key",
+        "--manifest",
+        shop.args.manifest.to_str().unwrap(),
+        "--connector",
+        "shopify",
+        "--customer-id",
+        "301",
+    ]);
+    let ErasureCommand::VerifyLegacyKey(args) = cli.command;
+    args
+}
+
+#[test]
+fn an_already_recorded_key_still_verifies_the_named_customers_receipt() {
+    let shop = legacy_shop();
+    let env = [("SHOPIFY_WEBHOOK_SECRET", LEGACY_SECRET)];
+    let verify = |customer: &str| {
+        run_archway(
+            &shop.args.manifest,
+            &[
+                "erasure",
+                "verify-legacy-key",
+                "--connector",
+                "shopify",
+                "--customer-id",
+                customer,
+            ],
+            &env,
+        )
+    };
+    let (code, stdout, stderr) = verify("301");
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(key_verifiers(&shop.db), 1);
+    let verified = file_sha256(&shop.db);
+
+    // The same (recorded) secret for customer 302, whom the legacy webhook never erased:
+    // refused with the mismatch, not vouched for, and nothing is written.
+    let (code, stdout, stderr) = verify("302");
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    let error: Value = serde_json::from_str(&stderr).unwrap();
+    assert_eq!(error["status"], "error");
+    assert_eq!(error["error"], LEGACY_KEY_MISMATCH);
+    assert!(!stderr.contains("302") && !stderr.contains(LEGACY_SECRET));
+    assert_eq!(file_sha256(&shop.db), verified);
+
+    // The named erased customer still verifies, idempotently.
+    let (code, stdout, stderr) = verify("gid://shopify/Customer/301");
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(file_sha256(&shop.db), verified);
+}
+
+/// A Shopify project whose raw database is a complete-sync verified generation that also
+/// holds customer 301's keyed legacy receipt under [`LEGACY_SECRET`].
+fn verified_legacy_shop() -> Shop {
+    let shop = legacy_shop();
+    // Start from a real complete sync: no legacy log yet.
+    fs::remove_file(&shop.db).unwrap();
+    let synced = archway(&shop.args.manifest, &["sync", "--force"]);
+    assert_eq!(synced["connectors"][0]["status"], "ok", "{synced}");
+    let ledger = archway_data_ledger::SyncLedger::open(&shop.state).unwrap();
+    let complete = ledger.raw_generation("shopify").unwrap().unwrap();
+    assert!(complete.complete_sync_verified);
+    assert_eq!(complete.generation_sha256, file_sha256(&shop.db));
+    // The receipt a legacy webhook left, recorded as part of that verified generation.
+    let key = archway_data_rest::LegacyErasureKey::new(LEGACY_SECRET.as_bytes()).unwrap();
+    let db = Connection::open(&shop.db).unwrap();
+    db.execute_batch(
+        "CREATE TABLE src_shopify._archway_erasure_log(
+            customer_id_hash VARCHAR PRIMARY KEY, erased_at TIMESTAMPTZ NOT NULL);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO src_shopify._archway_erasure_log VALUES (?, current_timestamp)",
+        [key.receipt("301")],
+    )
+    .unwrap();
+    db.execute_batch("CHECKPOINT;").unwrap();
+    drop(db);
+    generation::record_generation(
+        &ledger,
+        "shopify",
+        "verified-fixture",
+        "sync",
+        &shop.db,
+        None,
+        &generation::Provenance {
+            verified: true,
+            account_id: complete.account_id.clone(),
+            spec_sha256: complete.spec_sha256.clone(),
+        },
+    )
+    .unwrap();
+    let recorded = ledger.raw_generation("shopify").unwrap().unwrap();
+    assert!(recorded.complete_sync_verified);
+    assert_eq!(recorded.generation_sha256, file_sha256(&shop.db));
+    shop
+}
+
+/// Point the manifest at a local parquet lake and run a standalone `publish` of the
+/// connector without `--allow-unverified-generation`.
+fn publish_verified(shop: &Shop) -> (i32, String, String) {
+    let root = shop.state.parent().unwrap();
+    let mut doc: Value = serde_json::from_slice(&fs::read(&shop.args.manifest).unwrap()).unwrap();
+    doc["destination"] = json!({"kind": "parquet_lake",
+        "base_uri": format!("file://{}", root.join("lake").display())});
+    fs::write(&shop.args.manifest, doc.to_string()).unwrap();
+    run_archway(
+        &shop.args.manifest,
+        &["publish", "--connector", "shopify"],
+        &[],
+    )
+}
+
+fn intent_path(shop: &Shop) -> PathBuf {
+    shop.db.with_file_name("shopify_raw.promote-intent.json")
+}
+
+#[test]
+fn verifying_a_legacy_key_keeps_a_verified_generation_verified() {
+    let shop = verified_legacy_shop();
+    let (code, stdout, stderr) = run_archway(
+        &shop.args.manifest,
+        &[
+            "erasure",
+            "verify-legacy-key",
+            "--connector",
+            "shopify",
+            "--customer-id",
+            "301",
+        ],
+        &[("SHOPIFY_WEBHOOK_SECRET", LEGACY_SECRET)],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(key_verifiers(&shop.db), 1);
+    let ledger = archway_data_ledger::SyncLedger::open_read_only(&shop.state).unwrap();
+    let generation = ledger.raw_generation("shopify").unwrap().unwrap();
+    drop(ledger);
+    assert_eq!(generation.source, "erasure");
+    assert_eq!(generation.generation_sha256, file_sha256(&shop.db));
+    // Positive inheritance: the verifier was written on top of a verified generation.
+    assert!(generation.complete_sync_verified);
+    assert!(!intent_path(&shop).exists());
+    assert!(!shop.db.with_extension("duckdb.wal").exists());
+    assert!(
+        !shop
+            .db
+            .with_file_name("shopify_raw.erasure-stage.duckdb")
+            .exists()
+    );
+    assert_eq!(
+        fs::metadata(&shop.db).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // A standalone publish vouches for it without --allow-unverified-generation.
+    let (code, stdout, stderr) = publish_verified(&shop);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+}
+
+#[test]
+fn a_crash_between_the_checkpoint_and_the_ledger_write_is_recovered_without_forging() {
+    let crash = |shop: &Shop| {
+        let before = archway_data_ledger::SyncLedger::open_read_only(&shop.state)
+            .unwrap()
+            .raw_generation("shopify")
+            .unwrap();
+        webhooks::CRASH_BEFORE_LEDGER.set(true);
+        let crashed = run_verify_legacy_key(&verify_301(shop), Some(LEGACY_SECRET.into()));
+        webhooks::CRASH_BEFORE_LEDGER.set(false);
+        assert!(crashed.is_err());
+        // The verifier is installed and checkpointed, the intent survives, and the
+        // ledger still names the previous generation.
+        assert_eq!(key_verifiers(&shop.db), 1);
+        assert!(!shop.db.with_extension("duckdb.wal").exists());
+        assert!(intent_path(shop).is_file());
+        let after = archway_data_ledger::SyncLedger::open_read_only(&shop.state)
+            .unwrap()
+            .raw_generation("shopify")
+            .unwrap();
+        assert_eq!(after, before);
+        assert_ne!(
+            after.as_ref().map(|g| g.generation_sha256.clone()),
+            Some(file_sha256(&shop.db))
+        );
+    };
+    let recorded = |shop: &Shop| {
+        archway_data_ledger::SyncLedger::open_read_only(&shop.state)
+            .unwrap()
+            .raw_generation("shopify")
+            .unwrap()
+            .unwrap()
+    };
+
+    // 1. Verified base: the retried verification records the installed generation with
+    //    the verification it inherited, so a standalone publish still vouches for it.
+    let shop = verified_legacy_shop();
+    crash(&shop);
+    let (code, stdout, stderr) = run_archway(
+        &shop.args.manifest,
+        &[
+            "erasure",
+            "verify-legacy-key",
+            "--connector",
+            "shopify",
+            "--customer-id",
+            "301",
+        ],
+        &[("SHOPIFY_WEBHOOK_SECRET", LEGACY_SECRET)],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let generation = recorded(&shop);
+    assert_eq!(generation.source, "erasure");
+    assert_eq!(generation.generation_sha256, file_sha256(&shop.db));
+    assert!(generation.complete_sync_verified);
+    assert!(!intent_path(&shop).exists());
+    let (code, stdout, stderr) = publish_verified(&shop);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    // 2. A standalone publish reconciles the same interrupted verification by itself.
+    let shop = verified_legacy_shop();
+    crash(&shop);
+    let (code, stdout, stderr) = publish_verified(&shop);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let generation = recorded(&shop);
+    assert_eq!(generation.source, "erasure");
+    assert_eq!(generation.generation_sha256, file_sha256(&shop.db));
+    assert!(generation.complete_sync_verified);
+    assert!(!intent_path(&shop).exists());
+
+    // 3. Unverified base: recovery records the generation, but never as verified.
+    let shop = legacy_shop();
+    crash(&shop);
+    let (code, stdout, stderr) = run_archway(
+        &shop.args.manifest,
+        &[
+            "erasure",
+            "verify-legacy-key",
+            "--connector",
+            "shopify",
+            "--customer-id",
+            "301",
+        ],
+        &[("SHOPIFY_WEBHOOK_SECRET", LEGACY_SECRET)],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let generation = recorded(&shop);
+    assert_eq!(generation.generation_sha256, file_sha256(&shop.db));
+    assert!(!generation.complete_sync_verified);
+    assert!(!intent_path(&shop).exists());
+
+    // 4. An intent the raw database does not match (a crash before the rename) is
+    //    dropped without vouching for anything, and the verification proceeds.
+    let shop = verified_legacy_shop();
+    let before = recorded(&shop);
+    fs::write(
+        intent_path(&shop),
+        json!({"connector": "shopify", "source": "erasure", "run_id": "x",
+               "sha256": "0".repeat(64), "account_id": before.account_id,
+               "spec_sha256": before.spec_sha256, "complete_sync_verified": true})
+        .to_string(),
+    )
+    .unwrap();
+    run_verify_legacy_key(&verify_301(&shop), Some(LEGACY_SECRET.into())).unwrap();
+    let generation = recorded(&shop);
+    assert_eq!(generation.generation_sha256, file_sha256(&shop.db));
+    assert!(generation.complete_sync_verified);
+    assert!(!intent_path(&shop).exists());
+}

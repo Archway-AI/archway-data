@@ -84,10 +84,19 @@ pub const LEGACY_KEY_MISMATCH: &str = "legacy key verification failed: the secre
 
 /// `erasure verify-legacy-key`: under the connector lock and the raw database's exclusive
 /// writer lock, record the legacy key verifier only when `secret` reproduces the legacy
-/// receipt of the named customer, then checkpoint and record the new raw generation. A
-/// secret that is already the recorded one succeeds without writing. Any refusal leaves
-/// the database byte-for-byte unchanged. Errors are fixed texts: they never carry the
-/// secret or the customer ID.
+/// receipt of the named customer. A secret that is already the recorded one succeeds
+/// without writing, but only when it also reproduces that customer's receipt. Any refusal
+/// leaves the database byte-for-byte unchanged. Errors are fixed texts: they never carry
+/// the secret or the customer ID.
+///
+/// The verifier is written into a private staged copy, which is checkpointed, sealed and
+/// installed like a native promotion: a durable `<stem>.promote-intent.json` (source
+/// `erasure`, the staged digest and the inherited provenance) is written and fsynced with
+/// its directory, the stage is renamed over the raw database, and the generation is
+/// recorded before the intent is removed. A crash between the rename and the ledger write
+/// is finished by the next `verify-legacy-key`, sync, backfill or standalone `publish`,
+/// with the provenance the intent carries: a generation inherits `complete_sync_verified`
+/// only from an exactly recorded verified generation, never from an unverified database.
 pub fn run_verify_legacy_key(
     args: &VerifyLegacyKeyArgs,
     secret: Option<String>,
@@ -132,6 +141,8 @@ pub fn run_verify_legacy_key(
         .map_err(|_| "connector lock unavailable")?;
     let _writer = OperationLock::acquire_exclusive(&t.db, Duration::ZERO)
         .map_err(|_| "raw database lock unavailable")?;
+    // Finish (or drop) a verification a crash interrupted before its ledger write.
+    reconcile_erasure_intent(&t)?;
     let proof = legacy_key_proof(&t.db, &t.dataset, &key, &customer)
         .map_err(|_| "cannot read raw database")?;
     match proof {
@@ -141,28 +152,15 @@ pub fn run_verify_legacy_key(
         }
         KeyProof::Proven => {
             let base = base_provenance(&t).map_err(|_| "generation check failed")?;
-            let config = Config::default()
-                .threads(1)
-                .and_then(|c| c.enable_external_access(false))
-                .and_then(|c| c.with("allow_persistent_secrets", "false"))
-                .and_then(|c| c.with("autoinstall_known_extensions", "false"))
-                .and_then(|c| c.with("autoload_known_extensions", "false"))
-                .and_then(|c| c.with("storage_compatibility_version", "v1.4.0"))
-                .map_err(|_| "raw database unavailable")?;
-            let db = Connection::open_with_flags(&t.db, config)
-                .map_err(|_| "raw database unavailable")?;
-            protect_duckdb_files(&t.db).map_err(|_| "raw database unavailable")?;
-            let recorded =
-                archway_data_rest::record_legacy_key_check(&db, &t.dataset, &key, &customer)
-                    .map_err(|_| "cannot record legacy key check")?;
-            if !recorded {
-                return Err(LEGACY_KEY_MISMATCH.into());
+            let stage = beside(&t.db, "erasure-stage.duckdb")?;
+            let sha = stage_legacy_key_check(&t, &stage, &key, &customer)?;
+            let run_id = format!("erasure-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"));
+            install_erasure(&t, &stage, &base, &run_id, &sha)?;
+            #[cfg(test)]
+            if CRASH_BEFORE_LEDGER.get() {
+                return Err("simulated crash before the ledger write".into());
             }
-            // The recorded digest must cover the whole content: no WAL left behind.
-            db.execute_batch("CHECKPOINT;")
-                .map_err(|_| "cannot checkpoint raw database")?;
-            db.close().map_err(|_| "cannot close raw database")?;
-            record_generation(&t, &base, "erasure").map_err(|_| "generation record failed")?;
+            finish_erasure(&t, &base, &run_id, sha)?;
         }
     }
     Ok(json!({
@@ -174,11 +172,13 @@ pub fn run_verify_legacy_key(
 }
 
 enum KeyProof {
-    /// This key is already the recorded verifier: nothing to write.
+    /// This key is already the recorded verifier and reproduces the customer's legacy
+    /// receipt: nothing to write.
     Recorded,
     /// No verifier yet and the key reproduces the customer's legacy receipt.
     Proven,
-    /// Another verifier is recorded, or the key reproduces no legacy receipt.
+    /// Another verifier is recorded, or the key does not reproduce the customer's legacy
+    /// receipt.
     Mismatch,
 }
 
@@ -206,25 +206,24 @@ fn legacy_key_proof(
         )
     };
     let schema = format!(r#""{}""#, dataset.replace('"', "\"\""));
-    if exists(archway_data_rest::ERASURE_META)? {
-        let recorded: Option<String> = conn
-            .query_row(
-                &format!(
-                    "SELECT value FROM {schema}.{} WHERE key = ?",
-                    archway_data_rest::ERASURE_META
-                ),
-                [archway_data_rest::LEGACY_KEY_CHECK],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(recorded) = recorded {
-            return Ok(if recorded == key.key_check() {
-                KeyProof::Recorded
-            } else {
-                KeyProof::Mismatch
-            });
-        }
+    let recorded = if exists(archway_data_rest::ERASURE_META)? {
+        conn.query_row(
+            &format!(
+                "SELECT value FROM {schema}.{} WHERE key = ?",
+                archway_data_rest::ERASURE_META
+            ),
+            [archway_data_rest::LEGACY_KEY_CHECK],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    if recorded.as_ref().is_some_and(|r| *r != key.key_check()) {
+        return Ok(KeyProof::Mismatch);
     }
+    // Even an already recorded key must reproduce the named customer's legacy receipt:
+    // a success always vouches for the customer the operator named.
     if !exists(archway_data_rest::LEGACY_ERASURE_LOG)? {
         return Ok(KeyProof::Mismatch);
     }
@@ -236,10 +235,10 @@ fn legacy_key_proof(
         [key.receipt(customer)],
         |r| r.get(0),
     )?;
-    Ok(if proven > 0 {
-        KeyProof::Proven
-    } else {
-        KeyProof::Mismatch
+    Ok(match (proven > 0, recorded.is_some()) {
+        (false, _) => KeyProof::Mismatch,
+        (true, true) => KeyProof::Recorded,
+        (true, false) => KeyProof::Proven,
     })
 }
 
@@ -779,7 +778,7 @@ fn base_provenance(t: &Destination) -> Internal<crate::generation::Provenance> {
     )?)
 }
 
-/// Record the raw database written in place by `source` (`webhook`, `erasure`) as the
+/// Record the raw database written in place by `source` (`webhook`) as the
 /// connector's current generation, so a standalone `publish` still verifies it.
 fn record_generation(
     t: &Destination,
@@ -796,6 +795,282 @@ fn record_generation(
         None,
         base,
     )?;
+    Ok(())
+}
+
+// Test-only fault injection: stop right after the rename, before the ledger write, as a
+// crash there would.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CRASH_BEFORE_LEDGER: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// `<stem>.<suffix>` beside the raw database (the native loader's naming).
+fn beside(db: &Path, suffix: &str) -> Result<PathBuf, String> {
+    let name = db
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("invalid raw database name")?;
+    let stem = name.strip_suffix(".duckdb").unwrap_or(name);
+    let path = db.with_file_name(format!("{stem}.{suffix}"));
+    refuse_symlink_components(&path).map_err(|_| "unsafe raw database path")?;
+    Ok(path)
+}
+
+fn wal_of(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".wal");
+    PathBuf::from(name)
+}
+
+fn remove_db_files(path: &Path) {
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(wal_of(path));
+}
+
+fn writable_config() -> Result<Config, String> {
+    Config::default()
+        .threads(1)
+        .and_then(|c| c.enable_external_access(false))
+        .and_then(|c| c.with("allow_persistent_secrets", "false"))
+        .and_then(|c| c.with("autoinstall_known_extensions", "false"))
+        .and_then(|c| c.with("autoload_known_extensions", "false"))
+        .and_then(|c| c.with("storage_compatibility_version", "v1.4.0"))
+        .map_err(|_| "raw database unavailable".into())
+}
+
+/// Merge committed frames of the raw database's own WAL into its file, so replacing the
+/// file never orphans a committed write or leaves a WAL that belongs to another file.
+fn flush_raw_wal(db: &Path) -> Result<(), String> {
+    let wal = wal_of(db);
+    match fs::symlink_metadata(&wal) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("cannot inspect raw database".into()),
+        Ok(meta) if !meta.file_type().is_file() => return Err("unsafe raw database path".into()),
+        Ok(_) => {}
+    }
+    if crate::generation::has_wal(db) {
+        let conn = Connection::open_with_flags(db, writable_config()?)
+            .map_err(|_| "raw database unavailable")?;
+        conn.execute_batch("FORCE CHECKPOINT;")
+            .map_err(|_| "cannot checkpoint raw database")?;
+        conn.close().map_err(|_| "cannot close raw database")?;
+        if crate::generation::has_wal(db) {
+            return Err("cannot checkpoint raw database".into());
+        }
+    }
+    match fs::remove_file(&wal) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err("cannot checkpoint raw database".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Copy the raw database into a fresh private `stage`, record the verifier there,
+/// checkpoint, close and flush it; returns the stage's SHA-256. Production is untouched
+/// (apart from merging its own committed WAL frames into it).
+fn stage_legacy_key_check(
+    t: &Destination,
+    stage: &Path,
+    key: &archway_data_rest::LegacyErasureKey,
+    customer: &str,
+) -> Result<String, String> {
+    flush_raw_wal(&t.db)?;
+    remove_db_files(stage);
+    let staged = (|| -> Result<String, String> {
+        {
+            let mut src = File::open(&t.db).map_err(|_| "cannot read raw database")?;
+            let mut dst = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(stage)
+                .map_err(|_| "cannot stage raw database")?;
+            std::io::copy(&mut src, &mut dst).map_err(|_| "cannot stage raw database")?;
+            dst.sync_all().map_err(|_| "cannot stage raw database")?;
+        }
+        let db = Connection::open_with_flags(stage, writable_config()?)
+            .map_err(|_| "raw database unavailable")?;
+        protect_duckdb_files(stage).map_err(|_| "raw database unavailable")?;
+        let recorded = archway_data_rest::record_legacy_key_check(&db, &t.dataset, key, customer)
+            .map_err(|_| "cannot record legacy key check")?;
+        if !recorded {
+            return Err(LEGACY_KEY_MISMATCH.into());
+        }
+        // The recorded digest must cover the whole content: no WAL left behind.
+        db.execute_batch("CHECKPOINT;")
+            .map_err(|_| "cannot checkpoint raw database")?;
+        db.close().map_err(|_| "cannot close raw database")?;
+        if crate::generation::has_wal(stage) {
+            return Err("cannot checkpoint raw database".into());
+        }
+        let _ = fs::remove_file(wal_of(stage));
+        File::open(stage)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| "cannot stage raw database")?;
+        crate::generation::file_sha256(stage)
+    })();
+    if staged.is_err() {
+        remove_db_files(stage);
+    }
+    staged
+}
+
+fn sync_dir_of(path: &Path) -> Result<(), String> {
+    File::open(path.parent().ok_or("missing raw directory")?)
+        .and_then(|d| d.sync_all())
+        .map_err(|_| "cannot flush raw directory".into())
+}
+
+/// Durably write the promotion intent (fsynced, directory fsynced), then `rename(2)` the
+/// stage over the raw database and fsync the directory. A failure before the rename
+/// removes the stage and the intent, leaving the raw database as it was.
+fn install_erasure(
+    t: &Destination,
+    stage: &Path,
+    base: &crate::generation::Provenance,
+    run_id: &str,
+    sha: &str,
+) -> Result<(), String> {
+    let intent = beside(&t.db, "promote-intent.json")?;
+    let doc = json!({
+        "connector": t.connector,
+        "source": "erasure",
+        "run_id": run_id,
+        "sha256": sha,
+        "account_id": base.account_id,
+        "spec_sha256": base.spec_sha256,
+        "complete_sync_verified": base.verified,
+    });
+    let abort = |e: &str| {
+        let _ = fs::remove_file(&intent);
+        remove_db_files(stage);
+        e.to_owned()
+    };
+    atomic_write_0600(&intent, doc.to_string().as_bytes())
+        .map_err(|_| abort("cannot write the promotion intent"))?;
+    sync_dir_of(&intent).map_err(|e| abort(&e))?;
+    fs::rename(stage, &t.db).map_err(|_| abort("cannot install raw database"))?;
+    sync_dir_of(&t.db)
+}
+
+/// Record the installed generation, then remove the intent (until the ledger write
+/// succeeded, the intent is what lets a restart record it).
+fn finish_erasure(
+    t: &Destination,
+    provenance: &crate::generation::Provenance,
+    run_id: &str,
+    sha: String,
+) -> Result<(), String> {
+    let ledger = archway_data_ledger::SyncLedger::open(&t.state_root)
+        .map_err(|_| "generation record failed")?;
+    crate::generation::record_generation(
+        &ledger,
+        &t.connector,
+        run_id,
+        "erasure",
+        &t.db,
+        Some(sha),
+        provenance,
+    )
+    .map_err(|_| "generation record failed")?;
+    let _ = fs::remove_file(beside(&t.db, "promote-intent.json")?);
+    Ok(())
+}
+
+/// Finish a promotion a crash interrupted between its rename and its ledger write: when
+/// the raw database is exactly the digest its intent names (and carries no WAL), record
+/// that generation with the intent's provenance and drop the intent. An intent the raw
+/// database does not match (a crash before the rename) is dropped, with any leftover
+/// stage, without recording anything. An intent that cannot be read, is not a complete,
+/// exactly typed intent, or names another connector or a non-erasure promotion is kept
+/// untouched and fails the command: the native loader reconciles its own intents.
+fn reconcile_erasure_intent(t: &Destination) -> Result<(), String> {
+    const KEPT: &str = "the promotion intent is unreadable or malformed; it was kept for recovery";
+    let path = beside(&t.db, "promote-intent.json")?;
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            remove_db_files(&beside(&t.db, "erasure-stage.duckdb")?);
+            return Ok(());
+        }
+        Err(_) => return Err(KEPT.into()),
+        Ok(_) => {}
+    }
+    let bytes = read_regular_file_bounded(&path, 1 << 20).map_err(|_| KEPT)?;
+    let doc = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| archway_data_core::json_strict::parse_unique_json(text).ok())
+        .ok_or(KEPT)?;
+    let doc = doc.as_object().ok_or(KEPT)?;
+    const KEYS: [&str; 7] = [
+        "connector",
+        "source",
+        "run_id",
+        "sha256",
+        "account_id",
+        "spec_sha256",
+        "complete_sync_verified",
+    ];
+    let digest = |v: &Value| {
+        v.as_str()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .map(str::to_owned)
+    };
+    let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let nullable = |v: &Value, parse: &dyn Fn(&Value) -> Option<String>| {
+        if v.is_null() {
+            Some(None)
+        } else {
+            parse(v).map(Some)
+        }
+    };
+    if doc.len() != KEYS.len() || !KEYS.iter().all(|k| doc.contains_key(*k)) {
+        return Err(KEPT.into());
+    }
+    let (
+        Some(connector),
+        Some(source),
+        Some(run_id),
+        Some(sha),
+        Some(account_id),
+        Some(spec),
+        Some(verified),
+    ) = (
+        text(&doc["connector"]),
+        text(&doc["source"]),
+        text(&doc["run_id"]),
+        digest(&doc["sha256"]),
+        nullable(&doc["account_id"], &text),
+        nullable(&doc["spec_sha256"], &digest),
+        doc["complete_sync_verified"].as_bool(),
+    )
+    else {
+        return Err(KEPT.into());
+    };
+    if connector != t.connector || source != "erasure" {
+        return Err(
+            "a pending promotion intent of another run must be reconciled by sync, backfill \
+             or publish first; it was kept for recovery"
+                .into(),
+        );
+    }
+    let installed = crate::generation::fingerprint(&t.db)?.is_some()
+        && !crate::generation::has_wal(&t.db)
+        && crate::generation::file_sha256(&t.db)? == sha;
+    if installed {
+        let provenance = crate::generation::Provenance {
+            verified,
+            account_id,
+            spec_sha256: spec,
+        };
+        return finish_erasure(t, &provenance, &run_id, sha);
+    }
+    // The raw database is not the generation the intent names: its rename never happened.
+    fs::remove_file(&path).map_err(|_| "cannot clear the promotion intent")?;
+    remove_db_files(&beside(&t.db, "erasure-stage.duckdb")?);
     Ok(())
 }
 

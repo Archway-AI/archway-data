@@ -50,7 +50,7 @@ The pack fetches ten orders per page and filters on `updated_at` with a ten-minu
 
 The pack pages through order lines and shipping lines independently, 50 at a time per order. It requests refunds separately for each order. Each refund has separate cursors for returned items, adjustments, and refunded shipping lines, with 100 rows per page. After the last page, each refreshed refund replaces its three child collections. An empty collection clears old rows. Other refunds retain their children.
 
-Each child stream visits every parent and can fetch 10,000 pages per sync. It keeps a durable worklist, so an interrupted sync resumes with the unfinished parents. A store with many lines per order can hit the page limit first. When a child reports truncation, the executor restores the saved cursor of its ancestors. The next sync can revisit those orders. A repeat run with the same oversized window can hit the same limit.
+Each child stream visits every parent and can fetch up to 10,000 pages per parent in each sync (`max_pages` is enforced per parent), so it can read more than 10,000 pages in total across parents. A `max_records` limit, when set, is shared by all parents. It keeps a durable worklist, so an interrupted sync resumes with the unfinished parents. When a child reports truncation, the executor restores the saved cursor of its ancestors. The next sync can revisit those orders. A repeat run with the same oversized window can hit the same limit.
 
 ## Backfill more than 10,000 orders
 
