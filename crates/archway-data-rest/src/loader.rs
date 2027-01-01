@@ -428,14 +428,29 @@ fn stage(
     )?;
     let mut appender = conn.appender_to_catalog_and_db("_archway_rest_stage", "temp", "main")?;
     let mut seq = 0_i64;
+    let mut page_count = 0_u64;
+    let ads_customer = stream.ads_report_customer();
     while let Some(batch) = pages.blocking_recv() {
         let records = match batch {
-            Batch::Page(records) => records,
+            Batch::Page(records) => {
+                page_count += 1;
+                records
+            }
+            // A report must retain all pages until its replacement commits.
+            Batch::Checkpoint if stream.replace_window.is_some() => continue,
             Batch::Checkpoint => {
                 appender.flush()?;
                 return Ok(ControlFlow::Continue(()));
             }
             Batch::Commit(cursor) => {
+                // Commit carries no truncation flag. At the page cap a complete
+                // report is indistinguishable from a truncated one.
+                if stream.replace_window.is_some()
+                    && page_count >= u64::from(stream.max_pages)
+                    && !matches!(stream.pagination, crate::PaginationSpec::None)
+                {
+                    return Err(RestError::Response("window reached the page limit"));
+                }
                 appender.flush()?;
                 return Ok(ControlFlow::Break(cursor));
             }
@@ -481,8 +496,7 @@ fn stage(
                               values: BTreeMap<String, String>|
              -> Result<()> {
                 let hash = if history {
-                    let canonical = serde_json::to_vec(&values).map_err(|_| RestError::Database)?;
-                    Some(sha256_hex(&canonical))
+                    Some(row_hash(&values)?)
                 } else {
                     None
                 };
@@ -512,13 +526,20 @@ fn stage(
                 seq += 1;
                 Ok(())
             };
-            append(
-                0,
-                &record,
-                &parent_pk,
-                None,
-                tables[0].promoted(&record, v2)?,
-            )?;
+            let values = tables[0].promoted(&record, v2)?;
+            if let Some(window) = &stream.replace_window
+                && std::iter::once(&window.date_column)
+                    .chain(&window.partition_columns)
+                    .any(|key| !values.contains_key(&key.to_ascii_lowercase()))
+            {
+                return Err(RestError::Response("missing window date or partition"));
+            }
+            if let Some(customer) = ads_customer
+                && values.get("customer_id").map(String::as_str) != Some(customer)
+            {
+                return Err(RestError::Response("report customer differs from request"));
+            }
+            append(0, &record, &parent_pk, None, values)?;
             for (i, child) in stream.child_tables.iter().enumerate() {
                 let items = match field(&record, &child.array_path, v2) {
                     None | Some(Value::Null) if stream.projection.is_none() => continue,
@@ -660,15 +681,103 @@ fn evolve(conn: &Connection, target: &str, columns: &mut Columns, child: bool) -
     Ok(select)
 }
 
+fn row_hash(values: &BTreeMap<String, String>) -> Result<String> {
+    let canonical = serde_json::to_vec(values).map_err(|_| RestError::Database)?;
+    Ok(sha256_hex(&canonical))
+}
+
+fn initialize_history(
+    tx: &Connection,
+    target: &str,
+    table: &mut Table<'_>,
+    v2: bool,
+) -> Result<()> {
+    tx.execute_batch(&format!(
+        "ALTER TABLE {target} ADD COLUMN IF NOT EXISTS _archway_valid_from VARCHAR;
+         ALTER TABLE {target} ADD COLUMN IF NOT EXISTS _archway_valid_to VARCHAR;
+         ALTER TABLE {target} ADD COLUMN IF NOT EXISTS _archway_is_current BOOLEAN;
+         ALTER TABLE {target} ADD COLUMN IF NOT EXISTS _archway_row_hash VARCHAR"
+    ))?;
+    // Reproject the saved input. SQL casts alone would change the original
+    // decimal spelling and the order of keys in nested JSON.
+    let mut stmt = tx.prepare(&format!(
+        "SELECT _archway_pk, _archway_raw_json FROM {target} WHERE _archway_is_current IS NULL"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let Some(mut row) = rows.next()? else {
+        return Ok(());
+    };
+    tx.execute_batch("CREATE TEMP TABLE _archway_history_seed (pk VARCHAR, digest VARCHAR)")?;
+    {
+        let mut hashes = tx.appender_to_catalog_and_db("_archway_history_seed", "temp", "main")?;
+        loop {
+            let mut raw: Value =
+                serde_json::from_str(&row.get::<_, String>(1)?).map_err(|_| RestError::Database)?;
+            raw.sort_all_objects();
+            let digest = row_hash(&table.promoted(&raw, v2)?)?;
+            hashes.append_row(params![row.get::<_, String>(0)?, digest])?;
+            let Some(next) = rows.next()? else { break };
+            row = next;
+        }
+        hashes.flush()?;
+    }
+    tx.execute_batch(&format!(
+        "UPDATE {target} AS t SET _archway_valid_from = t._archway_extracted_at,
+          _archway_is_current = true, _archway_row_hash = seed.digest
+         FROM _archway_history_seed AS seed
+         WHERE t._archway_is_current IS NULL AND t._archway_pk = seed.pk;
+         DROP TABLE _archway_history_seed"
+    ))?;
+    Ok(())
+}
+
+fn replace_window(
+    tx: &Connection,
+    target: &str,
+    stream: &RestStreamSpec,
+    window: &crate::ReplaceWindowSpec,
+) -> Result<()> {
+    let start = Utc::now()
+        .date_naive()
+        .checked_sub_days(chrono::Days::new(window.lookback_days.into()))
+        .ok_or(RestError::Invalid("window start date"))?;
+    let date = quote(&window.date_column);
+    let mut sql = format!("DELETE FROM {target} AS t WHERE t.{date} >= CAST(? AS DATE)");
+    if let Some(customer) = stream.ads_report_customer() {
+        sql.push_str(" AND t.customer_id = CAST(? AS BIGINT)");
+        tx.execute(&sql, params![start.to_string(), customer])?;
+        return Ok(());
+    }
+    if !window.partition_columns.is_empty() {
+        let mut filters = Vec::new();
+        for column in &window.partition_columns {
+            let ty = stream.column_types[column].duckdb_ddl();
+            let key = column.to_ascii_lowercase();
+            filters.push(format!(
+                "t.{} = CAST(s.fields['{key}'] AS {ty})",
+                quote(column)
+            ));
+        }
+        sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM _archway_rest_stage s WHERE s.table_id = 0 AND {})",
+            filters.join(" AND ")
+        ));
+    }
+    tx.execute(&sql, [start.to_string()])?;
+    Ok(())
+}
+
 fn write_table(
     tx: &Connection,
     target: &str,
     table_id: usize,
-    columns: &mut Columns,
-    disposition: WriteDisposition,
+    table: &mut Table<'_>,
+    stream: &RestStreamSpec,
+    v2: bool,
 ) -> Result<()> {
     let child = table_id != 0;
-    let mut select = evolve(tx, target, columns, child)?;
+    let disposition = stream.write_disposition;
+    let mut select = evolve(tx, target, &mut table.columns, child)?;
     let rows = format!("FROM _archway_rest_stage WHERE table_id = {table_id}");
     if child {
         // A discarded parent version must never contribute children.
@@ -684,6 +793,9 @@ fn write_table(
     }
     match disposition {
         WriteDisposition::Merge => {
+            if let Some(window) = &stream.replace_window {
+                replace_window(tx, target, stream, window)?;
+            }
             if child {
                 tx.execute_batch(&format!(
                     "DELETE FROM {target} WHERE _archway_parent_pk IN
@@ -695,13 +807,10 @@ fn write_table(
             ))?;
         }
         WriteDisposition::Scd2 => {
+            initialize_history(tx, target, table, v2)?;
             // Keep unchanged parents in the stage so their child arrays still refresh.
             tx.execute_batch(&format!(
-                "ALTER TABLE {target} ADD COLUMN IF NOT EXISTS _archway_valid_from VARCHAR;
-                 ALTER TABLE {target} ADD COLUMN IF NOT EXISTS _archway_valid_to VARCHAR;
-                 ALTER TABLE {target} ADD COLUMN IF NOT EXISTS _archway_is_current BOOLEAN;
-                 ALTER TABLE {target} ADD COLUMN IF NOT EXISTS _archway_row_hash VARCHAR;
-                 UPDATE _archway_rest_stage AS s SET changed = false
+                "UPDATE _archway_rest_stage AS s SET changed = false
                    FROM {target} AS t
                   WHERE s.table_id = {table_id} AND t._archway_is_current
                     AND t._archway_pk = s._archway_pk AND t._archway_row_hash = s._archway_row_hash;
@@ -779,8 +888,9 @@ pub(crate) fn load(
                 &tx,
                 &format!("{schema}.{}", quote(table.name)),
                 id,
-                &mut table.columns,
-                stream.write_disposition,
+                table,
+                stream,
+                v2,
             )?;
         }
         let (rows, bytes): (u64, u64) = tx.query_row(

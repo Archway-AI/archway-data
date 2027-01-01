@@ -44,14 +44,6 @@ fn stripe_created(name: &str, table: EntityBlueprint, rows: Value) -> StreamBlue
     stripe_list(name, table.cursor("created_at"), rows)
 }
 
-fn stripe_incremental(name: &str, table: EntityBlueprint, rows: Value) -> StreamBlueprint {
-    stripe_created(name, table, rows).incremental(since(
-        "created",
-        "created[gte]",
-        CursorFormat::EpochSeconds,
-    ))
-}
-
 pub(super) fn stripe() -> ErdBlueprint {
     let customers = stripe_created(
         "customers",
@@ -126,7 +118,7 @@ pub(super) fn stripe() -> ErdBlueprint {
                "unit_amount":900,"type":"recurring","billing_scheme":"per_unit",
                "recurring":{"interval":"month","interval_count":1},"created":1735689600,"metadata":{}}]),
     );
-    let balance_transactions = stripe_incremental(
+    let balance_transactions = stripe_created(
         "balance_transactions",
         projected(
             "balance_transaction",
@@ -159,6 +151,10 @@ pub(super) fn stripe() -> ErdBlueprint {
                 "amount":-744,"fee":0,"net":-744,"reporting_category":"payout","description":"Payout",
                 "created":1736121600,"available_on":1736121600,"fee_details":[]}]),
     )
+    .incremental(IncrementalSpec {
+        lookback_seconds: 2_592_000,
+        ..since("created", "created[gte]", CursorFormat::EpochSeconds)
+    })
     .child(
         "fee_details",
         "balance_transaction_id",
@@ -240,7 +236,7 @@ pub(super) fn stripe() -> ErdBlueprint {
                "paid":true,"captured":true,"refunded":false,"failure_code":null,"failure_message":null,
                "description":"Subscription","created":1735776000,"metadata":{}}]),
     );
-    let refunds = stripe_incremental(
+    let refunds = stripe_created(
         "refunds",
         projected(
             "refund",
@@ -459,7 +455,7 @@ pub(super) fn stripe() -> ErdBlueprint {
     .parent(parent_id("subscriptions", "subscription_id"))
     .query(&[("subscription", "{subscription_id}"), ("limit", "100")]);
     subscription_items.spec.max_pages = 10_000;
-    let credit_notes = stripe_incremental(
+    let credit_notes = stripe_created(
         "credit_notes",
         projected(
             "credit_note",
@@ -502,7 +498,7 @@ pub(super) fn stripe() -> ErdBlueprint {
             improvement(
                 "Filtering mutable Stripe objects by creation time",
                 "Invoice and subscription records include status and line items that can change after creation.",
-                "Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions, refunds and credit_notes use created[gte] with a five-minute lookback.",
+                "Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions uses created[gte], with a 30-day lookback.",
             ),
             improvement(
                 "Wide billing records",

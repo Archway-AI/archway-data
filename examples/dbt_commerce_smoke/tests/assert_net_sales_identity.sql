@@ -1,10 +1,15 @@
-select order_id
-from {{ ref('mart_shopify_orders') }}
-where net_sales is null
-   or subtotal_price is null
-   or refunds is null
-   or net_sales is distinct from subtotal_price - refunds
-   or gross_sales - discounts is distinct from subtotal_price
+select m.order_id
+from {{ ref('mart_shopify_orders') }} m
+left join {{ source('src_shopify', 'orders') }} o on o.id = m.order_id
+where m.net_sales is null
+   or m.subtotal_price is null
+   or m.refunds is null
+   or m.shipping_refunds is null
+   or m.tax_refunds is null
+   or m.merchandise_returns is null
+   or m.net_sales is distinct from m.subtotal_price - m.merchandise_returns
+   or m.net_sales is distinct from o.current_subtotal_price
+   or m.gross_sales - m.discounts is distinct from m.subtotal_price
 
 union all
 

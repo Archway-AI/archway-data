@@ -19,6 +19,7 @@ pub(super) fn blueprint(
         base_url: base.into(),
         auth,
         probe: None,
+        probe_fixture: None,
         streams,
         improvements,
         fivetran_erd_baseline: baseline.into(),

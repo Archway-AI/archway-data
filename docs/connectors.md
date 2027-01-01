@@ -8,12 +8,12 @@ Offline tests load each pack's fixtures twice. The [typed pack tests](../crates/
 
 | Verification | Packs | What the tests check |
 | --- | --- | --- |
-| Upstream dbt in hosted CI (2) | `shopify`, `stripe` | `fivetran/shopify` 1.12.0 (103 models, 104 tests) and `fivetran/stripe` 1.12.0 (63 models, 48 tests). |
-| Offline commerce packs (4) | `klaviyo`, `meta_ads`, `google_ads`, `recharge` | Typed DuckDB tables and compatibility views after two fixture loads. |
+| Upstream dbt in hosted CI (3) | `shopify`, `stripe`, `klaviyo` | `fivetran/shopify` 1.12.0 (103 models, 104 tests), `fivetran/stripe` 1.12.0 (63 models, 48 tests), and `fivetran/klaviyo` 1.6.0 (18 models, 20 tests). |
+| Offline commerce packs (3) | `meta_ads`, `google_ads`, `recharge` | Typed DuckDB tables and compatibility views after two fixture loads. |
 | Other offline typed packs (10) | `ga4`, `shopify_bulk`, `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `jira`, `asana`, `notion` | Typed DuckDB tables and compatibility views after two fixture loads. |
 | Offline raw packs (5) | `hubspot`, `github`, `linear`, `tiktok_ads`, `posthog` | Raw DuckDB tables under `archway.rest-source/1` after two fixture loads. |
 
-[Hosted CI](../.github/workflows/ci.yml) builds both unmodified upstream packages against the demo views and [checks the model and test counts](../examples/dbt_upstream_shopify/check_results.py). Optional entities can be empty. See the [Shopify dbt setup](shopify-guide.md#run-the-upstream-shopify-dbt-package).
+[Hosted CI](../.github/workflows/ci.yml) builds all three unmodified upstream packages against the demo views and [checks the model and test counts](../examples/dbt_upstream_shopify/check_results.py). Optional entities can be empty. See the [Shopify dbt setup](shopify-guide.md#run-the-upstream-shopify-dbt-package).
 
 Each operator verifies live merchant credentials with [`connect --live-probe`](#verify-access).
 
@@ -21,7 +21,7 @@ Each operator verifies live merchant credentials with [`connect --live-probe`](#
 
 | Sources | Pack names | What they load |
 | --- | --- | --- |
-| Shopify | `shopify`, `shopify_bulk` | The incremental pack loads 17 tables. The bulk pack exports historical orders and line items. |
+| Shopify | `shopify`, `shopify_bulk` | The incremental pack loads 18 tables. The bulk pack exports historical orders and line items. |
 | Payments and subscriptions | `stripe`, `recharge` | Stripe loads 15 tables, including invoice lines and balance transaction fees. Recharge loads 9 tables, including subscriptions and charge lines. |
 | Marketing and attribution | `klaviyo`, `meta_ads`, `google_ads`, `ga4` | Klaviyo has 7 streams, Meta Ads has 6 streams, Google Ads loads 9 tables, and GA4 reads 4 reports. |
 | Customer engagement and sales | `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `hubspot` | Campaigns, CRM records, support conversations, and sales calls. |

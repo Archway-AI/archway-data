@@ -134,6 +134,7 @@ jobs:
             echo "DBT_TARGET_DUCKDB=$RUNNER_TEMP/commerce.duckdb"
             echo "SHOPIFY_DUCKDB=$RUNNER_TEMP/upstream_shopify.duckdb"
             echo "STRIPE_DUCKDB=$RUNNER_TEMP/upstream_stripe.duckdb"
+            echo "KLAVIYO_DUCKDB=$RUNNER_TEMP/upstream_klaviyo.duckdb"
           } >> "$GITHUB_ENV"
       - name: Run the offline demo and probes with an empty environment
         run: |
@@ -163,12 +164,12 @@ jobs:
           ./target/debug/archway-data transform --no-skip-unchanged --connector shopify \
             --manifest "$RUNNER_TEMP/demo/shopify-manifest.json" | tee "$RUNNER_TEMP/transform.json"
           python3 "$DBT_PROJECT_DIR/check_parity.py" < "$RUNNER_TEMP/transform.json"
-      - name: Build and test upstream fivetran/shopify 1.12.0
+      - name: Check upstream fivetran/shopify 1.12.0 sales, tax and restocks
         env:
           DBT_PROJECT_DIR: ${{ github.workspace }}/examples/dbt_upstream_shopify
           DBT_PROFILES_DIR: ${{ github.workspace }}/examples/dbt_upstream_shopify
         run: |
-          cp "$DEMO_WORK_DIR/duckdb/shopify_raw.duckdb" "$SHOPIFY_DUCKDB"
+          python3 "$DBT_PROJECT_DIR/prepare_shopify.py"
           test -s "$DBT_PROJECT_DIR/package-lock.yml"
           dbt deps
           git -C "$DBT_PROJECT_DIR" diff --exit-code HEAD -- package-lock.yml
@@ -185,7 +186,18 @@ jobs:
           git -C "$DBT_PROJECT_DIR" diff --exit-code HEAD -- package-lock.yml
           dbt build
           python3 "$DBT_PROJECT_DIR/../check_results.py" stripe "$DBT_PROJECT_DIR/target/run_results.json"
-      - name: Read all nine output databases with DuckDB 1.4.5
+      - name: Build and test upstream fivetran/klaviyo 1.6.0
+        env:
+          DBT_PROJECT_DIR: ${{ github.workspace }}/examples/dbt_upstream_shopify/klaviyo
+          DBT_PROFILES_DIR: ${{ github.workspace }}/examples/dbt_upstream_shopify/klaviyo
+        run: |
+          cp "$DEMO_WORK_DIR/duckdb/klaviyo_raw.duckdb" "$KLAVIYO_DUCKDB"
+          test -s "$DBT_PROJECT_DIR/package-lock.yml"
+          dbt deps
+          git -C "$DBT_PROJECT_DIR" diff --exit-code HEAD -- package-lock.yml
+          dbt build
+          python3 "$DBT_PROJECT_DIR/../check_results.py" klaviyo "$DBT_PROJECT_DIR/target/run_results.json"
+      - name: Read all ten output databases with DuckDB 1.4.5
         run: |
           python3.12 -m venv "$RUNNER_TEMP/duckdb-1.4.5"
           reader="$RUNNER_TEMP/duckdb-1.4.5/bin/python"
@@ -204,6 +216,7 @@ jobs:
               (os.environ["DBT_TARGET_DUCKDB"], "select count(*), sum(net_sales) from fct_daily_commerce", (30, 1639)),
               (os.environ["SHOPIFY_DUCKDB"], "select count(distinct order_id) from main_shopify.shopify__orders", (24,)),
               (os.environ["STRIPE_DUCKDB"], "select count(distinct balance_transaction_id) from main_stripe.stripe__balance_transactions", (28,)),
+              (os.environ["KLAVIYO_DUCKDB"], "select count(distinct event_id), min(occurred_at)::date::varchar, max(occurred_at)::date::varchar from main_klaviyo.klaviyo__events", (24, "2026-01-01", "2026-01-30")),
               (receipt["transform"]["output_db"], "select count(distinct order_id) from main.mart_shopify_orders", (24,)),
           ]
           for path, query, expected in checks:

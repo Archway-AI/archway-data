@@ -10,7 +10,12 @@ with lines as (
 ),
 
 refunds as (
-    select order_id, sum(total_refunded) as amount
+    select
+        order_id,
+        sum(total_refunded) as amount,
+        sum(merchandise_returns) as merchandise_returns,
+        sum(shipping_refunds) as shipping_refunds,
+        sum(tax_refunds) as tax_refunds
     from {{ ref('stg_shopify_refunds') }}
     group by order_id
 )
@@ -22,7 +27,10 @@ select
     o.discounts,
     o.subtotal_price,
     coalesce(r.amount, 0) as refunds,
-    o.subtotal_price - coalesce(r.amount, 0) as net_sales,
+    coalesce(r.merchandise_returns, 0) as merchandise_returns,
+    coalesce(r.shipping_refunds, 0) as shipping_refunds,
+    coalesce(r.tax_refunds, 0) as tax_refunds,
+    l.gross_sales - o.discounts - coalesce(r.merchandise_returns, 0) as net_sales,
     l.line_count
 from {{ ref('stg_shopify_orders') }} o
 left join lines l on o.id = l.order_id

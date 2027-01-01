@@ -82,7 +82,7 @@ fn orders() -> impl Iterator<Item = Order> {
             quantity,
             discount,
             subtotal: price * quantity - discount,
-            // Return a single unit with a $2 restocking adjustment.
+            // The merchandise refund excludes the $2 retained per return.
             refund: if matches!(i, 3 | 10 | 17) {
                 price - 200
             } else {
@@ -125,9 +125,6 @@ impl Order {
             "currentSubtotalPriceSet":money(self.subtotal-self.refund),
             "currentTotalDiscountsSet":money(self.discount),"currentTotalTaxSet":money(0),
             "sourceName":"web","test":false,"confirmed":true,"tags":["online"],
-            "shippingLines":{"nodes":[{"id":format!("gid://shopify/ShippingLine/{id}"),
-                "title":"Standard","code":"STD","source":"shopify","taxLines":[],
-                "originalPriceSet":money(500),"discountedPriceSet":money(500)}]},
             "discountCodes":if self.discount > 0 {vec!["WELCOME10"]} else {vec![]},
             "transactions":transactions,"fulfillments":[{"id":format!("gid://shopify/Fulfillment/{id}"),
                 "status":"SUCCESS","displayStatus":"DELIVERED","createdAt":created,"updatedAt":updated,
@@ -163,28 +160,26 @@ impl Order {
         let date = timestamp(self.day + 1);
         json!([{
             "id":format!("gid://shopify/Refund/{id}"),"createdAt":date,"processedAt":date,
-            "totalRefundedSet":money(self.refund),"refundLineItems":{"nodes":[{
-                "id":format!("gid://shopify/RefundLineItem/{id}"),"lineItem":{"id":format!("gid://shopify/LineItem/{id}")},
-                "quantity":1,"restockType":"RETURN","subtotalSet":money(VARIANTS[self.variant].2),"totalTaxSet":money(0)
-            }]},"orderAdjustments":{"nodes":[{"id":format!("gid://shopify/OrderAdjustment/{id}"),
-                "reason":"Restocking fee","amountSet":money(-200),"taxAmountSet":money(0)}]}
+            "totalRefundedSet":money(self.refund)
         }])
     }
 }
 
 fn products() -> Vec<Value> {
     PRODUCTS.iter().enumerate().map(|(p, title)| {
-        let variants = VARIANTS.iter().enumerate().filter(|(_, v)| v.0 == p)
-            .map(|(i, (_, style, price))| json!({
-                "legacyResourceId":501+i,"inventoryItem":{"legacyResourceId":701+i},
-                "title":style,"sku":format!("NW-{}",501+i),"price":dollars(*price),
-                "inventoryQuantity":60+2*i,"taxable":false,"createdAt":timestamp(1),"updatedAt":timestamp(30)
-            })).collect::<Vec<_>>();
-        json!({"legacyResourceId":301+p,"title":title,"handle":title.to_lowercase().replace(' ', "-"),
+        json!({"id":301+p,"legacyResourceId":301+p,"title":title,"handle":title.to_lowercase().replace(' ', "-"),
             "vendor":"Northwind Goods","productType":"Outdoors","status":"ACTIVE","tags":["trail"],
-            "createdAt":timestamp(1),"publishedAt":timestamp(1),"updatedAt":timestamp(30),
-            "variants":{"nodes":variants}})
+            "createdAt":timestamp(1),"publishedAt":timestamp(1),"updatedAt":timestamp(30)})
     }).collect()
+}
+
+fn variants(product_id: usize) -> Vec<Value> {
+    VARIANTS.iter().enumerate().filter(|(_, v)| 301 + v.0 == product_id)
+        .map(|(i, (_, style, price))| json!({
+            "legacyResourceId":501+i,"inventoryItem":{"legacyResourceId":701+i},
+            "title":style,"sku":format!("NW-{}",501+i),"price":dollars(*price),
+            "inventoryQuantity":60+2*i,"taxable":false,"createdAt":timestamp(1),"updatedAt":timestamp(30)
+        })).collect()
 }
 
 fn inventory() -> Vec<Value> {
@@ -192,46 +187,107 @@ fn inventory() -> Vec<Value> {
         .iter()
         .enumerate()
         .map(|(i, (_, _, price))| {
-            let levels = (401..=402).map(|location| json!({
-                "id":format!("gid://shopify/InventoryLevel/{location}?inventory_item_id={}",701+i),
+            json!({"id":701+i,"legacyResourceId":701+i,"sku":format!("NW-{}",501+i),
+            "unitCost":{"amount":dollars(price*2/5),"currencyCode":"USD"},"tracked":true,
+            "requiresShipping":true,"createdAt":timestamp(1),"updatedAt":timestamp(30)})
+        })
+        .collect()
+}
+
+fn inventory_levels(item_id: usize) -> Vec<Value> {
+    let i = item_id - 701;
+    (401..=402)
+        .map(|location| {
+            json!({
+                "id":format!("gid://shopify/InventoryLevel/{location}?inventory_item_id={item_id}"),
                 "location":{"legacyResourceId":location},"updatedAt":timestamp(30),
                 "quantities":[{"id":format!("gid://shopify/InventoryQuantity/{location}{i}"),
                     "name":"available","quantity":30+i,"updatedAt":timestamp(30)}]
-            })).collect::<Vec<_>>();
-            json!({"legacyResourceId":701+i,"sku":format!("NW-{}",501+i),
-            "unitCost":{"amount":dollars(price*2/5),"currencyCode":"USD"},"tracked":true,
-            "requiresShipping":true,"createdAt":timestamp(1),"updatedAt":timestamp(30),
-            "inventoryLevels":{"nodes":levels}})
+            })
         })
         .collect()
 }
 
 async fn shopify(Json(body): Json<Value>) -> Result<Json<Value>, StatusCode> {
     let query = body["query"].as_str().ok_or(StatusCode::BAD_REQUEST)?;
-    if let Some(gid) = body["variables"]["order_id"].as_str() {
-        let order = orders()
-            .find(|o| gid == format!("gid://shopify/Order/{}", o.id))
-            .ok_or(StatusCode::NOT_FOUND)?;
-        return Ok(Json(if query.starts_with("query OrderRefunds") {
-            json!({"data":{"order":{"refunds":order.refunds()}}})
-        } else {
-            json!({"data":{"order":{"lineItems":{"nodes":[order.line()],"pageInfo":{"hasNextPage":false}}}}})
-        }));
+    let vars = &body["variables"];
+    let parent = |key: &str, kind: &str| {
+        vars[key]
+            .as_str()
+            .and_then(|gid| gid.strip_prefix(&format!("gid://shopify/{kind}/")))
+            .and_then(|v| v.parse::<usize>().ok())
+            .ok_or(StatusCode::BAD_REQUEST)
+    };
+    let order = || {
+        let id = parent("order_id", "Order")?;
+        orders().find(|o| o.id == id).ok_or(StatusCode::NOT_FOUND)
+    };
+    if query.starts_with("query OrderRefunds") {
+        return Ok(Json(
+            json!({"data":{"order":{"refunds":order()?.refunds()}}}),
+        ));
     }
-    let root = query
-        .split_once("(first:")
-        .and_then(|(head, _)| head.split_whitespace().last())
+    let (head, args) = query.split_once("(first:").ok_or(StatusCode::BAD_REQUEST)?;
+    let root = head
+        .split_whitespace()
+        .last()
         .ok_or(StatusCode::BAD_REQUEST)?;
-    let mut more = false;
-    let mut end = 0;
+    let limit = args
+        .split(',')
+        .next()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let start = vars["after"]
+        .as_str()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let connection = |rows: Vec<Value>| {
+        let end = start.saturating_add(limit).min(rows.len());
+        let nodes = rows.get(start..end).unwrap_or_default();
+        json!({(root):{"nodes":nodes,"pageInfo":{"hasNextPage":end < rows.len(),"endCursor":end.to_string()}}})
+    };
+    if vars.get("order_id").is_some() {
+        let order = order()?;
+        let id = order.id;
+        let row = match root {
+            "lineItems" => order.line(),
+            "shippingLines" => json!({"id":format!("gid://shopify/ShippingLine/{id}"),
+                "title":"Standard","code":"STD","source":"shopify","taxLines":[],
+                "originalPriceSet":money(500),"discountedPriceSet":money(500)}),
+            _ => return Err(StatusCode::NOT_FOUND),
+        };
+        return Ok(Json(json!({"data":{"order":connection(vec![row])}})));
+    }
+    if vars.get("refund_id").is_some() {
+        let id = parent("refund_id", "Refund")?;
+        let order = orders()
+            .find(|o| o.id == id && o.refund > 0)
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let rows = match root {
+            "refundLineItems" => vec![json!({
+                "id":format!("gid://shopify/RefundLineItem/{id}"),"lineItem":{"id":format!("gid://shopify/LineItem/{id}")},
+                "quantity":1,"restockType":"RETURN","subtotalSet":money(order.refund),"totalTaxSet":money(0)
+            })],
+            "orderAdjustments" => vec![json!({"id":format!("gid://shopify/OrderAdjustment/{id}"),
+                "reason":"REFUND_DISCREPANCY","amountSet":money(0),"taxAmountSet":money(0)})],
+            "refundShippingLines" => vec![],
+            _ => return Err(StatusCode::NOT_FOUND),
+        };
+        return Ok(Json(json!({"data":{"refund":connection(rows)}})));
+    }
     let rows: Vec<_> = match root {
-        "orders" => {
-            let start = body["variables"]["after"].as_str().and_then(|v|v.parse().ok()).unwrap_or(0);
-            let rows = orders().skip(start).take(10).map(|o| o.shopify()).collect::<Vec<_>>();
-            end = start + rows.len();
-            more = end < orders().count();
-            rows
+        "variants" => {
+            let id = parent("product_id","Product")?;
+            return Ok(Json(json!({"data":{"product":connection(variants(id))}})));
         }
+        "inventoryLevels" => {
+            let id = parent("inventory_item_id","InventoryItem")?;
+            if !(701..701+VARIANTS.len()).contains(&id) {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            return Ok(Json(json!({"data":{"inventoryItem":connection(inventory_levels(id))}})));
+        }
+        "orders" => orders().map(|o| o.shopify()).collect(),
         "customers" => (201..=212).map(|id| {
             let spent: i64 = orders().filter(|o|o.customer==id).map(|o|o.total()-o.refund).sum();
             json!({"legacyResourceId":id,"defaultEmailAddress":{"emailAddress":email(id)},
@@ -248,9 +304,7 @@ async fn shopify(Json(body): Json<Value>) -> Result<Json<Value>, StatusCode> {
             "totalPriceSet":money(4450),"subtotalPriceSet":money(3950),"totalDiscountSet":money(0),"totalTaxSet":money(0)})).collect(),
         _ => return Err(StatusCode::NOT_FOUND),
     };
-    Ok(Json(
-        json!({"data":{(root):{"nodes":rows,"pageInfo":{"hasNextPage":more,"endCursor":end.to_string()}}}}),
-    ))
+    Ok(Json(json!({"data":connection(rows)})))
 }
 
 fn page(data: Value) -> axum::routing::MethodRouter {
@@ -428,15 +482,32 @@ fn klaviyo(pack: &GeneratedPack) -> Router {
             "relationships":{"profile":{"data":{"type":"profile","id":format!("profile_{}",o.customer)}},
                 "metric":{"data":{"type":"metric","id":"metric_demo"}}}})
     }).collect::<Vec<_>>();
+    let campaigns = [
+        ("campaign_demo", "Gear guide", "email"),
+        ("sms_campaign_demo", "New year text offer", "sms"),
+    ]
+    .map(|(id, title, channel)| {
+        json!({
+            "type":"campaign","id":id,"attributes":{
+                "definition":{"name":title,"archived":false,"builder":channel},
+                "status":"Sent","sent_at":timestamp(1),"scheduled_at":timestamp(1),
+                "created_at":timestamp(1),"updated_at":timestamp(1)
+            }
+        })
+    });
     let mut router = Router::new()
-        .route("/api/profiles",page(json!({"data":profiles,"links":{"next":null}})))
-        .route("/api/events",page(json!({"data":events,"links":{"next":null}})))
-        .route("/api/campaigns",get(|Query(params): Query<BTreeMap<String,String>>| async move {
-            let sms = params.get("filter").is_some_and(|s|s.contains("'sms'"));
-            let (id, title) = if sms {("sms_campaign_demo","New year text offer")} else {("campaign_demo","Gear guide")};
-            Json(json!({"data":[{"type":"campaign","id":id,"attributes":{"name":title,"status":"Sent",
-                "archived":false,"created_at":timestamp(1),"updated_at":timestamp(1),"send_time":timestamp(1)}}],"links":{"next":null}}))
-        }));
+        .route(
+            "/api/profiles",
+            page(json!({"data":profiles,"links":{"next":null}})),
+        )
+        .route(
+            "/api/events",
+            page(json!({"data":events,"links":{"next":null}})),
+        )
+        .route(
+            "/api/campaigns",
+            page(json!({"data":campaigns,"links":{"next":null}})),
+        );
     for name in ["metrics", "flows", "lists", "segments"] {
         let mut seed = pack.fixtures[&format!("{name}_page1.json")].clone();
         seed["data"][0]["attributes"]["created"] = json!(timestamp(1));
@@ -571,7 +642,12 @@ pub(super) fn build(name: &str, base_url: &str) -> Result<(GeneratedPack, Router
     }
     spec.validate().map_err(|e| e.to_string())?;
     let routes = match name {
-        "shopify" => Router::new().route(&spec.streams[0].path, post(shopify)),
+        "shopify" => Router::new()
+            .route(&spec.streams[0].path, post(shopify))
+            .route(
+                "/admin/oauth/access_scopes.json",
+                page(pack.fixtures["probe.json"].clone()),
+            ),
         "stripe" => stripe(),
         "klaviyo" => klaviyo(&pack),
         "meta_ads" => meta_ads(&pack)?,

@@ -41,6 +41,14 @@ The loader keeps the last occurrence of each key in a sync. A change to projecte
 
 Use `WHERE _archway_is_current` on the table or `WHERE _fivetran_active` on its compatibility view to read current rows. The view exposes each version's start and end as `_fivetran_start` and `_fivetran_end`. Current rows have a null end.
 
+When you change a merge table to `scd2`, keep the same primary key and projection. The next sync uses each existing row's extraction time and saved JSON to initialize its history. Replaying an unchanged row preserves that version.
+
+## Replace a reporting window
+
+Google Ads statistics (`LAST_30_DAYS`) and GA4 reports (`30daysAgo` through `yesterday`) request 30 days in the account or property time zone. Both packs set [`replace_window`](declarative-rest-sources.md#keep-history-or-replace-a-reporting-window) to a 28-day lookback. This keeps the UTC cutoff inside the query window even when an account east of UTC starts its report 29 days before today in UTC.
+
+After the last page, DuckDB replaces rows from the cutoff onward and merges all returned rows in one transaction. This removes stale spend and revenue when a provider omits a row within the replacement window. A failed page leaves the old report intact. Google Ads scopes deletion to the requested customer, even on an empty response. Use one GA4 property per dataset.
+
 ## Read the audit before connecting
 
 Start with the linked provider diagram. Compare its grain, keys, and update fields with the API response. Record each tradeoff in `improvements` using `anti_pattern`, `fivetran_behavior`, `archway_improvement`, and `compat_view_provided`. For example, a new Klaviyo event property can change a flattened schema. Archway keeps the full event payload and projects a fixed set of relationship keys. The compatibility view restores the familiar `person_id` alias. It does not flatten arbitrary properties.
@@ -57,17 +65,24 @@ Each entity records its grain, ordered primary key, local foreign keys mapped to
 
 Set `SHOPIFY_SHOP_DOMAIN` to the tenant host, such as `example-shop.myshopify.com`. For existing custom apps, `shopify` reads `SHOPIFY_ACCESS_TOKEN`. For eligible apps using [client credentials](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens/client-credentials-grant), set `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET`. Use the `shopify_bulk` auth block in either pack. Request `read_locations` for the `locations` stream. Confirm access to protected customer fields and request `read_all_orders` for history beyond the default order window.
 
-The `shopify` pack syncs orders incrementally. It filters by `updated_at` and requests GraphQL pages of ten orders with `orders(first: 10)`. For each returned order, it pages through line items 50 at a time and fetches refunds separately.
+Both packs probe `GET /admin/oauth/access_scopes.json` and read `access_scopes`. Offline verification uses `fixtures/probe.json`. The probe never submits an export. The CLI's strict read-only check also examines the sync methods and can reject GraphQL POST streams.
 
-Each sync limits `order_line_items` and `refunds` to **10,000 distinct orders per stream**. Each stream also has its own limit of 10,000 pages across all orders. Orders with more than 50 line items can exhaust the line-item page limit before the stream reaches 10,000 orders. If either stream truncates, `orders` keeps its previous incremental cursor so the next sync can fetch those orders again.
+The `shopify` pack filters orders by `updated_at` and reads ten orders per page. The following streams each have a cursor per parent.
 
-For initial historical backfills over 10,000 orders, use `shopify_bulk`. The per-stream limit applies even below [Shopify's pagination limit](https://shopify.dev/docs/api/usage/limits#pagination-limits) of 25,000 objects per query. The bulk pack polls the submitted [Bulk Operation](https://shopify.dev/docs/apps/build/apis/graphql-admin/bulk-operations/queries) and loads orders and lines from NDJSON into a separate schema. To combine backfill and incremental data, merge orders on `id` and lines on `order_id, id`.
+| Parent | Child streams | Rows per page |
+| --- | --- | --- |
+| Orders | `order_line_items`, `order_shipping_lines` | 50 |
+| Products | `product_variants` | 100 |
+| Inventory items | `inventory_levels` | 50 |
+| Refunds | `order_line_refunds`, `order_adjustments`, `refund_shipping_lines` | 100 |
+
+Each child stream can visit 10,000 parents and read 10,000 pages per sync. The page limit covers all parents in that stream. The executor defers the parent cursor until descendants finish. A failed or truncated child leaves the parent cursor available for retry.
+
+For initial historical backfills over 10,000 orders, use `shopify_bulk`. The per-stream limit applies even below [Shopify's pagination limit](https://shopify.dev/docs/api/usage/limits#pagination-limits) of 25,000 objects per query. The bulk pack requests `groupObjects: true`, polls the submitted [Bulk Operation](https://shopify.dev/docs/apps/build/apis/graphql-admin/bulk-operations/queries) and loads orders and lines from NDJSON into a separate schema. To combine backfill and incremental data, merge orders on `id` and lines on `order_id, id`.
 
 The `order_line_items` stream merges on `order_id, id`. A later response that omits a line leaves the stored line in place. The `order_line` view assigns a zero-based `index` by numeric line ID within each order. The bulk pack keeps the exported line order.
 
-The loader rejects incomplete nested pages. Inline limits are 5 shipping lines per order, 25 variants per product, 8 levels per inventory item, and 100 lines and 50 adjustments per refund.
-
-Every sync performs a full merge refresh of `inventory_items` and replaces each returned item's inventory levels. The local cap is 100,000 items per sync (`max_pages = 10_000` at 10 items per page). Shopify's pagination limit still applies. A stock change can update `InventoryLevel.updatedAt` without changing `InventoryItem.updatedAt`. Both tables keep a typed `updated_at` column.
+Every sync merges inventory items and pages through their levels, even when `InventoryItem.updatedAt` stays the same. A stock change can advance only `InventoryLevel.updatedAt`. Both tables keep a typed `updated_at` column. Like order lines, separately paginated children retain omitted keys until an explicit deletion.
 
 For the [Fivetran Shopify package](https://github.com/fivetran/dbt_shopify), set these variables in `dbt_project.yml` and point the DuckDB profile at the synced database.
 
@@ -77,11 +92,13 @@ vars:
   shopify_api: rest
 ```
 
-The 17 canonical tables keep legacy IDs as `BIGINT` and GraphQL IDs as strings. The DuckDB views expose the numeric part of each line ID as text in both `order_line.id` and `order_line_refund.order_line_id`. They also normalize enum case for dbt. Seven extra views expand JSON arrays into `discount_allocation`, `tax_line`, `order_shipping_tax_line`, `inventory_quantity`, `order_tag`, `customer_tag`, and `product_tag`. The package can build empty staging models for data outside this pack, such as shop metadata and media.
+The 18 canonical tables keep legacy IDs as `BIGINT` and GraphQL IDs as strings. The DuckDB, PostgreSQL, BigQuery, and Snowflake views expose the numeric part of each line ID as text in both `order_line.id` and `order_line_refund.order_line_id`. They lowercase enum values, including `order_line_refund.restock_type`. Seven extra views expand JSON arrays into `discount_allocation`, `tax_line`, `order_shipping_tax_line`, `inventory_quantity`, `order_tag`, `customer_tag`, and `product_tag`. The package can build empty staging models for data outside this pack, such as shop metadata and media.
 
 Join order lines to product variants on `variant_id`, then to inventory items on `inventory_item_id`. The unit cost is the current value, so it can differ from the cost at the time of sale.
 
-The compatibility test subtracts discounts and refunds from the order subtotal. The dbt orders model starts with gross line sales and deducts line allocations and merchandise returns adjusted for refund discrepancies. [Shopify's subtotal](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/Order#field-Order.fields.subtotalPriceSet) already reflects discounts. For [Shopify reporting](https://help.shopify.com/en/manual/reports-and-analytics/shopify-reports/report-types/default-reports/sales-report), account for discounts once and separate merchandise returns from tax and shipping refunds. Group amounts by shop currency.
+Group amounts by shop currency. Gross sales equal the sum of unit price times quantity. [Shopify's subtotal](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/Order#field-Order.fields.subtotalPriceSet) already reflects discounts. The per-order checks subtract `order_line_refunds.subtotal` from the order subtotal. The [demo and commerce mart](shopify-guide.md#reconcile-shopify-net-sales) also account for signed merchandise adjustments. Track shipping refunds and taxes separately. Aggregate each refund component by refund ID before joining so that multiple lines cannot multiply the amounts.
+
+Projects initialized with `shopify` enable three DuckDB reconciliation checks. The first checks that every order has a line. The next two compare gross line sales with subtotal plus discounts, and merchandise net sales with the current subtotal. Each monetary check expects the largest absolute difference per order to be zero. Differences in separate currencies cannot cancel.
 
 ## Provider catalog
 
@@ -89,10 +106,10 @@ The links point to the Fivetran schema for each pack. Before a live sync, set th
 
 | Pack and baseline | Canonical tables | API choices and limits |
 | --- | --- | --- |
-| [stripe](https://fivetran.com/docs/connectors/applications/stripe/connector-schema.md) | customers, products, prices, balance_transactions, balance_transaction_fees, payment_intents, charges, refunds, payouts, disputes, invoices, invoice_line_items, subscriptions, subscription_items, credit_notes | Page by [last object ID](https://docs.stripe.com/api/pagination) in batches of 100. Only balance_transactions, refunds and credit_notes use `created[gte]` with a five-minute lookback. Refresh the other lists and their items each sync so later cancellations and payments reach the views. |
-| [shopify](https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md) | orders, order_line_items, order_shipping_lines, order_discount_codes, transactions, fulfillments, refunds, order_line_refunds, order_adjustments, customers, products, product_variants, locations, inventory_items, inventory_levels, collections, abandoned_checkouts | Admin GraphQL 2026-10. Five streams use a ten-minute lookback on `updatedAt`. Locations and inventory refresh in full. `order_line_items` and `refunds` each cover up to 10,000 orders per sync. If either truncates, `orders` keeps its previous cursor. Use `shopify_bulk` for initial backfills over 10,000 orders. |
+| [stripe](https://fivetran.com/docs/connectors/applications/stripe/connector-schema.md) | customers, products, prices, balance_transactions, balance_transaction_fees, payment_intents, charges, refunds, payouts, disputes, invoices, invoice_line_items, subscriptions, subscription_items, credit_notes | Page by [last object ID](https://docs.stripe.com/api/pagination) in batches of 100. Only `balance_transactions` uses `created[gte]` with a 30-day lookback. Refunds and credit notes merge in full to capture later status changes. Refresh the other lists and their items each sync so later cancellations and payments reach the views. |
+| [shopify](https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md) | orders, order_line_items, order_shipping_lines, order_discount_codes, transactions, fulfillments, refunds, order_line_refunds, order_adjustments, refund_shipping_lines, customers, products, product_variants, locations, inventory_items, inventory_levels, collections, abandoned_checkouts | Admin GraphQL 2026-10. Five streams use a ten-minute lookback on `updatedAt`. Locations and inventory refresh in full. `order_line_items` and `refunds` each cover up to 10,000 orders per sync. If either truncates, `orders` keeps its previous cursor. Use `shopify_bulk` for initial backfills over 10,000 orders. |
 | [shopify_bulk](https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md) | orders, order_line_items | Export historical orders and lines via Bulk Operations. The loader joins NDJSON by GraphQL ID before projecting numeric order IDs. |
-| [klaviyo](https://fivetran.com/docs/connectors/applications/klaviyo/connector-schema.md) | metrics, profiles, campaigns, flows, lists, segments, events | Use revision `2026-10-15` and follow JSON API links. Read all channels from `campaigns`. Keep profile and event properties in raw JSON. Avoid inferring a campaign from a message ID. |
+| [klaviyo](https://fivetran.com/docs/connectors/applications/klaviyo/connector-schema.md) | metrics, profiles, campaigns, flows, lists, segments, events | Use revision `2026-10-15` and follow JSON API links. Read all channels from `campaigns`. Keep profile and event properties in raw JSON. The event view converts epoch seconds to timestamps. The campaign view exposes nullable `status`, `sent_at`, and `scheduled_at` for dbt. |
 | [salesforce](https://fivetran.com/docs/connectors/applications/salesforce/connector-schema) | accounts, contacts, opportunities, leads | Set the instance host. SOQL `queryAll` follows `nextRecordsUrl`. It retains visible `IsDeleted` flags. Purged records can disappear. |
 | [zendesk](https://fivetran.com/docs/connectors/applications/zendesk/connector-schema) | tickets, ticket_tags, users, organizations | Set the subdomain. Read tags from each ticket as scalar values. The key is ticket ID and tag. |
 | [intercom](https://fivetran.com/docs/connectors/applications/intercom/connector-schema) | contacts, conversation_index, conversations, conversation_parts, companies | The list omits parts. The index supplies IDs for [detail requests](https://developers.intercom.com/docs/references/rest-api/api.intercom.io/conversations/retrieveconversation). Check the 500-part response limit. |
@@ -108,7 +125,7 @@ The links point to the Fivetran schema for each pack. Before a live sync, set th
 
 Both Google packs exchange a refresh token for access tokens. Bind `GOOGLE_ADS_CLIENT_ID`, `GOOGLE_ADS_CLIENT_SECRET`, and `GOOGLE_ADS_REFRESH_TOKEN` for Ads. Use `GA4_CLIENT_ID`, `GA4_CLIENT_SECRET`, and `GA4_REFRESH_TOKEN` for Analytics. Ads accepts dashed customer IDs. GA4 accepts a numeric property ID or `properties/<id>`.
 
-When replacing an older GA4 pack, sync into a fresh dataset before switching consumers. The traffic acquisition report now groups by channel and campaign as well as source and medium. Rows saved at the old grain cannot be split into those dimensions. The ecommerce items report merges on date and item ID. If an item changes name, brand, or category within a day, GA4 can return multiple rows for that key and the merge retains the last one.
+When replacing an older GA4 pack, sync into a fresh dataset before switching consumers. The traffic acquisition report now groups by channel and campaign as well as source and medium. Rows saved at the old grain cannot be split into those dimensions. The ecommerce items report keys each row by date, item ID, name, brand, and category. The same item can contribute revenue in several categories on one day.
 
 ## Use the views
 
@@ -128,6 +145,7 @@ Compatibility covers the listed fields and grains. A history-named view over a c
 
 ```sh
 cargo test --locked -p archway-data-rest --test erd_packs -- --nocapture
+cargo test --locked -p archway-data-rest --test shopify_certification
 ```
 
 The verifier validates the contracts and regenerates the expected SQL before running it. Studio probes a loopback HTTP server and replays the exported responses twice into one temporary DuckDB file. It checks stable counts and merge keys for streams and children. The verifier then checks natural keys and fixture joins, executes the exported SQL for the default DuckDB dialect, and counts rows with a non-null sync time in every view. The report contains counts and scrubbed receipts. No live account, downstream dbt model, or publishing destination participates in this test.

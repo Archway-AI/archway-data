@@ -9,7 +9,7 @@ import duckdb
 
 raw = Path(os.environ["DEMO_WORK_DIR"]) / "duckdb"
 tax_views = {"tax_line": "order_line_items", "order_shipping_tax_line": "order_shipping_lines"}
-view_counts = {"shopify": 24, "meta_ads": 6, "google_ads": 9, "klaviyo": 7, "stripe": 15}
+view_counts = {"shopify": 25, "meta_ads": 6, "google_ads": 9, "klaviyo": 7, "stripe": 15}
 for provider, expected in view_counts.items():
     schema = provider + "_fivetran"
     with duckdb.connect(raw / f"{provider}_raw.duckdb", read_only=True) as db:
@@ -28,7 +28,7 @@ for provider, expected in view_counts.items():
             if not db.execute(f'select * from {schema}."{name}"').fetchall():
                 empty.add(name)
         print(f"{schema}: {len(views)} views, empty={sorted(empty)}")
-        assert empty <= (set(tax_views) if provider == "shopify" else set()), schema
+        assert empty <= (set(tax_views) | {"refund_shipping_line"} if provider == "shopify" else set()), schema
 
 # The demo supplies empty tax arrays. Exercise both existing views on a private copy.
 with TemporaryDirectory() as directory:

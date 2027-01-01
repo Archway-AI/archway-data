@@ -1,6 +1,6 @@
 # Sync a Shopify store and reconcile sales
 
-Use `shopify` for recurring syncs. It reads the Shopify Admin GraphQL API at `/admin/api/2026-10/graphql.json` and writes 17 typed tables to DuckDB. Use `shopify_bulk` for a first export of more than 10,000 orders. For installation and project setup, see the [quickstart](quickstart.md).
+Use `shopify` for recurring syncs. It reads the Shopify Admin GraphQL API at `/admin/api/2026-10/graphql.json` and writes 18 typed tables to DuckDB. Use `shopify_bulk` for a first export of more than 10,000 orders. For installation and project setup, see the [quickstart](quickstart.md).
 
 ## Authorize the Shopify app
 
@@ -29,13 +29,13 @@ The pack omits `abandonedCheckoutUrl`. This URL lets a buyer resume checkout. Sh
 
 The pack fetches ten orders per page and filters on `updated_at` with a ten-minute lookback. Fetching every order, line, and refund in the same query would multiply the cost of nested selections. The pack tests each generated query against a 900-point budget. The highest estimate in the pack verification was 860, below Shopify's 1,000-point ceiling. Shopify assigns the actual cost. [Query cost test](../crates/archway-data-rest/tests/shopify_pack.rs) and [Shopify pack verification](https://github.com/Archway-AI/archway-data/pull/17)
 
-Two streams follow the returned order IDs independently. `order_line_items` follows its own cursor in pages of 50 lines per order. `refunds` makes a separate request per order. Each refund includes up to 100 refund lines and 50 adjustments. The loader rejects an incomplete nested collection.
+The pack pages through order lines and shipping lines independently, 50 at a time per order. It requests refunds separately for each order. Each refund has separate cursors for returned items, adjustments, and refunded shipping lines, with 100 rows per page.
 
-Each child stream can visit 10,000 distinct orders and fetch 10,000 pages per sync. A store with many lines per order can hit the page limit first. When a child reports truncation, the executor restores the saved cursor of its ancestors. The next sync can revisit those orders. A repeat run with the same oversized window can hit the same limit.
+Each child stream can visit 10,000 distinct parents and fetch 10,000 pages per sync. A store with many lines per order can hit the page limit first. When a child reports truncation, the executor restores the saved cursor of its ancestors. The next sync can revisit those orders. A repeat run with the same oversized window can hit the same limit.
 
 ## Backfill more than 10,000 orders
 
-Shopify defaults to ungrouped bulk results in this API version. The pack expects each line after its parent and before the next order. If the stream includes interleaved orders and lines, the loader stops with `unknown NDJSON parent`. The v0.3.0 pack cannot request grouped output. Keep the incremental start time at the beginning of the history you still need if a bulk run fails. [Shopify bulk grouping](https://shopify.dev/changelog/posts/bulk-operations-group-objects-default-changed-to-false) and [streaming loader](../crates/archway-data-rest/src/job/ndjson.rs)
+Shopify defaults to ungrouped bulk results in this API version. The pack expects each line after its parent and before the next order. If the stream includes interleaved orders and lines, the loader stops with `unknown NDJSON parent`. The bulk pack requests `groupObjects: true` to keep each order and its lines together. Keep the incremental start time at the beginning of the history you still need if a bulk run fails. [Shopify bulk grouping](https://shopify.dev/changelog/posts/bulk-operations-group-objects-default-changed-to-false) and [streaming loader](../crates/archway-data-rest/src/job/ndjson.rs)
 
 1. Run `archway-data init --dir history --pack shopify_bulk`. Export the three Shopify client credential variables described above. Record the UTC time before starting the export.
 2. Run `archway-data sync --manifest history/store-manifest.json`. The pack submits `bulkOperationRunQuery` and polls `node(id: $id)` with the returned operation ID. After Shopify reports `COMPLETED`, the loader streams the NDJSON download. It matches each line's `__parentId` to its open order before it writes the order and its lines. Read the receipt and confirm the export completed without truncation.
@@ -61,15 +61,15 @@ The demo writes its query to `archway-demo/sources/shopify/sales.sql`. Run it ag
 | --- | --- |
 | `refunds`, `total_refunded` | Sum of `refunds.total_refunded` across all refund types. |
 | `merchandise_returns` | Sum of `order_line_refunds.subtotal` plus signed adjustments for merchandise. A restocking fee reduces the return. |
-| `shipping_refunds` | Adjustment amounts with a shipping reason, excluding tax. |
-| `tax_refunds` | Refunded line tax plus each adjustment's `tax_amount`. For a tax reason, use `amount` when `tax_amount` is zero or null. |
+| `shipping_refunds` | Refunded shipping line subtotals plus shipping adjustments, excluding tax. |
+| `tax_refunds` | Refunded item and shipping tax plus adjustment tax. The demo negates `tax_amount` for `REFUND_DISCREPANCY` credits. For a tax reason, use `amount` when `tax_amount` is zero or null. |
 | `net_sales` | Gross line sales minus discounts minus merchandise returns. A discounted return uses the refunded line subtotal as recorded. |
 
 The demo classifies `order_adjustments.reason` by looking for `tax` first, then `shipping`, ignoring case. It treats other adjustments as merchandise. A credit recorded only in the refund total has no line or adjustment to classify. It increases both `refunds` and `total_refunded` but leaves the three components unchanged.
 
 Check the reasons and signs in your store before reusing this rule. Compare one shop currency at a time and match dates and test order filters on both sides.
 
-A new bundle has no parity checks. For an order population on the same currency and tax basis as the demo, add this `reconcile` value to the manifest. The check compares gross line sales with the sum of the order subtotals and discounts.
+New Shopify bundles include [three per-order checks](fivetran-erd-packs.md#shopify-setup-and-accounting). The following example shows a separate aggregate check for USD orders on the same tax basis as the demo. The check compares gross line sales with the sum of the order subtotals and discounts.
 
 ```json
 {

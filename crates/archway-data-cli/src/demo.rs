@@ -107,8 +107,13 @@ WITH usd_orders AS (
 ), returned_lines AS (
     SELECT coalesce(sum(subtotal), 0) AS merchandise, coalesce(sum(total_tax), 0) AS tax
     FROM src_shopify.order_line_refunds WHERE refund_id IN (SELECT id FROM usd_refunds)
+), returned_shipping AS (
+    SELECT coalesce(sum(subtotal), 0) AS shipping, coalesce(sum(total_tax), 0) AS tax
+    FROM src_shopify.refund_shipping_lines WHERE refund_id IN (SELECT id FROM usd_refunds)
 ), adjustments AS (
-    SELECT amount, tax_amount,
+    SELECT amount,
+           CASE WHEN lower(reason) = 'refund_discrepancy' THEN -tax_amount
+                ELSE tax_amount END AS tax_amount,
            CASE WHEN lower(reason) LIKE '%tax%' THEN 'tax'
                 WHEN lower(reason) LIKE '%shipping%' THEN 'shipping'
                 ELSE 'merchandise' END AS category
@@ -128,10 +133,10 @@ WITH usd_orders AS (
     FROM usd_orders
 )
 SELECT totals.*, CAST(l.merchandise + a.merchandise AS DECIMAL(18,4)) AS merchandise_returns,
-       CAST(a.shipping AS DECIMAL(18,4)) AS shipping_refunds,
-       CAST(l.tax + a.tax AS DECIMAL(18,4)) AS tax_refunds,
+       CAST(s.shipping + a.shipping AS DECIMAL(18,4)) AS shipping_refunds,
+       CAST(l.tax + s.tax + a.tax AS DECIMAL(18,4)) AS tax_refunds,
        CAST(gross_sales - discounts - merchandise_returns AS DECIMAL(18,4)) AS net_sales
-FROM totals CROSS JOIN returned_lines AS l CROSS JOIN adjusted AS a
+FROM totals CROSS JOIN returned_lines AS l CROSS JOIN returned_shipping AS s CROSS JOIN adjusted AS a
 ";
 
 fn parity_checks() -> Value {

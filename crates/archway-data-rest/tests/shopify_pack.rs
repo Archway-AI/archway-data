@@ -1,5 +1,10 @@
+#![forbid(unsafe_code)]
+
 use archway_data_rest::*;
-use axum::{Json, Router, routing::post};
+use axum::{
+    Json, Router,
+    routing::{get, post},
+};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
@@ -55,6 +60,7 @@ impl<'a> Selection<'a> {
                             assert!(value.is_string());
                         }
                     }
+                    "groupObjects" => assert_eq!(self.word(), "true"),
                     "after" | "id" | "includeInactive" => {
                         self.take("$");
                         self.word();
@@ -133,10 +139,12 @@ fn shopify_graphql_queries_stay_within_900_points() {
         if cost > 900 {
             over_budget.push((&stream.name, cost));
         }
-        if matches!(
-            stream.name.as_str(),
-            "orders" | "order_line_items" | "products" | "inventory_items"
-        ) {
+        if stream.parent_stream.is_some()
+            || matches!(
+                stream.name.as_str(),
+                "orders" | "products" | "inventory_items"
+            )
+        {
             assert_eq!(stream.max_pages, 10_000);
         }
     }
@@ -146,6 +154,8 @@ fn shopify_graphql_queries_stay_within_900_points() {
     let bulk = generate_erd_pack("shopify_bulk").unwrap();
     for stream in &bulk.spec.streams {
         let job = stream.async_job.as_ref().unwrap();
+        let mutation = job.submit_body.as_ref().unwrap()["query"].as_str().unwrap();
+        assert!(mutation.contains(", groupObjects: true)"));
         for body in [&job.submit_body, &job.poll_body] {
             let query = body.as_ref().unwrap()["query"].as_str().unwrap();
             assert!(!query.contains("first:"));
@@ -159,25 +169,63 @@ fn shopify_graphql_queries_stay_within_900_points() {
     }
 }
 
+#[test]
+fn shopify_child_connections_replay_past_a_full_page() {
+    let mut pack = generate_erd_pack("shopify").unwrap();
+    let connections = [
+        ("product_variants", "product", "variants"),
+        ("order_line_refunds", "refund", "refundLineItems"),
+        ("order_adjustments", "refund", "orderAdjustments"),
+        ("refund_shipping_lines", "refund", "refundShippingLines"),
+    ];
+    for (stream, parent, field) in connections {
+        let name = format!("{stream}_page1.json");
+        let mut first = pack.fixtures[&name].clone();
+        let page = &mut first["data"][parent][field];
+        let key = if field == "variants" {
+            "legacyResourceId"
+        } else {
+            "id"
+        };
+        let sample = &page["nodes"][0];
+        let prefix = sample[key].as_str().unwrap();
+        let nodes = (1..=100)
+            .map(|id| {
+                let mut row = sample.clone();
+                row[key] = json!(format!("{prefix}{id}"));
+                row
+            })
+            .collect();
+        page["nodes"] = Value::Array(nodes);
+        page["pageInfo"] = json!({"hasNextPage":true,"endCursor":"next"});
+        let last = pack.fixtures.insert(name, first).unwrap();
+        pack.fixtures.insert(format!("{stream}_page2.json"), last);
+    }
+    let report = verify_erd_pack_offline(&pack).unwrap();
+    for (stream, ..) in connections {
+        assert_eq!(report.table_rows[stream], 101, "{stream}");
+    }
+}
+
 #[tokio::test]
-async fn shopify_probes_only_request_one_order_id() {
+async fn shopify_probes_only_get_access_scopes() {
     let app = Router::new().route(
-        "/admin/api/2026-10/graphql.json",
-        post(|Json(body): Json<Value>| async move {
-            assert_eq!(
-                body,
-                json!({
-                    "query":r#"query { orders(first: 1, query: "status:any") { nodes { id } } }"#
-                })
-            );
-            Json(json!({"data":{"orders":{"nodes":[{"id":"gid://shopify/Order/101"}]}}}))
-        }),
+        "/admin/oauth/access_scopes.json",
+        get(|| async { Json(json!({"access_scopes":[{"handle":"read_orders"}]})) }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     for provider in ["shopify", "shopify_bulk"] {
-        let mut spec = generate_erd_pack(provider).unwrap().spec;
+        let pack = generate_erd_pack(provider).unwrap();
+        assert_eq!(
+            pack.fixtures["probe.json"]["access_scopes"][0]["handle"],
+            "read_orders"
+        );
+        let mut spec = pack.spec;
+        let probe = spec.probe.as_ref().unwrap();
+        assert_eq!(probe.method, HttpMethod::Get);
+        assert!(probe.body.is_none());
         spec.base_url = base_url.clone();
         spec.auth = AuthSpec::None;
         let report = RestSourceExecutor::probe(

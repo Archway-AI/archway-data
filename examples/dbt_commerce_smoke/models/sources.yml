@@ -8,6 +8,8 @@ sources:
       - name: order_line_items
       - name: refunds
       - name: order_line_refunds
+      - name: refund_shipping_lines
+      - name: order_adjustments
 
   - name: shopify_fivetran
     database: raw_shopify

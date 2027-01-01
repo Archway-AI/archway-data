@@ -36,7 +36,7 @@ All $162.00 in refunds in this sample are merchandise returns. Net sales subtrac
 
 Meta spent $191.25 and Google spent $159.06. Attributed ad revenue of $1,350.75 divided by combined spend gives blended return on ad spend (ROAS). Net sales divided by the same spend gives the marketing efficiency ratio (MER).
 
-**Overview** reports five healthy connectors. **Connectors & Schema Drift** lists their Parquet targets and drift counts. **Publish Receipts** shows five successful exports, and **Doctor Preflight** reports 14 checks OK. The sync loaded 502 rows and wrote 54 Parquet files. Three exact-decimal money checks and one row count check passed.
+**Overview** reports five healthy connectors. **Connectors & Schema Drift** lists their Parquet targets and drift counts. **Publish Receipts** shows five successful exports, and **Doctor Preflight** reports 14 checks OK. The sync loaded 557 rows and wrote 55 Parquet files. Three exact-decimal money checks and one row count check passed.
 
 ## Connect a Shopify store
 
@@ -65,7 +65,7 @@ archway-data sync --manifest store-manifest.json
 archway-data reconcile --manifest store-manifest.json
 ```
 
-Read the synced orders in `work/duckdb/shopify_raw.duckdb`. A fresh bundle has no parity checks and reports `skipped` until you configure them. The demo manifest contains four working examples. [Quickstart](docs/quickstart.md) · [Shopify guide](docs/shopify-guide.md)
+Read the synced orders in `work/duckdb/shopify_raw.duckdb`. New Shopify bundles check order coverage, gross sales, and net sales. The demo manifest contains four working examples. [Quickstart](docs/quickstart.md) · [Shopify guide](docs/shopify-guide.md)
 
 ## How Archway Data compares
 
@@ -102,8 +102,8 @@ The [benchmark report](docs/benchmarks.md) gives the host, workloads, sample cou
 
 All 21 REST and GraphQL packs run without Python. The [connector certification matrix](docs/connectors.md#connector-certification-matrix) lists the checks for each pack.
 
-- **Upstream dbt in hosted CI (2).** [CI](.github/workflows/ci.yml) builds unmodified `fivetran/shopify` 1.12.0 (103 models, 104 tests) and `fivetran/stripe` 1.12.0 (63 models, 48 tests) against demo data.
-- **Offline typed packs (14).** Tests replay fixtures twice and query the DuckDB compatibility views for `klaviyo`, `meta_ads`, `google_ads`, `recharge`, and 10 other packs including `ga4`.
+- **Upstream dbt in hosted CI (3).** [CI](.github/workflows/ci.yml) builds unmodified `fivetran/shopify` 1.12.0 (103 models, 104 tests), `fivetran/stripe` 1.12.0 (63 models, 48 tests), and `fivetran/klaviyo` 1.6.0 (18 models, 20 tests) against demo data.
+- **Offline typed packs (13).** Tests replay fixtures twice and query the DuckDB compatibility views for `meta_ads`, `google_ads`, `recharge`, and 10 other packs including `ga4`.
 - **Offline raw packs (5).** Tests load fixtures twice and check the merged rows for `hubspot`, `github`, `linear`, `tiktok_ads`, and `posthog`.
 
 Use [`connect --live-probe`](docs/connectors.md#verify-access) to verify each merchant's credentials against the provider API.
@@ -112,7 +112,7 @@ Stream counts describe requests the pack makes. Table counts include child table
 
 | Source family | Pack names and coverage |
 | --- | --- |
-| Commerce | `shopify` (17 tables), `shopify_bulk` (historical orders and lines), `stripe` (15 tables), `recharge` (9 tables) |
+| Commerce | `shopify` (18 tables), `shopify_bulk` (historical orders and lines), `stripe` (15 tables), `recharge` (9 tables) |
 | Marketing and measurement | `klaviyo` (7 streams), `meta_ads` (6 streams), `google_ads` (9 tables), `ga4` (4 reports) |
 | Sales, support, and marketing | `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `hubspot`, `tiktok_ads`, `posthog` |
 | Development and project management | `jira`, `asana`, `notion`, `github`, `linear` |

@@ -80,6 +80,7 @@ impl ViewTable<'_> {
         dialect: SqlDialect,
         aliases: &BTreeMap<String, String>,
         disposition: WriteDisposition,
+        shopify_view: Option<&str>,
     ) -> Result<String> {
         let mut fields = BTreeMap::new();
         for name in self
@@ -131,6 +132,32 @@ impl ViewTable<'_> {
                 return Err(Invalid("duplicate compatibility column"));
             }
             let mut expr = expression(field, ty);
+            if let Some(view) = shopify_view {
+                expr = match (view, field) {
+                    ("order_line", "id") | ("order_line_refund", "order_line_id") => {
+                        format!("regexp_replace({expr}, '^gid://shopify/LineItem/', '')")
+                    }
+                    ("order_line_refund", "restock_type")
+                    | ("transaction", "kind" | "status")
+                    | ("fulfillment" | "product", "status")
+                    | ("order", "financial_status" | "fulfillment_status") => {
+                        format!("lower({expr})")
+                    }
+                    _ => expr,
+                };
+            } else if self.view == Some("event")
+                && field == "timestamp"
+                && ty == Some(ColumnType::Bigint)
+                && self.columns.contains_key("attributes.timestamp")
+                && self.columns.contains_key("attributes.event_properties")
+            {
+                let function = match dialect {
+                    SqlDialect::DuckDb | SqlDialect::Postgres => "to_timestamp",
+                    SqlDialect::BigQuery => "TIMESTAMP_SECONDS",
+                    SqlDialect::Snowflake => "TO_TIMESTAMP_NTZ",
+                };
+                expr = format!("{function}({expr})");
+            }
             if ty.is_some() {
                 expr.push_str(&format!(" AS {}", dialect.quote(field)));
             }
@@ -214,7 +241,7 @@ fn render(
     } else {
         options.qualified(&options.view_schema, None)
     };
-    let mut view_statements = Vec::new();
+    let mut views = Vec::new();
     // Connector names and tenant variables can change during scaffolding or offline replay.
     // Recognize the Shopify order projection shared by the incremental and bulk packs.
     let shopify_orders = spec.streams.iter().find(|stream| {
@@ -285,7 +312,12 @@ fn render(
                 source = format!("query_table('{}')", source.replace('\'', "''"));
             }
             let dest = options.qualified(&options.view_schema, Some(view));
-            let mut select = table.select(dialect, aliases, stream.write_disposition)?;
+            let mut select = table.select(
+                dialect,
+                aliases,
+                stream.write_disposition,
+                shopify.then_some(view),
+            )?;
             if shopify && view == "order_line" && !table.child {
                 // Paginated lines lack the bulk export's array index. Rank numeric GIDs per order.
                 let id = dialect.quote("id");
@@ -295,24 +327,38 @@ fn render(
                     dialect.quote("index")
                 ));
             }
-            let create = if dialect == SqlDialect::Postgres {
-                view_statements.push(format!("DROP VIEW IF EXISTS {dest}"));
-                "CREATE VIEW"
-            } else {
-                "CREATE OR REPLACE VIEW"
-            };
-            let mut query = format!("SELECT {select}\n  FROM {source}");
-            if shopify && dialect == SqlDialect::DuckDb {
-                query = shopify::dbt_query(view, query, &schema);
+            if shopify && view == "order" {
+                let object = match dialect {
+                    SqlDialect::DuckDb | SqlDialect::BigQuery => "json_object",
+                    SqlDialect::Postgres => "json_build_object",
+                    SqlDialect::Snowflake => "OBJECT_CONSTRUCT_KEEP_NULL",
+                };
+                select.push_str(&format!(
+                    ", {object}('shop_money', {object}('amount', {}, 'currency_code', {})) AS {}",
+                    dialect.cast(&dialect.quote("total_shipping_price"), ColumnType::Decimal),
+                    dialect.quote("currency"),
+                    dialect.quote("total_shipping_price_set"),
+                ));
             }
-            view_statements.push(format!("{create} {dest} AS\n  {query}"));
-            if incremental_shopify && dialect == SqlDialect::DuckDb {
-                for (name, query) in shopify::dbt_arrays(view, &dest, stream.write_disposition) {
+            let mut query = format!("SELECT {select}\n  FROM {source}");
+            if shopify && view == "order_adjustment" {
+                let refund = options.qualified(&options.view_schema, Some("refund"));
+                query = format!(
+                    "SELECT a.*, r.{}, 'refund_discrepancy' AS {} FROM ({query}) a JOIN {refund} r ON r.{} = a.{}",
+                    dialect.quote("order_id"),
+                    dialect.quote("kind"),
+                    dialect.quote("id"),
+                    dialect.quote("refund_id"),
+                );
+            }
+            views.push((dest.clone(), query));
+            if incremental_shopify {
+                for (name, query) in shopify_arrays(dialect, view, &dest, stream.write_disposition)
+                {
                     if !names.insert(name.to_owned()) {
                         return Err(Invalid("duplicate compatibility view"));
                     }
-                    let dest = options.qualified(&options.view_schema, Some(name));
-                    view_statements.push(format!("CREATE OR REPLACE VIEW {dest} AS\n  {query}"));
+                    views.push((options.qualified(&options.view_schema, Some(name)), query));
                 }
             }
         }
@@ -320,10 +366,149 @@ fn render(
     if entities.is_some_and(|mut e| e.next().is_some()) {
         return Err(Invalid("unexpected ERD entity"));
     }
+    // PostgreSQL must drop dependent arrays and adjustments before their parent views.
+    let postgres = dialect == SqlDialect::Postgres;
+    let mut view_statements = Vec::new();
+    let drop_view = |dest: &str| format!("DROP VIEW IF EXISTS {dest}");
+    if postgres && incremental_shopify {
+        view_statements.extend(views.iter().rev().map(|(dest, _)| drop_view(dest)));
+    }
+    let create = if postgres {
+        "CREATE VIEW"
+    } else {
+        "CREATE OR REPLACE VIEW"
+    };
+    for (dest, query) in views {
+        if postgres && !incremental_shopify {
+            view_statements.push(drop_view(&dest));
+        }
+        view_statements.push(format!("{create} {dest} AS\n  {query}"));
+    }
     Ok(CompatViewStatements {
         view_schema: options.view_schema.clone(),
         schema_ddl: format!("CREATE SCHEMA IF NOT EXISTS {schema}"),
         view_statements,
         view_count: names.len(),
     })
+}
+
+// dbt_shopify reads these JSON arrays as relations with zero-based positions.
+fn shopify_arrays(
+    dialect: SqlDialect,
+    view: &str,
+    parent: &str,
+    disposition: WriteDisposition,
+) -> Vec<(&'static str, String)> {
+    use ColumnType::*;
+    use SqlDialect::*;
+    let q = |name: &str| dialect.quote(name);
+    let mut metadata = vec!["_fivetran_synced"];
+    if disposition == WriteDisposition::Scd2 {
+        metadata.extend(["_fivetran_start", "_fivetran_end", "_fivetran_active"]);
+    }
+    let expand = |column: &str, fk: &str, fields: &[(&str, &str, ColumnType)]| {
+        let array = format!("p.{}", q(column));
+        let (items, index) = match dialect {
+            DuckDb => (
+                format!("LATERAL json_each({array}) j"),
+                "CAST(j.key AS BIGINT)",
+            ),
+            Postgres => (
+                format!("LATERAL json_array_elements({array}) WITH ORDINALITY AS j(value, pos)"),
+                "j.pos - 1",
+            ),
+            BigQuery => (
+                format!("UNNEST(JSON_QUERY_ARRAY({array})) AS j WITH OFFSET AS pos"),
+                "pos",
+            ),
+            Snowflake => (format!("LATERAL FLATTEN(INPUT => {array}) j"), "j.index"),
+        };
+        let mut select: Vec<_> = metadata
+            .iter()
+            .map(|name| format!("p.{}", q(name)))
+            .collect();
+        select.push(format!("{index} AS {}", q("index")));
+        select.push(format!("p.{} AS {}", q("id"), q(fk)));
+        if column == "quantities" {
+            select.push(format!("p.{}", q("inventory_item_id")));
+        }
+        for &(path, name, ty) in fields {
+            let json_path = if path.is_empty() {
+                "$".into()
+            } else {
+                format!("$.{path}")
+            };
+            let scalar = match dialect {
+                DuckDb => format!("j.value->>'{json_path}'"),
+                Postgres => format!("j.value #>> '{{{}}}'", path.replace('.', ",")),
+                BigQuery => format!("JSON_VALUE(j, '{json_path}')"),
+                Snowflake if path.is_empty() => "j.value".into(),
+                Snowflake => format!("GET_PATH(j.value, '{path}')"),
+            };
+            select.push(format!("{} AS {}", dialect.cast(&scalar, ty), q(name)));
+        }
+        format!("SELECT {} FROM {parent} p, {items}", select.join(", "))
+    };
+    let taxes = |fk| {
+        expand(
+            "tax_lines",
+            fk,
+            &[
+                ("title", "title", Varchar),
+                ("rate", "rate", Double),
+                ("priceSet.shopMoney.amount", "price", Decimal),
+            ],
+        )
+    };
+    match view {
+        "order_line" => vec![
+            (
+                "discount_allocation",
+                expand(
+                    "discount_allocations",
+                    "order_line_id",
+                    &[
+                        (
+                            "discountApplication.index",
+                            "discount_application_index",
+                            Bigint,
+                        ),
+                        ("allocatedAmountSet.shopMoney.amount", "amount", Decimal),
+                        (
+                            "allocatedAmountSet.shopMoney.currencyCode",
+                            "amount_set_shop_money_currency_code",
+                            Varchar,
+                        ),
+                    ],
+                ),
+            ),
+            ("tax_line", taxes("order_line_id")),
+        ],
+        "order_shipping_line" => vec![("order_shipping_tax_line", taxes("order_shipping_line_id"))],
+        "inventory_level" => vec![(
+            "inventory_quantity",
+            expand(
+                "quantities",
+                "inventory_level_id",
+                &[
+                    ("id", "id", Varchar),
+                    ("name", "name", Varchar),
+                    ("quantity", "quantity", Bigint),
+                    ("updatedAt", "updated_at", Timestamptz),
+                ],
+            ),
+        )],
+        "customer" | "order" | "product" => {
+            let tag = match view {
+                "customer" => "customer_tag",
+                "order" => "order_tag",
+                _ => "product_tag",
+            };
+            vec![(
+                tag,
+                expand("tags", &format!("{view}_id"), &[("", "value", Varchar)]),
+            )]
+        }
+        _ => vec![],
+    }
 }

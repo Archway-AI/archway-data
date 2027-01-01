@@ -60,6 +60,9 @@ fn klaviyo_campaigns() -> StreamBlueprint {
                 ("attributes.created_at", "created_at"),
                 ("attributes.updated_at", "updated_at"),
                 ("attributes.definition.name", "name"),
+                ("attributes.status", "status"),
+                ("attributes.sent_at", "sent_at"),
+                ("attributes.scheduled_at", "scheduled_at"),
                 ("attributes.definition.archived", "archived"),
                 ("attributes.definition.builder", "builder"),
                 ("attributes.definition.send_settings", "send_settings"),
@@ -68,7 +71,11 @@ fn klaviyo_campaigns() -> StreamBlueprint {
         .types(&[
             ("archived", ColumnType::Boolean),
             ("send_settings", ColumnType::Json),
+            ("status", ColumnType::Varchar),
+            ("sent_at", ColumnType::Timestamptz),
+            ("scheduled_at", ColumnType::Timestamptz),
         ])
+        .alias("scheduled_at", "scheduled")
         .deletes("Keep the archive flag on returned campaigns. Absence does not imply deletion."),
         json!({"type":"campaign","id":"campaign_demo","attributes":{
             "created_at":"2025-01-01T00:00:00Z","updated_at":"2025-01-02T08:00:00Z",

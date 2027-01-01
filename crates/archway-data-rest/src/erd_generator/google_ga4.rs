@@ -1,5 +1,5 @@
 use super::*;
-use crate::{VarFormat, VarNormalizer};
+use crate::{ReplaceWindowSpec, VarFormat, VarNormalizer};
 
 fn google_oauth(
     prefix: &str,
@@ -166,6 +166,29 @@ fn ad_history() -> Vec<StreamBlueprint> {
     ]
 }
 
+// The resolved GAQL endpoint still identifies the account on a zero-row report.
+impl RestStreamSpec {
+    pub(crate) fn ads_report_customer(&self) -> Option<&str> {
+        if self.replace_window.as_ref()?.partition_columns != ["customer_id"] {
+            return None;
+        }
+        let customer = self
+            .path
+            .strip_suffix("/googleAds:search")?
+            .rsplit_once("/customers/")?
+            .1;
+        (!customer.is_empty() && customer.bytes().all(|b| b.is_ascii_digit())).then_some(customer)
+    }
+}
+
+fn report_window(partition_columns: Vec<String>) -> ReplaceWindowSpec {
+    ReplaceWindowSpec {
+        date_column: "date".into(),
+        lookback_days: 28,
+        partition_columns,
+    }
+}
+
 fn ad_stats() -> Vec<StreamBlueprint> {
     use ColumnType::*;
     let account = ("customer.id", "customer_id", Bigint);
@@ -186,7 +209,7 @@ fn ad_stats() -> Vec<StreamBlueprint> {
         let mut contract = entity(table, grain, &pk, &[])
             .cursor("date")
             .alias("_archway_pk", "_fivetran_id")
-            .deletes("Merge revised daily metrics over 30 days. Omitted zero rows retain the prior totals.");
+            .deletes("Replace customer rows dated on or after the UTC date 28 days ago.");
         for (key, target) in [
             ("customer_id", "accounts.id"),
             ("campaign_id", "campaigns.id"),
@@ -212,13 +235,15 @@ fn ad_stats() -> Vec<StreamBlueprint> {
             ("metrics.conversionsValue", "conversions_value", Double),
         ]);
         fields.extend_from_slice(extra);
-        gaql(
+        let mut report = gaql(
             table,
             &format!("{from} WHERE segments.date DURING LAST_30_DAYS"),
             &fields,
             contract,
             row,
-        )
+        );
+        report.spec.replace_window = Some(report_window(vec!["customer_id".into()]));
+        report
     };
 
     let mut account_row = json!({"customer":{"id":"1234567890"},
@@ -383,7 +408,7 @@ fn ga4_report(
             .pii(pii)
             .cursor("date")
             .alias("_archway_pk", "_fivetran_id")
-            .deletes("Refresh 30 complete days. Missing or suppressed rows stay in place."),
+            .deletes("Replace rows dated on or after the UTC date 28 days ago."),
         json!({
             "dimensionHeaders": headers(dimensions), "metricHeaders": headers(metrics),
             "rows": [{"dimensionValues": values(dimensions), "metricValues": values(metrics)}],
@@ -401,6 +426,7 @@ fn ga4_report(
         page_size: 10_000,
         start_offset: 0,
     });
+    report.spec.replace_window = Some(report_window(vec![]));
     for (array, fields) in [("dimensionValues", dimensions), ("metricValues", metrics)] {
         for (index, &(_, column, ty, _)) in fields.iter().enumerate() {
             report
@@ -476,8 +502,8 @@ pub(super) fn ga4() -> ErdBlueprint {
             ga4_report(
                 "ecommerce_items",
                 "ecommerce_items_report",
-                "One item ID per day",
-                &["date", "item_id"],
+                "One item ID, name, brand and category per day",
+                &["date", "item_id", "item_name", "item_brand", "item_category"],
                 &[
                     date,
                     ("itemId", "item_id", Varchar, "item-1"),

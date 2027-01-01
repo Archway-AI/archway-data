@@ -1,0 +1,502 @@
+//! A store built from a separate sales ledger. Only the client uses the generated pack.
+#![forbid(unsafe_code)]
+
+use archway_data_rest::{
+    AuthSpec, ExecutionOptions, RestError, RestSourceExecutor, RestSyncReceipt, generate_erd_pack,
+};
+use axum::{
+    Json, Router,
+    http::StatusCode,
+    routing::{get, post},
+};
+use duckdb::Connection;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, path::Path};
+
+const SOLD: &str = "2026-01-05T12:00:00Z";
+const EDITED: &str = "2026-01-05T12:05:00Z";
+
+fn money(cents: i64) -> Value {
+    json!({"shopMoney": {"amount": format!("{}.{:02}", cents / 100, cents % 100)}})
+}
+
+fn orders(edited: bool) -> Vec<Value> {
+    // Independent control totals in cents. The fourth order gains a second unit after fulfillment.
+    let sale = if edited { 5000 } else { 2500 };
+    [
+        // ID, currency, subtotal after discounts, discount, tax, shipping, returns, total refunds, tax refunded
+        (1, "USD", 95849, 5151, 10302, 800, 2800, 3200, 400),
+        (2, "USD", 2000, 0, 100, 500, 0, 500, 0),
+        (3, "EUR", 1000, 0, 50, 0, 0, 50, 50),
+        (4, "USD", sale, 0, 0, 0, 0, 0, 0),
+    ].into_iter().map(|(id, currency, subtotal, discounts, tax, shipping, returns, refund, tax_refund)| {
+        let total = subtotal + tax + shipping;
+        let status = match id {
+            4 if edited => "PAID",
+            4 => "PENDING",
+            _ => "PARTIALLY_REFUNDED",
+        };
+        json!({
+            "id":id.to_string(), "legacyResourceId":id.to_string(), "currencyCode":currency,
+            "createdAt":SOLD, "updatedAt":if id == 4 && edited { EDITED } else { SOLD },
+            "displayFinancialStatus":status, "displayFulfillmentStatus":"FULFILLED",
+            "subtotalPriceSet":money(subtotal), "totalDiscountsSet":money(discounts),
+            "totalTaxSet":money(tax), "totalShippingPriceSet":money(shipping),
+            "totalPriceSet":money(total), "totalRefundedSet":money(refund),
+            "currentSubtotalPriceSet":money(subtotal-returns), "currentTotalPriceSet":money(total-refund),
+            "currentTotalTaxSet":money(tax-tax_refund), "transactions":[], "discountCodes":[],
+            "fulfillments":[{"id":format!("gid://shopify/Fulfillment/{id}"),"status":"SUCCESS","createdAt":SOLD}]
+        })
+    }).collect()
+}
+
+fn lines(order: i64, edited: bool) -> Vec<Value> {
+    let line = |id, price, qty, discount, tax| {
+        let mut amount = money(discount);
+        amount["shopMoney"]["currencyCode"] = json!(if order == 3 { "EUR" } else { "USD" });
+        json!({
+            "id":format!("gid://shopify/LineItem/{id}"), "quantity":qty,
+            "originalUnitPriceSet":money(price), "totalDiscountSet":money(discount),
+            "discountAllocations":[{"discountApplication":{"index":0},"allocatedAmountSet":amount}],
+            "taxLines":[{"title":"Sales tax", "priceSet":money(tax)}]
+        })
+    };
+    match order {
+        1 => (1..=101).map(|i| line(i, 1000, 1, i, 2 * i)).collect(),
+        2 => vec![line(201, 2000, 1, 0, 100)],
+        3 => vec![line(301, 1000, 1, 0, 50)],
+        4 => vec![line(401, 2500, if edited { 2 } else { 1 }, 0, 0)],
+        _ => panic!("unexpected order"),
+    }
+}
+
+fn refunds(order: i64) -> Vec<Value> {
+    let refund = |id, cents| {
+        json!({
+            "id":format!("gid://shopify/Refund/{id}"), "createdAt":SOLD, "totalRefundedSet":money(cents)
+        })
+    };
+    match order {
+        1 => vec![refund(1, 2099), refund(2, 1101)],
+        2 => vec![refund(3, 500)],
+        3 => vec![refund(4, 50)],
+        _ => vec![],
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Delivery {
+    Normal,
+    FailSecondLinePage,
+    DuplicatePages,
+}
+
+#[derive(Clone, Copy)]
+struct Store {
+    edited: bool,
+    delivery: Delivery,
+}
+
+impl Store {
+    fn graphql(self, body: Value) -> Result<Json<Value>, StatusCode> {
+        let query = body["query"].as_str().unwrap();
+        let vars = &body["variables"];
+        let page: usize = vars["after"]
+            .as_str()
+            .map_or(0, |s| s.strip_prefix("page-").unwrap().parse().unwrap());
+        let parent = |key: &str, resource: &str| -> i64 {
+            vars[key]
+                .as_str()
+                .unwrap()
+                .strip_prefix(&format!("gid://shopify/{resource}/"))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        // The server can return fewer than first. A replay repeats each entire page under a new cursor.
+        let connection = |nodes: Vec<Value>, limit: usize| {
+            let copies = if self.delivery == Delivery::DuplicatePages {
+                2
+            } else {
+                1
+            };
+            let start = page / copies * limit;
+            let more = (page + 1) / copies * limit < nodes.len();
+            json!({"nodes":nodes.iter().skip(start).take(limit).collect::<Vec<_>>(),
+                "pageInfo":{"hasNextPage":more, "endCursor":format!("page-{}",page+1)}})
+        };
+        let data = if query.contains("orders(") {
+            json!({"orders":connection(orders(self.edited), 4)})
+        } else if query.contains("lineItems(") {
+            assert!(query.contains("lineItems(first: 50, after: $after)"));
+            assert!(query.contains("discountAllocations") && query.contains("taxLines"));
+            let id = parent("order_id", "Order");
+            if self.delivery == Delivery::FailSecondLinePage && id == 1 && page == 1 {
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            json!({"order":{"lineItems":connection(lines(id,self.edited), 50)}})
+        } else if query.contains("shippingLines(") {
+            assert!(query.contains("shippingLines(first: 50, after: $after)"));
+            let id = parent("order_id", "Order");
+            let count = match id {
+                1 => 8,
+                2 => 1,
+                _ => 0,
+            };
+            let price = money(if id == 1 { 100 } else { 500 });
+            let rows = (1..=count)
+                .map(|i| {
+                    json!({
+                        "id":format!("gid://shopify/ShippingLine/{id}{i}"),
+                        "originalPriceSet":price, "discountedPriceSet":price, "taxLines":[]
+                    })
+                })
+                .collect();
+            json!({"order":{"shippingLines":connection(rows, 5)}})
+        } else if query.contains("refunds") {
+            json!({"order":{"refunds":refunds(parent("order_id","Order"))}})
+        } else if query.contains("refundLineItems(") {
+            let returned = |line, subtotal, tax| {
+                json!({"id":format!("gid://shopify/RefundLineItem/{line}"),
+                    "lineItem":{"id":format!("gid://shopify/LineItem/{line}")},
+                    "quantity":1, "restockType":"RETURN",
+                    "subtotalSet":money(subtotal),"totalTaxSet":money(tax)})
+            };
+            let rows = match parent("refund_id", "Refund") {
+                1 => vec![returned(49, 951, 98), returned(50, 950, 100)],
+                2 => vec![returned(101, 899, 202)],
+                _ => vec![],
+            };
+            json!({"refund":{"refundLineItems":connection(rows, 1)}})
+        } else if query.contains("refundShippingLines(") {
+            let rows = if parent("refund_id", "Refund") == 3 {
+                vec![json!({"id":"gid://shopify/RefundShippingLine/3",
+                    "shippingLine":{"id":"gid://shopify/ShippingLine/21"},
+                    "subtotalAmountSet":money(500),"taxAmountSet":money(0),"createdAt":SOLD})]
+            } else {
+                vec![]
+            };
+            json!({"refund":{"refundShippingLines":connection(rows, 50)}})
+        } else if query.contains("orderAdjustments(") {
+            let rows = if parent("refund_id", "Refund") == 4 {
+                let adjustment = |id, tax| {
+                    json!({
+                        "id":format!("gid://shopify/OrderAdjustment/{id}"), "reason":"REFUND_DISCREPANCY",
+                        "amountSet":money(0), "taxAmountSet":{"shopMoney":{"amount":tax}}
+                    })
+                };
+                vec![adjustment(4, "-0.40"), adjustment(5, "-0.10")]
+            } else {
+                vec![]
+            };
+            json!({"refund":{"orderAdjustments":connection(rows, 1)}})
+        } else if query.contains("products(") {
+            let products =
+                ["10", "20"].map(|id| json!({"id":id,"legacyResourceId":id,"updatedAt":SOLD}));
+            json!({"products":connection(products.into(), 2)})
+        } else if query.contains("variants(") {
+            assert!(query.contains("variants(first: 100, after: $after)"));
+            let id = parent("product_id", "Product");
+            let count = if id == 10 { 35 } else { 100 };
+            let variants = (1..=count)
+                .map(|i| {
+                    json!({
+                        "legacyResourceId":(id*1000+i).to_string(), "position":i
+                    })
+                })
+                .collect();
+            json!({"product":{"variants":connection(variants,25)}})
+        } else if query.contains("inventoryItems(") {
+            json!({"inventoryItems":connection(vec![json!({"id":"30","legacyResourceId":"30"})], 1)})
+        } else if query.contains("locations(") {
+            let rows = (1..=12)
+                .map(|i| json!({"legacyResourceId":i.to_string()}))
+                .collect();
+            json!({"locations":connection(rows,12)})
+        } else if query.contains("inventoryLevels(") {
+            assert!(query.contains("inventoryLevels(first: 50, after: $after)"));
+            assert_eq!(parent("inventory_item_id", "InventoryItem"), 30);
+            let levels = (1..=12)
+                .map(|i| {
+                    json!({
+                        "id":format!("gid://shopify/InventoryLevel/{i}?inventory_item_id=30"),
+                        "location":{"legacyResourceId":i.to_string()},
+                        "quantities":[{"id":format!("gid://shopify/InventoryQuantity/{i}"),
+                            "name":"available","quantity":i,"updatedAt":SOLD}]
+                    })
+                })
+                .collect();
+            json!({"inventoryItem":{"inventoryLevels":connection(levels,8)}})
+        } else {
+            let root = ["customers", "collections", "abandonedCheckouts"]
+                .into_iter()
+                .find(|name| query.contains(&format!("{name}(")))
+                .expect("unexpected query");
+            json!({(root):connection(vec![],1)})
+        };
+        Ok(Json(json!({"data":data})))
+    }
+
+    async fn sync(self, path: &Path) -> Result<RestSyncReceipt, RestError> {
+        let app = Router::new()
+            .route(
+                "/admin/oauth/access_scopes.json",
+                get(|| async { Json(json!({"access_scopes":[{"handle":"read_orders"}]})) }),
+            )
+            .route(
+                "/admin/api/2026-10/graphql.json",
+                post(move |Json(body): Json<Value>| async move { self.graphql(body) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut spec = generate_erd_pack("shopify").unwrap().spec;
+        spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+        spec.auth = AuthSpec::None;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let env = BTreeMap::from([(
+            "SHOPIFY_SHOP_DOMAIN".into(),
+            "example-shop.myshopify.com".into(),
+        )]);
+        let options = ExecutionOptions {
+            allow_loopback_http: true,
+            max_retries: 0,
+            checkpoint_every_pages: (self.delivery == Delivery::FailSecondLinePage).then_some(1),
+            ..Default::default()
+        };
+        let probe = RestSourceExecutor::probe(&spec, &env, options)
+            .await
+            .unwrap();
+        assert_eq!(probe.records_found, 1);
+        let result = RestSourceExecutor::sync(&spec, &env, path, "src_shopify", options).await;
+        server.abort();
+        result
+    }
+}
+
+fn strings(db: &Connection, sql: &str) -> Vec<String> {
+    db.prepare(sql)
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<duckdb::Result<_>>()
+        .unwrap()
+}
+
+fn sales(db: &Connection) -> Vec<String> {
+    // Orders enter the currency totals only when each component agrees with the ledger.
+    // A missing line, folding shipping into returns or subtracting a discount twice drops an order.
+    strings(
+        db,
+        "
+        WITH lines AS (
+            SELECT order_id, sum(price * quantity) gross, sum(total_discount) discounts
+            FROM src_shopify.order_line_items GROUP BY order_id
+        ), shipping AS (
+            SELECT order_id, sum(discounted_price) freight
+            FROM src_shopify.order_shipping_lines GROUP BY order_id
+        ), credits AS (
+            SELECT refund_id, subtotal merchandise, total_tax tax, 0 freight
+            FROM src_shopify.order_line_refunds
+            UNION ALL
+            SELECT refund_id, 0, total_tax, subtotal FROM src_shopify.refund_shipping_lines
+            UNION ALL
+            SELECT refund_id, 0, -tax_amount, 0 FROM src_shopify.order_adjustments
+        ), by_refund AS (
+            SELECT refund_id, sum(merchandise) merchandise, sum(tax) tax, sum(freight) freight
+            FROM credits GROUP BY refund_id
+        ), refunds AS (
+            SELECT order_id, sum(merchandise) merchandise, sum(tax) tax, sum(freight) freight
+            FROM src_shopify.refunds r JOIN by_refund c ON r.id = c.refund_id
+            WHERE r.total_refunded = c.merchandise + c.tax + c.freight
+            GROUP BY order_id
+        )
+        SELECT concat_ws('|', o.currency, count(*), sum(l.gross), sum(l.discounts),
+               sum(r.merchandise), sum(r.tax), sum(r.freight), sum(o.current_subtotal_price),
+               sum(o.total_tax), sum(o.total_shipping_price), sum(o.current_total_price))
+        FROM src_shopify.orders o
+        JOIN lines l ON l.order_id = o.id
+        LEFT JOIN shipping s ON s.order_id = o.id
+        LEFT JOIN refunds r ON r.order_id = o.id
+        WHERE o.total_discounts = l.discounts
+          AND o.subtotal_price = l.gross - l.discounts
+          AND o.total_shipping_price = coalesce(s.freight, 0)
+          AND o.total_price = o.subtotal_price + o.total_shipping_price + o.total_tax
+          AND o.total_refunded = coalesce(r.merchandise + r.tax + r.freight, 0)
+          AND o.current_subtotal_price = o.subtotal_price - coalesce(r.merchandise, 0)
+          AND o.current_total_tax = o.total_tax - coalesce(r.tax, 0)
+          AND o.current_total_price = o.total_price - o.total_refunded
+        GROUP BY o.currency ORDER BY o.currency",
+    )
+}
+
+const FINAL_SALES: [&str; 2] = [
+    "EUR|1|10.0000|0.0000|0.0000|0.5000|0.0000|10.0000|0.5000|0.0000|10.0000",
+    "USD|3|1080.0000|51.5100|28.0000|4.0000|5.0000|1000.4900|104.0200|13.0000|1108.5100",
+];
+
+const CLEAN: Store = Store {
+    edited: true,
+    delivery: Delivery::Normal,
+};
+
+#[tokio::test]
+async fn paginated_catalog_and_sales_reconcile_by_currency() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("shop.duckdb");
+    let receipt = CLEAN.sync(&path).await.unwrap();
+    assert!(receipt.streams.iter().all(|s| !s.truncated));
+    let db = Connection::open(path).unwrap();
+    assert_eq!(
+        strings(
+            &db,
+            "
+        SELECT concat_ws('|', product_id, count(*), count(DISTINCT position), max(position))
+        FROM src_shopify.product_variants GROUP BY product_id ORDER BY product_id"
+        ),
+        ["10|35|35|35", "20|100|100|100"]
+    );
+    assert_eq!(
+        strings(
+            &db,
+            "
+        SELECT concat_ws('|', count(DISTINCT loc.id), sum(q.quantity))
+        FROM shopify_fivetran.inventory_level l
+        JOIN shopify_fivetran.inventory_quantity q ON q.inventory_level_id = l.id
+        JOIN shopify_fivetran.location loc ON loc.id = l.location_id
+        WHERE l.inventory_item_id = 30 AND q.name = 'available' AND q.quantity = loc.id"
+        ),
+        ["12|78"]
+    );
+    assert_eq!(
+        strings(
+            &db,
+            "
+        SELECT concat_ws('|', count(DISTINCT id), sum(price))
+        FROM src_shopify.order_shipping_lines WHERE order_id = 1"
+        ),
+        ["8|8.0000"]
+    );
+    // Every line i has a discount of i cents and tax of twice that, including the third page.
+    assert_eq!(
+        strings(
+            &db,
+            "
+        SELECT concat_ws('|', count(*),count(DISTINCT l.id),sum(d.amount),sum(t.price))
+        FROM shopify_fivetran.order_line l
+        JOIN shopify_fivetran.discount_allocation d ON d.order_line_id = l.id
+        JOIN shopify_fivetran.tax_line t ON t.order_line_id = l.id
+        WHERE l.order_id = 1 AND l.id::BIGINT BETWEEN 1 AND 101 AND l.quantity = 1 AND l.price = 10
+          AND l.total_discount = d.amount AND d.amount * 100 = l.id::BIGINT
+          AND t.price * 100 = 2 * l.id::BIGINT"
+        ),
+        ["101|101|51.5100|103.0200"]
+    );
+    assert_eq!(strings(&db, "
+        SELECT concat_ws('|', lr.order_line_id, lr.subtotal, lr.total_tax, lr.restock_type, lr.quantity)
+        FROM shopify_fivetran.order_line_refund lr
+        JOIN shopify_fivetran.refund r ON r.id = lr.refund_id
+        JOIN shopify_fivetran.order_line l ON l.id = lr.order_line_id
+        WHERE r.order_id = 1 AND lr.subtotal = l.price - l.total_discount
+        ORDER BY lr.order_line_id::BIGINT"), ["49|9.5100|0.9800|return|1", "50|9.5000|1.0000|return|1", "101|8.9900|2.0200|return|1"]);
+    assert_eq!(sales(&db), FINAL_SALES);
+}
+
+// Compare every persisted business column and the original JSON, excluding wall-clock metadata.
+fn snapshot(path: &Path) -> BTreeMap<String, String> {
+    let db = Connection::open(path).unwrap();
+    assert_eq!(sales(&db), FINAL_SALES);
+    let tables = strings(
+        &db,
+        "
+        SELECT table_name FROM information_schema.tables
+        WHERE table_schema = 'src_shopify' AND table_name <> '_archway_rest_state'",
+    );
+    tables
+        .into_iter()
+        .map(|table| {
+            let (unique, rows): (bool, String) = db
+                .query_row(
+                    &format!(
+                        "
+            SELECT count(*) = count(DISTINCT _archway_pk),
+                   coalesce(to_json(list(t ORDER BY _archway_pk))::VARCHAR, '[]')
+            FROM (SELECT * EXCLUDE (_archway_extracted_at) FROM src_shopify.{table}) t"
+                    ),
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert!(unique, "duplicate or null primary key in {table}");
+            (table, rows)
+        })
+        .collect()
+}
+
+fn cursor(path: &Path) -> String {
+    let db = Connection::open(path).unwrap();
+    strings(
+        &db,
+        "SELECT cursor_value FROM src_shopify._archway_rest_state WHERE stream_name='orders'",
+    )
+    .remove(0)
+}
+
+fn fulfilled_order(path: &Path) -> Vec<String> {
+    strings(
+        &Connection::open(path).unwrap(),
+        "
+        SELECT concat_ws('|',o.financial_status,l.quantity,o.current_subtotal_price)
+        FROM src_shopify.orders o
+        JOIN src_shopify.order_line_items l ON l.order_id = o.id
+        JOIN src_shopify.fulfillments f ON f.order_id = o.id
+        WHERE o.id = 4 AND o.fulfillment_status = 'FULFILLED' AND f.status = 'SUCCESS'",
+    )
+}
+
+#[tokio::test]
+async fn failed_child_keeps_cursor_and_retry_and_duplicate_pages_match_clean_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let clean = root.join("clean.duckdb");
+    let replay = root.join("replay.duckdb");
+    CLEAN.sync(&clean).await.unwrap();
+    let expected = snapshot(&clean);
+
+    Store {
+        edited: false,
+        ..CLEAN
+    }
+    .sync(&replay)
+    .await
+    .unwrap();
+    assert_eq!(cursor(&replay), SOLD);
+    assert_eq!(fulfilled_order(&replay), ["PENDING|1|25.0000"]);
+
+    let failed = Store {
+        delivery: Delivery::FailSecondLinePage,
+        ..CLEAN
+    }
+    .sync(&replay)
+    .await;
+    assert!(matches!(failed, Err(RestError::Http(500))));
+    assert_eq!(cursor(&replay), SOLD);
+    for (delivery, pages) in [(Delivery::Normal, 6), (Delivery::DuplicatePages, 12)] {
+        let receipt = Store { delivery, ..CLEAN }.sync(&replay).await.unwrap();
+        let lines = receipt
+            .streams
+            .iter()
+            .find(|s| s.stream_name == "order_line_items")
+            .unwrap();
+        assert_eq!(lines.pages_fetched, pages);
+        assert!(!lines.truncated);
+        assert_eq!(cursor(&replay), EDITED);
+        assert_eq!(fulfilled_order(&replay), ["PAID|2|50.0000"]);
+        let actual = snapshot(&replay);
+        assert_eq!(actual.len(), expected.len());
+        for (name, bytes) in &expected {
+            assert!(
+                actual[name].as_bytes() == bytes.as_bytes(),
+                "different rows in {name}"
+            );
+        }
+    }
+}

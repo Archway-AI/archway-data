@@ -496,6 +496,9 @@ async fn retry_meta_limits_on_bad_request_and_forbidden() {
             json!({"code":17, "message":"User request limit reached"}),
         ),
         (StatusCode::FORBIDDEN, json!({"error_subcode":2446079})),
+        (StatusCode::BAD_REQUEST, json!({"code":80000})),
+        (StatusCode::FORBIDDEN, json!({"code":80003})),
+        (StatusCode::BAD_REQUEST, json!({"code":80014})),
         (StatusCode::BAD_REQUEST, json!({"is_transient":true})),
     ] {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -752,4 +755,32 @@ async fn probe_validates_the_resolved_endpoint_before_sending_credentials() {
         RestSourceExecutor::probe(&spec, &env, ExecutionOptions::default()).await,
         Err(RestError::Invalid("unsafe REST endpoint"))
     ));
+}
+
+#[tokio::test]
+async fn meta_business_usage_delay_is_capped_even_with_retry_after_zero() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let spec = serve(Router::new().route("/records", get(move || async move {
+        let status = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::OK
+        };
+        (status, [("retry-after","0"), ("x-business-use-case-usage",
+            r#"{"1":[{"estimated_time_to_regain_access":0}],"2":[{"estimated_time_to_regain_access":3}]}"#)],
+            Json(if status.is_success() {json!([])} else { json!({"error":{"code":80014}}) }))
+    }))).await;
+    let start = std::time::Instant::now();
+    let options = ExecutionOptions {
+        max_retry_wait_ms: 80,
+        ..options()
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        RestSourceExecutor::probe(&spec, &BTreeMap::new(), options),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(start.elapsed() >= std::time::Duration::from_millis(80));
 }
