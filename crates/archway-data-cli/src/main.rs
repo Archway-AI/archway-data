@@ -9,6 +9,7 @@
 
 mod commands;
 mod demo;
+mod generation;
 mod leases;
 mod migrate;
 mod native;
@@ -155,12 +156,17 @@ enum Command {
         /// Rebuild compiled-DAG transforms even when their inputs are provably unchanged.
         #[arg(long)]
         no_skip_unchanged: bool,
-        /// Accept a load cut short by max_pages, max_records or max_parents as a preview;
-        /// transforms and publishing then run on the partial data.
-        /// Without it a truncated sync is `incomplete`: it exits 1 and skips transforms and
-        /// publishing so partial data never replaces complete targets.
+        /// Run native connectors as an isolated preview that may be cut short by
+        /// max_pages, max_records or max_parents: each loads a copy of its raw database
+        /// under `<work_root>/preview/<connector>/` (or `--preview-dir`) and reports
+        /// `preview`. Production data, freshness, failure counts and publish targets are
+        /// never touched. Without it a truncated sync is `incomplete`: it exits 1, keeps
+        /// the previous complete raw generation and skips transforms and publishing.
         #[arg(long)]
         allow_truncated: bool,
+        /// Preview root for `--allow-truncated` (each connector writes `<dir>/<connector>/`).
+        #[arg(long, requires = "allow_truncated")]
+        preview_dir: Option<PathBuf>,
         #[command(flatten)]
         engine: EngineArgs,
     },
@@ -328,6 +334,10 @@ enum Command {
         /// Apply enabled Fivetran views for raw REST packs on PostgreSQL, BigQuery or Snowflake.
         #[arg(long)]
         apply_compat_views: bool,
+        /// Publish a `rest_source` raw database even when it differs from the last
+        /// complete generation recorded in the ledger.
+        #[arg(long)]
+        allow_unverified_generation: bool,
     },
     /// Run only the native compiled-DAG transform for one connector (no ledger writes).
     #[command(hide = true)]
@@ -398,14 +408,22 @@ fn ensure_destinations(manifest: &StoreManifest, names: &[String]) -> Result<(),
 }
 
 /// Refuse a backfill-enabled `rest_source` whose spec cannot be backfilled by date window
-/// before the writable ledger is opened or any credential is read.
-fn ensure_backfill_specs(manifest: &StoreManifest, names: &[String]) -> Result<(), CliError> {
+/// before the writable ledger is opened or any credential is read. Checks the
+/// invocation's spec snapshots, the same ones the run executes.
+fn ensure_backfill_specs(
+    manifest: &StoreManifest,
+    specs: &native::SpecSnapshots,
+    names: &[String],
+) -> Result<(), CliError> {
     for c in select_connectors(manifest, names)? {
         let enabled = c.backfill.enabled && c.backfill.start_date.is_some();
         if enabled && c.kind == ConnectorKind::RestSource {
-            native::validate_backfill_spec(c).map_err(|e| {
-                CliError::failure(format!("{}: backfill_spec_invalid: {e}", c.name))
-            })?;
+            specs
+                .get(c)
+                .and_then(native::validate_backfill_spec)
+                .map_err(|e| {
+                    CliError::failure(format!("{}: backfill_spec_invalid: {e}", c.name))
+                })?;
         }
     }
     Ok(())
@@ -512,12 +530,21 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
             force,
             no_skip_unchanged,
             allow_truncated,
+            preview_dir,
             engine,
         } => {
             let m = load(&manifest)?;
             ensure_destinations(&m, &connector)?;
             let skip = !no_skip_unchanged;
-            with_sync_orchestrator(&m, env, engine, skip, allow_truncated, |orch| {
+            let preview =
+                allow_truncated.then(|| preview_dir.unwrap_or_else(|| m.work_root.join("preview")));
+            if let Some(root) = &preview {
+                orchestrator::check_preview_receipts(root, &m.receipt_dir)?;
+            }
+            // The one read of every source spec this invocation validates, scrubs with
+            // and executes.
+            let specs = native::SpecSnapshots::load(&m);
+            with_sync_orchestrator(&m, env, engine, skip, preview, specs, |orch| {
                 let result = orch.run_sync(&connector, force, false)?;
                 print(&result);
                 Ok(run_exit(&result))
@@ -533,9 +560,10 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
                 return Err(CliError::failure("--max-chunks must be >= 1"));
             }
             let m = load(&manifest)?;
-            ensure_backfill_specs(&m, &connector)?;
+            let specs = native::SpecSnapshots::load(&m);
+            ensure_backfill_specs(&m, &specs, &connector)?;
             ensure_destinations(&m, &connector)?;
-            with_orchestrator(&m, env, engine, true, |orch| {
+            with_sync_orchestrator(&m, env, engine, true, None, specs, |orch| {
                 let result = orch.run_backfill(&connector, max_chunks, None, true)?;
                 print(&result);
                 Ok(run_exit(&result))
@@ -698,6 +726,7 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
             publish_id,
             live,
             apply_compat_views,
+            allow_unverified_generation,
         } => publish::publish(
             &load(&manifest)?,
             env,
@@ -707,6 +736,7 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
                 publish_id,
                 live,
                 apply_compat_views,
+                allow_unverified_generation,
             },
         ),
         Command::Transform {
@@ -783,16 +813,19 @@ fn with_orchestrator<F, T>(
 where
     F: FnOnce(&Orchestrator<'_>) -> Result<T, CliError>,
 {
-    with_sync_orchestrator(manifest, env, engine, skip_unchanged, false, f)
+    let specs = native::SpecSnapshots::load(manifest);
+    with_sync_orchestrator(manifest, env, engine, skip_unchanged, None, specs, f)
 }
 
-/// [`with_orchestrator`], optionally accepting truncated native loads as previews.
+/// [`with_orchestrator`] over the invocation's spec snapshots, optionally running native
+/// loads as isolated previews under the `preview` root.
 fn with_sync_orchestrator<F, T>(
     manifest: &StoreManifest,
     env: &HashMap<String, String>,
     engine: EngineArgs,
     skip_unchanged: bool,
-    allow_truncated: bool,
+    preview: Option<PathBuf>,
+    specs: native::SpecSnapshots,
     f: F,
 ) -> Result<T, CliError>
 where
@@ -804,16 +837,16 @@ where
         executor(engine, manifest)?
     };
     let result = {
-        let orch = Orchestrator::writable(
-            manifest,
-            env,
-            Workers {
-                executor: &exec,
-                handle: rt.handle().clone(),
-            },
-        )?
-        .with_dag_skip_unchanged(skip_unchanged)
-        .with_allow_truncated(allow_truncated);
+        let workers = Workers {
+            executor: &exec,
+            handle: rt.handle().clone(),
+        };
+        // A preview never opens the production ledger for writing.
+        let orch = match preview {
+            Some(dir) => Orchestrator::preview(manifest, env, workers, dir, specs)?,
+            None => Orchestrator::writable_with_specs(manifest, env, workers, specs)?,
+        }
+        .with_dag_skip_unchanged(skip_unchanged);
         f(&orch)
     };
     rt.block_on(exec.shutdown());

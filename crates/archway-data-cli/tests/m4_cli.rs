@@ -173,11 +173,18 @@ fn sync_rest_with(root: &Path, body: Value, extra: &[&str], code: i32) -> Value 
     args.extend_from_slice(extra);
     let result = cli(root, &args, &[], code);
     server.join().unwrap();
-    let receipt = read(
-        root.join("receipts")
-            .join(result["run_id"].as_str().unwrap())
-            .join("summary.json"),
-    );
+    let production = root
+        .join("receipts")
+        .join(result["run_id"].as_str().unwrap())
+        .join("summary.json");
+    let written = root.join(result["receipt"]["json_path"].as_str().unwrap());
+    // A preview's receipt stays out of the production receipt directory.
+    if extra.contains(&"--allow-truncated") {
+        assert!(!production.exists() && !written.starts_with(root.join("receipts")));
+    } else {
+        assert_eq!(written, production);
+    }
+    let receipt = read(written);
     assert_eq!(receipt["connectors"], result["connectors"]);
     result
 }
@@ -219,18 +226,13 @@ fn rest_records_telemetry_and_freezes_before_downstream_work() {
     doc["connectors"][0]["dataset_name"] = json!("sales_staging");
     doc["connectors"][0]["publish_targets"] = json!([{"name":"archive","destination":lake(&root),"write_mode":"replace","required":true}]);
     write(root.join(MANIFEST), &doc);
-    // An explicit preview accepts the capped load and runs everything downstream.
-    let first = sync_rest_with(
-        &root,
-        json!([{"id":1,"amount":35},{"id":2,"amount":45},{"id":3}]),
-        &["--allow-truncated"],
-        0,
-    );
+    // A complete load promotes its generation and runs everything downstream.
+    let first = sync_rest(&root, json!([{"id":1,"amount":35},{"id":2,"amount":45}]), 0);
     assert_eq!(first["status"], "ok");
     assert_eq!(first["connectors_incomplete"], 0);
     let row = &first["connectors"][0];
     assert_eq!(row["worker"]["engine_used"], "rest_source");
-    assert_eq!(row["warnings"], json!(["truncated"]));
+    assert!(row.get("warnings").is_none());
     assert_eq!(row["schema_drift"]["status"], "clean");
     assert_eq!(raw_count(&root, "sales_staging"), 2);
     let ledger = SyncLedger::open_read_only(root.join("state")).unwrap();
@@ -266,7 +268,11 @@ fn rest_records_telemetry_and_freezes_before_downstream_work() {
             .rows_loaded,
         0
     );
-    assert_eq!(raw_count(&root, "sales_staging"), 1);
+    // The frozen schema was judged on the staged generation: production never changed.
+    assert_eq!(raw_count(&root, "sales_staging"), 2);
+    let generation = ledger.raw_generation("sales").unwrap().unwrap();
+    assert_eq!(generation.run_id, first["run_id"]);
+    assert!(!root.join("work/duckdb/sales.resume.duckdb").exists());
 }
 
 #[test]
@@ -388,6 +394,18 @@ fn truncated_sync_fails_closed_without_publishing_or_advancing_freshness() {
     let good = ledger.get_connector_state("sales").unwrap().unwrap();
     assert_eq!(good.last_sync_status.as_deref(), Some("ok"));
     assert_eq!(manifests(), 1);
+    let good_raw = raw_sha256(&root);
+    assert_eq!(
+        ledger
+            .raw_generation("sales")
+            .unwrap()
+            .unwrap()
+            .generation_sha256,
+        good_raw
+    );
+    // Each loopback server rewrites the spec with its own port; keep the one the
+    // complete generation was synced with.
+    let good_spec = fs::read(root.join("source.json")).unwrap();
 
     // Three rows overflow max_records: the load is partial and must not replace the lake.
     let partial = sync_rest(&root, json!([{"id":10},{"id":20},{"id":30}]), 1);
@@ -423,6 +441,11 @@ fn truncated_sync_fails_closed_without_publishing_or_advancing_freshness() {
     );
     let runs = ledger.list_recent_runs(1).unwrap();
     assert_eq!(runs[0].connectors_failed, 1);
+    // The partial load was staged and discarded: production still holds the exact
+    // previous complete generation, and no staged copy is left behind.
+    assert_eq!(raw_sha256(&root), good_raw);
+    assert_eq!(raw_ids(&root), [1, 2]);
+    assert_eq!(raw_dir_files(&root), ["sales.duckdb"]);
 
     // Healthcheck explains the degradation without waiting for the failure threshold.
     let health = cli(&root, &["healthcheck", "--manifest", MANIFEST], &[], 1);
@@ -432,17 +455,101 @@ fn truncated_sync_fails_closed_without_publishing_or_advancing_freshness() {
         json!(["sales: last sync incomplete (sync_truncated)"])
     );
 
-    // The same capped load is accepted as an explicit preview.
+    // The same capped load as an explicit preview is isolated: it reports `preview`,
+    // writes only the preview directory, never publishes, and leaves production data,
+    // freshness, failure counts and run history alone.
+    let runs_before = ledger.list_recent_runs(10).unwrap().len();
     let preview = sync_rest_with(
         &root,
         json!([{"id":10},{"id":20},{"id":30}]),
         &["--allow-truncated"],
         0,
     );
-    assert_eq!(preview["status"], "ok");
-    assert_eq!(preview["connectors"][0]["warnings"], json!(["truncated"]));
-    assert_eq!(manifests(), 2);
-    let state = ledger.get_connector_state("sales").unwrap().unwrap();
-    assert_eq!(state.last_sync_status.as_deref(), Some("ok"));
-    assert_eq!(state.consecutive_failures, 0);
+    assert_eq!(preview["status"], "preview");
+    assert_eq!(preview["connectors_preview"], 1);
+    let row = &preview["connectors"][0];
+    assert_eq!(row["status"], "preview");
+    assert_ne!(row["status"], "ok");
+    assert_eq!(row["warnings"], json!(["truncated"]));
+    assert!(row.get("auto_publish").is_none() && row["transform"].is_null());
+    let preview_db = root.join("work/preview/sales/sales.duckdb");
+    assert_eq!(row["preview_path"], preview_db.to_str().unwrap());
+    assert_eq!(db_ids(&preview_db, "source"), [10, 20]);
+    assert_eq!(manifests(), 1);
+    assert_eq!(parquet_sum(&published), 3);
+    assert_eq!(raw_sha256(&root), good_raw);
+    let after = ledger.get_connector_state("sales").unwrap().unwrap();
+    assert_eq!(after.last_sync_status.as_deref(), Some("incomplete"));
+    assert_eq!(after.last_sync_ok_utc, good.last_sync_ok_utc);
+    assert_eq!(after.consecutive_failures, 1);
+    assert_eq!(after.next_due_utc, state.next_due_utc);
+    assert_eq!(ledger.list_recent_runs(10).unwrap().len(), runs_before);
+
+    // --preview-dir chooses the preview root.
+    let custom = sync_rest_with(
+        &root,
+        json!([{"id":10},{"id":20},{"id":30}]),
+        &["--allow-truncated", "--preview-dir", "elsewhere"],
+        0,
+    );
+    assert_eq!(custom["connectors"][0]["status"], "preview");
+    assert_eq!(
+        db_ids(&root.join("elsewhere/sales/sales.duckdb"), "source"),
+        [10, 20]
+    );
+
+    // A standalone publish verifies the raw file against the recorded generation, and
+    // that generation against the connector's current spec.
+    let publish = |extra: &[&str], code: i32| {
+        let mut args = vec!["publish", "--manifest", MANIFEST, "--connector", "sales"];
+        args.extend_from_slice(extra);
+        cli(&root, &args, &[], code)
+    };
+    let refused = publish(&["--publish-id", "respecced"], 1);
+    assert_eq!(refused["diagnostic_code"], "unverified_raw_generation");
+    fs::write(root.join("source.json"), &good_spec).unwrap();
+    assert_eq!(publish(&[], 0)["rows_exported"], 2);
+    let db = Connection::open(root.join("work/duckdb/sales.duckdb")).unwrap();
+    db.execute_batch("INSERT INTO source.orders (id) VALUES (99)")
+        .unwrap();
+    db.close().unwrap();
+    let refused = publish(&["--publish-id", "tampered"], 1);
+    assert_eq!(refused["diagnostic_code"], "unverified_raw_generation");
+    let forced = publish(
+        &["--publish-id", "forced", "--allow-unverified-generation"],
+        0,
+    );
+    assert_eq!(forced["rows_exported"], 3);
+}
+
+fn raw_sha256(root: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{:x}",
+        Sha256::digest(fs::read(root.join("work/duckdb/sales.duckdb")).unwrap())
+    )
+}
+
+fn db_ids(path: &Path, dataset: &str) -> Vec<i64> {
+    let db = Connection::open(path).unwrap();
+    db.prepare(&format!("SELECT id FROM {dataset}.orders ORDER BY id"))
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<duckdb::Result<_>>()
+        .unwrap()
+}
+
+fn raw_ids(root: &Path) -> Vec<i64> {
+    db_ids(&root.join("work/duckdb/sales.duckdb"), "source")
+}
+
+fn raw_dir_files(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(root.join("work/duckdb"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.ends_with(".lock"))
+        .collect();
+    names.sort();
+    names
 }

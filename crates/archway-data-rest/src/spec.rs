@@ -351,6 +351,13 @@ pub struct AsyncJobSpec {
     pub max_polls: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
+    /// Dotted path (in the final poll response) to the number of objects the job
+    /// exported, so a download can be checked against the provider's own count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_count_path: Option<String>,
+    /// Dotted path (in the final poll response) to the number of root objects exported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_object_count_path: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -402,6 +409,57 @@ pub struct ReplaceWindowSpec {
     pub lookback_days: u32,
     #[serde(default)]
     pub partition_columns: Vec<String>,
+    /// IANA timezone (`"America/New_York"`, `"UTC"`) in which the replaced report dates
+    /// are computed, matching the request's date bounds. `None` keeps UTC dates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// Replace exactly this many report days ending today (in `timezone`), instead of
+    /// `lookback_days + 1` days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_window_days: Option<u32>,
+}
+
+/// Highest accepted `max_parents` and `max_pages`: the durable parent worklist and
+/// per-parent checkpoints keep memory and replay bounded well past the old 10,000 cap.
+pub const MAX_FANOUT_LIMIT: usize = 1_000_000;
+
+impl ReplaceWindowSpec {
+    /// The report dates the window replaces as of `now`, in the window's timezone: the
+    /// half-open range `[start, end)`, where `end` is the local day after today.
+    pub fn date_range(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(chrono::NaiveDate, chrono::NaiveDate)> {
+        let today = self.today(now)?;
+        let end = today.succ_opt().ok_or(Invalid("window end date"))?;
+        Ok((self.start_date(now)?, end))
+    }
+
+    fn today(&self, now: chrono::DateTime<chrono::Utc>) -> Result<chrono::NaiveDate> {
+        Ok(match &self.timezone {
+            Some(name) => now
+                .with_timezone(
+                    &archway_data_core::parse_iana_timezone(name)
+                        .map_err(|_| Invalid("replace window timezone"))?,
+                )
+                .date_naive(),
+            None => now.date_naive(),
+        })
+    }
+
+    /// The first report date the window replaces, as of `now`, in the window's timezone.
+    pub fn start_date(&self, now: chrono::DateTime<chrono::Utc>) -> Result<chrono::NaiveDate> {
+        let today = self.today(now)?;
+        let back = match self.exact_window_days {
+            Some(days) => days
+                .checked_sub(1)
+                .ok_or(Invalid("replace window exact_window_days"))?,
+            None => self.lookback_days,
+        };
+        today
+            .checked_sub_days(chrono::Days::new(back.into()))
+            .ok_or(Invalid("window start date"))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1234,7 +1292,14 @@ impl AsyncJobSpec {
         if self.format != AsyncDownloadFormat::Json && !stream.records_path.is_empty() {
             return Err(Invalid("records path requires JSON download"));
         }
-        if let Some(path) = &self.submit_errors_path {
+        for path in [
+            &self.submit_errors_path,
+            &self.object_count_path,
+            &self.root_object_count_path,
+        ]
+        .into_iter()
+        .flatten()
+        {
             dotted(path)?;
         }
         if let Some(path) = &self.ndjson_parent_id_field {
@@ -1312,7 +1377,10 @@ impl ParentStreamSpec {
         {
             return Err(Invalid("missing parent placeholder"));
         }
-        if self.max_parents.is_some_and(|n| !(1..=10_000).contains(&n)) {
+        if self
+            .max_parents
+            .is_some_and(|n| !(1..=MAX_FANOUT_LIMIT).contains(&n))
+        {
             return Err(Invalid("parent limit"));
         }
         Ok(())
@@ -1459,10 +1527,8 @@ impl RestStreamSpec {
                 || !self.child_tables.is_empty()
                 || self.max_records.is_some()
                 || window.lookback_days == 0
-                || chrono::Utc::now()
-                    .date_naive()
-                    .checked_sub_days(chrono::Days::new(window.lookback_days.into()))
-                    .is_none()
+                || window.exact_window_days == Some(0)
+                || window.start_date(chrono::Utc::now()).is_err()
                 || self.column_types.get(&window.date_column) != Some(&ColumnType::Date)
             {
                 return Err(Invalid(
@@ -1509,7 +1575,9 @@ impl RestStreamSpec {
         for (k, v) in &self.headers {
             header(k, v, false)?
         }
-        if !(1..=10_000).contains(&self.max_pages) || self.max_records == Some(0) {
+        if !(1..=MAX_FANOUT_LIMIT as u64).contains(&u64::from(self.max_pages))
+            || self.max_records == Some(0)
+        {
             return Err(Invalid("page or record limit"));
         }
         if self.write_disposition.requires_primary_key() && self.primary_key.is_empty() {

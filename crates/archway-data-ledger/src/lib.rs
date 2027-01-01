@@ -120,6 +120,87 @@ pub const V2_COLUMNS: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
+/// Additive tables outside the Python schema (created with `IF NOT EXISTS`, so older
+/// readers ignore them and `user_version` stays 2).
+pub const EXTENSION_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS raw_generations (
+    connector_name TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    generation_sha256 TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    db_bytes INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    recorded_at_utc TEXT NOT NULL
+);
+";
+
+/// Create the extension table and binding columns on first use, inside a write
+/// transaction, so a freshly opened ledger keeps the exact Python `sqlite_master`.
+fn ensure_extensions(con: &Connection) -> Result<(), LedgerError> {
+    con.execute_batch(EXTENSION_SCHEMA_SQL)?;
+    for (table, additions) in [
+        ("backfill_chunks", BACKFILL_BINDING_COLUMNS),
+        ("raw_generations", RAW_GENERATION_COLUMNS),
+    ] {
+        let columns = table_columns(con, table)?;
+        for (column, definition) in additions {
+            if !columns.contains(*column) {
+                con.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+                ))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Additive `backfill_chunks` columns binding each chunk to the extraction that planned
+/// it, plus the completed sub-day intervals of a bisected single-day chunk (a JSON array
+/// of `[start, end)` RFC 3339 pairs). A `NULL` binding marks a chunk of unknown
+/// provenance, which never counts as coverage.
+pub const BACKFILL_BINDING_COLUMNS: &[(&str, &str)] = &[
+    ("spec_sha256", "TEXT"),
+    ("account_id", "TEXT"),
+    ("completed_intervals_json", "TEXT"),
+];
+
+/// Additive `raw_generations` columns: whether the generation descends from a complete,
+/// verified sync, and the account and spec it was extracted with.
+pub const RAW_GENERATION_COLUMNS: &[(&str, &str)] = &[
+    ("complete_sync_verified", "INTEGER NOT NULL DEFAULT 0"),
+    ("account_id", "TEXT"),
+    ("spec_sha256", "TEXT"),
+];
+
+/// What a backfill chunk was extracted with: the source spec digest and the account.
+/// Completion rows from a different binding never count for the current extraction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillBinding {
+    pub spec_sha256: String,
+    pub account_id: String,
+}
+
+/// The raw DuckDB generation a connector's production readers should see: the file a
+/// complete sync (or another verified writer) last promoted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RawGeneration {
+    pub connector_name: String,
+    pub run_id: String,
+    /// SHA-256 of the promoted database file.
+    pub generation_sha256: String,
+    /// Cheap identity of the promoted file (`dev:ino:len:mtime_ns`).
+    pub fingerprint: String,
+    pub db_bytes: i64,
+    /// `sync`, `backfill`, `backfill_promotion`, `backfill_rebind` or `webhook`.
+    pub source: String,
+    pub recorded_at_utc: String,
+    /// True only for a complete sync's generation, or for a later in-place writer
+    /// (backfill, webhook) applied on top of a generation that was itself verified.
+    pub complete_sync_verified: bool,
+    pub account_id: Option<String>,
+    pub spec_sha256: Option<String>,
+}
+
 /// Backfills `last_sync_ok_utc` for rows written before the column existed: their last
 /// `ok` completion is still verified freshness evidence.
 pub const BACKFILL_LAST_SYNC_OK_SQL: &str = "UPDATE connector_state SET last_sync_ok_utc = last_sync_completed_utc \
@@ -1085,6 +1166,309 @@ impl SyncLedger {
         })
     }
 
+    /// Invalidate `phase` chunks of `connector_name` not bound to `binding`: chunks
+    /// recorded under another spec digest or account, and chunks of unknown provenance
+    /// (`NULL` binding), are deleted with their `split` tombstones, so a changed
+    /// `source.rest.json` or `account_id` never inherits stale completions. Call before
+    /// seeding, then [`Self::stamp_backfill_chunks`] after. Returns the deleted count.
+    pub fn bind_backfill_chunks(
+        &self,
+        connector_name: &str,
+        phase: &str,
+        binding: &BackfillBinding,
+    ) -> Result<usize, LedgerError> {
+        self.write_txn(|con| {
+            ensure_extensions(con)?;
+            Ok(con.execute(
+                "DELETE FROM backfill_chunks WHERE connector_name = ? AND phase = ? \
+                 AND (spec_sha256 IS NULL OR account_id IS NULL \
+                      OR spec_sha256 != ? OR account_id != ?)",
+                params![
+                    connector_name,
+                    phase,
+                    binding.spec_sha256,
+                    binding.account_id
+                ],
+            )?)
+        })
+    }
+
+    /// Stamp the chunks just seeded (binding still `NULL`) with `binding`. Only call
+    /// right after [`Self::bind_backfill_chunks`] and seeding, under the connector lock.
+    pub fn stamp_backfill_chunks(
+        &self,
+        connector_name: &str,
+        phase: &str,
+        binding: &BackfillBinding,
+    ) -> Result<usize, LedgerError> {
+        let now = now_iso();
+        self.write_txn(|con| {
+            ensure_extensions(con)?;
+            Ok(con.execute(
+                "UPDATE backfill_chunks SET spec_sha256 = ?, account_id = ?, updated_at_utc = ? \
+                 WHERE connector_name = ? AND phase = ? \
+                 AND (spec_sha256 IS NULL OR account_id IS NULL)",
+                params![
+                    binding.spec_sha256,
+                    binding.account_id,
+                    now,
+                    connector_name,
+                    phase
+                ],
+            )?)
+        })
+    }
+
+    /// Whether any `phase` chunk of `connector_name` is unbound or bound to another
+    /// spec or account (so a backfill must run to invalidate and replan it). Read-only.
+    pub fn backfill_binding_stale(
+        &self,
+        connector_name: &str,
+        phase: &str,
+        binding: &BackfillBinding,
+    ) -> Result<bool, LedgerError> {
+        Ok(self
+            .read(|con| {
+                let bound = table_columns(con, "backfill_chunks")?;
+                let sql = if bound.contains("spec_sha256") && bound.contains("account_id") {
+                    "SELECT count(*) FROM backfill_chunks WHERE connector_name = ?1 \
+                     AND phase = ?2 AND (spec_sha256 IS NULL OR account_id IS NULL \
+                     OR spec_sha256 != ?3 OR account_id != ?4)"
+                } else {
+                    "SELECT count(*) FROM backfill_chunks WHERE connector_name = ?1 \
+                     AND phase = ?2 AND ?3 IS NOT NULL AND ?4 IS NOT NULL"
+                };
+                let stale: i64 = con.query_row(
+                    sql,
+                    params![
+                        connector_name,
+                        phase,
+                        binding.spec_sha256,
+                        binding.account_id
+                    ],
+                    |r| r.get(0),
+                )?;
+                Ok(stale > 0)
+            })?
+            .unwrap_or(false))
+    }
+
+    /// Return every chunk an interrupted run left `running` to `pending`, so one
+    /// invocation reclaims all of them. Callers hold the connector lock.
+    pub fn reset_interrupted_chunks(
+        &self,
+        connector_name: &str,
+        phase: &str,
+    ) -> Result<usize, LedgerError> {
+        let now = now_iso();
+        self.write_txn(|con| {
+            Ok(con.execute(
+                "UPDATE backfill_chunks SET status = 'pending', updated_at_utc = ? \
+                 WHERE connector_name = ? AND phase = ? AND status = 'running'",
+                params![now, connector_name, phase],
+            )?)
+        })
+    }
+
+    /// Return `phase` chunks whose rows existed only in a discarded backfill staging
+    /// database to `pending`, clearing their completed sub-day intervals: the chunks in
+    /// `ids`, or every chunk of the connector when `ids` is `None` (a fresh staging
+    /// database after an account change holds nothing). `split` tombstones are kept.
+    /// Returns the number of chunks reset. Callers hold the connector lock.
+    pub fn reset_backfill_chunks(
+        &self,
+        connector_name: &str,
+        phase: &str,
+        ids: Option<&[i64]>,
+    ) -> Result<usize, LedgerError> {
+        let now = now_iso();
+        self.write_txn(|con| {
+            ensure_extensions(con)?;
+            let sql = "UPDATE backfill_chunks SET status = 'pending', last_error_code = NULL, \
+                       completed_intervals_json = NULL, updated_at_utc = ? \
+                       WHERE connector_name = ? AND phase = ? AND status != 'split'";
+            match ids {
+                None => Ok(con.execute(sql, params![now, connector_name, phase])?),
+                Some(ids) => {
+                    let mut reset = 0;
+                    for id in ids {
+                        reset += con.execute(
+                            &format!("{sql} AND id = ?"),
+                            params![now, connector_name, phase, id],
+                        )?;
+                    }
+                    Ok(reset)
+                }
+            }
+        })
+    }
+
+    /// Mark a bound chunk `completed`, stamping the binding it was extracted with.
+    pub fn mark_chunk_completed_bound(
+        &self,
+        chunk_id: i64,
+        binding: &BackfillBinding,
+    ) -> Result<(), LedgerError> {
+        let now = now_iso();
+        self.write_txn(|con| {
+            ensure_extensions(con)?;
+            con.execute(
+                "UPDATE backfill_chunks SET status = 'completed', last_error_code = NULL, \
+                 last_load_ids_json = '[]', spec_sha256 = ?, account_id = ?, \
+                 updated_at_utc = ? WHERE id = ?",
+                params![binding.spec_sha256, binding.account_id, now, chunk_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Record one completed (promoted) sub-day interval of a bisected single-day chunk,
+    /// so a restarted run never repeats it.
+    pub fn record_chunk_interval(
+        &self,
+        chunk_id: i64,
+        start: &str,
+        end: &str,
+    ) -> Result<(), LedgerError> {
+        let now = now_iso();
+        self.write_txn(|con| {
+            ensure_extensions(con)?;
+            let current: Option<String> = con
+                .query_row(
+                    "SELECT completed_intervals_json FROM backfill_chunks WHERE id = ?",
+                    params![chunk_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let mut list: Vec<(String, String)> = current
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok())
+                .unwrap_or_default();
+            let pair = (start.to_owned(), end.to_owned());
+            if !list.contains(&pair) {
+                list.push(pair);
+            }
+            let json = serde_json::to_string(&list)
+                .map_err(|e| LedgerError::InvalidArgument(e.to_string()))?;
+            con.execute(
+                "UPDATE backfill_chunks SET completed_intervals_json = ?, updated_at_utc = ? \
+                 WHERE id = ?",
+                params![json, now, chunk_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The completed sub-day intervals recorded for a chunk (`[start, end)` RFC 3339).
+    pub fn chunk_intervals(&self, chunk_id: i64) -> Result<Vec<(String, String)>, LedgerError> {
+        Ok(self
+            .read(|con| {
+                if !table_columns(con, "backfill_chunks")?.contains("completed_intervals_json") {
+                    return Ok(Vec::new());
+                }
+                let json: Option<String> = con
+                    .query_row(
+                        "SELECT completed_intervals_json FROM backfill_chunks WHERE id = ?",
+                        params![chunk_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                Ok(json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str(j).ok())
+                    .unwrap_or_default())
+            })?
+            .unwrap_or_default())
+    }
+
+    /// Record the raw generation a verified writer just promoted.
+    pub fn record_raw_generation(&self, generation: &RawGeneration) -> Result<(), LedgerError> {
+        self.write_txn(|con| {
+            ensure_extensions(con)?;
+            con.execute(
+                "INSERT INTO raw_generations (connector_name, run_id, generation_sha256, \
+                 fingerprint, db_bytes, source, recorded_at_utc, complete_sync_verified, \
+                 account_id, spec_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(connector_name) DO UPDATE SET run_id = excluded.run_id, \
+                 generation_sha256 = excluded.generation_sha256, \
+                 fingerprint = excluded.fingerprint, db_bytes = excluded.db_bytes, \
+                 source = excluded.source, recorded_at_utc = excluded.recorded_at_utc, \
+                 complete_sync_verified = excluded.complete_sync_verified, \
+                 account_id = excluded.account_id, spec_sha256 = excluded.spec_sha256",
+                params![
+                    generation.connector_name,
+                    generation.run_id,
+                    generation.generation_sha256,
+                    generation.fingerprint,
+                    generation.db_bytes,
+                    generation.source,
+                    generation.recorded_at_utc,
+                    i64::from(generation.complete_sync_verified),
+                    generation.account_id,
+                    generation.spec_sha256
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The last recorded raw generation of a connector, if any (an older ledger without
+    /// the table records none).
+    pub fn raw_generation(
+        &self,
+        connector_name: &str,
+    ) -> Result<Option<RawGeneration>, LedgerError> {
+        Ok(self
+            .read(|con| {
+                let exists: i64 = con.query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' \
+                     AND name = 'raw_generations'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if exists == 0 {
+                    return Ok(None);
+                }
+                // A table from before the provenance columns reads as unverified.
+                let columns = table_columns(con, "raw_generations")?;
+                let provenance = RAW_GENERATION_COLUMNS
+                    .iter()
+                    .all(|(c, _)| columns.contains(*c));
+                let extra = if provenance {
+                    "complete_sync_verified, account_id, spec_sha256"
+                } else {
+                    "0, NULL, NULL"
+                };
+                Ok(con
+                    .query_row(
+                        &format!(
+                            "SELECT connector_name, run_id, generation_sha256, fingerprint, \
+                             db_bytes, source, recorded_at_utc, {extra} FROM raw_generations \
+                             WHERE connector_name = ?"
+                        ),
+                        params![connector_name],
+                        |r| {
+                            Ok(RawGeneration {
+                                connector_name: r.get(0)?,
+                                run_id: r.get(1)?,
+                                generation_sha256: r.get(2)?,
+                                fingerprint: r.get(3)?,
+                                db_bytes: r.get(4)?,
+                                source: r.get(5)?,
+                                recorded_at_utc: r.get(6)?,
+                                complete_sync_verified: r.get::<_, i64>(7)? != 0,
+                                account_id: r.get(8)?,
+                                spec_sha256: r.get(9)?,
+                            })
+                        },
+                    )
+                    .optional()?)
+            })?
+            .flatten())
+    }
+
     /// Replace a claimed multi-day chunk whose window was truncated with two contiguous
     /// `pending` halves, atomically. The original row stays as a `split` tombstone so
     /// reseeding keeps the halves, which inherit the chunk's `order_index`.
@@ -1139,20 +1523,30 @@ impl SyncLedger {
                  updated_at_utc = ? WHERE id = ?",
                 params![now, chunk_id],
             )?;
+            // The halves inherit the parent's binding (spec digest and account).
+            ensure_extensions(con)?;
+            let (spec, account): (Option<String>, Option<String>) = con.query_row(
+                "SELECT spec_sha256, account_id FROM backfill_chunks WHERE id = ?",
+                params![chunk_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             for (s, e) in [first, second] {
                 con.execute(
                     "INSERT INTO backfill_chunks (
                         connector_name, phase, chunk_start, chunk_end, order_index,
-                        status, attempts, updated_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)
-                    ON CONFLICT(connector_name, phase, chunk_start, chunk_end) DO NOTHING",
+                        status, attempts, updated_at_utc, spec_sha256, account_id
+                    ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)
+                    ON CONFLICT(connector_name, phase, chunk_start, chunk_end) DO UPDATE SET
+                        spec_sha256 = excluded.spec_sha256, account_id = excluded.account_id",
                     params![
                         connector,
                         phase,
                         py_date_iso(&s),
                         py_date_iso(&e),
                         order,
-                        now
+                        now,
+                        spec,
+                        account
                     ],
                 )?;
             }

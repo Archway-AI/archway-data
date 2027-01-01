@@ -175,10 +175,14 @@ fn copy_relations(db: &Connection, source: &Source<'_>, target: &str) -> Result<
     let schema = format!("{}.{}", ident(target), ident(source.alias));
     db.execute_batch(&format!("CREATE SCHEMA {schema}"))?;
     let catalog = catalog_name(&source.path)?;
+    // Archway bookkeeping (erasure registries, worklists, cursor state) never leaves
+    // its source database.
     let mut statement = db.prepare(
         "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = ? AND NOT internal
+           AND NOT starts_with(lower(table_name), '_archway_')
          UNION ALL
-         SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = ? AND NOT internal"
+         SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = ? AND NOT internal
+           AND NOT starts_with(lower(view_name), '_archway_')"
     )?;
     let relations = statement
         .query_map([catalog, catalog], |row| {

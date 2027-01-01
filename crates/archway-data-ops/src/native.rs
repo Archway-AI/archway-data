@@ -216,27 +216,54 @@ pub(crate) fn try_rest_options(
 pub fn source_and_manifest_secrets(manifest: &StoreManifest) -> BTreeSet<String> {
     manifest
         .secret_env_names_with(|connector| {
-            let Ok(Some(source)) = NativeSpec::load(connector) else {
-                return connector.required_env.clone();
-            };
-            let public: BTreeSet<_> = match &source {
-                NativeSpec::Rest(spec) => spec
-                    .vars
-                    .values()
-                    .filter(|var| !var.secret)
-                    .map(|var| var.env.as_str())
-                    .collect(),
-                NativeSpec::Sql(_) => BTreeSet::new(),
-            };
-            connector
-                .required_env
-                .iter()
-                .map(String::as_str)
-                .filter(|key| !public.contains(key))
-                .chain(source.credential_names())
-                .map(str::to_owned)
-                .collect()
+            let source = NativeSpec::load(connector).ok().flatten();
+            NativeSpec::connector_secret_names(connector, source.as_ref())
         })
         .into_iter()
         .collect()
+}
+
+impl NativeSpec {
+    /// [`source_and_manifest_secrets`] from specs the caller already loaded (`spec_for`
+    /// returns the snapshot a run executes, `None` for a Python or unloadable source), so
+    /// secret discovery never re-reads a spec file and cannot diverge from execution.
+    pub fn manifest_secrets_from<'s>(
+        manifest: &StoreManifest,
+        spec_for: impl Fn(&ConnectorSpec) -> Option<&'s NativeSpec>,
+    ) -> BTreeSet<String> {
+        manifest
+            .secret_env_names_with(|connector| {
+                Self::connector_secret_names(connector, spec_for(connector))
+            })
+            .into_iter()
+            .collect()
+    }
+
+    /// The credential names of one connector: its `required_env` (minus variables its
+    /// spec declares public) plus every credential the spec references.
+    pub fn connector_secret_names(
+        connector: &ConnectorSpec,
+        source: Option<&NativeSpec>,
+    ) -> Vec<String> {
+        let Some(source) = source else {
+            return connector.required_env.clone();
+        };
+        let public: BTreeSet<_> = match source {
+            NativeSpec::Rest(spec) => spec
+                .vars
+                .values()
+                .filter(|var| !var.secret)
+                .map(|var| var.env.as_str())
+                .collect(),
+            NativeSpec::Sql(_) => BTreeSet::new(),
+        };
+        connector
+            .required_env
+            .iter()
+            .map(String::as_str)
+            .filter(|key| !public.contains(key))
+            .chain(source.credential_names())
+            .map(str::to_owned)
+            .collect()
+    }
 }

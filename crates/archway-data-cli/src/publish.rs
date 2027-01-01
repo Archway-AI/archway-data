@@ -51,6 +51,8 @@ pub struct PublishArgs {
     /// Attach the network transports for remote destinations.
     pub live: bool,
     pub apply_compat_views: bool,
+    /// Publish a `rest_source` raw database that differs from its recorded generation.
+    pub allow_unverified_generation: bool,
 }
 
 /// Test-only endpoint overrides so the live paths can run against loopback mock servers.
@@ -206,6 +208,125 @@ fn explicit_source(path: PathBuf) -> Result<PathBuf, CliError> {
     }
 }
 
+/// A private `0600` copy of a verified raw database whose exact bytes were digested; the
+/// destination publishes this copy, never the live file. Removed on drop.
+struct VerifiedSnapshot {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Drop for VerifiedSnapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A fresh owner-only directory for one snapshot under `<work_root>/.publish-snapshots`.
+fn snapshot_dir(manifest: &StoreManifest) -> Result<PathBuf, CliError> {
+    let root = private_dir(&manifest.work_root, &[Path::new(".publish-snapshots")])
+        .map_err(|e| CliError::failure(e.to_string()))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = root.join(format!("{}-{nanos}", std::process::id()));
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|_| CliError::failure("cannot create publish snapshot directory"))?;
+    Ok(dir)
+}
+
+/// Copy `source` into a brand-new `0600` file (never following a symlink).
+fn copy_snapshot(source: &Path, to: &Path) -> Result<(), CliError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let fail = |_| CliError::failure("cannot snapshot the raw database");
+    let mut src = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(source)
+        .map_err(fail)?;
+    let mut dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(to)
+        .map_err(fail)?;
+    std::io::copy(&mut src, &mut dst).map_err(fail)?;
+    dst.sync_all().map_err(fail)
+}
+
+/// Refuse to publish any database of a `rest_source` connector (its raw file, an explicit
+/// `--source-db`, or whatever sits at its configured analytics path) unless it is exactly
+/// the last generation the ledger recorded, that generation descends from a complete,
+/// verified sync, and it was synced for the connector's current account and spec. An
+/// unrecorded database or a missing ledger fails closed. Only transform outputs of other
+/// connector kinds are exempt.
+///
+/// Verification never trusts the live file: under a shared lock on `source` it refuses a
+/// WAL, copies the main file into a private snapshot and digests those exact bytes. The
+/// snapshot (not `source`) is what the destination publishes, so a missing lock sidecar
+/// or a writer racing the publish cannot substitute other bytes.
+///
+/// A promotion a crash interrupted after its rename (its durable intent still beside the
+/// raw database) is reconciled into the ledger first, so its verification is not lost.
+fn verify_generation(
+    manifest: &StoreManifest,
+    connector: &ConnectorSpec,
+    source: &Path,
+) -> Result<Result<Option<VerifiedSnapshot>, String>, CliError> {
+    if connector.kind != ConnectorKind::RestSource {
+        return Ok(Ok(None));
+    }
+    crate::native::reconcile_pending_promotion(
+        manifest,
+        connector,
+        &source_paths(manifest, connector).0,
+        std::time::Duration::from_secs(120),
+    )
+    .map_err(CliError::failure)?;
+    let ledger = archway_data_ledger::SyncLedger::open_read_only(&manifest.state_root)
+        .map_err(|e| CliError::failure(format!("ledger error: {e}")))?;
+    let spec = crate::native::spec_sha256(connector).map_err(CliError::failure)?;
+    let name = &connector.name;
+    let recorded = match crate::generation::verify(&ledger, name, &connector.account_id, &spec)
+        .map_err(CliError::failure)?
+    {
+        Ok(recorded) => recorded,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let mismatch = || {
+        format!(
+            "raw database of connector {name} is not the last complete generation recorded \
+             in the ledger; run a complete sync, or pass --allow-unverified-generation"
+        )
+    };
+    let _reader = archway_data_core::OperationLock::acquire_shared_readonly(
+        source,
+        std::time::Duration::from_secs(120),
+    )
+    .map_err(|_| CliError::failure("cannot lock raw DuckDB for reading"))?;
+    if crate::native::has_wal(source) {
+        return Ok(Err(mismatch()));
+    }
+    let dir = snapshot_dir(manifest)?;
+    let file = source
+        .file_name()
+        .unwrap_or(std::ffi::OsStr::new("source.duckdb"));
+    let snapshot = VerifiedSnapshot {
+        path: dir.join(file),
+        dir,
+    };
+    copy_snapshot(source, &snapshot.path)?;
+    if crate::native::has_wal(source)
+        || crate::native::file_sha256(&snapshot.path).map_err(CliError::failure)?
+            != recorded.generation_sha256
+    {
+        return Ok(Err(mismatch()));
+    }
+    Ok(Ok(Some(snapshot)))
+}
+
 /// What `publish` prints: the receipt on stdout or the error document on stderr.
 pub(crate) struct PublishOutcome {
     pub code: i32,
@@ -232,9 +353,21 @@ pub fn publish(
     Ok(outcome.code)
 }
 
+/// Where compatibility-view planning reads a connector's REST source spec from.
+#[derive(Clone, Copy)]
+pub(crate) enum ViewSpec<'a> {
+    /// A standalone `publish`: read the spec file.
+    Load,
+    /// Automatic publishing: the invocation's snapshot, the spec that executed and was
+    /// recorded (`None` when the run has no valid snapshot). The file is never re-read,
+    /// so a spec edited mid-run never changes the views published for that run.
+    Snapshot(Option<&'a NativeSpec>),
+}
+
 fn build_compat_views_plan(
     connector: &ConnectorSpec,
     destination: &DestinationSpec,
+    views: ViewSpec<'_>,
 ) -> Result<Option<CompatViewsPlan>, CliError> {
     if connector.kind != ConnectorKind::RestSource || connector.transform.is_some() {
         return Ok(None);
@@ -257,9 +390,16 @@ fn build_compat_views_plan(
         }
         _ => return Ok(None),
     };
-    let Some(NativeSpec::Rest(spec)) = NativeSpec::load(connector)
-        .map_err(|_| CliError::failure("invalid REST source for compatibility views"))?
-    else {
+    let invalid = || CliError::failure("invalid REST source for compatibility views");
+    let loaded;
+    let source = match views {
+        ViewSpec::Load => {
+            loaded = NativeSpec::load(connector).map_err(|_| invalid())?;
+            loaded.as_ref()
+        }
+        ViewSpec::Snapshot(snapshot) => Some(snapshot.ok_or_else(invalid)?),
+    };
+    let Some(NativeSpec::Rest(spec)) = source else {
         return Ok(None);
     };
     let Some(views) = spec.compat_views.as_ref().filter(|v| v.enabled) else {
@@ -279,7 +419,7 @@ fn build_compat_views_plan(
     if !archway_data_rest::list_erd_packs().contains(&connector.provider.as_str()) {
         return Ok(None);
     }
-    let rendered = archway_data_rest::render_source_compat_view_statements(&spec, &options)
+    let rendered = archway_data_rest::render_source_compat_view_statements(spec, &options)
         .map_err(|_| CliError::failure("cannot compile warehouse compatibility views"))?;
     let (drop_statements, create_statements) = rendered
         .view_statements
@@ -317,7 +457,13 @@ fn run_publish(
         ));
     }
     let spec = &connector.destination;
-    let destination = ScopedDestination::new(spec, env, args.live, args.apply_compat_views);
+    let destination = ScopedDestination::new(
+        spec,
+        env,
+        args.live,
+        args.apply_compat_views,
+        ViewSpec::Load,
+    );
     let mut secrets = collect_secrets(manifest, env);
     secrets.extend(destination.secrets());
     secrets.sort_by_key(|s| std::cmp::Reverse(s.chars().count()));
@@ -327,19 +473,45 @@ fn run_publish(
         Some(path) => explicit_source(path)?,
         None => default_source(manifest, connector)?,
     };
-    let mut request = DestinationPublishRequest::new(&connector.name, source);
+    let verified = if args.allow_unverified_generation {
+        Ok(None)
+    } else {
+        verify_generation(manifest, connector, &source)?
+    };
+    let snapshot = match verified {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return Ok(PublishOutcome {
+                code: 1,
+                receipt: None,
+                error: Some(json!({
+                    "status": "error",
+                    "command": "publish",
+                    "connector": connector.name,
+                    "destination_kind": spec.kind(),
+                    "diagnostic_code": "unverified_raw_generation",
+                    "error": scrub_str(&error, &secrets),
+                })),
+            });
+        }
+    };
+    let raw_source = source == source_paths(manifest, connector).0;
+    let published = snapshot.as_ref().map_or(source.clone(), |s| s.path.clone());
+    let mut request = DestinationPublishRequest::new(&connector.name, &published);
     if let Some(id) = args.publish_id {
         request = request.with_publish_id(id);
     }
-    if connector.kind.is_native()
-        && (connector.transform.is_none()
-            || request.source_duckdb == source_paths(manifest, connector).0)
-    {
+    if connector.kind.is_native() && (connector.transform.is_none() || raw_source) {
         request.source_schema.clone_from(&connector.dataset_name);
     }
     let result = destination.publish(manifest, connector, request, seams);
+    drop(snapshot);
     match result {
-        Ok(receipt) => {
+        Ok(mut receipt) => {
+            // Report the database the operator named, not the private snapshot.
+            if receipt.manifest_path.as_deref() == Some(&*published.to_string_lossy()) {
+                receipt.manifest_path = Some(source.to_string_lossy().into_owned());
+            }
             let mut value =
                 serde_json::to_value(&receipt).map_err(|e| CliError::failure(e.to_string()))?;
             scrub_protocol_json(&mut value, &secrets);
@@ -374,6 +546,7 @@ struct ScopedDestination<'a> {
     env: BTreeMap<String, String>,
     live: bool,
     apply_compat_views: bool,
+    views: ViewSpec<'a>,
 }
 
 impl<'a> ScopedDestination<'a> {
@@ -382,6 +555,7 @@ impl<'a> ScopedDestination<'a> {
         env: &HashMap<String, String>,
         live: bool,
         apply_compat_views: bool,
+        views: ViewSpec<'a>,
     ) -> Self {
         let env = spec
             .env_names()
@@ -393,6 +567,7 @@ impl<'a> ScopedDestination<'a> {
             env,
             live,
             apply_compat_views,
+            views,
         }
     }
 
@@ -410,7 +585,7 @@ impl<'a> ScopedDestination<'a> {
         seams: Seams<'_>,
     ) -> Result<DestinationPublishReceipt, DestinationError> {
         if self.apply_compat_views {
-            let plan = build_compat_views_plan(connector, self.spec)
+            let plan = build_compat_views_plan(connector, self.spec, self.views)
                 .map_err(|e| DestinationError::InvalidConfig(e.message))?;
             request = request.with_compat_views(plan);
         }
@@ -453,11 +628,15 @@ impl<'a> TargetPublisher for AutoPublisher<'a> {
     }
 }
 
+/// Publish a run's output to every target of `connector`. `spec` is the invocation's
+/// snapshot of the connector's source spec (the one that executed): compatibility views
+/// are compiled from it, never from the spec file as it is now.
 pub(crate) fn auto_publish(
     manifest: &StoreManifest,
     connector: &ConnectorSpec,
     env: &HashMap<String, String>,
     run_id: &str,
+    spec: Option<&NativeSpec>,
 ) -> AutoPublishReport {
     // A successful transform requires its own output. Never fall back to raw
     // data when the configured analytics file is missing.
@@ -472,6 +651,7 @@ pub(crate) fn auto_publish(
                 env,
                 target.live,
                 target.apply_compat_views,
+                ViewSpec::Snapshot(spec),
             ),
             write_mode: target.write_mode,
             tables: target.tables.clone(),
@@ -837,6 +1017,7 @@ mod tests {
             publish_id: Some("m3-live-0001".into()),
             live: true,
             apply_compat_views: false,
+            allow_unverified_generation: false,
         }
     }
 
@@ -855,14 +1036,18 @@ mod tests {
 
     #[test]
     fn compatibility_views_use_published_names_for_each_warehouse() {
-        use super::build_compat_views_plan;
+        use super::{ViewSpec, build_compat_views_plan};
         let mut t = Tenant::new();
         let connector = &mut t.manifest.connectors[0];
         let pg = DestinationSpec::Postgres {
             schema_prefix: "Raw".into(),
             dsn_env: "PG_DSN".into(),
         };
-        assert!(build_compat_views_plan(connector, &pg).unwrap().is_none());
+        assert!(
+            build_compat_views_plan(connector, &pg, ViewSpec::Load)
+                .unwrap()
+                .is_none()
+        );
         connector.kind = archway_data_manifest::ConnectorKind::RestSource;
         connector.provider = "notion".into();
         let path = t.root.join("sources/notion.json");
@@ -870,7 +1055,9 @@ mod tests {
         let mut spec = archway_data_rest::generate_erd_pack("notion").unwrap().spec;
         fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
 
-        let plan = build_compat_views_plan(connector, &pg).unwrap().unwrap();
+        let plan = build_compat_views_plan(connector, &pg, ViewSpec::Load)
+            .unwrap()
+            .unwrap();
         assert_eq!(plan.view_schema, "notion_fivetran");
         assert_eq!(plan.view_count, 3);
         assert_eq!(plan.drop_statements.len(), 3);
@@ -885,7 +1072,7 @@ mod tests {
             schema_prefix: "x".repeat(63 - connector.name.len()),
             dsn_env: "PG_DSN".into(),
         };
-        let err = build_compat_views_plan(connector, &oversized).unwrap_err();
+        let err = build_compat_views_plan(connector, &oversized, ViewSpec::Load).unwrap_err();
         assert!(err.message.contains("63-byte"));
 
         let snow = DestinationSpec::Snowflake(
@@ -897,7 +1084,9 @@ mod tests {
         );
         spec.compat_views.as_mut().unwrap().view_schema = Some("custom_views".into());
         fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
-        let plan = build_compat_views_plan(connector, &snow).unwrap().unwrap();
+        let plan = build_compat_views_plan(connector, &snow, ViewSpec::Load)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             plan.schema_statement,
             r#"CREATE SCHEMA IF NOT EXISTS "SHOP"."custom_views""#
@@ -906,14 +1095,22 @@ mod tests {
         assert!(plan.create_statements[0].contains(r#"FROM "SHOP"."RAW"."databases""#));
 
         connector.provider = "custom_source".into();
-        assert!(build_compat_views_plan(connector, &pg).unwrap().is_none());
+        assert!(
+            build_compat_views_plan(connector, &pg, ViewSpec::Load)
+                .unwrap()
+                .is_none()
+        );
         connector.provider = "notion".into();
         spec.compat_views.as_mut().unwrap().enabled = false;
         fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
-        assert!(build_compat_views_plan(connector, &pg).unwrap().is_none());
+        assert!(
+            build_compat_views_plan(connector, &pg, ViewSpec::Load)
+                .unwrap()
+                .is_none()
+        );
         connector.spec_path = None;
         assert!(
-            build_compat_views_plan(connector, &t.manifest.destination)
+            build_compat_views_plan(connector, &t.manifest.destination, ViewSpec::Load)
                 .unwrap()
                 .is_none()
         );
@@ -925,7 +1122,11 @@ mod tests {
             use_compiled_dag: false,
             raw_attach_alias: "raw_db".into(),
         });
-        assert!(build_compat_views_plan(connector, &pg).unwrap().is_none());
+        assert!(
+            build_compat_views_plan(connector, &pg, ViewSpec::Load)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -951,6 +1152,7 @@ mod tests {
             &t.manifest.connectors[0],
             &HashMap::new(),
             "run",
+            None,
         );
         let spec_error = "invalid REST source for compatibility views";
         assert!(
@@ -1019,7 +1221,7 @@ mod tests {
             ("CH_USER".into(), "orders".into()),
             ("CH_PASS".into(), marker.into()),
         ]);
-        let report = super::auto_publish(&t.manifest, connector, &env, marker);
+        let report = super::auto_publish(&t.manifest, connector, &env, marker, None);
         assert!(report.all_required_ok);
         assert_eq!((report.targets_ok, report.targets_failed), (1, 1));
         assert_eq!(uploads.load(Ordering::Relaxed), 1);
@@ -1316,13 +1518,18 @@ mod tests {
             .unwrap();
         }
         drop(db);
+        // A hand-crafted `rest_source` fixture: no sync ever established its generation.
+        let unverified = |connector: &str, source: &Path| PublishArgs {
+            allow_unverified_generation: true,
+            ..args(connector, source)
+        };
         let env = bigquery_env();
         let seams = LiveTestOverrides {
             bigquery_api_base: Some(origin.clone()),
             bigquery_token_uri: Some(format!("{origin}/token")),
             allow_insecure_loopback_for_tests: true,
         };
-        let mut opts = args("bq_live", &source);
+        let mut opts = unverified("bq_live", &source);
         let out = run_publish(&t.manifest, &env, opts, &seams).unwrap();
         assert_eq!(out.code, 0, "{:?}", out.error);
         let original = out.receipt.unwrap();
@@ -1330,7 +1537,7 @@ mod tests {
         assert_eq!(state.lock().unwrap().datasets.len(), 1);
         let uploads = state.lock().unwrap().uploads;
 
-        opts = args("bq_live", &source);
+        opts = unverified("bq_live", &source);
         opts.apply_compat_views = true;
         let out = run_publish(&t.manifest, &env, opts, &seams).unwrap();
         assert_eq!(out.code, 0, "{:?}", out.error);

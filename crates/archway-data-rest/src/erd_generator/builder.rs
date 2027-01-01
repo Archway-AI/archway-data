@@ -77,7 +77,7 @@ pub(super) fn parent_id(stream: &str, field: &str) -> ParentStreamSpec {
         parent_key: "id".into(),
         placeholder: field.into(),
         inject_field: Some(field.into()),
-        max_parents: Some(10_000),
+        max_parents: None,
     }
 }
 

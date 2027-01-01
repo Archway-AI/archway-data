@@ -88,8 +88,25 @@ fn standalone_snapshot_materializes_views_and_preserves_previous_on_collision() 
     manifest.store_views.mode = StoreViewsMode::SnapshotCopy;
     let dir = manifest.work_root.join("analytics");
     let output = dir.join("store_analytics.duckdb");
+    // Archway bookkeeping in a source is never copied into the store snapshot.
+    Connection::open(dir.join("second.duckdb"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE marts._archway_erasure_meta AS SELECT 'salt' AS salt;
+             CREATE TABLE _archway_redacted_customers AS SELECT 'digest' AS d",
+        )
+        .unwrap();
     refresh_store_views(&manifest, &ledger).unwrap();
     check_db(&output);
+    let copied: i64 = Connection::open(&output)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM duckdb_tables() WHERE starts_with(table_name, '_archway_')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(copied, 0);
     let first = dir.join("first.duckdb");
     Connection::open(&first)
         .unwrap()

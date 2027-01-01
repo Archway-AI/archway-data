@@ -201,6 +201,8 @@ fn report_window(lookback_days: u32, partition_columns: Vec<String>) -> ReplaceW
         date_column: "date".into(),
         lookback_days,
         partition_columns,
+        timezone: None,
+        exact_window_days: None,
     }
 }
 

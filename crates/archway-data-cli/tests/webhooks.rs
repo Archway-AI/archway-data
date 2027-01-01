@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "../src/generation.rs"]
+mod generation;
 #[path = "../src/webhooks.rs"]
 mod webhooks;
 
@@ -671,7 +673,7 @@ fn redaction_erases_customer_pii_across_orders_refunds_and_fulfillments() {
             &db,
             "SELECT count(*) FROM src_shopify.fulfillments WHERE order_id = 21
             AND tracking_number IS NULL AND tracking_url IS NULL AND tracking_numbers IS NULL
-            AND tracking_urls IS NULL AND _archway_raw_json IS NULL AND tracking_company = 'Carrier'"
+            AND tracking_urls IS NULL AND _archway_raw_json IS NULL AND tracking_company IS NULL"
         ),
         1
     );
@@ -886,4 +888,202 @@ fn health_reports_degraded_flushes_and_recovers() {
     assert!(health["last_flush_error"].is_null());
     assert!(health["oldest_pending_age_seconds"].is_null());
     assert_eq!(health["events_processed"], 1);
+}
+
+/// A loopback Shopify-like API serving one fixed snapshot for every request. Customers,
+/// and the customer on Jane's orders and checkout, use the Shopify GraphQL shape the
+/// generated pack reads (`legacyResourceId`, `customer.legacyResourceId`).
+fn serve_snapshot() -> String {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let jane = json!({"legacyResourceId": "301", "email": "private-fixture@example.invalid",
+                      "first_name": "Jane", "last_name": "Doe"});
+    let address = json!({"address1": "12 Elm St", "first_name": "Jane"});
+    let snapshot = move |path: &str| -> Value {
+        match path {
+            "/customers.json" => json!({"customers": [
+                {"legacyResourceId": "301", "email": "private-fixture@example.invalid", "first_name": "Jane",
+                 "last_name": "Doe", "phone": "+15550100", "updated_at": "2024-01-05T09:00:00Z"},
+                {"legacyResourceId": "302", "email": "keep@example.invalid", "first_name": "Kept",
+                 "last_name": "Customer", "phone": null, "updated_at": "2024-01-05T09:00:00Z"}]}),
+            "/orders.json" => json!({"orders": [
+                {"id": 21, "customer": jane, "email": "private-fixture@example.invalid",
+                 "note": "leave at 12 Elm St", "shipping_address": address, "billing_address": address, "updated_at": "2024-01-05T10:00:00Z"},
+                {"id": 24, "customer": jane, "email": "private-fixture@example.invalid",
+                 "note": null, "shipping_address": address, "billing_address": null, "updated_at": "2024-01-05T11:00:00Z"},
+                {"id": 22, "customer_id": 302, "customer": {"id": 302}, "email": "keep@example.invalid",
+                 "note": "keep note", "shipping_address": null, "billing_address": null, "updated_at": "2024-01-05T12:00:00Z"}]}),
+            "/refunds.json" => json!({"refunds": [
+                {"id": "gid://shopify/Refund/501", "order_id": 21, "note": "customer Jane at 12 Elm St"},
+                {"id": "gid://shopify/Refund/502", "order_id": 24, "note": "customer Jane at 12 Elm St"},
+                {"id": "gid://shopify/Refund/503", "order_id": 22, "note": "keep note"}]}),
+            "/checkouts.json" => json!({"checkouts": [
+                {"id": 701, "customer": jane, "email": "private-fixture@example.invalid",
+                 "shipping_address": address},
+                {"id": 702, "customer": {"id": 302}, "email": "keep@example.invalid",
+                 "shipping_address": null}]}),
+            _ => json!({}),
+        }
+    };
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let Ok(mut socket) = socket else { break };
+            let mut reader = std::io::BufReader::new(&socket);
+            let mut head = String::new();
+            std::io::BufRead::read_line(&mut reader, &mut head).unwrap();
+            loop {
+                let mut line = String::new();
+                if std::io::BufRead::read_line(&mut reader, &mut line).unwrap() == 0
+                    || line == "\r\n"
+                {
+                    break;
+                }
+            }
+            let target = head.split(' ').nth(1).unwrap_or_default();
+            let path = target.split_once('?').map_or(target, |(p, _)| p);
+            let data = snapshot(path).to_string();
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                data.len()
+            );
+        }
+    });
+    url
+}
+
+fn archway(manifest: &std::path::Path, args: &[&str]) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_archway-data"))
+        .env_clear()
+        .env("PATH", "")
+        .env("ARCHWAY_ALLOW_LOOPBACK_HTTP", "1")
+        .args(args)
+        .args(["--manifest", manifest.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{args:?} {stdout} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_str(&stdout).unwrap()
+}
+
+#[test]
+fn redacted_customers_stay_erased_when_the_original_snapshot_and_a_backfill_replay() {
+    let shop = Shop::new();
+    let root = shop.state.parent().unwrap().to_path_buf();
+    let url = serve_snapshot();
+    let stream = |name: &str, path: &str, records: &str| {
+        json!({"name": name, "path": path, "records_path": records, "primary_key": ["id"],
+               "write_disposition": "merge"})
+    };
+    let mut orders = stream("orders", "/orders.json", "orders");
+    orders["incremental"] = json!({"cursor_field": "updated_at", "cursor_param": "updated_at_min",
+                                   "cursor_format": "iso8601"});
+    let mut customers = stream("customers", "/customers.json", "customers");
+    customers["column_map"] = json!({"legacyResourceId": "id"});
+    customers["column_types"] = json!({"id": "bigint"});
+    let spec = json!({
+        "schema": "archway.rest-source/2", "name": "shopify", "base_url": url,
+        "streams": [
+            customers, orders,
+            stream("refunds", "/refunds.json", "refunds"),
+            stream("abandoned_checkouts", "/checkouts.json", "checkouts")
+        ]
+    });
+    fs::write(root.join("shopify.rest.json"), spec.to_string()).unwrap();
+    let mut doc: Value = serde_json::from_slice(&fs::read(&shop.args.manifest).unwrap()).unwrap();
+    doc["connectors"][0]["backfill"] = json!({"enabled": true, "start_date": "2024-01-05",
+        "end_date": "2024-01-05", "chunk_days": 1, "order": "oldest_first"});
+    fs::write(&shop.args.manifest, doc.to_string()).unwrap();
+
+    let first = archway(&shop.args.manifest, &["sync", "--force"]);
+    assert_eq!(first["status"], "ok", "{first}");
+    let dump = || {
+        let db = Connection::open(&shop.db).unwrap();
+        let dump: String = db
+            .query_row(
+                "SELECT string_agg(t, '|') FROM (
+                    SELECT CAST(c AS VARCHAR) AS t FROM src_shopify.customers c
+                    UNION ALL SELECT CAST(o AS VARCHAR) FROM src_shopify.orders o
+                    UNION ALL SELECT CAST(r AS VARCHAR) FROM src_shopify.refunds r
+                    UNION ALL SELECT CAST(a AS VARCHAR) FROM src_shopify.abandoned_checkouts a)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (db, dump)
+    };
+    assert!(dump().1.contains("private-fixture"));
+
+    {
+        let server = shop.start();
+        server.deliver(
+            "customers/redact",
+            "erase",
+            r#"{"customer":{"id":301},"orders_to_redact":[21]}"#,
+        );
+        server.receiver.flush().unwrap();
+    }
+
+    let check = |stage: &str| {
+        let (db, dump) = dump();
+        for pii in ["private-fixture", "Jane", "Doe", "12 Elm St", "+15550100"] {
+            assert!(
+                !dump.contains(pii),
+                "{pii} survived redaction after {stage}"
+            );
+        }
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM src_shopify.customers WHERE id = 301"
+            ),
+            0,
+            "{stage}"
+        );
+        // Everything else is untouched: the kept customer, order, refund, and checkout.
+        assert_eq!(
+            count(
+                &db,
+                "SELECT (SELECT count(*) FROM src_shopify.customers WHERE id = 302
+                           AND email = 'keep@example.invalid')
+                      + (SELECT count(*) FROM src_shopify.orders WHERE id = 22 AND note = 'keep note')
+                      + (SELECT count(*) FROM src_shopify.refunds WHERE id = 'gid://shopify/Refund/503' AND note = 'keep note')
+                      + (SELECT count(*) FROM src_shopify.abandoned_checkouts WHERE id = 702
+                           AND email = 'keep@example.invalid')"
+            ),
+            4,
+            "{stage}"
+        );
+        // Redacted rows stay present; only their PII is gone.
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM src_shopify.orders WHERE id IN (21, 24)"
+            ),
+            2
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM src_shopify.refunds WHERE id IN ('gid://shopify/Refund/501', 'gid://shopify/Refund/502')"
+            ),
+            2
+        );
+    };
+    check("the redaction webhook");
+
+    // Replaying the original REST snapshot cannot reintroduce the customer or their PII.
+    let replay = archway(&shop.args.manifest, &["sync", "--force"]);
+    assert_eq!(replay["status"], "ok", "{replay}");
+    check("a full snapshot replay");
+
+    // Neither can a historical backfill over the redacted orders' window.
+    let backfill = archway(&shop.args.manifest, &["backfill"]);
+    assert_eq!(backfill["connectors"][0]["status"], "ok", "{backfill}");
+    check("a historical backfill");
 }

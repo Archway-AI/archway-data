@@ -8,6 +8,12 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
+pub use crate::loader::{
+    ERASURE_META, FULFILLMENT_PII, LEGACY_ERASURE_KEY_REQUIRED, LEGACY_ERASURE_LOG,
+    LEGACY_ERASURE_RESOLVED, LEGACY_KEY_CHECK, LegacyErasureKey, LoadOutcome, REDACTED_CUSTOMERS,
+    REDACTED_ORDERS, ensure_erasure_registry, erasure_digest, erasure_id, record_erasure,
+    record_legacy_key_check, resolve_legacy_receipts,
+};
 use crate::{
     ColumnType, CompatViewOptions, CursorFormat, ParentStreamSpec, RestError, RestSourceSpec,
     RestStreamSpec, Result, SOURCE_SCHEMA_V2, SqlDialect, WriteDisposition,
@@ -38,13 +44,70 @@ impl DateWindow {
     /// like a cursor of `format`. Adjacent windows share a boundary instant, so no
     /// timestamp (such as `23:59:59.500Z`) falls between them.
     fn bounds(self, format: CursorFormat) -> Result<(String, String)> {
-        let start = self.start.and_time(chrono::NaiveTime::MIN).and_utc();
-        let end = self
+        BackfillInterval::try_from(self)?.bounds(format)
+    }
+}
+
+/// A half-open UTC interval `[start, end)` for one backfill load. Whole-day chunks come
+/// from [`DateWindow`]; a single day that still overflows its caps is bisected into
+/// sub-day intervals with [`BackfillInterval::split`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackfillInterval {
+    pub start: chrono::DateTime<chrono::Utc>,
+    pub end: chrono::DateTime<chrono::Utc>,
+}
+
+/// Sub-day bisection steps, widest first: `12h -> 6h -> 3h -> 1h -> 15m -> 1m`.
+const SPLIT_STEPS_SECONDS: [i64; 6] = [12 * 3600, 6 * 3600, 3 * 3600, 3600, 15 * 60, 60];
+
+impl TryFrom<DateWindow> for BackfillInterval {
+    type Error = RestError;
+
+    fn try_from(window: DateWindow) -> Result<Self> {
+        let start = window.start.and_time(chrono::NaiveTime::MIN).and_utc();
+        let end = window
             .end
             .succ_opt()
             .ok_or(RestError::Invalid("backfill window end out of range"))?
             .and_time(chrono::NaiveTime::MIN)
             .and_utc();
+        Ok(Self { start, end })
+    }
+}
+
+impl BackfillInterval {
+    /// The whole UTC day `[day 00:00:00Z, day + 1 00:00:00Z)`.
+    pub fn full_day(day: chrono::NaiveDate) -> Result<Self> {
+        DateWindow {
+            start: day,
+            end: day,
+        }
+        .try_into()
+    }
+
+    /// Split into contiguous pieces of the widest ladder step shorter than this interval,
+    /// aligned to `start`. Empty when the interval is already one minute or shorter.
+    pub fn split(self) -> Vec<Self> {
+        let length = (self.end - self.start).num_seconds();
+        let Some(step) = SPLIT_STEPS_SECONDS.into_iter().find(|s| *s < length) else {
+            return Vec::new();
+        };
+        let mut pieces = Vec::new();
+        let mut from = self.start;
+        while from < self.end {
+            let to = (from + chrono::Duration::seconds(step)).min(self.end);
+            pieces.push(Self {
+                start: from,
+                end: to,
+            });
+            from = to;
+        }
+        pieces
+    }
+
+    /// `[start, end)` formatted like a cursor of `format`.
+    fn bounds(self, format: CursorFormat) -> Result<(String, String)> {
+        let (start, end) = (self.start, self.end);
         Ok(match format {
             CursorFormat::EpochSeconds => {
                 (start.timestamp().to_string(), end.timestamp().to_string())
@@ -79,6 +142,31 @@ pub struct ExecutionOptions {
     /// The live cursor never moves: the highest loaded cursor is held until
     /// [`RestSourceExecutor::promote_backfill_cursors`] runs after the last chunk.
     pub backfill_window: Option<DateWindow>,
+    /// A sub-day backfill interval; takes precedence over `backfill_window`.
+    pub backfill_interval: Option<BackfillInterval>,
+    /// Mark the receipt [`LoadOutcome::Preview`] whatever the truncation state.
+    pub preview: bool,
+    /// The Shopify webhook signing key, when known. Customers erased before the salted
+    /// registry existed survive only as keyed receipts in [`LEGACY_ERASURE_LOG`]; with
+    /// this key a load recognizes them, drops or scrubs their records, and records their
+    /// salted digest so later loads no longer need it.
+    pub legacy_erasure_key: Option<LegacyErasureKey>,
+}
+
+impl ExecutionOptions {
+    /// The backfill interval in effect, if any.
+    pub fn effective_backfill(&self) -> Result<Option<BackfillInterval>> {
+        match (self.backfill_interval, self.backfill_window) {
+            (Some(interval), _) => Ok(Some(interval)),
+            (None, Some(window)) => {
+                if window.start > window.end {
+                    return Err(RestError::Invalid("backfill window start after end"));
+                }
+                Ok(Some(window.try_into()?))
+            }
+            (None, None) => Ok(None),
+        }
+    }
 }
 
 impl Default for ExecutionOptions {
@@ -92,6 +180,9 @@ impl Default for ExecutionOptions {
             max_retry_wait_ms: 60_000,
             checkpoint_every_pages: None,
             backfill_window: None,
+            backfill_interval: None,
+            preview: false,
+            legacy_erasure_key: None,
         }
     }
 }
@@ -108,6 +199,8 @@ pub struct RestSyncReceipt {
     pub wall_ms: u64,
     pub streams: Vec<StreamSyncReceipt>,
     pub compat_views_applied: usize,
+    /// `complete` only when no stream stopped at a cap; `preview` when requested.
+    pub outcome: LoadOutcome,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -133,8 +226,13 @@ pub struct RestSourceExecutor;
 #[derive(Default)]
 struct Parents {
     keys: Vec<Value>,
+    /// `keys[..queued]` are already in the child's durable worklist.
+    queued: usize,
+    /// Keys already queued, plus worklist keys completed by an earlier run (skipped).
     seen: HashSet<Value>,
     truncated: bool,
+    /// Some parents were skipped because an earlier run completed them.
+    resumed: bool,
     /// Set for a `replace_by_parent` child, whose keys take one canonical spelling so
     /// `1` and `"1"` are one parent, one `_archway_pk` and one delete predicate.
     canonical: Option<ColumnType>,
@@ -156,7 +254,7 @@ impl Parents {
                 continue;
             }
             // Keep validating the rest of the page: a full set must still refuse `"01"`.
-            if self.keys.len() == spec.max_parents.unwrap_or(1_000) {
+            if spec.max_parents.is_some_and(|max| self.keys.len() >= max) {
                 self.truncated = true;
                 continue;
             }
@@ -219,11 +317,13 @@ fn legacy_numbers(value: &mut Value) -> Result<()> {
     Ok(())
 }
 
-// All requests for one stream share a single record budget and high-water mark.
+// All requests for one stream share a single record budget and high-water mark. The
+// page cap applies to each request chain: once for a root stream, once per parent for a
+// fan-out child.
 struct Window<'a> {
     stream: &'a RestStreamSpec,
     remaining: u64,
-    pages: u32,
+    pages: u64,
     maximum: Option<Cursor>,
     high: Option<String>,
     /// Backfill windows keep only records with `floor <= cursor < ceiling`.
@@ -253,7 +353,7 @@ impl<'a> Window<'a> {
     }
 
     fn exhausted(&self) -> bool {
-        self.remaining == 0 || self.pages == self.stream.max_pages
+        self.remaining == 0
     }
 
     fn accept(&mut self, rows: &mut Vec<Value>, parent: Option<&Value>, v2: bool) -> Result<bool> {
@@ -329,8 +429,10 @@ struct Session<'a> {
     auth: AuthResolver<'a>,
     http: Transport,
     parents: BTreeMap<&'a str, Parents>,
+    /// Durable worklists read at the start of the run: completed and pending keys.
+    worklists: BTreeMap<String, (HashSet<Value>, Vec<Value>)>,
     checkpoint_every_pages: Option<u32>,
-    backfill_window: Option<DateWindow>,
+    backfill_window: Option<BackfillInterval>,
     request_timeout: std::time::Duration,
 }
 
@@ -340,10 +442,11 @@ impl<'a> Session<'a> {
             spec: &source.spec,
             auth: AuthResolver::new(&source.spec.auth, &source.secrets)?,
             checkpoint_every_pages: options.checkpoint_every_pages.filter(|n| *n > 0),
-            backfill_window: options.backfill_window,
+            backfill_window: options.effective_backfill()?,
             request_timeout: std::time::Duration::from_millis(options.request_timeout_ms),
             http: Transport::new(options)?,
             parents: BTreeMap::new(),
+            worklists: BTreeMap::new(),
         })
     }
 
@@ -411,7 +514,7 @@ impl<'a> Session<'a> {
         stream: &RestStreamSpec,
         saved: Option<String>,
         tx: mpsc::Sender<Batch>,
-    ) -> Result<(u64, bool, Option<String>)> {
+    ) -> Result<(u64, bool, Option<String>, bool)> {
         let (start, end) = match (self.backfill_window, &stream.incremental) {
             (Some(range), Some(inc)) => {
                 let (start, end) = range.bounds(inc.cursor_format)?;
@@ -443,11 +546,24 @@ impl<'a> Session<'a> {
             .iter()
             .filter_map(|child| {
                 let parent = child.parent_stream.as_ref()?;
-                let output = Parents {
+                if parent.stream != stream.name {
+                    return None;
+                }
+                let mut output = Parents {
                     canonical: child.replaced_parent_key().map(|(_, ty)| ty),
                     ..Parents::default()
                 };
-                (parent.stream == stream.name).then_some((child.name.as_str(), parent, output))
+                // Resume a durable worklist: skip completed parents, revisit pending ones.
+                let (done, pending) = self.worklists.remove(&child.name).unwrap_or_default();
+                output.resumed = !done.is_empty();
+                output.seen = done;
+                for key in pending {
+                    if output.seen.insert(key.clone()) {
+                        output.keys.push(key);
+                    }
+                }
+                output.queued = output.keys.len();
+                Some((child.name.as_str(), parent, output))
             })
             .collect();
         let inputs = self
@@ -457,6 +573,12 @@ impl<'a> Session<'a> {
         let mut truncated = inputs.truncated;
         // A narrower backfill window reloads these children, so skip the wasted fan-out.
         let skip_children = truncated && self.backfill_window.is_some();
+        let worklist = uses_worklist(stream);
+        if worklist && !skip_children && !inputs.keys.is_empty() {
+            tx.send(Batch::Pending(inputs.keys.clone()))
+                .await
+                .map_err(|_| RestError::Database)?;
+        }
         let legacy = stream.column_types.is_empty()
             && stream
                 .child_tables
@@ -475,6 +597,7 @@ impl<'a> Session<'a> {
                 break;
             }
             let mut page = Page::new(base, stream, bounds, 0, None, parent)?;
+            let mut finished = false;
             for index in 1..=stream.max_pages {
                 // One async download is one page, even if it emits many batches.
                 let v2 = self.spec.schema == SOURCE_SCHEMA_V2;
@@ -517,36 +640,69 @@ impl<'a> Session<'a> {
                     WriteDisposition::Merge | WriteDisposition::InsertOnly
                 ) && self
                     .checkpoint_every_pages
-                    .is_some_and(|n| window.pages.is_multiple_of(n))
+                    .is_some_and(|n| window.pages.is_multiple_of(n.into()))
                 {
                     tx.send(Batch::Checkpoint)
                         .await
                         .map_err(|_| RestError::Database)?;
                 }
-                if sliced || (next.is_some() && window.exhausted()) {
+                let capped = window.exhausted() || index == stream.max_pages;
+                if sliced || (next.is_some() && capped) {
                     truncated = true;
                     break 'parents;
                 }
-                let Some(next) = next else { break };
+                let Some(next) = next else {
+                    finished = true;
+                    break;
+                };
                 page = next;
             }
+            // A descendant that reached `max_parents` dropped keys only in memory. This
+            // parent, and every later one, stays pending in the durable worklist, so a
+            // resumed run revisits them and rediscovers the overflow.
+            let overflowed = outputs.iter().any(|(_, _, output)| output.truncated);
+            if let (true, true, false, Some(key)) = (worklist, finished, overflowed, parent) {
+                // Descendant keys from this parent's rows commit with its completion, so a
+                // resumed run still visits the children of parents it skips.
+                for (child, _, output) in &mut outputs {
+                    if output.keys.len() > output.queued {
+                        let keys = output.keys[output.queued..].to_vec();
+                        output.queued = output.keys.len();
+                        tx.send(Batch::Queue {
+                            stream: (*child).to_owned(),
+                            keys,
+                        })
+                        .await
+                        .map_err(|_| RestError::Database)?;
+                    }
+                }
+                tx.send(Batch::ParentDone(key.clone()))
+                    .await
+                    .map_err(|_| RestError::Database)?;
+            }
         }
+        let overflowed = outputs.iter().any(|(_, _, output)| output.truncated);
         for (child, _, mut output) in outputs {
             output.truncated |= truncated;
             self.parents.insert(child, output);
         }
-        // A truncated fan-out cannot tell a removed child from an unfetched one.
-        if stream.replace_by_parent && !truncated {
-            tx.send(Batch::Refreshed(inputs.keys))
+        if worklist && !truncated && !overflowed {
+            tx.send(Batch::Drained)
                 .await
                 .map_err(|_| RestError::Database)?;
         }
-        // The live cursor is held until every stream in the run finishes untruncated.
-        let candidate = if truncated { None } else { window.high };
+        // The live cursor is held until every stream in the run finishes untruncated. A
+        // resumed worklist skipped parents fetched by an earlier run from the old cursor,
+        // so this run's high-water mark does not cover them: keep the old cursor.
+        let candidate = if truncated || inputs.resumed {
+            None
+        } else {
+            window.high
+        };
         tx.send(Batch::Commit(saved))
             .await
             .map_err(|_| RestError::Database)?;
-        Ok((window.pages.into(), truncated, candidate))
+        Ok((window.pages, truncated, candidate, inputs.resumed))
     }
 }
 
@@ -602,7 +758,8 @@ impl RestSourceExecutor {
         let start = Instant::now();
         identifier(dataset_name)?;
         // Refuse an unsafe backfill before resolving credentials or sending any request.
-        if options.backfill_window.is_some() {
+        let backfill_window = options.effective_backfill()?;
+        if backfill_window.is_some() {
             Self::validate_backfill_spec(spec)?;
         }
         let source = ResolvedSource::new(spec, env, options)?;
@@ -610,12 +767,30 @@ impl RestSourceExecutor {
         let mut session = Session::new(&source, options)?;
         let path = db_path.to_owned();
         let dataset = dataset_name.to_owned();
-        let mut db = tokio::task::spawn_blocking(move || loader::open(&path, &dataset))
-            .await
-            .map_err(|_| RestError::Database)??;
+        // Every child reads its durable keys: its own worklist, plus keys an ancestor
+        // queued from parents it completed in an earlier, interrupted run.
+        let children: Vec<String> = spec
+            .streams
+            .iter()
+            .filter(|s| s.parent_stream.is_some())
+            .map(|s| s.name.clone())
+            .collect();
+        let (mut db, worklists) = tokio::task::spawn_blocking(move || {
+            let db = loader::open(&path, &dataset)?;
+            let mut worklists = BTreeMap::new();
+            for name in children {
+                let list = loader::worklist(&db, &dataset, &name)?;
+                worklists.insert(name, list);
+            }
+            Ok::<_, RestError>((db, worklists))
+        })
+        .await
+        .map_err(|_| RestError::Database)??;
+        session.worklists = worklists;
         let mut streams = Vec::new();
-        let selected = selected_streams(spec, options.backfill_window)?;
+        let selected = selected_streams(spec, backfill_window)?;
         let mut deferred = BTreeMap::new();
+        let mut any_resumed = false;
         for &stream in &selected {
             let requests = session.http.requests_made;
             let (tx, rx) = mpsc::channel(1);
@@ -623,16 +798,17 @@ impl RestSourceExecutor {
             let target = stream.clone();
             let v2 = spec.schema == SOURCE_SCHEMA_V2;
             let dataset = dataset_name.to_owned();
+            let legacy = options.legacy_erasure_key;
             let writer = tokio::task::spawn_blocking(move || {
                 let saved = loader::cursor(&db, &dataset, &target.name)?;
                 resume.send(saved).map_err(|_| RestError::Database)?;
-                let stats = loader::load(&mut db, &dataset, &target, rx, v2)?;
+                let stats = loader::load(&mut db, &dataset, &target, rx, v2, legacy)?;
                 Ok::<_, RestError>((db, stats))
             });
             let saved = cursor.await.map_err(|_| RestError::Database)?;
             let result = session.stream(stream, saved, tx).await;
             let loaded = writer.await.map_err(|_| RestError::Database)?;
-            let (pages_fetched, truncated, candidate) = match result {
+            let (pages_fetched, truncated, candidate, resumed) = match result {
                 Err(RestError::Database) => {
                     return Err(loaded.err().unwrap_or(RestError::Database));
                 }
@@ -640,6 +816,7 @@ impl RestSourceExecutor {
             };
             let (conn, (rows_loaded, bytes_written)) = loaded?;
             db = conn;
+            any_resumed |= resumed;
             if let Some(cursor) = candidate {
                 deferred.insert(stream.name.clone(), cursor);
             }
@@ -654,9 +831,24 @@ impl RestSourceExecutor {
         }
         // A truncated stream leaves a gap (and its ancestors must replay their keys), so no
         // cursor advances unless every stream in the run completed.
-        if streams.iter().any(|s| s.truncated) {
+        let complete = !streams.iter().any(|s| s.truncated);
+        // A resumed fan-out skipped parents an earlier run fetched from the old cursor, so
+        // a parent updated since then was not revisited: no ancestor cursor may move past it.
+        if !complete || any_resumed {
             deferred.clear();
         }
+        let outcome = match (options.preview, complete) {
+            (true, _) => LoadOutcome::Preview,
+            (false, true) => LoadOutcome::Complete,
+            (false, false) => LoadOutcome::Incomplete,
+        };
+        let keep: Vec<String> = source
+            .spec
+            .streams
+            .iter()
+            .filter(|s| uses_worklist(s))
+            .map(|s| s.name.clone())
+            .collect();
         for stream in &mut streams {
             stream.stream_name = session.auth.scrub(&stream.stream_name)
         }
@@ -665,9 +857,13 @@ impl RestSourceExecutor {
         let requests_made = session.http.requests_made;
         drop(session);
         let dataset = dataset_name.to_owned();
-        let backfill = options.backfill_window.is_some();
+        let backfill = backfill_window.is_some();
         let compat_views_applied = tokio::task::spawn_blocking(move || {
             let tx = db.transaction()?;
+            if complete {
+                let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
+                loader::prune_worklists(&tx, &dataset, &keep)?;
+            }
             for (name, cursor) in deferred {
                 if backfill {
                     let stream = source.spec.streams.iter().find(|s| s.name == name);
@@ -702,8 +898,109 @@ impl RestSourceExecutor {
             wall_ms: start.elapsed().as_millis() as u64,
             streams,
             compat_views_applied,
+            outcome,
         })
     }
+
+    /// Unfinished durable worklist parents left in `db_path` by an interrupted or
+    /// truncated run. Checkpoints the database; a missing file holds none.
+    pub fn pending_parent_count(db_path: &Path, dataset_name: &str) -> Result<u64> {
+        identifier(dataset_name)?;
+        loader::pending_parent_count(db_path, dataset_name)
+    }
+
+    /// Whether `db_path` holds any durable fan-out progress: a worklist row of any stream,
+    /// completed or pending. A parent cap can leave every queued parent completed while
+    /// more were never queued, so zero pending parents does not mean drained; only a run
+    /// that completes drops the worklist. Checkpoints the database; a missing file holds
+    /// none.
+    pub fn has_resume_progress(db_path: &Path, dataset_name: &str) -> Result<bool> {
+        identifier(dataset_name)?;
+        loader::has_worklist_rows(db_path, dataset_name)
+    }
+
+    /// Delete every held `backfill:<stream>` cursor without promoting it, for example when
+    /// the account or spec the backfill ran under changed. Checkpoints and closes the
+    /// database. Returns the number of held cursors removed; a missing file holds none.
+    pub fn clear_held_backfill_cursors(db_path: &Path, dataset_name: &str) -> Result<usize> {
+        identifier(dataset_name)?;
+        if !db_path.is_file() {
+            return Ok(0);
+        }
+        let db = loader::open(db_path, dataset_name)?;
+        let removed = db.execute(
+            &format!(
+                "DELETE FROM {} WHERE starts_with(stream_name, ?)",
+                state_table(&db, dataset_name)?
+            ),
+            [BACKFILL_STATE_PREFIX],
+        )?;
+        db.execute_batch("CHECKPOINT;")?;
+        db.close().map_err(|_| RestError::Database)?;
+        Ok(removed)
+    }
+}
+
+/// Reserved `_archway_rest_state` rows holding a database's own provenance
+/// (`meta:account_id`, `meta:spec_sha256`). Stream names are identifiers, so the prefix
+/// never collides with a stream, and the state table is excluded from exports and schema
+/// drift.
+pub const SYNC_META_PREFIX: &str = "meta:";
+
+impl RestSourceExecutor {
+    /// The provenance value `key` (`account_id`, `spec_sha256`) a database records about
+    /// itself. Read-only: never writes or checkpoints `db_path`; a missing database,
+    /// table or row records nothing.
+    pub fn recorded_meta(db_path: &Path, dataset_name: &str, key: &str) -> Result<Option<String>> {
+        identifier(dataset_name)?;
+        loader::state_value(db_path, dataset_name, &format!("{SYNC_META_PREFIX}{key}"))
+    }
+
+    /// Record provenance values (`(key, value)`) inside the database, then checkpoint
+    /// and close it.
+    pub fn stamp_meta(db_path: &Path, dataset_name: &str, entries: &[(&str, &str)]) -> Result<()> {
+        identifier(dataset_name)?;
+        let keys: Vec<String> = entries
+            .iter()
+            .map(|(k, _)| format!("{SYNC_META_PREFIX}{k}"))
+            .collect();
+        let rows: Vec<(&str, &str)> = keys
+            .iter()
+            .zip(entries)
+            .map(|(k, (_, v))| (k.as_str(), *v))
+            .collect();
+        loader::set_state_values(db_path, dataset_name, &rows)
+    }
+
+    /// Merge every committed WAL frame of an existing database into its main file and
+    /// close it, so the file alone holds all of its committed data. Creates nothing.
+    pub fn checkpoint(db_path: &Path) -> Result<()> {
+        loader::force_checkpoint(db_path)
+    }
+
+    /// Create an empty database at `fresh` for `dataset_name` that keeps only the erasure
+    /// registry of `source` (salted digests and legacy receipts, never raw IDs), so a
+    /// database rebuilt for another account starts without any business row or cursor
+    /// yet never forgets an erasure. `source` is opened read-only.
+    pub fn seed_fresh(source: &Path, fresh: &Path, dataset_name: &str) -> Result<()> {
+        identifier(dataset_name)?;
+        loader::seed_fresh(source, fresh, dataset_name)
+    }
+}
+
+/// Fan-out children that keep a durable worklist and commit every
+/// [`loader::WORKLIST_COMMIT_EVERY`] parents. Only `merge` and `insert_only` writes are
+/// safe to commit part-way: `merge` replaces by key (and a `replace_by_parent` child
+/// replaces each completed parent's children atomically), `insert_only` skips existing
+/// rows. A `replace` child deletes the whole table on every commit and a report window
+/// replaces as a whole, so both must load in one transaction.
+fn uses_worklist(stream: &RestStreamSpec) -> bool {
+    stream.parent_stream.is_some()
+        && stream.replace_window.is_none()
+        && matches!(
+            stream.write_disposition,
+            WriteDisposition::Merge | WriteDisposition::InsertOnly
+        )
 }
 
 impl RestSourceExecutor {
@@ -938,12 +1235,12 @@ fn upsert_cursor(db: &duckdb::Connection, state: &str, stream: &str, cursor: &st
 /// or bisected, so any other disposition is refused.
 fn selected_streams(
     spec: &RestSourceSpec,
-    window: Option<DateWindow>,
+    window: Option<BackfillInterval>,
 ) -> Result<Vec<&RestStreamSpec>> {
     let Some(window) = window else {
         return Ok(spec.streams.iter().collect());
     };
-    if window.start > window.end {
+    if window.start >= window.end {
         return Err(RestError::Invalid("backfill window start after end"));
     }
     backfill_streams(spec)
