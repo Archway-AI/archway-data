@@ -1,5 +1,5 @@
-//! The setup server owns one project directory. Only source-declared settings
-//! cross from its local .env file into a probe or sync.
+//! The setup server owns one project directory. Only declared source settings
+//! and the optional order count cross from its local .env file into a run.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -10,7 +10,9 @@ use archway_data_core::{
     atomic_write_0600, is_forbidden_env_var, is_valid_env_var_name, read_regular_file_bounded,
     refuse_symlink_components, scrub_str, secret_variants,
 };
-use archway_data_engine::run_reconcile;
+use archway_data_engine::{
+    ReconcileCategory, ReconcileReference, SHOPIFY_ORDERS_COUNT, run_reconcile,
+};
 use archway_data_ledger::{LedgerError, SyncLedger, SyncRun};
 use archway_data_manifest::{StoreManifest, load_manifest};
 use archway_data_ops::{ConnectOptions, NativeSpec, connect_check};
@@ -119,6 +121,12 @@ impl CliSetupService {
             allowed.extend(spec.all_env_names().into_iter().map(str::to_owned));
             required.extend(spec.required_env_names().into_iter().map(str::to_owned));
         }
+        if manifest.reconcile.enabled
+            && manifest.reconcile.reference_kind.as_deref() == Some("duckdb")
+            && manifest.reconcile.reference_env == [SHOPIFY_ORDERS_COUNT]
+        {
+            allowed.insert(SHOPIFY_ORDERS_COUNT.into());
+        }
         let env = read_env(&self.dir.join(".env"))?;
         Ok(Project {
             manifest,
@@ -161,8 +169,11 @@ impl Project {
     fn scrub(&self, result: Result<Value, String>) -> Result<Value, String> {
         let secrets: Vec<_> = self
             .env
-            .values()
-            .flat_map(|value| {
+            .iter()
+            .filter(|(key, value)| {
+                key.as_str() != SHOPIFY_ORDERS_COUNT || value.parse::<u64>().is_err()
+            })
+            .flat_map(|(_, value)| {
                 let mut variants = secret_variants(value);
                 variants.insert(value.clone());
                 variants
@@ -222,12 +233,12 @@ fn native_catalog() -> Value {
         .map(|pack| {
             let spec = builtin_pack(&pack.name).expect("registered native pack");
             let required = spec.required_env_names();
-            let optional: Vec<_> = spec
+            let mut optional: Vec<_> = spec
                 .all_env_names()
                 .into_iter()
                 .filter(|key| !required.contains(key))
                 .collect();
-            let vars: BTreeMap<_, _> = spec
+            let mut vars: BTreeMap<_, _> = spec
                 .vars
                 .iter()
                 .filter(|(_, var)| !var.secret)
@@ -242,11 +253,17 @@ fn native_catalog() -> Value {
                         _ => name,
                     };
                     (
-                        &var.env,
+                        var.env.as_str(),
                         json!({"description": description, "example": var.example}),
                     )
                 })
                 .collect();
+            if pack.name == "shopify" {
+                optional.push(SHOPIFY_ORDERS_COUNT);
+                vars.insert(SHOPIFY_ORDERS_COUNT, json!({
+                    "description": "Exact Shopify ordersCount for the same shop and time range. Refresh before each sync. Leave unset to check only local data."
+                }));
+            }
             json!({"name": pack.name, "stream_count": pack.streams.len(),
                 "required_env": required, "optional_env": optional, "vars": vars})
         })
@@ -323,9 +340,10 @@ impl SetupService for CliSetupService {
                 || is_forbidden_env_var(key)
                 || !project.allowed.contains(key)
             {
-                return Err(
-                    "Only variables declared by this project's sources can be saved.".into(),
-                );
+                return Err("Only variables declared by this project can be saved.".into());
+            }
+            if key == SHOPIFY_ORDERS_COUNT && !value.is_empty() && value.parse::<u64>().is_err() {
+                return Err("Enter a non-negative whole number for Shopify ordersCount.".into());
             }
             if value.contains(['\0', '\r', '\n']) {
                 return Err("Settings must be single-line values without NUL characters.".into());
@@ -371,7 +389,8 @@ impl SetupService for CliSetupService {
                 .map(|row| {
                     json!({
                         "name": row["name"], "ok": row["probe"]["ok"] == true,
-                        "missing_env": row["missing_env"], "error": row["probe"]["error"]
+                        "missing_env": row["missing_env"], "error": row["probe"]["error"],
+                        "missing_scopes": row["probe"]["missing_scopes"]
                     })
                 })
                 .collect();
@@ -391,17 +410,28 @@ impl SetupService for CliSetupService {
             .map_err(|e| e.message)?;
             let mut parity = "disabled";
             let mut checks = HashMap::new();
+            let mut issues = Vec::new();
+            let mut local_count_only = false;
             if manifest.reconcile.enabled {
-                let ledger = SyncLedger::open(&manifest.state_root)
-                    .map_err(|_| "Cannot open the project ledger.")?;
-                match run_reconcile(manifest, env, Some(&ledger), None) {
+                let result = SyncLedger::open(&manifest.state_root)
+                    .map_err(archway_data_engine::EngineError::from)
+                    .and_then(|ledger| run_reconcile(manifest, env, Some(&ledger), None));
+                match result {
                     Ok(receipt) => {
                         parity = receipt.status;
                         for check in receipt.checks {
-                            let status = checks.entry(check.connector).or_insert("ok");
-                            if check.status == "error" || *status == "ok" {
-                                *status = check.status;
+                            local_count_only |= check.category == ReconcileCategory::ExtractionCompleteness
+                                && check.reference == ReconcileReference::Local;
+                            if check.status != "ok" {
+                                issues.push(json!(check));
                             }
+                            let status = checks.entry(check.connector).or_insert("ok");
+                            *status = match (*status, check.status) {
+                                ("error", _) | (_, "error") => "error",
+                                ("mismatch", _) | (_, "mismatch") => "mismatch",
+                                ("unverified", _) | (_, "unverified_empty") => "unverified",
+                                _ => "ok",
+                            };
                         }
                     }
                     Err(_) => parity = "error",
@@ -425,7 +455,8 @@ impl SetupService for CliSetupService {
                     "parity": checks.get(name).copied().unwrap_or(fallback)
                 })
             }).collect();
-            Ok(json!({"status": sync["status"], "connectors": rows, "parity": parity,
+            Ok(json!({"status": sync["status"], "connectors": rows, "parity": parity, "parity_issues": issues,
+                "local_count_only": local_count_only,
                 "wall_ms": millis(sync["total_wall_seconds"].as_f64().unwrap_or_default())}))
         })
     }

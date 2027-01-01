@@ -124,7 +124,7 @@ impl Order {
             "totalPriceSet":money(self.total()),"currentTotalPriceSet":money(self.total()-self.refund),
             "currentSubtotalPriceSet":money(self.subtotal-self.refund),
             "currentTotalDiscountsSet":money(self.discount),"currentTotalTaxSet":money(0),
-            "sourceName":"web","test":false,"confirmed":true,"tags":["online"],
+            "sourceName":"web","test":false,"taxesIncluded":false,"confirmed":true,"tags":["online"],
             "discountCodes":if self.discount > 0 {vec!["WELCOME10"]} else {vec![]},
             "transactions":transactions,"fulfillments":[{"id":format!("gid://shopify/Fulfillment/{id}"),
                 "status":"SUCCESS","displayStatus":"DELIVERED","createdAt":created,"updatedAt":updated,
@@ -160,7 +160,8 @@ impl Order {
         let date = timestamp(self.day + 1);
         json!([{
             "id":format!("gid://shopify/Refund/{id}"),"createdAt":date,"processedAt":date,
-            "totalRefundedSet":money(self.refund)
+            "totalRefundedSet":money(self.refund),
+            "orderAdjustments":{"nodes":[], "pageInfo":{"hasNextPage":false}}
         }])
     }
 }

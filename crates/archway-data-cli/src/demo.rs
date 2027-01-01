@@ -14,7 +14,7 @@ use archway_data_engine::{read_integer_totals, run_reconcile};
 use archway_data_ledger::SyncLedger;
 use archway_data_manifest::StoreManifest;
 use archway_data_ops::{HealthOptions, run_doctor};
-use archway_data_rest::resolve_bundle;
+use archway_data_rest::{resolve_bundle, shopify_demo_sales_sql, shopify_reconcile};
 use serde_json::{Value, json};
 
 use crate::{
@@ -99,73 +99,15 @@ fn prepare(dir: &Path, force: bool) -> Result<PathBuf, CliError> {
     Ok(root)
 }
 
-const SALES: &str = "
-WITH usd_orders AS (
-    SELECT id, subtotal_price, total_discounts FROM src_shopify.orders WHERE currency = 'USD'
-), usd_refunds AS (
-    SELECT id, total_refunded FROM src_shopify.refunds WHERE order_id IN (SELECT id FROM usd_orders)
-), returned_lines AS (
-    SELECT coalesce(sum(subtotal), 0) AS merchandise, coalesce(sum(total_tax), 0) AS tax
-    FROM src_shopify.order_line_refunds WHERE refund_id IN (SELECT id FROM usd_refunds)
-), returned_shipping AS (
-    SELECT coalesce(sum(subtotal), 0) AS shipping, coalesce(sum(total_tax), 0) AS tax
-    FROM src_shopify.refund_shipping_lines WHERE refund_id IN (SELECT id FROM usd_refunds)
-), adjustments AS (
-    SELECT amount,
-           CASE WHEN lower(reason) = 'refund_discrepancy' THEN -tax_amount
-                ELSE tax_amount END AS tax_amount,
-           CASE WHEN lower(reason) LIKE '%tax%' THEN 'tax'
-                WHEN lower(reason) LIKE '%shipping%' THEN 'shipping'
-                ELSE 'merchandise' END AS category
-    FROM src_shopify.order_adjustments WHERE refund_id IN (SELECT id FROM usd_refunds)
-), adjusted AS (
-    SELECT coalesce(sum(CASE WHEN category = 'merchandise' THEN amount END), 0) AS merchandise,
-           coalesce(sum(CASE WHEN category = 'shipping' THEN amount END), 0) AS shipping,
-           coalesce(sum(CASE WHEN category = 'tax' THEN coalesce(nullif(tax_amount, 0), amount)
-                             ELSE tax_amount END), 0) AS tax
-    FROM adjustments
-), totals AS (
-    SELECT count(*) AS orders, coalesce(sum(total_discounts), 0) AS discounts,
-           coalesce(sum(subtotal_price), 0) AS subtotal,
-           (SELECT coalesce(sum(price * quantity), 0) FROM src_shopify.order_line_items
-            WHERE order_id IN (SELECT id FROM usd_orders)) AS gross_sales,
-           (SELECT coalesce(sum(total_refunded), 0) FROM usd_refunds) AS total_refunded
-    FROM usd_orders
-)
-SELECT totals.*, CAST(l.merchandise + a.merchandise AS DECIMAL(18,4)) AS merchandise_returns,
-       CAST(s.shipping + a.shipping AS DECIMAL(18,4)) AS shipping_refunds,
-       CAST(l.tax + s.tax + a.tax AS DECIMAL(18,4)) AS tax_refunds,
-       CAST(gross_sales - discounts - merchandise_returns AS DECIMAL(18,4)) AS net_sales
-FROM totals CROSS JOIN returned_lines AS l CROSS JOIN returned_shipping AS s CROSS JOIN adjusted AS a
-";
-
 fn parity_checks() -> Value {
-    let sales = SALES.replace('\n', " ");
-    json!({
-        "enabled": true, "reference_kind": "duckdb", "reference_env": [],
-        "checks": [
-            {
-                "name": "shopify_orders_line_parity", "connector": "shopify", "kind": "row_count_parity",
-                "duckdb_sql": "SELECT count(*) FROM src_shopify.orders",
-                "reference_sql": "SELECT count(DISTINCT order_id) FROM src_shopify.order_line_items"
-            },
-            {
-                "name": "shopify_gross_sales_parity", "connector": "shopify", "kind": "money_parity", "tolerance": 0.01,
-                "duckdb_sql": format!("SELECT gross_sales FROM ({sales}) AS sales"),
-                "reference_sql": "SELECT coalesce(sum(subtotal_price + total_discounts), 0) FROM src_shopify.orders WHERE currency = 'USD'"
-            },
-            {
-                "name": "shopify_net_sales_parity", "connector": "shopify", "kind": "money_parity", "tolerance": 0.01,
-                "duckdb_sql": format!("SELECT net_sales FROM ({sales}) AS sales"),
-                "reference_sql": "SELECT coalesce(sum(current_subtotal_price), 0) FROM src_shopify.orders WHERE currency = 'USD'"
-            },
-            {
-                "name": "meta_ads_spend_parity", "connector": "meta_ads", "kind": "money_parity", "tolerance": 0.01,
-                "duckdb_sql": "SELECT sum(spend) FROM src_meta_ads.insights",
-                "reference_sql": format!("SELECT {} * 0.01", fixtures::META_SPEND_CENTS)
-            }
-        ]
-    })
+    let mut checks = shopify_reconcile();
+    checks["reference_env"] = json!([]);
+    checks["checks"].as_array_mut().unwrap().push(json!({
+        "name": "meta_ads_spend_parity", "connector": "meta_ads", "kind": "money_parity", "tolerance": 0.01,
+        "duckdb_sql": "SELECT sum(spend) FROM src_meta_ads.insights",
+        "reference_sql": format!("SELECT {} * 0.01", fixtures::META_SPEND_CENTS)
+    }));
+    checks
 }
 
 fn sync(root: &Path) -> Result<(StoreManifest, Value), CliError> {
@@ -207,8 +149,11 @@ fn sync(root: &Path) -> Result<(StoreManifest, Value), CliError> {
                 "destination": {"kind": "parquet_lake", "base_uri": uri, "compression": "snappy"}}]
         }));
     }
-    atomic_write_0600(&root.join("sources/shopify/sales.sql"), SALES.as_bytes())
-        .map_err(cli_error)?;
+    atomic_write_0600(
+        &root.join("sources/shopify/sales.sql"),
+        shopify_demo_sales_sql().as_bytes(),
+    )
+    .map_err(cli_error)?;
     let manifest_path = root.join(MANIFEST);
     let doc = json!({
         "schema": "archway.sync-manifest/2", "merchant_id": "northwind-goods", "store_timezone": "UTC",
@@ -281,7 +226,7 @@ fn commerce(manifest: &StoreManifest) -> Result<Value, CliError> {
                 CAST(subtotal * 10000 AS BIGINT), CAST(total_refunded * 10000 AS BIGINT),
                 CAST(merchandise_returns * 10000 AS BIGINT), CAST(shipping_refunds * 10000 AS BIGINT),
                 CAST(tax_refunds * 10000 AS BIGINT), CAST(net_sales * 10000 AS BIGINT)
-         FROM ({SALES}) AS sales"
+         FROM ({}) AS sales", shopify_demo_sales_sql()
     );
     const META: &str =
         "SELECT (SELECT CAST(sum(spend) * 100 AS BIGINT) FROM src_meta_ads.insights),

@@ -18,6 +18,7 @@ union all
 -- The demo reports ratios of monthly totals, not averages of daily ratios.
 select null
 from daily
+where currency = 'USD'
 having count(*) <> 30
     or sum(net_sales) is distinct from 1639.00
     or sum(meta_ads_spend) is distinct from 191.25
@@ -30,3 +31,7 @@ having count(*) <> 30
     or sum(total_ad_spend) is distinct from 350.31
     or decimal_division(sum(attributed_ad_revenue)::decimal(36,4), sum(total_ad_spend), 2) is distinct from 3.86
     or decimal_division(sum(net_sales)::decimal(36,4), sum(total_ad_spend), 2) is distinct from 4.68
+
+union all
+
+select event_date from daily group by event_date, currency having count(*) > 1

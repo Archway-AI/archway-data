@@ -1,4 +1,4 @@
-//! Parented exports spool the full byte-bounded download before applying
+//! Parented and counted exports spool the full byte-bounded download before applying
 //! `max_records` to roots. A child of an early root can appear on the last line.
 
 use std::{
@@ -36,8 +36,8 @@ struct Record<'a> {
     children: Vec<usize>,
 }
 
-struct Spool<'a> {
-    parent_key: &'a str,
+pub(super) struct Spool<'a> {
+    parent_key: Option<&'a str>,
     tables: &'a [ChildTableSpec],
     file: BufWriter<File>,
     offset: u64,
@@ -51,7 +51,11 @@ struct Spool<'a> {
 }
 
 impl<'a> Spool<'a> {
-    fn new(parent_key: &'a str, tables: &'a [ChildTableSpec], max_bytes: usize) -> Result<Self> {
+    fn new(
+        parent_key: Option<&'a str>,
+        tables: &'a [ChildTableSpec],
+        max_bytes: usize,
+    ) -> Result<Self> {
         Ok(Self {
             parent_key,
             tables,
@@ -79,7 +83,9 @@ impl<'a> Spool<'a> {
         if !row.is_object() {
             return Err(Response("expected record objects"));
         }
-        let parent = field(&row, self.parent_key, true)
+        let parent = self
+            .parent_key
+            .and_then(|key| field(&row, key, true))
             .map(|value| id(value).ok_or(Response("invalid NDJSON parent ID")))
             .transpose()?;
         let path = if parent.is_some() {
@@ -91,7 +97,7 @@ impl<'a> Spool<'a> {
             None
         };
 
-        let record_id = row.get("id").and_then(id);
+        let record_id = self.parent_key.and_then(|_| row.get("id")).and_then(id);
         let index_bytes = RECORD_INDEX_BYTES
             + parent.as_ref().map_or(0, String::len)
             + record_id.as_ref().map_or(0, String::len);
@@ -121,11 +127,12 @@ impl<'a> Spool<'a> {
         Ok(())
     }
 
-    async fn emit(
+    pub(super) async fn emit(
         mut self,
         max_records: Option<u64>,
         reply: &mut Reply,
         mut emit: impl AsyncFnMut(Vec<Value>) -> Result<()>,
+        mut enrich: impl AsyncFnMut(&mut Value, usize) -> Result<usize>,
     ) -> Result<()> {
         let mut roots = Vec::new();
         for (index, parent) in self.parents.into_iter().enumerate() {
@@ -164,9 +171,14 @@ impl<'a> Spool<'a> {
                 emit(std::mem::take(&mut reply.records)).await?;
                 batch_weight = 0;
             }
-            let root = assemble(&self.records, index, &file, &mut buffer, self.tables)?;
+            let mut root = assemble(&self.records, index, &file, &mut buffer, self.tables)?;
+            let added = enrich(&mut root, MAX_BATCH_WEIGHT - weight).await?;
+            if batch_weight + weight + added > MAX_BATCH_WEIGHT {
+                emit(std::mem::take(&mut reply.records)).await?;
+                batch_weight = 0;
+            }
             reply.records.push(root);
-            batch_weight += weight;
+            batch_weight += weight + added;
         }
         Ok(())
     }
@@ -180,7 +192,7 @@ fn id(value: &Value) -> Option<String> {
 // String contents are charged separately via the line length.
 const NODE_WEIGHT: usize = 4 * size_of::<(String, Value, usize)>();
 
-fn node_weight(row: &Value) -> usize {
+pub(super) fn node_weight(row: &Value) -> usize {
     NODE_WEIGHT
         + match row {
             Value::Array(array) => array.iter().map(node_weight).sum(),
@@ -280,15 +292,28 @@ fn array<'a>(mut value: &'a mut Value, path: &str) -> Result<&'a mut Vec<Value>>
     value.as_array_mut().ok_or_else(invalid)
 }
 
-pub(super) async fn read(
+pub(super) async fn read<'a>(
     mut download: Download,
-    stream: &RestStreamSpec,
-    parent_id: Option<&str>,
+    stream: &'a RestStreamSpec,
+    counts: super::Counts,
     mut emit: impl AsyncFnMut(Vec<Value>) -> Result<()>,
-) -> Result<Reply> {
-    let mut spool = parent_id
-        .map(|key| Spool::new(key, &stream.child_tables, download.remaining_bytes()))
-        .transpose()?;
+) -> Result<(Reply, Option<Spool<'a>>)> {
+    let parent = stream
+        .async_job
+        .as_ref()
+        .and_then(|job| job.ndjson_parent_id_field.as_deref());
+    // Counts must be checked before the first batch can reach a checkpoint.
+    let mut spool = match parent {
+        Some(key) => Some(Spool::new(
+            Some(key),
+            &stream.child_tables,
+            download.remaining_bytes(),
+        )?),
+        None if counts != super::Counts::default() => {
+            Some(Spool::new(None, &[], download.remaining_bytes())?)
+        }
+        None => None,
+    };
     let mut reply = Reply::extract(Default::default(), Value::Array(vec![]), "", true)?;
     let mut line = Vec::new();
     let mut emitted = 0u64;
@@ -324,7 +349,7 @@ pub(super) async fn read(
                     if stream.max_records == Some(count) {
                         reply.truncated =
                             parts.next().is_some() || (chunk.is_some() && !download.at_known_end());
-                        return Ok(reply);
+                        return Ok((reply, None));
                     }
                     if reply.records.len() == BATCH_SIZE {
                         emit(std::mem::take(&mut reply.records)).await?;
@@ -338,8 +363,9 @@ pub(super) async fn read(
             break;
         }
     }
-    if let Some(spool) = spool {
-        spool.emit(stream.max_records, &mut reply, emit).await?;
+    if let Some(spool) = &spool {
+        let roots = spool.parents.iter().filter(|p| p.is_none()).count();
+        counts.verify(spool.records.len() as u64, roots as u64)?;
     }
-    Ok(reply)
+    Ok((reply, spool))
 }

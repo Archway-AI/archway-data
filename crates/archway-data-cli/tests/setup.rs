@@ -142,6 +142,12 @@ fn catalog_and_initialization_match_the_native_project() {
         }
     }
     let shopify = packs.iter().find(|p| p["name"] == "shopify").unwrap();
+    assert!(
+        shopify["optional_env"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("SHOPIFY_ORDERS_COUNT"))
+    );
     assert_eq!(
         shopify["vars"]["SHOPIFY_SHOP_DOMAIN"]["example"],
         "example-shop.myshopify.com"
@@ -251,10 +257,14 @@ fn env_is_atomic_scoped_private_and_never_returned() {
     let status = app.api("status", None);
     assert_eq!(
         status["env"],
-        json!({"SHOPIFY_ACCESS_TOKEN":true,"SHOPIFY_SHOP_DOMAIN":true})
+        json!({"SHOPIFY_ACCESS_TOKEN":true,"SHOPIFY_SHOP_DOMAIN":true,"SHOPIFY_ORDERS_COUNT":false})
     );
     assert!(!status.to_string().contains(original));
     assert!(!status.to_string().contains("test-store"));
+    app.api("env", json!({"entries":{"SHOPIFY_ORDERS_COUNT":"12345"}}));
+    let status = app.api("status", None);
+    assert_eq!(status["env"]["SHOPIFY_ORDERS_COUNT"], true);
+    assert!(!status.to_string().contains("12345"));
     for short in ["key", "env"] {
         let response = app.api("env", json!({"entries":{"SHOPIFY_ACCESS_TOKEN":short}}));
         assert_eq!(response["saved_keys"], json!(["SHOPIFY_ACCESS_TOKEN"]));
@@ -290,11 +300,11 @@ fn probe_and_first_sync_use_saved_credentials_and_record_parity() {
     manifest["reconcile"] = json!({"enabled":true,"reference_kind":"duckdb","reference_env":[],
         "checks":[{"name":"repo_count","connector":"github","kind":"row_count_parity",
         "duckdb_sql":"SELECT count(*) FROM src_github.repositories","reference_sql":"SELECT 2"}]});
-    fs::write(path, manifest.to_string()).unwrap();
+    fs::write(&path, manifest.to_string()).unwrap();
 
     let fixture = "synthetic-'$#=value";
     let upstream = std::thread::spawn(move || {
-        for _ in 0..2 {
+        for _ in 0..5 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
             assert!(lines.next().unwrap().starts_with("GET /user/repos"));
@@ -310,19 +320,111 @@ fn probe_and_first_sync_use_saved_credentials_and_record_parity() {
     let selected = json!({"connectors":["github"]});
     let probe = app.api("probe", selected.clone());
     assert_eq!(probe["connectors"][0]["ok"], true);
-    let sync = app.api("sync", selected);
+    let sync = app.api("sync", selected.clone());
     for report in [&probe, &sync] {
         assert!(!report.to_string().contains(fixture));
         assert!(!report.to_string().contains("private-row"));
     }
     assert_eq!(sync["status"], "ok");
-    upstream.join().unwrap();
     let row = &sync["connectors"][0];
     assert_eq!(row["rows"], 2);
     assert!(row["wall_ms"].is_u64());
     assert_eq!(row["schema_status"], "clean");
     assert_eq!(row["parity"], "ok");
     assert_eq!(sync["parity"], "ok");
+    assert_eq!(sync["local_count_only"], true);
+    assert_eq!(sync["parity_issues"], json!([]));
     let latest = app.api("status", None);
     assert_eq!(latest["latest_sync"]["connectors_ok"], 1);
+    for (query, parity, issue, exit) in [
+        ("SELECT 3", "mismatch", "mismatch", 1),
+        ("SELECT missing", "error", "error", 2),
+        ("SELECT 0", "unverified", "unverified_empty", 2),
+    ] {
+        let check = &mut manifest["reconcile"]["checks"][0];
+        check["reference_sql"] = json!(query);
+        if parity == "unverified" {
+            check["duckdb_sql"] = json!("SELECT count(*) FROM src_github.repositories WHERE false");
+        }
+        fs::write(&path, manifest.to_string()).unwrap();
+        let report = app.api("sync", selected.clone());
+        assert_eq!(report["status"], "ok");
+        assert_eq!(report["connectors"][0]["status"], "ok");
+        assert_eq!(report["connectors"][0]["parity"], parity);
+        assert_eq!(report["parity"], parity);
+        let detail = &report["parity_issues"][0];
+        assert_eq!(detail["status"], issue);
+        assert_eq!(detail["category"], "extraction_completeness");
+        assert_eq!(detail["name"], "repo_count");
+        assert!(!report.to_string().contains("SELECT"));
+        let result = cli()
+            .args(["reconcile", "--manifest"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(exit));
+        let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(receipt["status"], parity);
+    }
+    upstream.join().unwrap();
+}
+
+#[test]
+fn generated_shopify_checks_use_the_provider_count_and_refund_adjustment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let app = Wizard::start(&root, &["setup"]);
+    app.api("init", json!({"merchant_id":"example","packs":["shopify"]}));
+    let manifest = root.join("store-manifest.json");
+    let raw = root.join("work/duckdb/shopify_raw.duckdb");
+    fs::create_dir_all(raw.parent().unwrap()).unwrap();
+    let execute = |sql| {
+        duckdb::Connection::open(&raw)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap()
+    };
+    execute(
+        r#"CREATE SCHEMA src_shopify;
+        CREATE TABLE src_shopify.orders AS SELECT 1 id, 'USD' currency, false test,
+            100.00 subtotal_price, 0.00 total_discounts, 62.00 current_subtotal_price;
+        CREATE TABLE src_shopify.order_line_items AS SELECT 1 order_id, 100.00 price, 1 quantity;
+        CREATE TABLE src_shopify.refunds AS SELECT 2 id, 1 order_id,
+            '{"orderAdjustments":{"nodes":[{"reason":"RETURN_FEE","amountSet":{"shopMoney":{"amount":"-2.00"}}}],"pageInfo":{"hasNextPage":false}}}' _archway_raw_json;
+        CREATE TABLE src_shopify.order_line_refunds AS SELECT 2 refund_id, 40.00 subtotal;"#,
+    );
+    let reconcile = |count: Option<&str>, exit| {
+        let mut cmd = cli();
+        if let Some(value) = count {
+            cmd.env("SHOPIFY_ORDERS_COUNT", value);
+        }
+        let output = cmd
+            .args(["reconcile", "--manifest"])
+            .arg(&manifest)
+            .output()
+            .unwrap();
+        let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{receipt}");
+        receipt
+    };
+    assert_eq!(reconcile(Some("1"), 0)["status"], "ok");
+    let missing = reconcile(Some("2"), 1);
+    let coverage = missing["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["category"] == "extraction_completeness")
+        .unwrap();
+    assert_eq!(coverage["reference"], "provider_count");
+    assert_eq!(coverage["status"], "mismatch");
+    execute(
+        "UPDATE src_shopify.refunds SET _archway_raw_json = replace(_archway_raw_json, 'false', 'true')",
+    );
+    assert_eq!(reconcile(Some("1"), 2)["status"], "error");
+    execute(
+        "DELETE FROM src_shopify.orders; DELETE FROM src_shopify.order_line_items;
+             DELETE FROM src_shopify.refunds; DELETE FROM src_shopify.order_line_refunds",
+    );
+    assert_eq!(reconcile(None, 2)["status"], "unverified");
+    assert_eq!(reconcile(Some("0"), 0)["status"], "ok");
 }

@@ -1,37 +1,26 @@
 {{ config(tags=['shopify_only']) }}
 
-with lines as (
-    select
-        order_id,
-        sum(price * quantity) as gross_sales,
-        count(*) as line_count
-    from {{ ref('stg_shopify_order_lines') }}
-    group by order_id
-),
-
-refunds as (
-    select
-        order_id,
-        sum(total_refunded) as amount,
-        sum(merchandise_returns) as merchandise_returns,
-        sum(shipping_refunds) as shipping_refunds,
-        sum(tax_refunds) as tax_refunds
-    from {{ ref('stg_shopify_refunds') }}
-    group by order_id
-)
-
+-- Lifetime summary per order. Use the event fact for period reporting.
 select
-    o.id as order_id,
+    e.order_id,
     o.created_at,
-    l.gross_sales,
-    o.discounts,
-    o.subtotal_price,
-    coalesce(r.amount, 0) as refunds,
-    coalesce(r.merchandise_returns, 0) as merchandise_returns,
-    coalesce(r.shipping_refunds, 0) as shipping_refunds,
-    coalesce(r.tax_refunds, 0) as tax_refunds,
-    l.gross_sales - o.discounts - coalesce(r.merchandise_returns, 0) as net_sales,
-    l.line_count
-from {{ ref('stg_shopify_orders') }} o
-left join lines l on o.id = l.order_id
-left join refunds r on o.id = r.order_id
+    e.currency,
+    sum(e.gross_sales) as gross_sales,
+    sum(e.discounts) as discounts,
+    sum(e.order_edit_adjustment) as order_edit_adjustment,
+    cast(sum(e.gross_sales - e.discounts) as decimal(18,4)) as subtotal_price,
+    sum(e.gift_card_sales) as gift_card_sales,
+    sum(e.gift_card_returns) as gift_card_returns,
+    sum(e.refunds) as refunds,
+    sum(e.merchandise_returns) as merchandise_returns,
+    sum(e.return_fees) as return_fees,
+    sum(e.shipping_refunds) as shipping_refunds,
+    sum(e.tax_refunds) as tax_refunds,
+    sum(e.refund_discrepancy) as refund_discrepancy,
+    sum(e.other_adjustments) as other_adjustments,
+    sum(e.net_sales) as net_sales,
+    sum(e.total_sales) as total_sales,
+    sum(e.line_count) as line_count
+from {{ ref('fct_shopify_financial_events') }} e
+join {{ ref('stg_shopify_orders') }} o on e.order_id = o.id
+group by e.order_id, o.created_at, e.currency
