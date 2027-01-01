@@ -12,3 +12,6 @@ __pycache__/
 .env.*
 *.env
 .DS_Store
+
+/examples/dbt_commerce_smoke/target/
+/examples/dbt_commerce_smoke/logs/

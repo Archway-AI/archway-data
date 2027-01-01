@@ -1,0 +1,12 @@
+name: dbt_commerce_smoke
+version: "1.0.0"
+profile: dbt_commerce_smoke
+model-paths: ["models"]
+test-paths: ["tests"]
+
+models:
+  dbt_commerce_smoke:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table
