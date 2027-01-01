@@ -1,4 +1,7 @@
-//! A PostgreSQL catalog for immutable DuckLake Parquet files.
+//! PostgreSQL catalog for the `ducklake` destination's Archway Parquet snapshots.
+//! The `archway-parquet-snapshot/1` format uses `ducklake_snapshots`, `ducklake_tables`,
+//! `ducklake_data_files` and `ducklake_schema_columns`. It does not implement the
+//! upstream DuckLake SQL catalog or support attachment by upstream readers.
 //! A transaction-scoped lock preserves global snapshot order, including first-use DDL.
 use crate::{LivePostgresTransport, PostgresLiveConfig, Result, postgres_live::classify};
 use archway_data_destinations::{

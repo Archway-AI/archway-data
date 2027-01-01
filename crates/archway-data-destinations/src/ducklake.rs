@@ -1,5 +1,9 @@
-//! DuckLake-style snapshotter: immutable content-addressed Parquet files plus a SQLite
-//! or PostgreSQL catalog committed in one transaction per publish.
+//! The `ducklake` destination writes Archway's versioned Parquet snapshot catalog
+//! (`archway-parquet-snapshot/1`) in SQLite or PostgreSQL. Each publish commits
+//! references to immutable, content-addressed Parquet files in one transaction.
+//! The upstream DuckLake SQL schema uses `ducklake_metadata`, `ducklake_snapshot`
+//! and `ducklake_data_file`. This catalog uses a different schema. Read snapshots
+//! with [`DuckLakeCatalog`]. Upstream DuckLake attachment is unsupported.
 //!
 //! Every table, file path, schema column, retirement and lookup is keyed by
 //! `(connector_name, table_name)`, so connectors sharing a table name in one catalog are
@@ -50,6 +54,8 @@ use crate::{
 
 /// Default catalog file name under `data_path`.
 pub const DUCKLAKE_CATALOG_FILENAME: &str = "ducklake_catalog.sqlite3";
+/// Format of the SQLite and PostgreSQL catalogs for the `ducklake` destination.
+pub const CATALOG_FORMAT: &str = "archway-parquet-snapshot/1";
 const CATALOG_VERSION: i64 = 1;
 
 const SCHEMA_SQL: &str = "
@@ -297,7 +303,7 @@ fn lock_catalog(
         .map_err(|_| DestinationError::Catalog("catalog transport unavailable".into()))
 }
 
-/// DuckLake destination with a SQLite or PostgreSQL catalog.
+/// Archway Parquet snapshots with a SQLite or PostgreSQL catalog.
 #[derive(Clone)]
 pub struct DuckLakeDestination {
     catalog_dsn_env: String,
@@ -497,6 +503,9 @@ impl DuckLakeDestination {
         };
         let mut new_bytes = 0u64;
         let mut receipt = DestinationPublishReceipt::new("ducklake", req, String::new());
+        receipt.warnings.push(format!(
+            "catalog_format: {CATALOG_FORMAT}. Upstream DuckLake ATTACH is unsupported."
+        ));
         for (table, file) in tables.iter().zip(&exported) {
             let rel = format!(
                 "data/{}/{}/{}.parquet",
@@ -877,7 +886,7 @@ enum CatalogRead<'a> {
     Postgres(&'a mut dyn DuckLakeCatalogTransport),
 }
 
-/// Read-only DuckLake catalog. Each SQLite read holds the catalog's shared lock (coordinating
+/// Read-only Archway snapshot catalog. Each SQLite read holds the catalog's shared lock (coordinating
 /// with writers, never creating the sidecar) and opens `file:…?mode=ro&immutable=1` (or a
 /// heap-only WAL index when a WAL file is present) with `query_only`, so inspection never
 /// writes a byte to the catalog, its WAL or its SHM.
