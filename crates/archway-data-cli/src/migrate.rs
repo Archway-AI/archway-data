@@ -603,7 +603,8 @@ mod assess {
     use std::collections::{BTreeMap, BTreeSet};
 
     use archway_data_rest::{
-        HttpMethod, ProjectPack, RestSourceSpec, RestStreamSpec, SOURCE_SCHEMA_V2, project_pack,
+        HttpMethod, PackCompatibility, ProjectPack, RestSourceSpec, RestStreamSpec,
+        SOURCE_SCHEMA_V2, pack_compatibility, project_pack,
     };
     use serde_json::{Value, json};
 
@@ -628,6 +629,8 @@ mod assess {
         /// `(schema, table)` pairs; the same table name in two schemas is two tables.
         enabled_pairs: BTreeSet<(String, String)>,
         excluded_pairs: BTreeSet<(String, String)>,
+        /// Fivetran sync mode of each enabled, named table.
+        enabled_modes: BTreeMap<(String, String), &'static str>,
         unnamed_enabled: usize,
         unnamed_excluded: usize,
         schemas_enabled: Vec<String>,
@@ -642,6 +645,11 @@ mod assess {
                 ("", Some(n)) => Some(n.to_owned()),
                 (schema, Some(n)) => identifier(schema).map(|s| format!("{s}.{n}")),
             };
+            let mode = match mode.map(str::to_ascii_uppercase).as_deref() {
+                Some("HISTORY") => "history",
+                Some("LIVE") => "live",
+                _ => "soft_delete",
+            };
             match (qualified, enabled) {
                 (Some(q), true) => {
                     if !self
@@ -651,6 +659,8 @@ mod assess {
                         return;
                     }
                     self.enabled.push(q);
+                    self.enabled_modes
+                        .insert((schema.to_owned(), name.to_owned()), mode);
                 }
                 (Some(q), false) => {
                     if !self
@@ -667,11 +677,6 @@ mod assess {
             if !enabled {
                 return;
             }
-            let mode = match mode.map(str::to_ascii_uppercase).as_deref() {
-                Some("HISTORY") => "history",
-                Some("LIVE") => "live",
-                _ => "soft_delete",
-            };
             *self.modes.entry(mode).or_default() += 1;
         }
 
@@ -855,7 +860,75 @@ mod assess {
         })
     }
 
-    const BACKFILL_NOTE: &str = "Windows that hit page or record caps bisect automatically down to one day. Use merge or insert_only dispositions while backfill is enabled.";
+    const BACKFILL_NOTE: &str = "Windows that hit a page, record or parent cap bisect automatically down to one day, and each half starts with a fresh budget. A child stream's page and record caps are one budget shared by every parent in the window, so a one-day window that still truncates needs higher caps. Use merge or insert_only dispositions while backfill is enabled.";
+
+    /// Per-table status of every enabled upstream table against the native pack.
+    #[derive(Default)]
+    struct TableMap {
+        supported: Vec<String>,
+        unsupported: Vec<String>,
+        history_gaps: Vec<Value>,
+        deletion_gaps: Vec<Value>,
+        statuses: BTreeMap<String, Value>,
+    }
+
+    fn map_tables(source: Source, connector: &str, tables: &Tables) -> TableMap {
+        let pack: Option<PackCompatibility> = match source {
+            Source::Rest(provider) => pack_compatibility(provider).ok(),
+            _ => None,
+        };
+        let mut out = TableMap::default();
+        for ((schema, name), &mode) in &tables.enabled_modes {
+            let qualified = if schema.is_empty() {
+                format!("{connector}.{name}")
+            } else {
+                format!("{schema}.{name}")
+            };
+            let mapped = pack.as_ref().and_then(|p| p.table(name));
+            let status = match (source, mapped) {
+                (Source::Rest(_), Some(_)) | (Source::Sql(_), _) => "supported",
+                (Source::Package(_), _) => "adapter_defined",
+                _ => "unsupported",
+            };
+            match status {
+                "supported" => out.supported.push(qualified.clone()),
+                "unsupported" => out.unsupported.push(qualified.clone()),
+                _ => {}
+            }
+            let mut entry = json!({"status": status, "fivetran_sync_mode": mode});
+            if let Some(t) = mapped {
+                let stream = t.derived_from.as_deref().map_or(t.table.as_str(), |view| {
+                    pack.as_ref()
+                        .and_then(|p| p.table(view))
+                        .map_or(view, |parent| parent.table.as_str())
+                });
+                entry["archway_table"] = json!(stream);
+                entry["compat_view"] = json!(t.compat_view);
+                entry["history_mode"] = json!(t.history_mode);
+                if mode == "history" && t.history_mode != "scd2" {
+                    let remedy = if t.history_mode == "scd2_available" {
+                        format!(
+                            "Generate the pack with the scd2_history profile, which sets write_disposition \"scd2\" on {stream}."
+                        )
+                    } else {
+                        format!(
+                            "No history profile covers {stream}. Set write_disposition \"scd2\" on that stream before cutover, or keep Fivetran for this table."
+                        )
+                    };
+                    out.history_gaps.push(json!({
+                        "table": qualified, "archway_table": stream, "remedy": remedy,
+                    }));
+                }
+                out.deletion_gaps.push(json!({
+                    "table": qualified,
+                    "fivetran_sync_mode": mode,
+                    "archway_delete_semantics": t.delete_semantics,
+                }));
+            }
+            out.statuses.insert(qualified, entry);
+        }
+        out
+    }
 
     pub(super) fn report(args: &Args) -> Result<Value> {
         let (doc, scrubbed) = document(args)?;
@@ -863,6 +936,7 @@ mod assess {
         let mut counts = BTreeMap::new();
         let mut connectors = Vec::new();
         let mut totals: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut blocking = Vec::new();
         for (i, item) in items.iter().enumerate() {
             let source = classify(&doc, item)?;
             let provider = source.provider();
@@ -886,6 +960,18 @@ mod assess {
                 _ => Vec::new(),
             };
             let tables = Tables::collect(item);
+            let map = map_tables(source, &name, &tables);
+            // A name that is not an identifier cannot be matched to any Archway table.
+            let unnamed_gap = if matches!(source, Source::Rest(_) | Source::Stub) {
+                tables.unnamed_enabled
+            } else {
+                0
+            };
+            blocking.extend(map.unsupported.iter().cloned());
+            *totals.entry("tables_supported").or_default() += map.supported.len();
+            *totals.entry("tables_unsupported").or_default() += map.unsupported.len() + unnamed_gap;
+            *totals.entry("unnamed_unmapped_tables").or_default() += unnamed_gap;
+            *totals.entry("history_mode_gaps").or_default() += map.history_gaps.len();
             let paused = item.get("paused").and_then(Value::as_bool).unwrap_or(false);
             *totals.entry(classification).or_default() += 1;
             *totals.entry("paused").or_default() += usize::from(paused);
@@ -904,6 +990,12 @@ mod assess {
                     "unnamed_excluded": tables.unnamed_excluded,
                 },
                 "fivetran_sync_modes": tables.modes,
+                "supported_tables": map.supported,
+                "unsupported_tables": map.unsupported,
+                "unnamed_unmapped_tables": unnamed_gap,
+                "history_mode_gaps": map.history_gaps,
+                "deletion_semantics_gaps": map.deletion_gaps,
+                "table_status": map.statuses,
                 "deletion_semantics": deletion_semantics(source),
                 "history_mode_recommendation": history(source, &tables),
                 "live_probe_recommendation": live_probe(source),
@@ -916,8 +1008,13 @@ mod assess {
             }));
         }
         let count = |key: &str| totals.get(key).copied().unwrap_or(0);
+        // Never "ready" while any enabled upstream table has no Archway table or view.
+        blocking.sort();
+        blocking.dedup();
         let readiness = if count("unsupported") > 0 {
             "needs_custom_sources"
+        } else if count("tables_unsupported") > 0 {
+            "blocked_missing_tables"
         } else if count("dlt_adapter") > 0 {
             "needs_python_adapters"
         } else {
@@ -937,6 +1034,7 @@ mod assess {
             "read_only": true,
             "files_written": 0,
             "readiness": readiness,
+            "blocking_gaps": blocking,
             "summary": {
                 "connectors": connectors.len(),
                 "native_rust": count("native_rust"),
@@ -946,6 +1044,10 @@ mod assess {
                 "tables_enabled": count("tables_enabled"),
                 "tables_excluded": count("tables_excluded"),
                 "history_mode_tables": count("history_mode_tables"),
+                "tables_supported": count("tables_supported"),
+                "tables_unsupported": count("tables_unsupported"),
+                "unnamed_unmapped_tables": count("unnamed_unmapped_tables"),
+                "history_mode_gaps": count("history_mode_gaps"),
             },
             "connectors": connectors,
             "cutover_checklist": checklist,
@@ -991,6 +1093,12 @@ mod assess {
                 n(&sum["tables_excluded"]),
                 n(&sum["history_mode_tables"])
             ),
+            format!(
+                "Table mapping: {} supported, {} unsupported; blocking: {}",
+                n(&sum["tables_supported"]),
+                n(&sum["tables_unsupported"]),
+                list(&report["blocking_gaps"])
+            ),
             String::new(),
         ];
         for c in report["connectors"].as_array().into_iter().flatten() {
@@ -1008,6 +1116,10 @@ mod assess {
             out.push(format!(
                 "  excluded tables: {}",
                 list(&c["tables"]["excluded"])
+            ));
+            out.push(format!(
+                "  unsupported tables: {}",
+                list(&c["unsupported_tables"])
             ));
             out.push(format!("  deletes: {}", s(&c["deletion_semantics"])));
             out.push(format!(

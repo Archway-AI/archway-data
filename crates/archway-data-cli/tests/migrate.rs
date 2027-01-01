@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -526,11 +527,15 @@ fn fivetran_assessment_is_read_only_and_classifies_every_provider() {
         (json!(true), json!(0))
     );
     assert_eq!(report["readiness"], "needs_custom_sources");
+    // Every named table maps; the free-text name cannot be matched and stays counted.
+    assert_eq!(report["blocking_gaps"], json!([]));
     assert_eq!(report["scrubbed_secret_fields"], 2);
     assert_eq!(
         report["summary"],
         json!({"connectors": 8, "native_rust": 6, "dlt_adapter": 1, "unsupported": 1,
-               "paused": 1, "tables_enabled": 6, "tables_excluded": 2, "history_mode_tables": 1})
+               "paused": 1, "tables_enabled": 6, "tables_excluded": 2, "history_mode_tables": 1,
+               "tables_supported": 5, "tables_unsupported": 1, "unnamed_unmapped_tables": 1,
+               "history_mode_gaps": 1})
     );
     let expected = [
         ("shopify", "native_rust", "rest_source"),
@@ -924,5 +929,164 @@ fn async_probe_history_and_cutover_guidance_follow_each_pack() {
     assert!(
         steps.contains("progress.completed equals progress.total"),
         "{steps}"
+    );
+}
+
+fn shopify_export(tables: &[(&str, &str)]) -> String {
+    let tables: serde_json::Map<String, Value> = tables
+        .iter()
+        .map(|&(name, mode)| (name.to_owned(), json!({"enabled": true, "sync_mode": mode})))
+        .collect();
+    json!({"data": {"items": [{"service": "shopify", "schema": "shopify",
+        "schemas": {"shopify": {"enabled": true, "tables": tables}}}]}})
+    .to_string()
+}
+
+#[test]
+fn assessment_is_ready_when_every_enabled_table_maps_to_the_pack() {
+    let input = shopify_export(&[
+        ("order", "SOFT_DELETE"),
+        ("order_line", "SOFT_DELETE"),
+        ("customer", "SOFT_DELETE"),
+        ("product", "SOFT_DELETE"),
+        ("refund", "SOFT_DELETE"),
+    ]);
+    let report = assess("export", &input);
+    assert_eq!(report["readiness"], "ready");
+    assert_eq!(report["blocking_gaps"], json!([]));
+    let shop = &report["connectors"][0];
+    assert_eq!(
+        shop["supported_tables"],
+        json!([
+            "shopify.customer",
+            "shopify.order",
+            "shopify.order_line",
+            "shopify.product",
+            "shopify.refund"
+        ])
+    );
+    assert_eq!(shop["unsupported_tables"], json!([]));
+    assert_eq!(shop["history_mode_gaps"], json!([]));
+    let status = &shop["table_status"]["shopify.order_line"];
+    assert_eq!(
+        (
+            &status["status"],
+            &status["archway_table"],
+            &status["compat_view"]
+        ),
+        (
+            &json!("supported"),
+            &json!("order_line_items"),
+            &json!("order_line")
+        )
+    );
+    // No view emits _fivetran_deleted, so every soft-delete table is a named deletion gap.
+    let deletions = shop["deletion_semantics_gaps"].as_array().unwrap();
+    assert_eq!(deletions.len(), 5);
+    assert!(
+        deletions
+            .iter()
+            .all(|g| g["fivetran_sync_mode"] == "soft_delete"
+                && !g["archway_delete_semantics"].as_str().unwrap().is_empty())
+    );
+    assert_eq!(report["summary"]["tables_supported"], 5);
+    assert_eq!(report["summary"]["tables_unsupported"], 0);
+}
+
+#[test]
+fn assessment_blocks_cutover_and_names_each_missing_table() {
+    let input = shopify_export(&[
+        ("order", "SOFT_DELETE"),
+        ("payout", "SOFT_DELETE"),
+        ("metafield", "SOFT_DELETE"),
+        ("order_tag", "SOFT_DELETE"),
+        ("customer", "HISTORY"),
+    ]);
+    let report = assess("export", &input);
+    assert_eq!(report["readiness"], "blocked_missing_tables");
+    assert_eq!(
+        report["blocking_gaps"],
+        json!(["shopify.metafield", "shopify.payout"])
+    );
+    let shop = &report["connectors"][0];
+    assert_eq!(
+        shop["unsupported_tables"],
+        json!(["shopify.metafield", "shopify.payout"])
+    );
+    assert_eq!(
+        shop["supported_tables"],
+        json!(["shopify.customer", "shopify.order", "shopify.order_tag"])
+    );
+    assert_eq!(
+        shop["table_status"]["shopify.payout"]["status"],
+        "unsupported"
+    );
+    // A derived array view maps to its parent stream.
+    assert_eq!(
+        shop["table_status"]["shopify.order_tag"]["archway_table"],
+        "orders"
+    );
+    let gaps = shop["history_mode_gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0]["table"], "shopify.customer");
+    assert_eq!(gaps[0]["archway_table"], "customers");
+    assert!(gaps[0]["remedy"].as_str().unwrap().contains("scd2"));
+    assert_eq!(report["summary"]["tables_unsupported"], 2);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::write(root.join("export"), &input).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_archway-data"))
+        .current_dir(&root)
+        .env_clear()
+        .args([
+            "migrate", "--from", "fivetran", "--input", "export", "--assess", "--format", "text",
+        ])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.starts_with("Migration readiness (fivetran): blocked_missing_tables"),
+        "{text}"
+    );
+    assert!(
+        text.contains("blocking: shopify.metafield, shopify.payout"),
+        "{text}"
+    );
+}
+
+#[test]
+fn assessment_uses_history_profiles_and_blocks_unmappable_names() {
+    let input = json!({"data": {"items": [
+        {"service": "stripe", "schemas": {"stripe": {"tables": {
+            "subscription_history": {"sync_mode": "HISTORY"},
+            "charge": {"sync_mode": "HISTORY"},
+            "Free text": {"enabled": true}}}}},
+        {"service": "postgres", "schemas": {"public": {"tables": {"orders": {}}}}}
+    ]}})
+    .to_string();
+    let report = assess("export", &input);
+    // An unnamed enabled table cannot be matched, so cutover stays blocked.
+    assert_eq!(report["readiness"], "blocked_missing_tables");
+    assert_eq!(report["summary"]["unnamed_unmapped_tables"], 1);
+    assert_eq!(report["blocking_gaps"], json!([]));
+    let stripe = &report["connectors"][0];
+    let gaps: BTreeMap<String, String> = stripe["history_mode_gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            (
+                g["table"].as_str().unwrap().to_owned(),
+                g["remedy"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert!(gaps["stripe.subscription_history"].contains("scd2_history profile"));
+    assert!(gaps["stripe.charge"].contains("No history profile covers charges"));
+    // SQL snapshots mirror their source tables.
+    assert_eq!(
+        report["connectors"][1]["supported_tables"],
+        json!(["public.orders"])
     );
 }

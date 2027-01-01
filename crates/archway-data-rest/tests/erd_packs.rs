@@ -682,7 +682,7 @@ fn commerce_lists_use_provider_limits_and_incremental_fields() {
                 assert_eq!(inc.cursor_param, "created[gte]");
                 assert_eq!(inc.cursor_location, CursorLocation::QueryParam);
                 assert_eq!(inc.cursor_format, CursorFormat::EpochSeconds);
-                assert_eq!(inc.lookback_seconds, 2_592_000);
+                assert_eq!(inc.lookback_seconds, 90 * 86_400);
             }
             _ => assert!(stream.incremental.is_none(), "{}", stream.name),
         }
@@ -732,7 +732,7 @@ async fn commerce_replays_send_lookbacks_and_join_typed_child_views() {
             "balance_transactions",
             "/v1/balance_transactions",
             "created[gte]",
-            "1733529600",
+            "1728345600",
             r#"SELECT count(*) FROM raw.balance_transactions t
                JOIN stripe_fivetran.fee f ON t.id=f.balance_transaction_id
                JOIN stripe_fivetran.balance_transaction b ON t.id=b.id
@@ -1108,7 +1108,7 @@ async fn reports_keep_both_item_categories_and_clear_an_empty_ads_account() {
             let daily = provider == "ga4" || stream.name.ends_with("_stats");
             assert_eq!(
                 stream.replace_window.as_ref().map(|w| w.lookback_days),
-                daily.then_some(28)
+                daily.then_some(29)
             );
         }
         spec.streams.retain(|s| s.name == name);
@@ -1222,4 +1222,307 @@ async fn stripe_replays_old_refunds_and_credit_notes_after_status_changes() {
             [],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
         assert_eq!(statuses, (refund.into(), credit.into()));
     }
+}
+
+// Google reports by the account or property's local date; the loader replaces by UTC date.
+// Model a local "today" one day behind UTC (UTC-8 before 08:00 UTC), equal to UTC, or one day
+// ahead (UTC+12 after 12:00 UTC) and check each window against the rows it deletes.
+async fn sync_report(
+    provider: &str,
+    spec: &RestSourceSpec,
+    path: &std::path::Path,
+    dates: Vec<chrono::NaiveDate>,
+    value: u32,
+) {
+    use axum::{Json, Router, routing::post};
+    let ga4 = provider == "ga4";
+    let rows: Vec<Value> = dates
+        .iter()
+        .map(|d| {
+            if ga4 {
+                let mut metrics = vec![json!({"value":"0"}); 9];
+                metrics[3] = json!({"value": value.to_string()});
+                json!({"dimensionValues":[{"value":d.format("%Y%m%d").to_string()}],"metricValues":metrics})
+            } else {
+                json!({"customer":{"id":"123"},"campaign":{"id":"20"},
+                    "segments":{"date":d.to_string(),"device":"DESKTOP","adNetworkType":"SEARCH"},
+                    "metrics":{"clicks":value.to_string()}})
+            }
+        })
+        .collect();
+    let page = if ga4 {
+        json!({"dimensionHeaders":[{"name":"date"}],"rows":rows,"rowCount":dates.len()})
+    } else {
+        json!({"results":rows})
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut spec = spec.clone();
+    spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(post(move || async move { Json(page) }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (var, id) = if ga4 {
+        ("GA4_PROPERTY_ID", "456")
+    } else {
+        ("GOOGLE_ADS_CUSTOMER_ID", "123")
+    };
+    RestSourceExecutor::sync(
+        &spec,
+        &std::collections::BTreeMap::from([(var.to_owned(), id.to_owned())]),
+        path,
+        provider,
+        ExecutionOptions {
+            allow_loopback_http: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn report_windows_never_delete_an_unrequested_local_day_in_any_time_zone() {
+    use chrono::{Days, NaiveDate, Utc};
+    let utc = Utc::now().date_naive();
+    let ago = |n: u64| utc - Days::new(n);
+    // (zone, local today minus UTC today)
+    let zones = [
+        ("UTC", 0i64),
+        ("UTC-8", -1),
+        ("UTC-8", 0),
+        ("UTC+12", 0),
+        ("UTC+12", 1),
+    ];
+    for (provider, stream, metric, requested_days, lookback) in [
+        ("google_ads", "campaign_stats", "clicks", 30u64, 29u64),
+        ("ga4", "property_daily_metrics", "sessions", 30, 29),
+    ] {
+        let pack = generate_erd_pack(provider).unwrap();
+        let mut spec = pack.spec;
+        spec.auth = AuthSpec::None;
+        spec.streams.retain(|s| s.name == stream);
+        let window = spec.streams[0].replace_window.as_ref().unwrap();
+        assert_eq!(u64::from(window.lookback_days), lookback);
+        let body = spec.streams[0].body.as_ref().unwrap().to_string();
+        assert!(
+            body.contains(if provider == "ga4" {
+                "\"startDate\":\"30daysAgo\",\"endDate\":\"yesterday\""
+            } else {
+                "segments.date DURING LAST_30_DAYS"
+            }),
+            "{body}"
+        );
+        for (zone, shift) in zones {
+            let local = if shift < 0 {
+                utc - Days::new(1)
+            } else {
+                utc + Days::new(shift as u64)
+            };
+            let requested: Vec<NaiveDate> =
+                (1..=requested_days).map(|n| local - Days::new(n)).collect();
+            // Local days 29 and 30 return zero metrics, so the provider omits them.
+            let omitted = [local - Days::new(29), local - Days::new(30)];
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().canonicalize().unwrap().join("window.duckdb");
+            // Earlier syncs left a row on every date from 40 UTC days ago through today.
+            let history: Vec<NaiveDate> = (0..=40).map(ago).collect();
+            sync_report(provider, &spec, &path, history.clone(), 1).await;
+            let returned: Vec<NaiveDate> = requested
+                .iter()
+                .copied()
+                .filter(|d| !omitted.contains(d))
+                .collect();
+            sync_report(provider, &spec, &path, returned.clone(), 2).await;
+            let db = duckdb::Connection::open(&path).unwrap();
+            let mut stmt = db
+                .prepare(&format!(
+                    "SELECT date::VARCHAR, {metric} FROM {provider}.{stream} ORDER BY date"
+                ))
+                .unwrap();
+            let rows: std::collections::BTreeMap<NaiveDate, i64> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|row| row.map(|(d, v)| (d.parse().unwrap(), v)))
+                .collect::<duckdb::Result<_>>()
+                .unwrap();
+            let cutoff = ago(lookback);
+            for date in &history {
+                let expected = if returned.contains(date) {
+                    Some(2)
+                } else if *date >= cutoff {
+                    // Safe only because the provider was asked for this local day.
+                    assert!(
+                        requested.contains(date) || *date >= local,
+                        "{provider} {zone}{shift:+}: deleted unrequested {date}"
+                    );
+                    None
+                } else {
+                    Some(1)
+                };
+                assert_eq!(
+                    rows.get(date).copied(),
+                    expected,
+                    "{provider} {zone}{shift:+} {date}"
+                );
+            }
+            // Local day 31 always survives: it is older than the cutoff or was requested.
+            let day31 = local - Days::new(31);
+            assert!(rows.contains_key(&day31), "{provider} {zone}{shift:+}");
+            // (local day 29 removed, local day 30 removed)
+            let expected = match shift {
+                1 => (true, true),
+                0 => (true, false),
+                _ => (false, false),
+            };
+            let removed = omitted.map(|d| !rows.contains_key(&d));
+            assert_eq!(
+                (removed[0], removed[1]),
+                expected,
+                "{provider} {zone}{shift:+}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_empty_ga4_report_clears_the_window_and_keeps_the_unreplaced_oldest_day() {
+    use chrono::{Days, Utc};
+    let utc = Utc::now().date_naive();
+    let mut spec = generate_erd_pack("ga4").unwrap().spec;
+    spec.auth = AuthSpec::None;
+    spec.streams.retain(|s| s.name == "property_daily_metrics");
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("empty.duckdb");
+    let dates = (1..=30).map(|n| utc - Days::new(n)).collect();
+    sync_report("ga4", &spec, &path, dates, 1).await;
+    sync_report("ga4", &spec, &path, Vec::new(), 1).await;
+    let db = duckdb::Connection::open(&path).unwrap();
+    let left: Vec<String> = db
+        .prepare("SELECT date::VARCHAR FROM ga4.property_daily_metrics ORDER BY date")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<duckdb::Result<_>>()
+        .unwrap();
+    // The oldest requested day (30daysAgo) lies before the UTC cutoff and merges.
+    assert_eq!(left, [(utc - Days::new(30)).to_string()]);
+}
+
+// Each object changes state on a later sync, including changes long after creation.
+#[tokio::test]
+async fn stripe_lifecycle_states_converge_across_repeated_syncs() {
+    use axum::{Json, Router, extract::Query, http::Uri, routing::get};
+    use std::collections::BTreeMap;
+    let now = chrono::Utc::now().timestamp();
+    let day = 86_400;
+    let created = now - 45 * day;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("lifecycle.duckdb");
+    let mut spec = generate_erd_pack("stripe").unwrap().spec;
+    spec.auth = AuthSpec::None;
+    spec.streams.retain(|s| {
+        matches!(
+            s.name.as_str(),
+            "balance_transactions" | "refunds" | "disputes" | "credit_notes" | "payouts"
+        )
+    });
+    let states = [
+        (
+            "pending",
+            "pending",
+            "needs_response",
+            "issued",
+            "in_transit",
+        ),
+        (
+            "pending",
+            "succeeded",
+            "under_review",
+            "issued",
+            "in_transit",
+        ),
+        ("available", "succeeded", "won", "void", "paid"),
+    ];
+    let mut gte = Vec::new();
+    for (txn, refund, dispute, credit, payout) in states {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().fallback(get(
+            move |uri: Uri, Query(q): Query<BTreeMap<String, String>>| {
+                let tx = tx.clone();
+                async move {
+                    let row =
+                        |id: &str, status: &str| json!({"id":id,"created":created,"status":status});
+                    let data = match uri.path() {
+                        "/v1/balance_transactions" => {
+                            tx.send(q.get("created[gte]").cloned()).unwrap();
+                            // The API filters by creation time.
+                            let floor = q.get("created[gte]").map_or(0, |v| v.parse().unwrap());
+                            let mut t = row("txn_late", txn);
+                            t["amount"] = json!(-800);
+                            t["available_on"] = json!(created + 40 * day);
+                            t["fee_details"] = json!([]);
+                            if created >= floor { vec![t] } else { vec![] }
+                        }
+                        "/v1/refunds" => vec![row("re_late", refund)],
+                        "/v1/disputes" => vec![row("dp_late", dispute)],
+                        "/v1/credit_notes" => vec![row("cn_late", credit)],
+                        "/v1/payouts" => vec![row("po_late", payout)],
+                        _ => panic!("unexpected resource"),
+                    };
+                    Json(json!({"object":"list","data":data,"has_more":false}))
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        RestSourceExecutor::sync(
+            &spec,
+            &Default::default(),
+            &path,
+            "raw",
+            ExecutionOptions {
+                allow_loopback_http: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        server.abort();
+        gte.push(rx.recv().await.unwrap());
+        let db = duckdb::Connection::open(&path).unwrap();
+        let got: (String, String, String, String, String, i64) = db
+            .query_row(
+                "SELECT t.status, r.status, d.status, c.status, p.status,
+                        (SELECT count(*) FROM raw.balance_transactions)
+                 FROM raw.balance_transactions t, raw.refunds r, raw.disputes d,
+                      raw.credit_notes c, raw.payouts p",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            got,
+            (
+                txn.into(),
+                refund.into(),
+                dispute.into(),
+                credit.into(),
+                payout.into(),
+                1
+            )
+        );
+    }
+    // The balance transaction settles 45 days after creation and is still requested.
+    let lookback = (created - 90 * day).to_string();
+    assert_eq!(gte, [None, Some(lookback.clone()), Some(lookback)]);
 }

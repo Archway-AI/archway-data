@@ -4,7 +4,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use archway_data_rest::{ExecutionOptions, RestSourceExecutor, generate_erd_pack};
+use archway_data_rest::{
+    ExecutionOptions, RestSourceExecutor, generate_erd_pack, generate_erd_pack_from_blueprint,
+    klaviyo_omnichannel_blueprint, verify_erd_pack_offline,
+};
 use axum::{
     Json, Router,
     extract::{Query, State},
@@ -59,7 +62,13 @@ async fn klaviyo_reads_all_campaigns_and_resumes_each_cursor_with_lookback() {
                 );
                 let name = uri.path().strip_prefix("/api/").unwrap();
                 match name {
-                    "campaigns" => assert!(q.is_empty()),
+                    "campaigns" => assert_eq!(
+                        q,
+                        Params::from([(
+                            "include".into(),
+                            "campaign-messages,campaign-audiences".into()
+                        )])
+                    ),
                     "profiles" | "events" => {
                         assert_eq!(
                             q["sort"],
@@ -122,9 +131,12 @@ async fn klaviyo_reads_all_campaigns_and_resumes_each_cursor_with_lookback() {
          WHERE p.state = 'OR' AND typeof(p.properties) = 'JSON'
            AND l.opt_in_process = 'double_opt_in' AND g.is_active AND NOT g.is_starred
            AND m.integration_id = 'integration_demo'
-           AND c.name = 'Summer' AND c.builder = 'email' AND NOT c.archived
+           AND c.name = 'Summer' AND c.builder = 'canvas' AND NOT c.archived
+           AND c.color = '2f6fde' AND c.status IS NULL AND c.sent_at IS NULL
+           AND (c.message_ids->>'$[0].id') = 'message_demo'
+           AND (c.audience_ids->>'$[0].id') = 'audience_demo'
            AND c.updated = TIMESTAMPTZ '2025-01-02 08:00:00+00' AND c.created < c.updated
-           AND typeof(c.send_settings) = 'JSON' AND (c.send_settings->>'is_smart_sending') = 'true'
+           AND typeof(c.send_settings) = 'JSON' AND (c.send_settings->>'send_strategy') = 'static'
            AND typeof(c.archived) = 'BOOLEAN' AND typeof(e.datetime) = 'TIMESTAMP WITH TIME ZONE'
            AND typeof(raw.timestamp) = 'BIGINT' AND raw.timestamp = 1735862400
            AND typeof(e.timestamp) = 'TIMESTAMP WITH TIME ZONE' AND epoch(e.timestamp) = raw.timestamp
@@ -135,6 +147,262 @@ async fn klaviyo_reads_all_campaigns_and_resumes_each_cursor_with_lookback() {
         )
         .unwrap();
     assert_eq!(matches, 1);
+}
+
+// Revision 2026-10-15 JSON:API shapes from Klaviyo's published OpenAPI documents.
+fn omni_campaign(id: &str, name: &str, message: &str, audience: &str) -> Value {
+    json!({"type":"campaign","id":id,"attributes":{
+        "created_at":"2026-01-01T00:00:00+00:00","updated_at":"2026-01-02T00:00:00+00:00",
+        "definition":{"name":name,"builder":"canvas","archived":false,"color":null,"description":null,
+            "send_settings":{"send_timezone":"UTC","send_strategy":"static",
+                "send_passed_rltz_immediately":false,"exit_condition_enabled":false,
+                "exit_condition_conversion_metric_id":null}}},
+        "relationships":{
+            "campaign-audiences":{"data":[{"type":"campaign-audience","id":audience}],
+                "links":{"self":"https://a.klaviyo.com/api/campaigns/x/relationships/campaign-audiences"}},
+            "campaign-messages":{"data":[{"type":"campaign-message","id":message}],
+                "links":{"self":"https://a.klaviyo.com/api/campaigns/x/relationships/campaign-messages"}},
+            "tags":{"data":[]}},
+        "links":{"self":format!("https://a.klaviyo.com/api/campaigns/{id}/")}})
+}
+
+fn omni_audience(id: &str, campaign: &str, included: &str, excluded: &[&str]) -> Value {
+    json!({"type":"campaign-audience","id":id,"attributes":{
+        "created":"2026-01-01T00:00:00+00:00","updated":"2026-01-02T00:00:00+00:00",
+        "definition":{"name":null,"included":[included],"excluded":excluded,"priority":1}},
+        "relationships":{"campaign":{"data":{"type":"campaign","id":campaign}}},
+        "links":{"self":format!("https://a.klaviyo.com/api/campaign-audiences/{id}/")}})
+}
+
+fn omni_message(id: &str, campaign: &str, audience: &str, status: &str, send_time: &str) -> Value {
+    json!({"type":"campaign-message","id":id,"attributes":{
+        "created":"2026-01-01T00:00:00+00:00","updated":"2026-01-03T00:00:00+00:00",
+        "definition":{"name":null,"status":status,
+            "tracking_options":{"is_add_utm":true,"is_tracking_clicks":true,"is_tracking_opens":true,
+                "tracking_params":[{"type":"dynamic","name":"utm_campaign","value":"campaign_name"}]},
+            "send_options":{"send_time":send_time,"send_times":null,"send_strategy":"static",
+                "recipient_percentage":null,"throttling_type":"none","throttle_unit":null,
+                "throttle_interval":null,"is_ignoring_unsubscribes":false},
+            "ab_test":{"winner_metric":null,"winner_percentage":null,"winner_wait_hours":null}}},
+        "relationships":{
+            "campaign":{"data":{"type":"campaign","id":campaign}},
+            "campaign-audience":{"data":{"type":"campaign-audience","id":audience}},
+            "campaign-variations":{"data":[{"type":"campaign-variation","id":format!("{id}_v")}]}},
+        "links":{"self":format!("https://a.klaviyo.com/api/campaign-messages/{id}/")}})
+}
+
+fn omni_event(id: &str, attributed: &str, value: f64) -> Value {
+    json!({"type":"event","id":id,"attributes":{"uuid":id,"datetime":"2026-01-04T00:00:00+00:00",
+        "timestamp":1767484800,"event_properties":{"$value":value,"$attributed_message":attributed}},
+        "relationships":{"profile":{"data":{"type":"profile","id":"profile_demo"}},
+                         "metric":{"data":{"type":"metric","id":"metric_demo"}}}})
+}
+
+#[test]
+fn omnichannel_blueprint_passes_the_pack_verifier() {
+    let pack = generate_erd_pack_from_blueprint(&klaviyo_omnichannel_blueprint()).unwrap();
+    let names: Vec<_> = pack.spec.streams.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "metrics",
+            "profiles",
+            "campaigns",
+            "campaign_messages",
+            "campaign_audiences",
+            "flows",
+            "lists",
+            "segments",
+            "events"
+        ]
+    );
+    let messages = &pack.spec.streams[3];
+    assert_eq!(
+        messages.path,
+        "/api/campaigns/{campaign_id}/campaign-messages"
+    );
+    let parent = messages.parent_stream.as_ref().unwrap();
+    assert_eq!(
+        (parent.stream.as_str(), parent.inject_field.as_deref()),
+        ("campaigns", Some("campaign_id"))
+    );
+    let report = verify_erd_pack_offline(&pack).unwrap();
+    assert_eq!(report.view_rows["campaign_message"], 1);
+    assert_eq!(report.view_rows["campaign_audience"], 1);
+    // The default pack makes no per-campaign requests.
+    let default = generate_erd_pack("klaviyo").unwrap();
+    assert!(
+        default
+            .spec
+            .streams
+            .iter()
+            .all(|s| s.parent_stream.is_none())
+    );
+}
+
+#[tokio::test]
+async fn omnichannel_campaigns_join_messages_audiences_and_attributed_events() {
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = requests.clone();
+    let campaigns = json!({"data":[
+        omni_campaign("01CAMPAIGNEMAIL", "Winter launch", "01MSGEMAIL", "01AUDEMAIL"),
+        omni_campaign("01CAMPAIGNSMS", "Flash sale", "01MSGSMS", "01AUDSMS")],
+        "links":{"self":"https://a.klaviyo.com/api/campaigns/","next":null}});
+    let audiences = json!({"data":[],"included":[
+        omni_audience("01AUDEMAIL", "01CAMPAIGNEMAIL", "01LISTNEWS", &["01SEGBUYERS"]),
+        omni_audience("01AUDSMS", "01CAMPAIGNSMS", "01SEGBUYERS", &[])],
+        "links":{"self":"https://a.klaviyo.com/api/campaigns/","next":null}});
+    let events = json!({"data":[
+        // Attributed by the legacy campaign ID and by a 2026-10-15 message ID.
+        omni_event("01EVTA", "01CAMPAIGNEMAIL", 40.0),
+        omni_event("01EVTB", "01MSGSMS", 12.5)],
+        "links":{"next":null}});
+    let app = Router::new()
+        .route(
+            "/api/campaigns",
+            get(move |Query(q): Query<Params>| {
+                let (campaigns, audiences) = (campaigns.clone(), audiences.clone());
+                async move {
+                    Json(match q["include"].as_str() {
+                        "campaign-audiences" => {
+                            assert_eq!(q["fields[campaign]"], "id");
+                            audiences
+                        }
+                        "campaign-messages,campaign-audiences" => campaigns,
+                        _ => panic!("unexpected include"),
+                    })
+                }
+            }),
+        )
+        .route(
+            "/api/campaigns/{id}/campaign-messages",
+            get(
+                move |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    seen.lock().unwrap().push(id.clone());
+                    let data = match id.as_str() {
+                        "01CAMPAIGNEMAIL" => omni_message(
+                            "01MSGEMAIL",
+                            &id,
+                            "01AUDEMAIL",
+                            "sent",
+                            "2026-01-03T15:00:00+00:00",
+                        ),
+                        _ => omni_message(
+                            "01MSGSMS",
+                            &id,
+                            "01AUDSMS",
+                            "scheduled",
+                            "2026-01-05T18:00:00+00:00",
+                        ),
+                    };
+                    Json(json!({"data":[data],"links":{"next":null}}))
+                },
+            ),
+        )
+        .route(
+            "/api/events",
+            get(move || async move { Json(events.clone()) }),
+        )
+        .fallback(|State(fixtures): State<Fixtures>, uri: Uri| async move {
+            let name = uri.path().strip_prefix("/api/").unwrap().to_owned();
+            Json(fixtures[&format!("{name}_page1.json")].clone())
+        });
+    let mut pack = generate_erd_pack_from_blueprint(&klaviyo_omnichannel_blueprint()).unwrap();
+    let app = app.with_state(Arc::new(pack.fixtures.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    pack.spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("omni.duckdb");
+    let env = Params::from([("KLAVIYO_PRIVATE_KEY".into(), "offline-placeholder".into())]);
+    for _ in 0..2 {
+        RestSourceExecutor::sync(
+            &pack.spec,
+            &env,
+            &path,
+            "src_klaviyo",
+            ExecutionOptions {
+                allow_loopback_http: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    server.abort();
+    let mut fanout = requests.lock().unwrap().clone();
+    fanout.sort();
+    assert_eq!(
+        fanout,
+        [
+            "01CAMPAIGNEMAIL",
+            "01CAMPAIGNEMAIL",
+            "01CAMPAIGNSMS",
+            "01CAMPAIGNSMS"
+        ]
+    );
+    let db = duckdb::Connection::open(path).unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT e.id, c.name, m.status, m.send_time::VARCHAR, a.included_group_ids->>'$[0]',
+                    e.property_value
+             FROM klaviyo_fivetran.event e
+             LEFT JOIN klaviyo_fivetran.campaign_message em ON em.id = e.campaign_id
+             JOIN klaviyo_fivetran.campaign c ON c.id = coalesce(em.campaign_id, e.campaign_id)
+             JOIN klaviyo_fivetran.campaign_message m ON m.campaign_id = c.id
+             JOIN klaviyo_fivetran.campaign_audience a ON a.id = m.audience_id AND a.campaign_id = c.id
+             WHERE c.status IS NULL AND typeof(m.send_time) = 'TIMESTAMP WITH TIME ZONE'
+               AND typeof(m.tracking_options) = 'JSON' AND typeof(a.excluded_group_ids) = 'JSON'
+               AND (m.variation_ids->>'$[0].id') = m.id || '_v'
+               AND (c.message_ids->>'$[0].id') = m.id AND (c.audience_ids->>'$[0].id') = a.id
+             ORDER BY e.id",
+        )
+        .unwrap();
+    let rows: Vec<(String, String, String, String, String, f64)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<duckdb::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (
+                "01EVTA".into(),
+                "Winter launch".into(),
+                "sent".into(),
+                "2026-01-03 15:00:00+00".into(),
+                "01LISTNEWS".into(),
+                40.0
+            ),
+            (
+                "01EVTB".into(),
+                "Flash sale".into(),
+                "scheduled".into(),
+                "2026-01-05 18:00:00+00".into(),
+                "01SEGBUYERS".into(),
+                12.5
+            ),
+        ]
+    );
+    // Replays merge: one row per message and audience.
+    let counts: (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM src_klaviyo.campaign_messages),
+                    (SELECT count(*) FROM src_klaviyo.campaign_audiences)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (2, 2));
 }
 
 fn meta_env() -> Params {

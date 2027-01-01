@@ -48,29 +48,39 @@ fn klaviyo_incremental(
         })
 }
 
+// Revision 2026-10-15 models a campaign as a container: name, builder and archive flag
+// sit under `definition`, while status and send times belong to each campaign message.
+// `status`, `sent_at` and `scheduled_at` stay as NULL dbt-facing columns; the opt-in
+// `campaign_messages` stream carries the real values.
 fn klaviyo_campaigns() -> StreamBlueprint {
     klaviyo_stream(
         "campaigns",
         "/api/campaigns",
         klaviyo_entity(
             "campaign",
-            "One marketing campaign",
+            "One campaign container for one or more channel messages",
             &[
                 ("id", "id"),
                 ("attributes.created_at", "created_at"),
                 ("attributes.updated_at", "updated_at"),
                 ("attributes.definition.name", "name"),
+                ("attributes.definition.archived", "archived"),
+                ("attributes.definition.builder", "builder"),
+                ("attributes.definition.color", "color"),
+                ("attributes.definition.description", "description"),
+                ("attributes.definition.send_settings", "send_settings"),
                 ("attributes.status", "status"),
                 ("attributes.sent_at", "sent_at"),
                 ("attributes.scheduled_at", "scheduled_at"),
-                ("attributes.definition.archived", "archived"),
-                ("attributes.definition.builder", "builder"),
-                ("attributes.definition.send_settings", "send_settings"),
+                ("relationships.campaign-messages.data", "message_ids"),
+                ("relationships.campaign-audiences.data", "audience_ids"),
             ],
         )
         .types(&[
             ("archived", ColumnType::Boolean),
             ("send_settings", ColumnType::Json),
+            ("message_ids", ColumnType::Json),
+            ("audience_ids", ColumnType::Json),
             ("status", ColumnType::Varchar),
             ("sent_at", ColumnType::Timestamptz),
             ("scheduled_at", ColumnType::Timestamptz),
@@ -78,10 +88,114 @@ fn klaviyo_campaigns() -> StreamBlueprint {
         .alias("scheduled_at", "scheduled")
         .deletes("Keep the archive flag on returned campaigns. Absence does not imply deletion."),
         json!({"type":"campaign","id":"campaign_demo","attributes":{
-            "created_at":"2025-01-01T00:00:00Z","updated_at":"2025-01-02T08:00:00Z",
-            "definition":{"name":"Summer","archived":false,"builder":"email",
-                          "send_settings":{"is_smart_sending":true}}}}),
+            "created_at":"2025-01-01T00:00:00+00:00","updated_at":"2025-01-02T08:00:00+00:00",
+            "definition":{"name":"Summer","builder":"canvas","archived":false,"color":"2f6fde",
+                          "description":"Summer launch","send_settings":{"send_timezone":"UTC",
+                          "send_strategy":"static","send_passed_rltz_immediately":false,
+                          "exit_condition_enabled":false,"exit_condition_conversion_metric_id":null}}},
+            "relationships":{
+                "campaign-audiences":{"data":[{"type":"campaign-audience","id":"audience_demo"}]},
+                "campaign-messages":{"data":[{"type":"campaign-message","id":"message_demo"}]},
+                "tags":{"data":[]}}}),
     )
+    .query(&[("include", "campaign-messages,campaign-audiences")])
+}
+
+// One message per audience and channel. One request per campaign.
+fn klaviyo_campaign_messages() -> StreamBlueprint {
+    let mut messages = klaviyo_stream(
+        "campaign_messages",
+        "/api/campaigns/{campaign_id}/campaign-messages",
+        klaviyo_entity(
+            "campaign_message",
+            "One message of a campaign, sent to one audience on one channel",
+            &[
+                ("id", "id"),
+                ("attributes.created", "created_at"),
+                ("attributes.updated", "updated_at"),
+                ("attributes.definition.name", "name"),
+                ("attributes.definition.status", "status"),
+                ("attributes.definition.send_options.send_time", "send_time"),
+                ("attributes.definition.send_options.send_times", "send_times"),
+                ("attributes.definition.send_options.send_strategy", "send_strategy"),
+                ("attributes.definition.tracking_options", "tracking_options"),
+                ("relationships.campaign-audience.data.id", "audience_id"),
+                ("relationships.campaign-variations.data", "variation_ids"),
+            ],
+        )
+        .types(&[
+            ("campaign_id", ColumnType::Varchar),
+            ("send_time", ColumnType::Timestamptz),
+            ("send_times", ColumnType::Json),
+            ("tracking_options", ColumnType::Json),
+            ("variation_ids", ColumnType::Json),
+        ])
+        .fk("campaign_id", "campaigns.id")
+        .fk("audience_id", "campaign_audiences.id")
+        .deletes("Merge the messages of every returned campaign. Absence does not imply deletion."),
+        json!({"type":"campaign-message","id":"message_demo","attributes":{
+            "created":"2025-01-01T00:00:00+00:00","updated":"2025-01-02T09:00:00+00:00",
+            "definition":{"name":"Summer email","status":"sent",
+                "tracking_options":{"is_add_utm":true,"is_tracking_clicks":true,"is_tracking_opens":true,
+                    "tracking_params":[{"type":"static","name":"utm_campaign","value":"summer"}]},
+                "send_options":{"send_time":"2025-01-03T00:00:00+00:00","send_times":{},
+                    "send_strategy":"static","recipient_percentage":null,"throttling_type":"none",
+                    "throttle_unit":null,"throttle_interval":null,"is_ignoring_unsubscribes":false},
+                "ab_test":{"winner_metric":null,"winner_percentage":null,"winner_wait_hours":null}}},
+            "relationships":{
+                "campaign":{"data":{"type":"campaign","id":"campaign_demo"}},
+                "campaign-audience":{"data":{"type":"campaign-audience","id":"audience_demo"}},
+                "campaign-variations":{"data":[{"type":"campaign-variation","id":"variation_demo"}]}}}),
+    )
+    .parent(parent_id("campaigns", "campaign_id"));
+    messages.spec.max_pages = 10_000;
+    messages
+}
+
+// Audiences arrive only as sideloaded `included` resources of Get Campaigns.
+fn klaviyo_campaign_audiences() -> StreamBlueprint {
+    let audience = json!({"type":"campaign-audience","id":"audience_demo","attributes":{
+        "created":"2025-01-01T00:00:00+00:00","updated":"2025-01-02T08:00:00+00:00",
+        "definition":{"name":"Newsletter minus recent buyers","included":["list_demo"],
+                      "excluded":["segment_demo"],"priority":1}},
+        "relationships":{"campaign":{"data":{"type":"campaign","id":"campaign_demo"}},
+            "campaign-messages":{"data":[{"type":"campaign-message","id":"message_demo"}]}}});
+    let mut audiences = stream(
+        "campaign_audiences",
+        "/api/campaigns",
+        "included",
+        klaviyo_entity(
+            "campaign_audience",
+            "One audience of included and excluded lists or segments",
+            &[
+                ("id", "id"),
+                ("attributes.created", "created_at"),
+                ("attributes.updated", "updated_at"),
+                ("attributes.definition.name", "name"),
+                ("attributes.definition.included", "included_group_ids"),
+                ("attributes.definition.excluded", "excluded_group_ids"),
+                ("attributes.definition.priority", "priority"),
+                ("relationships.campaign.data.id", "campaign_id"),
+            ],
+        )
+        .types(&[
+            ("included_group_ids", ColumnType::Json),
+            ("excluded_group_ids", ColumnType::Json),
+            ("priority", ColumnType::Bigint),
+        ])
+        .fk("campaign_id", "campaigns.id")
+        .deletes("Merge audiences of returned campaigns. Absence does not imply deletion."),
+        json!({"data":[],"included":[audience],"links":{"next":null}}),
+    )
+    .query(&[
+        ("include", "campaign-audiences"),
+        ("fields[campaign]", "id"),
+    ])
+    .pagination(PaginationSpec::NextLink {
+        link_path: "links.next".into(),
+    });
+    audiences.spec.max_pages = 10_000;
+    audiences
 }
 
 pub(super) fn klaviyo() -> ErdBlueprint {
@@ -280,6 +394,22 @@ pub(super) fn klaviyo() -> ErdBlueprint {
         ],
     )
     .headers(&[("revision", "2026-10-15"), ("Accept", "application/vnd.api+json")])
+}
+
+/// `klaviyo` plus per-campaign messages and sideloaded audiences. Each sync makes one
+/// extra request per campaign.
+pub(super) fn klaviyo_omnichannel() -> ErdBlueprint {
+    let mut pack = klaviyo();
+    let at = pack
+        .streams
+        .iter()
+        .position(|s| s.spec.name == "campaigns")
+        .map_or(pack.streams.len(), |i| i + 1);
+    pack.streams.splice(
+        at..at,
+        [klaviyo_campaign_messages(), klaviyo_campaign_audiences()],
+    );
+    pack
 }
 
 const AD_ACCOUNT: &str = "/v27.0/{{var.ad_account_id}}";
