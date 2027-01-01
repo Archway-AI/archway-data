@@ -13,6 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  DBT_SEND_ANONYMOUS_USAGE_STATS: 'false'
+  DO_NOT_TRACK: '1'
   CARGO_BUILD_JOBS: '4'
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'
@@ -110,8 +112,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      DBT_SEND_ANONYMOUS_USAGE_STATS: 'false'
-      DO_NOT_TRACK: '1'
       DBT_PROJECT_DIR: ${{ github.workspace }}/examples/dbt_commerce_smoke
       DBT_PROFILES_DIR: ${{ github.workspace }}/examples/dbt_commerce_smoke
     steps:
@@ -129,8 +129,12 @@ jobs:
           python3.12 -m venv "$RUNNER_TEMP/dbt-venv"
           "$RUNNER_TEMP/dbt-venv/bin/python" -m pip install -r "$DBT_PROJECT_DIR/requirements.txt"
           echo "$RUNNER_TEMP/dbt-venv/bin" >> "$GITHUB_PATH"
-          echo "DEMO_WORK_DIR=$RUNNER_TEMP/demo/work" >> "$GITHUB_ENV"
-          echo "DBT_TARGET_DUCKDB=$RUNNER_TEMP/commerce.duckdb" >> "$GITHUB_ENV"
+          {
+            echo "DEMO_WORK_DIR=$RUNNER_TEMP/demo/work"
+            echo "DBT_TARGET_DUCKDB=$RUNNER_TEMP/commerce.duckdb"
+            echo "SHOPIFY_DUCKDB=$RUNNER_TEMP/upstream_shopify.duckdb"
+            echo "STRIPE_DUCKDB=$RUNNER_TEMP/upstream_stripe.duckdb"
+          } >> "$GITHUB_ENV"
       - name: Run the offline demo and probes with an empty environment
         run: |
           set -euo pipefail
@@ -159,6 +163,55 @@ jobs:
           ./target/debug/archway-data transform --no-skip-unchanged --connector shopify \
             --manifest "$RUNNER_TEMP/demo/shopify-manifest.json" | tee "$RUNNER_TEMP/transform.json"
           python3 "$DBT_PROJECT_DIR/check_parity.py" < "$RUNNER_TEMP/transform.json"
+      - name: Build and test upstream fivetran/shopify 1.12.0
+        env:
+          DBT_PROJECT_DIR: ${{ github.workspace }}/examples/dbt_upstream_shopify
+          DBT_PROFILES_DIR: ${{ github.workspace }}/examples/dbt_upstream_shopify
+        run: |
+          cp "$DEMO_WORK_DIR/duckdb/shopify_raw.duckdb" "$SHOPIFY_DUCKDB"
+          test -s "$DBT_PROJECT_DIR/package-lock.yml"
+          dbt deps
+          git -C "$DBT_PROJECT_DIR" diff --exit-code HEAD -- package-lock.yml
+          dbt build
+          python3 "$DBT_PROJECT_DIR/check_results.py" shopify "$DBT_PROJECT_DIR/target/run_results.json"
+      - name: Build and test upstream fivetran/stripe 1.12.0
+        env:
+          DBT_PROJECT_DIR: ${{ github.workspace }}/examples/dbt_upstream_shopify/stripe
+          DBT_PROFILES_DIR: ${{ github.workspace }}/examples/dbt_upstream_shopify/stripe
+        run: |
+          cp "$DEMO_WORK_DIR/duckdb/stripe_raw.duckdb" "$STRIPE_DUCKDB"
+          test -s "$DBT_PROJECT_DIR/package-lock.yml"
+          dbt deps
+          git -C "$DBT_PROJECT_DIR" diff --exit-code HEAD -- package-lock.yml
+          dbt build
+          python3 "$DBT_PROJECT_DIR/../check_results.py" stripe "$DBT_PROJECT_DIR/target/run_results.json"
+      - name: Read all nine output databases with DuckDB 1.4.5
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/duckdb-1.4.5"
+          reader="$RUNNER_TEMP/duckdb-1.4.5/bin/python"
+          # DuckDB 1.4.x uses pytz when returning TIMESTAMPTZ values to Python.
+          "$reader" -m pip install duckdb==1.4.5 pytz==2026.6
+          "$reader" "$DBT_PROJECT_DIR/check_views.py"
+          "$reader" - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          import duckdb
+
+          receipt = json.loads((Path(os.environ["RUNNER_TEMP"]) / "transform.json").read_text())
+          checks = [
+              (os.environ["DBT_TARGET_DUCKDB"], "select count(*), sum(net_sales) from fct_daily_commerce", (30, 1639)),
+              (os.environ["SHOPIFY_DUCKDB"], "select count(distinct order_id) from main_shopify.shopify__orders", (24,)),
+              (os.environ["STRIPE_DUCKDB"], "select count(distinct balance_transaction_id) from main_stripe.stripe__balance_transactions", (28,)),
+              (receipt["transform"]["output_db"], "select count(distinct order_id) from main.mart_shopify_orders", (24,)),
+          ]
+          for path, query, expected in checks:
+              with duckdb.connect(path, read_only=True) as db:
+                  actual = db.execute(query).fetchone()
+                  assert actual == expected, (path, query, actual, expected)
+                  print(f"{path}: {actual}")
+          PY
 
   docker-smoke:
     runs-on: ubuntu-24.04

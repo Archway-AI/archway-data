@@ -1,0 +1,6 @@
+name: dbt_upstream_stripe
+version: "1.0.0"
+profile: dbt_upstream_stripe
+
+vars:
+  stripe_schema: stripe_fivetran

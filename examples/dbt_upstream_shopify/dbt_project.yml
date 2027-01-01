@@ -1,0 +1,7 @@
+name: dbt_upstream_shopify
+version: "1.0.0"
+profile: dbt_upstream_shopify
+
+vars:
+  shopify_schema: shopify_fivetran
+  shopify_api: rest

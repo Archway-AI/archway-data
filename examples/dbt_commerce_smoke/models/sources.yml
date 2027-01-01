@@ -30,6 +30,7 @@ sources:
     database: raw_klaviyo
     tables:
       - name: events
+      - name: metrics
 
   - name: src_stripe
     database: raw_stripe

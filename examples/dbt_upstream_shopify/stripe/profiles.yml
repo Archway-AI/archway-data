@@ -1,0 +1,11 @@
+dbt_upstream_stripe:
+  target: demo
+  outputs:
+    demo:
+      type: duckdb
+      path: "{{ env_var('STRIPE_DUCKDB') }}"
+      threads: 1
+      config_options:
+        storage_compatibility_version: 'v1.4.0'
+      settings:
+        storage_compatibility_version: 'v1.4.0'
