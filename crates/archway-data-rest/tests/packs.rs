@@ -21,7 +21,7 @@ const RESUMED: &str = "2025-01-01T00:05:00Z";
 fn packs_round_trip_and_expose_scoped_credentials() {
     let summaries = list_builtin_packs();
     let names: std::collections::BTreeSet<_> = summaries.iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(names.len(), 21);
+    assert_eq!(names.len(), 26);
     assert_eq!(summaries.len(), names.len());
     for name in ["hubspot", "github", "linear", "tiktok_ads", "posthog"]
         .into_iter()
@@ -30,6 +30,15 @@ fn packs_round_trip_and_expose_scoped_credentials() {
         assert!(names.contains(name));
     }
     for summary in summaries {
+        let expected = match summary.name.as_str() {
+            "shopify" | "stripe" | "klaviyo" => "upstream_dbt_ci",
+            "hubspot" | "github" | "linear" | "tiktok_ads" | "posthog" => "offline_raw",
+            "gorgias" | "shipbob" | "loop_returns" | "google_search_console" | "postscript" => {
+                "preview"
+            }
+            _ => "offline_typed",
+        };
+        assert_eq!(summary.certification, expected, "{}", summary.name);
         let spec = builtin_pack(&summary.name).unwrap();
         let decoded: RestSourceSpec =
             serde_json::from_value(serde_json::to_value(spec).unwrap()).unwrap();

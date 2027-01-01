@@ -306,17 +306,19 @@ fn fivetran_inventory_supports_all_packs_and_adapters() {
     let items = services.map(|service| json!({"service":service,"config":{"password":MARKER}}));
     let (r, m) = migrate("fivetran", &json!({"data":{"items":items}}).to_string());
     assert_eq!(r["scrubbed_secret_fields"], 30);
-    assert_eq!(r["native_rust_count"], 24);
-    assert_eq!(r["dlt_adapter_count"], 6);
+    assert_eq!(r["native_rust_count"], 25);
+    assert_eq!(r["dlt_adapter_count"], 5);
     assert_eq!(r["stub_count"], 0);
     for (i, service) in services.iter().enumerate() {
         let connector = &m["connectors"][i];
         assert_eq!(connector["provider"], *service);
         assert_eq!(
             connector["kind"],
-            match i {
-                5..=7 => "sql_source",
-                24.. => "archway_package",
+            match *service {
+                "postgres" | "mysql" | "mariadb" => "sql_source",
+                "okendo" | "search_console" | "bigquery_export" | "judgeme" | "richpanel" => {
+                    "archway_package"
+                }
                 _ => "rest_source",
             }
         );
@@ -333,6 +335,11 @@ fn commerce_exports_use_native_rest_packs_without_python() {
         "ga4",
         "stripe",
         "recharge",
+        "gorgias",
+        "shipbob",
+        "loop_returns",
+        "google_search_console",
+        "postscript",
     ];
     let fivetran = "version: 2\nsources:\n".to_owned()
         + &services.map(|name| format!("  - name: {name}\n")).concat();
@@ -341,7 +348,7 @@ fn commerce_exports_use_native_rest_packs_without_python() {
     }))}).to_string();
     for (platform, input) in [("fivetran", fivetran), ("airbyte", airbyte)] {
         let (report, manifest) = migrate(platform, &input);
-        assert_eq!(report["native_rust_count"], 7);
+        assert_eq!(report["native_rust_count"], 12);
         assert_eq!(report["dlt_adapter_count"], 0);
         assert_eq!(report["stub_count"], 0);
         assert!(manifest.get("default_venv_python").is_none());

@@ -22,7 +22,7 @@ fn cli(root: &Path, args: &[&str], env: &[(&str, &str)], code: i32) -> Value {
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(!stdout.contains("invalid_marker") && !stderr.contains("invalid_marker"));
     assert_eq!(out.status.code(), Some(code), "{args:?} {stdout} {stderr}");
-    let line = if code == 2 || code == 3 {
+    let line = if (code == 2 || code == 3) && args[0] != "connect" {
         assert!(stdout.is_empty());
         stderr
     } else {
@@ -112,12 +112,14 @@ fn generate_source_lists_all_providers_with_counts_in_name_order() {
     let root = &tmp.path().canonicalize().unwrap();
     let report = cli(root, &["generate-source", "--list"], &[], 0);
     let providers = report["providers"].as_array().unwrap();
-    let mut expected: Vec<_> = archway_data_rest::builtin_pack_names().collect();
-    assert_eq!(expected.len(), 21);
+    let mut expected = archway_data_rest::list_builtin_packs();
+    assert_eq!(expected.len(), 26);
     assert_eq!(providers.len(), expected.len());
-    expected.sort_unstable();
-    for (pack, name) in providers.iter().zip(expected) {
+    expected.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    for (pack, summary) in providers.iter().zip(expected) {
+        let name = summary.name.as_str();
         assert_eq!(pack["provider"], name);
+        assert_eq!(pack["certification"], summary.certification, "{name}");
         for field in ["streams", "entities"] {
             assert!(pack[field].as_u64().unwrap() > 0);
         }
@@ -265,6 +267,13 @@ fn check_project(dir: &Path, expected: &[&str]) {
     use std::os::unix::fs::PermissionsExt;
     let manifest = archway_data_manifest::load_manifest(&dir.join("store-manifest.json")).unwrap();
     assert_eq!(manifest.connectors.len(), expected.len());
+    if expected.contains(&"shopify") {
+        assert!(manifest.reconcile.enabled);
+        assert_eq!(manifest.reconcile.checks.len(), 3);
+        for check in &manifest.reconcile.checks {
+            assert_eq!(check.connector, "shopify");
+        }
+    }
     let mut keys = BTreeSet::new();
     let mut required = BTreeSet::new();
     for (connector, name) in manifest.connectors.iter().zip(expected) {
@@ -330,8 +339,17 @@ fn named_bundles_write_complete_native_projects_and_distinguish_optional_credent
         "google_ads",
         "stripe",
         "recharge",
+        "gorgias",
+        "shipbob",
+        "loop_returns",
+        "google_search_console",
+        "postscript",
     ];
-    for (bundle, count) in [("shopify-growth", 5), ("shopify-subs", 6)] {
+    for (bundle, count) in [
+        ("shopify-growth", 5),
+        ("shopify-subs", 6),
+        ("shopify-plus", 11),
+    ] {
         cli(
             &root,
             &["init", "--dir", bundle, "--bundle", bundle],
@@ -351,6 +369,65 @@ fn named_bundles_write_complete_native_projects_and_distinguish_optional_credent
             assert!(env.lines().any(|s| s == line), "missing {line}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_console_get_probe_does_not_certify_the_post_stream_as_readonly() {
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    cli(
+        &root,
+        &["init", "--dir", "shop", "--pack", "google_search_console"],
+        &[],
+        0,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let source = root.join("shop/sources/google_search_console/source.rest.json");
+    let mut spec: Value = serde_json::from_slice(&fs::read(&source).unwrap()).unwrap();
+    spec["base_url"] = json!(base);
+    spec["auth"]["token_url"] = json!(format!("{base}/token"));
+    fs::write(source, spec.to_string()).unwrap();
+    let app = Router::new()
+        .route(
+            "/token",
+            post(|| async { Json(json!({"access_token":"offline-placeholder"})) }),
+        )
+        .route(
+            "/webmasters/v3/sites",
+            get(|| async { Json(json!({"siteEntry":[{"siteUrl":"sc-domain:shop.example"}]})) }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let result = cli(
+        &root,
+        &[
+            "connect",
+            "--manifest",
+            "shop/store-manifest.json",
+            "--live-probe",
+            "--require-readonly",
+        ],
+        &[
+            ("ARCHWAY_ALLOW_LOOPBACK_HTTP", "1"),
+            ("GSC_CLIENT_ID", "offline-client"),
+            ("GSC_CLIENT_SECRET", "offline-placeholder"),
+            ("GSC_REFRESH_TOKEN", "offline-refresh"),
+            ("GSC_SITE_URL", "sc-domain%3Ashop.example"),
+            ("GSC_START_DATE", "2026-01-01"),
+            ("GSC_END_DATE", "2026-01-31"),
+        ],
+        2,
+    );
+    server.abort();
+    assert_eq!(result["status"], "readonly_scope_violation");
+    let probe = &result["connectors"][0]["probe"];
+    assert_eq!(probe["ok"], true);
+    assert_eq!(probe["records_found"], 1);
+    assert_eq!(probe["readonly_verified"], false);
 }
 
 #[test]

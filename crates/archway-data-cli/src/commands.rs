@@ -299,11 +299,14 @@ pub(super) fn run(command: Commands, env: &HashMap<String, String>) -> Result<i3
                 names.sort_unstable();
                 let mut providers = Vec::with_capacity(names.len());
                 for name in names {
-                    providers.push(if list_erd_packs().contains(&name) {
+                    let mut provider = if list_erd_packs().contains(&name) {
                         summary(&generate_erd_pack(name).map_err(cli_error)?)
                     } else {
                         v1_summary(name)?
-                    });
+                    };
+                    provider["certification"] =
+                        json!(archway_data_rest::builtin_pack_certification(name));
+                    providers.push(provider);
                 }
                 json!({"providers":providers})
             } else if let Some(path) = from_openapi {
