@@ -1559,7 +1559,18 @@ fn mutating_tools_never_run_when_their_reply_could_be_undeliverable() {
     assert_oversize_error(&reply, Value::Null);
     assert!(!root.join("huge_id_feed").exists());
 
-    // A normal single request still drafts.
-    s.handle_value(scaffold(json!(3), "single_feed")).unwrap();
+    // A normal single request drafts and is delivered as a success: the full report is
+    // over the 1 KiB frame, so a compact receipt replaces it instead of a tool error.
+    let reply = s.handle_value(scaffold(json!(3), "single_feed")).unwrap();
+    assert_eq!(reply["id"], 3);
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert!(reply.to_string().len() <= 1024, "{reply}");
+    let receipt: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["status"], "drafted", "{receipt}");
+    assert_eq!(receipt["connector"], "single_feed");
+    assert_eq!(receipt["template"], "rest");
+    assert!(receipt["files_created"].as_u64().unwrap() >= 1, "{receipt}");
     assert!(root.join("single_feed/source.rest.json").is_file());
 }

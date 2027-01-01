@@ -21,6 +21,8 @@ duckdb = { version = "1", features = ["bundled"] }
 libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
+# `parse` only: already locked through proc-macro-crate, so no new crates.io package.
+toml_edit = { version = "0.25.22", default-features = false, features = ["parse"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "io-util", "time"] }
 
 [dev-dependencies]

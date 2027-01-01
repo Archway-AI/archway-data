@@ -50,7 +50,8 @@ archway-data status    --manifest store-manifest.json
 ```
 
 - `doctor` checks roots, disk, ledger, locks and whether credentials are present. It never prints their values.
-- `--require-readonly` exits 2 unless every probe proves read-only access.
+- `--require-readonly` exits 2 unless every probe proves read-only access. It applies to GET probes: a POST probe, the GraphQL default, is refused before anything is sent. Give a GraphQL source a dedicated GET `probe`. Read-only counts as proven only when the probe and every stream use GET, so a source whose streams are all POST still exits 2.
+- A passing probe proves the HTTP method, not the token's permissions. Also check the token's scopes on the provider side (read-only scopes or roles in the provider's admin console) before the first `sync`.
 - `reconcile` reports `ok`, `skipped`, `mismatch` or `error` and records parity in the ledger. The MCP `data_reconcile` tool runs the same checks and writes nothing.
 
 ## Connect an agent over MCP

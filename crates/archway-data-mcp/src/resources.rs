@@ -43,8 +43,16 @@ fn resource(uri: String, name: String, description: String) -> Value {
     json!({"uri": uri, "name": name, "description": description, "mimeType": JSON_MIME})
 }
 
+/// Whether `resources/read` can serve an ERD audit for `connector`: a regular
+/// `erd-audit.json` beside its spec file, or a built-in ERD blueprint for its provider.
 fn has_erd_audit(connector: &archway_data_manifest::ConnectorSpec) -> bool {
-    connector.spec_path.is_some() || list_erd_packs().contains(&connector.provider.as_str())
+    let audit_file = connector
+        .spec_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(|dir| dir.join("erd-audit.json"))
+        .is_some_and(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()));
+    audit_file || list_erd_packs().contains(&connector.provider.as_str())
 }
 
 /// `resources/list`: every resource of the pinned manifest. An invalid manifest still

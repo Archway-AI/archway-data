@@ -13,18 +13,25 @@
 //!   are managed. Other servers, other top-level settings and extra keys of this server's
 //!   entry (for example `env`) are preserved. A second run reports `unchanged` and writes
 //!   nothing.
+//! * Codex TOML is parsed with `toml_edit` (sections, dotted keys, inline tables and
+//!   multi-line strings) and edited in place from parsed spans, so comments and formatting
+//!   survive; the result is re-parsed and checked before anything is written.
+//! * Reports echo only installer-managed fields, never other keys such as `env`.
 //!
 //! No credential is ever written: the server reads credentials from the environment the
 //! client launches it with.
 
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write;
+use std::ops::Range;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use archway_data_core::{atomic_write_0600, read_regular_file_bounded, refuse_symlink_components};
 use chrono::Utc;
 use serde_json::{Map, Value, json};
+use toml_edit::{Document, DocumentMut, InlineTable, Item, Table, Value as TomlValue};
 
 /// Default MCP server name.
 pub const DEFAULT_SERVER_NAME: &str = "archway-data";
@@ -129,15 +136,18 @@ pub struct InstallReport {
     pub changed: bool,
     /// Whether the file was written.
     pub written: bool,
+    /// Whether the caller asked for a dry run (`!write`), whatever the outcome.
+    pub dry_run: bool,
     /// `added`, `updated` or `unchanged` (prefixed `would_` on a dry run).
     pub status: String,
     /// Backup of the previous file, when one was written.
     pub backup_path: Option<PathBuf>,
-    /// This server's entry as it appears after the merge.
+    /// The installer-managed fields of this server's entry after the merge. Other keys of
+    /// the entry (for example `env`) are preserved in the file but never echoed here.
     pub snippet: String,
-    /// This server's entry before the merge, if any.
+    /// The installer-managed fields of this server's entry before the merge, if any.
     pub previous: Option<String>,
-    /// `-`/`+` line diff of this server's entry.
+    /// `-`/`+` line diff of the installer-managed fields.
     pub diff: String,
     /// Other MCP servers found in the file (all preserved).
     pub other_servers: Vec<String>,
@@ -155,7 +165,7 @@ impl InstallReport {
             "status": self.status,
             "changed": self.changed,
             "written": self.written,
-            "dry_run": !self.written && self.status.starts_with("would_"),
+            "dry_run": self.dry_run,
             "backup_path": self.backup_path,
             "snippet": self.snippet,
             "previous": self.previous,
@@ -314,6 +324,7 @@ pub fn install(opts: &InstallOptions) -> Result<InstallReport, InstallError> {
         server_name: opts.server_name.clone(),
         changed,
         written,
+        dry_run: !opts.write,
         status,
         backup_path,
         snippet: plan.snippet,
@@ -420,10 +431,20 @@ fn plan_json(
     entry.insert("args".into(), json!(args));
     let entry = Value::Object(entry);
     let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_default();
-    let snippet = pretty(&json!({"mcpServers": {name: &entry}}));
+    // Report only installer-managed fields: other keys may hold user tokens.
+    let managed = |v: &Value| -> Value {
+        let mut out = Map::new();
+        for key in ["type", "command", "args"] {
+            if let Some(field) = v.get(key) {
+                out.insert(key.into(), field.clone());
+            }
+        }
+        Value::Object(out)
+    };
+    let snippet = pretty(&json!({"mcpServers": {name: managed(&entry)}}));
     let previous = previous_value
         .as_ref()
-        .map(|v| pretty(&json!({"mcpServers": {name: v}})));
+        .map(|v| pretty(&json!({"mcpServers": {name: managed(v)}})));
     if previous_value.as_ref() == Some(&entry) {
         return Ok(Plan {
             new_text: old_text.to_string(),
@@ -460,222 +481,313 @@ fn toml_str(s: &str) -> String {
     out
 }
 
-fn unquote(part: &str) -> String {
-    let t = part.trim();
-    for q in ['"', '\''] {
-        if t.len() >= 2 && t.starts_with(q) && t.ends_with(q) {
-            return t[1..t.len() - 1].to_string();
+fn toml_args(args: &[String]) -> String {
+    let items: Vec<String> = args.iter().map(|a| toml_str(a)).collect();
+    format!("[{}]", items.join(", "))
+}
+
+/// Replace `at` in the original text with `text` (an empty range inserts).
+struct Splice {
+    at: Range<usize>,
+    text: String,
+}
+
+fn merge_err(message: impl Into<String>) -> InstallError {
+    InstallError::Merge(message.into())
+}
+
+/// Semantic JSON view of a TOML table, used to prove a merge touched nothing else.
+fn table_json(table: &Table) -> Value {
+    Value::Object(
+        table
+            .iter()
+            .map(|(k, item)| (k.to_string(), item_json(item)))
+            .collect(),
+    )
+}
+
+fn item_json(item: &Item) -> Value {
+    match item {
+        Item::None => Value::Null,
+        Item::Value(v) => value_json(v),
+        Item::Table(t) => table_json(t),
+        Item::ArrayOfTables(a) => Value::Array(a.iter().map(table_json).collect()),
+    }
+}
+
+fn value_json(value: &TomlValue) -> Value {
+    match value {
+        TomlValue::String(s) => json!(s.value()),
+        TomlValue::Integer(i) => json!(i.value()),
+        TomlValue::Float(f) => json!({"float": f.value().to_string()}),
+        TomlValue::Boolean(b) => json!(b.value()),
+        TomlValue::Datetime(d) => json!({"datetime": d.value().to_string()}),
+        TomlValue::Array(a) => Value::Array(a.iter().map(value_json).collect()),
+        TomlValue::InlineTable(t) => Value::Object(
+            t.iter()
+                .map(|(k, v)| (k.to_string(), value_json(v)))
+                .collect(),
+        ),
+    }
+}
+
+/// End offset of the last value written inside an inline table.
+fn inline_last_end(table: &InlineTable) -> Option<usize> {
+    table
+        .iter()
+        .filter_map(|(_, v)| match v {
+            TomlValue::InlineTable(t) if t.is_dotted() => inline_last_end(t),
+            v => v.span().map(|s| s.end),
+        })
+        .max()
+}
+
+/// Insert `text` (one or more `key = value` pairs) into an inline table.
+fn inline_insert(old_text: &str, table: &InlineTable, text: &str) -> Result<Splice, InstallError> {
+    if let Some(end) = inline_last_end(table) {
+        return Ok(Splice {
+            at: end..end,
+            text: format!(", {text}"),
+        });
+    }
+    let span = table
+        .span()
+        .filter(|s| table.is_empty() && old_text.get(s.clone()).is_some_and(|t| t.starts_with('{')))
+        .ok_or_else(|| merge_err("cannot locate an inline table in the existing file"))?;
+    let at = span.start + 1;
+    Ok(Splice {
+        at: at..at,
+        text: format!(" {text} "),
+    })
+}
+
+/// Start of the first line holding one of this dotted table's own keys (same scope).
+fn dotted_line_start(old_text: &str, table: &Table) -> Option<usize> {
+    fn first_key(table: &Table) -> Option<usize> {
+        table
+            .iter()
+            .filter_map(|(k, item)| match item {
+                Item::Value(_) => table.key(k).and_then(|k| k.span()).map(|s| s.start),
+                Item::Table(t) if t.is_dotted() => table
+                    .key(k)
+                    .and_then(|k| k.span())
+                    .map(|s| s.start)
+                    .or_else(|| first_key(t)),
+                _ => None,
+            })
+            .min()
+    }
+    let pos = first_key(table)?;
+    Some(old_text[..pos].rfind('\n').map_or(0, |i| i + 1))
+}
+
+/// Append `block` at the end of the file, separated by a blank line.
+fn append_block(old_text: &str, block: &str) -> Splice {
+    let mut text = String::new();
+    if !old_text.is_empty() {
+        if !old_text.ends_with('\n') {
+            text.push('\n');
         }
+        text.push('\n');
     }
-    t.to_string()
+    text.push_str(block);
+    Splice {
+        at: old_text.len()..old_text.len(),
+        text,
+    }
 }
 
-/// Dotted key parts of a `[table]` / `[[array]]` header line, or `None`.
-fn header_parts(line: &str) -> Option<Vec<String>> {
-    let t = line.trim();
-    let (inner, rest) = if let Some(body) = t.strip_prefix("[[") {
-        let end = body.find("]]")?;
-        (&body[..end], &body[end + 2..])
-    } else {
-        let body = t.strip_prefix('[')?;
-        let end = body.find(']')?;
-        (&body[..end], &body[end + 1..])
-    };
-    let rest = rest.trim();
-    if !(rest.is_empty() || rest.starts_with('#')) || inner.trim().is_empty() {
-        return None;
-    }
-    if inner.contains(',') {
-        return None; // an array value, not a header
-    }
-    Some(inner.split('.').map(unquote).collect())
-}
-
-/// Key of a `key = value` line (bare or quoted, first dotted part only).
-fn line_key(line: &str) -> Option<(String, bool)> {
-    let t = line.trim_start();
-    if t.is_empty() || t.starts_with('#') || t.starts_with('[') {
-        return None;
-    }
-    let eq = t.find('=')?;
-    let key = t[..eq].trim();
-    let dotted = key.contains('.');
-    Some((unquote(key.split('.').next().unwrap_or(key)), dotted))
-}
-
-/// Net `[` minus `]` outside strings and comments in `s`.
-fn bracket_delta(s: &str) -> i64 {
-    let mut depth = 0i64;
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '#' => break,
-            '"' => {
-                while let Some(d) = chars.next() {
-                    match d {
-                        '\\' => {
-                            chars.next();
-                        }
-                        '"' => break,
-                        _ => {}
-                    }
-                }
-            }
-            '\'' => {
-                for d in chars.by_ref() {
-                    if d == '\'' {
-                        break;
-                    }
-                }
-            }
-            '[' => depth += 1,
-            ']' => depth -= 1,
-            _ => {}
+fn server_names(servers: &Item) -> Result<Vec<String>, InstallError> {
+    match servers {
+        Item::Table(t) => Ok(t.iter().map(|(k, _)| k.to_string()).collect()),
+        Item::Value(TomlValue::InlineTable(t)) => {
+            Ok(t.iter().map(|(k, _)| k.to_string()).collect())
         }
+        _ => Err(merge_err("mcp_servers must be a table")),
     }
-    depth
 }
 
-fn toggles_multiline(line: &str) -> bool {
-    (line.matches("\"\"\"").count() + line.matches("'''").count()) % 2 == 1
-}
-
+/// Merge this server's `command` / `args` into a Codex `config.toml`.
+///
+/// The file is parsed with `toml_edit`, so every valid representation of the entry works:
+/// `[mcp_servers.<name>]` sections, dotted keys (`mcp_servers.<name>.command = ...`) and
+/// inline tables (`mcp_servers = { ... }`). Only the managed values are rewritten, in
+/// place, from their parsed spans; comments, formatting, multi-line strings, other servers
+/// and other keys keep their exact bytes. The result is re-parsed with
+/// [`DocumentMut`] and must equal the old document plus the managed values, or nothing
+/// is written.
 fn plan_toml(
     old_text: &str,
     name: &str,
     command: &str,
     args: &[String],
 ) -> Result<Plan, InstallError> {
-    let command_line = format!("command = {}\n", toml_str(command));
-    let args_line = format!(
-        "args = [{}]\n",
-        args.iter()
-            .map(|a| toml_str(a))
-            .collect::<Vec<_>>()
-            .join(", ")
+    let doc =
+        Document::parse(old_text).map_err(|_| merge_err("existing file is not valid TOML"))?;
+    let wanted = [
+        ("command", toml_str(command), json!(command)),
+        ("args", toml_args(args), json!(args)),
+    ];
+    let snippet = format!(
+        "[mcp_servers.{name}]\ncommand = {}\nargs = {}\n",
+        wanted[0].1, wanted[1].1
     );
-    let header = format!("[mcp_servers.{name}]\n");
-    let lines: Vec<&str> = old_text.split_inclusive('\n').collect();
-    // Classify header lines, skipping the inside of multi-line strings.
-    let mut headers: Vec<(usize, Vec<String>)> = Vec::new();
-    let mut in_multiline = false;
-    for (i, line) in lines.iter().enumerate() {
-        if !in_multiline && let Some(parts) = header_parts(line) {
-            headers.push((i, parts));
-        }
-        if toggles_multiline(line) {
-            in_multiline = !in_multiline;
-        }
-    }
-    let section_end = |start: usize| {
-        headers
-            .iter()
-            .map(|(i, _)| *i)
-            .find(|i| *i > start)
-            .unwrap_or(lines.len())
+    let servers = doc.get("mcp_servers");
+    let other_servers = match servers {
+        None => Vec::new(),
+        Some(item) => server_names(item)?
+            .into_iter()
+            .filter(|k| k != name)
+            .collect(),
     };
-    let mut other_servers: Vec<String> = Vec::new();
-    let mut target: Option<usize> = None;
-    for (i, parts) in &headers {
-        match parts.as_slice() {
-            [root] if root == "mcp_servers" => {
-                for line in &lines[i + 1..section_end(*i)] {
-                    if let Some((key, _)) = line_key(line) {
-                        if key == name {
-                            return Err(InstallError::Merge(format!(
-                                "server {name} is defined inline under [mcp_servers]; edit it by hand or remove it first"
-                            )));
-                        }
-                        if !other_servers.contains(&key) {
-                            other_servers.push(key);
+    let entry = servers.and_then(|s| s.get(name));
+    let mut splices: Vec<Splice> = Vec::new();
+    let mut previous = None;
+    match entry {
+        None => match servers {
+            Some(Item::Value(TomlValue::InlineTable(t))) => {
+                let pairs = format!(
+                    "{name} = {{ command = {}, args = {} }}",
+                    wanted[0].1, wanted[1].1
+                );
+                splices.push(inline_insert(old_text, t, &pairs)?);
+            }
+            _ => splices.push(append_block(old_text, &snippet)),
+        },
+        Some(entry) => {
+            if !matches!(
+                entry,
+                Item::Table(_) | Item::Value(TomlValue::InlineTable(_))
+            ) {
+                return Err(merge_err(format!("mcp_servers.{name} must be a table")));
+            }
+            let mut before = format!("[mcp_servers.{name}]\n");
+            let mut missing = Vec::new();
+            for (key, rendered, value) in &wanted {
+                match entry.get(key) {
+                    None => missing.push((*key, rendered.as_str())),
+                    Some(Item::Value(current)) => {
+                        let span = current.span().ok_or_else(|| {
+                            merge_err(format!("cannot locate mcp_servers.{name}.{key}"))
+                        })?;
+                        before.push_str(&format!("{key} = {}\n", &old_text[span.clone()]));
+                        if value_json(current) != *value {
+                            splices.push(Splice {
+                                at: span,
+                                text: rendered.clone(),
+                            });
                         }
                     }
-                }
-            }
-            [root, server] if root == "mcp_servers" => {
-                if server == name {
-                    if target.is_some() {
-                        return Err(InstallError::Merge(format!(
-                            "[mcp_servers.{name}] is declared more than once"
+                    Some(_) => {
+                        return Err(merge_err(format!(
+                            "mcp_servers.{name}.{key} must be a plain value"
                         )));
                     }
-                    target = Some(*i);
-                } else if !other_servers.contains(server) {
-                    other_servers.push(server.clone());
                 }
             }
-            _ => {}
-        }
-    }
-    let Some(start) = target else {
-        let snippet = format!("{header}{command_line}{args_line}");
-        let mut new_text = old_text.to_string();
-        if !new_text.is_empty() {
-            if !new_text.ends_with('\n') {
-                new_text.push('\n');
+            previous = Some(before);
+            if !missing.is_empty() {
+                splices.push(insert_missing(old_text, servers, entry, name, &missing)?);
             }
-            new_text.push('\n');
-        }
-        new_text.push_str(&snippet);
-        return Ok(Plan {
-            new_text,
-            snippet,
-            previous: None,
-            other_servers,
-        });
-    };
-    let end = section_end(start);
-    // Trailing blank lines stay where they are, outside the managed block.
-    let mut body_end = end;
-    while body_end > start + 1 && lines[body_end - 1].trim().is_empty() {
-        body_end -= 1;
-    }
-    let mut kept = String::new();
-    let mut depth = 0i64;
-    for line in &lines[start + 1..body_end] {
-        if depth > 0 {
-            depth += bracket_delta(line);
-            continue;
-        }
-        match line_key(line) {
-            Some((key, false)) if key == "command" || key == "args" => {
-                let value = &line[line.find('=').map_or(0, |i| i + 1)..];
-                depth = bracket_delta(value).max(0);
-            }
-            _ => kept.push_str(line),
         }
     }
-    if !kept.is_empty() && !kept.ends_with('\n') {
-        kept.push('\n');
-    }
-    let block = format!(
-        "{}\n{command_line}{args_line}{kept}",
-        lines[start].trim_end()
-    );
-    let previous: String = lines[start..body_end].concat();
-    let mut new_text: String = lines[..start].concat();
-    new_text.push_str(&block);
-    new_text.push_str(&lines[body_end..].concat());
-    // An unchanged section keeps the file byte-identical.
-    let previous_norm = if previous.ends_with('\n') {
-        previous.clone()
-    } else {
-        format!("{previous}\n")
-    };
-    if previous_norm == block {
+    if splices.is_empty() {
         return Ok(Plan {
             new_text: old_text.to_string(),
-            snippet: block,
-            previous: Some(previous),
+            snippet,
+            previous,
             other_servers,
         });
+    }
+    splices.sort_by_key(|s| std::cmp::Reverse(s.at.start));
+    let mut new_text = old_text.to_string();
+    for splice in splices {
+        new_text.replace_range(splice.at, &splice.text);
+    }
+    // Round-trip proof before anything is written.
+    let merged = DocumentMut::from_str(&new_text)
+        .map_err(|_| merge_err("merged file would not be valid TOML; nothing written"))?;
+    let mut expected = table_json(doc.as_table());
+    let slot = expected
+        .as_object_mut()
+        .map(|root| root.entry("mcp_servers").or_insert_with(|| json!({})))
+        .and_then(Value::as_object_mut)
+        .map(|s| s.entry(name).or_insert_with(|| json!({})))
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| merge_err("mcp_servers must be a table"))?;
+    for (key, _, value) in wanted {
+        slot.insert(key.to_string(), value);
+    }
+    if table_json(merged.as_table()) != expected {
+        return Err(merge_err(
+            "merge would change more than this server's command/args; nothing written",
+        ));
     }
     Ok(Plan {
         new_text,
-        snippet: block,
-        previous: Some(previous),
+        snippet,
+        previous,
         other_servers,
     })
+}
+
+/// One splice adding the `missing` managed keys to an existing entry.
+fn insert_missing(
+    old_text: &str,
+    servers: Option<&Item>,
+    entry: &Item,
+    name: &str,
+    missing: &[(&str, &str)],
+) -> Result<Splice, InstallError> {
+    let lines = |prefix: &str| -> String {
+        missing
+            .iter()
+            .map(|(k, v)| format!("{prefix}{k} = {v}\n"))
+            .collect()
+    };
+    match entry {
+        Item::Value(TomlValue::InlineTable(t)) => {
+            let pairs: Vec<String> = missing.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+            inline_insert(old_text, t, &pairs.join(", "))
+        }
+        Item::Table(t) if t.is_dotted() => {
+            let at = dotted_line_start(old_text, t)
+                .ok_or_else(|| merge_err(format!("cannot locate mcp_servers.{name}")))?;
+            let in_root = matches!(servers, Some(Item::Table(s)) if s.is_dotted());
+            let prefix = if in_root {
+                format!("mcp_servers.{name}.")
+            } else {
+                format!("{name}.")
+            };
+            Ok(Splice {
+                at: at..at,
+                text: lines(&prefix),
+            })
+        }
+        Item::Table(t) if t.is_implicit() => Ok(append_block(
+            old_text,
+            &format!("[mcp_servers.{name}]\n{}", lines("")),
+        )),
+        Item::Table(t) => {
+            let header = t
+                .span()
+                .ok_or_else(|| merge_err(format!("cannot locate [mcp_servers.{name}]")))?;
+            match old_text[header.end..].find('\n') {
+                Some(i) => {
+                    let at = header.end + i + 1;
+                    Ok(Splice {
+                        at: at..at,
+                        text: lines(""),
+                    })
+                }
+                None => Ok(Splice {
+                    at: old_text.len()..old_text.len(),
+                    text: format!("\n{}", lines("")),
+                }),
+            }
+        }
+        _ => Err(merge_err(format!("mcp_servers.{name} must be a table"))),
+    }
 }
 
 #[cfg(test)]
@@ -708,34 +820,220 @@ mod tests {
         assert_eq!(second.new_text, first.new_text);
     }
 
-    #[test]
-    fn toml_upsert_replaces_managed_keys_and_keeps_the_rest() {
-        let old = "[mcp_servers.archway-data]\nargs = [\n  \"old\",\n]\ncommand = \"/old\"\nstartup_timeout_sec = 20\n\n[mcp_servers.archway-data.env]\nX = \"1\"\n[profile]\nname = \"a\"\n";
-        let plan = plan_toml(old, "archway-data", "/new", &args()).unwrap();
-        assert_eq!(
-            plan.new_text,
-            "[mcp_servers.archway-data]\ncommand = \"/new\"\nargs = [\"mcp\", \"--manifest\", \"/srv/store/manifest.json\"]\nstartup_timeout_sec = 20\n\n[mcp_servers.archway-data.env]\nX = \"1\"\n[profile]\nname = \"a\"\n"
-        );
-        let again = plan_toml(&plan.new_text, "archway-data", "/new", &args()).unwrap();
-        assert_eq!(again.new_text, plan.new_text);
+    const NAME: &str = "archway-data";
+
+    /// Parse `text` with `toml_edit::DocumentMut` (panics when it is not valid TOML).
+    fn parsed(text: &str) -> Value {
+        table_json(DocumentMut::from_str(text).expect("valid TOML").as_table())
+    }
+
+    /// Merge, then assert: valid TOML, managed values set, `keep` preserved, idempotent.
+    fn merge_ok(old: &str, keep: &[(&str, Value)]) -> Plan {
+        let plan = plan_toml(old, NAME, "/new/archway-data", &args()).unwrap();
+        let doc = parsed(&plan.new_text);
+        let entry = &doc["mcp_servers"][NAME];
+        assert_eq!(entry["command"], "/new/archway-data", "{}", plan.new_text);
+        assert_eq!(entry["args"], json!(ARGS), "{}", plan.new_text);
+        for (pointer, value) in keep {
+            assert_eq!(
+                doc.pointer(pointer),
+                Some(value),
+                "{pointer}: {}",
+                plan.new_text
+            );
+        }
+        let again = plan_toml(&plan.new_text, NAME, "/new/archway-data", &args()).unwrap();
+        assert_eq!(again.new_text, plan.new_text, "second run must be a no-op");
+        plan
     }
 
     #[test]
-    fn toml_refuses_inline_and_duplicate_definitions() {
-        let inline = "[mcp_servers]\narchway-data = { command = \"x\" }\n";
-        assert!(matches!(
-            plan_toml(inline, "archway-data", "/c", &args()),
-            Err(InstallError::Merge(_))
+    fn toml_ordinary_section_updates_in_place_keeping_comments() {
+        let old = "# user settings\nmodel = \"o4\"\n\n[mcp_servers.other]\ncommand = \"o\"\nenv = { TOKEN = \"keep-me\" }\n\n[mcp_servers.archway-data]\n# pinned by hand\nargs = [\n  \"old\", # trailing\n]\ncommand = \"/old\"\nstartup_timeout_sec = 20\n\n[mcp_servers.archway-data.env]\nX = \"1\"\n[profile]\nname = \"a\"\n";
+        let plan = merge_ok(
+            old,
+            &[
+                ("/model", json!("o4")),
+                ("/mcp_servers/other/env/TOKEN", json!("keep-me")),
+                ("/mcp_servers/archway-data/startup_timeout_sec", json!(20)),
+                ("/mcp_servers/archway-data/env/X", json!("1")),
+                ("/profile/name", json!("a")),
+            ],
+        );
+        assert_eq!(
+            plan.new_text,
+            "# user settings\nmodel = \"o4\"\n\n[mcp_servers.other]\ncommand = \"o\"\nenv = { TOKEN = \"keep-me\" }\n\n[mcp_servers.archway-data]\n# pinned by hand\nargs = [\"mcp\", \"--manifest\", \"/srv/store/manifest.json\"]\ncommand = \"/new/archway-data\"\nstartup_timeout_sec = 20\n\n[mcp_servers.archway-data.env]\nX = \"1\"\n[profile]\nname = \"a\"\n"
+        );
+        assert_eq!(plan.other_servers, vec!["other"]);
+        // A section missing `args` gets it right under its header.
+        let plan = merge_ok(
+            "[mcp_servers.archway-data] # mine\ncommand = \"/old\"\n",
+            &[],
+        );
+        assert!(
+            plan.new_text.starts_with(
+                "[mcp_servers.archway-data] # mine\nargs = [\"mcp\", \"--manifest\", \"/srv/store/manifest.json\"]\ncommand = \"/new/archway-data\"\n"
+            ),
+            "{}",
+            plan.new_text
+        );
+    }
+
+    #[test]
+    fn toml_implicit_entry_gets_its_own_section() {
+        let plan = merge_ok(
+            "[mcp_servers.archway-data.env]\nTOKEN = \"t\"\n",
+            &[("/mcp_servers/archway-data/env/TOKEN", json!("t"))],
+        );
+        assert!(plan.new_text.starts_with(
+            "[mcp_servers.archway-data.env]\nTOKEN = \"t\"\n\n[mcp_servers.archway-data]\n"
         ));
-        let dup = "[mcp_servers.archway-data]\ncommand = \"a\"\n[mcp_servers.archway-data]\n";
-        assert!(matches!(
-            plan_toml(dup, "archway-data", "/c", &args()),
-            Err(InstallError::Merge(_))
-        ));
-        // A header-looking line inside a multi-line string is not a header.
-        let ml = "note = \"\"\"\n[mcp_servers.archway-data]\n\"\"\"\n";
-        let plan = plan_toml(ml, "archway-data", "/c", &args()).unwrap();
+    }
+
+    #[test]
+    fn toml_top_level_dotted_keys_are_updated_as_dotted_keys() {
+        let old = "mcp_servers.other.command = \"o\"\nmcp_servers.archway-data.command = \"/old\" # c\nmcp_servers.archway-data.env.TOKEN = \"t\"\n\n[profile]\nname = \"a\"\n";
+        let plan = merge_ok(
+            old,
+            &[
+                ("/mcp_servers/other/command", json!("o")),
+                ("/mcp_servers/archway-data/env/TOKEN", json!("t")),
+                ("/profile/name", json!("a")),
+            ],
+        );
+        assert!(
+            plan.new_text.starts_with(
+                "mcp_servers.other.command = \"o\"\nmcp_servers.archway-data.args = [\"mcp\", \"--manifest\", \"/srv/store/manifest.json\"]\nmcp_servers.archway-data.command = \"/new/archway-data\" # c\n"
+            ),
+            "{}",
+            plan.new_text
+        );
+        // Dotted keys inside an explicit [mcp_servers] table.
+        merge_ok(
+            "[mcp_servers]\nother.command = \"o\"\narchway-data.env.A = \"1\"\n",
+            &[
+                ("/mcp_servers/other/command", json!("o")),
+                ("/mcp_servers/archway-data/env/A", json!("1")),
+            ],
+        );
+        // A new server next to dotted-only servers.
+        let plan = merge_ok(
+            "mcp_servers.other.command = \"o\"\n",
+            &[("/mcp_servers/other/command", json!("o"))],
+        );
         assert!(plan.previous.is_none());
+    }
+
+    #[test]
+    fn toml_inline_tables_are_edited_inside_their_braces() {
+        let old = "mcp_servers = { other = { command = \"o\", env = { TOKEN = \"t\" } }, archway-data = { command = \"/old\", env = { A = \"1\" } } }\n";
+        let plan = merge_ok(
+            old,
+            &[
+                ("/mcp_servers/other/env/TOKEN", json!("t")),
+                ("/mcp_servers/archway-data/env/A", json!("1")),
+            ],
+        );
+        assert_eq!(plan.other_servers, vec!["other"]);
+        // New server in an inline mcp_servers table (non-empty and empty).
+        merge_ok(
+            "mcp_servers = { other = { command = \"o\" } }\n",
+            &[("/mcp_servers/other/command", json!("o"))],
+        );
+        merge_ok(
+            "mcp_servers = {}\nmodel = \"o4\"\n",
+            &[("/model", json!("o4"))],
+        );
+        // An inline entry under an [mcp_servers] section, including an empty one.
+        merge_ok(
+            "[mcp_servers]\narchway-data = { command = \"x\", env.A = \"1\" }\nother = { command = \"o\" }\n",
+            &[
+                ("/mcp_servers/other/command", json!("o")),
+                ("/mcp_servers/archway-data/env/A", json!("1")),
+            ],
+        );
+        merge_ok("[mcp_servers]\narchway-data = {}\n", &[]);
+    }
+
+    #[test]
+    fn toml_multiline_strings_are_neither_headers_nor_mangled() {
+        let old = "note = \"\"\"\n[mcp_servers.archway-data]\ncommand = \"fake\"\n\"\"\"\nraw = '''\n[mcp_servers.other]\n'''\n\n[mcp_servers.other]\ncommand = \"o\"\n\n[mcp_servers.archway-data]\ncommand = '''\n/old\n'''\nargs = [\n  \"old\",\n]\n";
+        let plan = merge_ok(
+            old,
+            &[
+                (
+                    "/note",
+                    json!("[mcp_servers.archway-data]\ncommand = \"fake\"\n"),
+                ),
+                ("/raw", json!("[mcp_servers.other]\n")),
+                ("/mcp_servers/other/command", json!("o")),
+            ],
+        );
+        assert!(plan.new_text.starts_with(
+            "note = \"\"\"\n[mcp_servers.archway-data]\ncommand = \"fake\"\n\"\"\"\nraw = '''\n[mcp_servers.other]\n'''\n"
+        ));
+        assert!(plan.previous.as_deref().unwrap().contains("/old"));
+        // A header-looking line inside a multi-line string alone is not an entry.
+        let plan = merge_ok("note = \"\"\"\n[mcp_servers.archway-data]\n\"\"\"\n", &[]);
+        assert!(plan.previous.is_none());
+    }
+
+    #[test]
+    fn toml_refuses_invalid_and_conflicting_documents() {
+        for bad in [
+            "[mcp_servers.archway-data]\ncommand = \"a\"\n[mcp_servers.archway-data]\n",
+            "not toml = = 1\n",
+            "mcp_servers = 3\n",
+            "mcp_servers.archway-data = \"x\"\n",
+            "[[mcp_servers.archway-data]]\ncommand = \"a\"\n",
+            "[mcp_servers.archway-data.command]\nx = 1\n",
+        ] {
+            assert!(
+                matches!(
+                    plan_toml(bad, NAME, "/c", &args()),
+                    Err(InstallError::Merge(_))
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn toml_report_shows_only_managed_fields() {
+        let old = "[mcp_servers.archway-data]\ncommand = \"/old\"\nenv = { API_TOKEN = \"sk-live-secret\" }\n";
+        let plan = plan_toml(old, NAME, "/new", &args()).unwrap();
+        assert!(plan.new_text.contains("sk-live-secret"));
+        for shown in [&plan.snippet, plan.previous.as_ref().unwrap()] {
+            assert!(!shown.contains("sk-live-secret"), "{shown}");
+            assert!(!shown.contains("API_TOKEN"), "{shown}");
+        }
+    }
+
+    fn opts(dir: &Path, write: bool) -> InstallOptions {
+        InstallOptions {
+            client: InstallClient::Codex,
+            manifest_path: PathBuf::from("/srv/store/manifest.json"),
+            server_name: NAME.into(),
+            desktop: false,
+            config_path: Some(dir.join("config.toml")),
+            write,
+            command: PathBuf::from("/usr/bin/archway-data"),
+            home: dir.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn dry_run_is_reported_from_the_requested_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let dry = install(&opts(dir.path(), false)).unwrap();
+        assert!(dry.dry_run && dry.changed && !dry.written);
+        let wrote = install(&opts(dir.path(), true)).unwrap();
+        assert!(!wrote.dry_run && wrote.written);
+        let unchanged_dry = install(&opts(dir.path(), false)).unwrap();
+        assert!(!unchanged_dry.changed);
+        assert_eq!(unchanged_dry.to_value()["dry_run"], true);
+        let unchanged_write = install(&opts(dir.path(), true)).unwrap();
+        assert_eq!(unchanged_write.to_value()["dry_run"], false);
     }
 
     #[test]
@@ -754,6 +1052,8 @@ mod tests {
             doc["mcpServers"]["archway-data"],
             json!({"command": "/new", "args": ARGS, "env": {"A": "1"}, "type": "stdio"})
         );
+        assert!(!plan.snippet.contains("env"), "{}", plan.snippet);
+        assert!(!plan.previous.as_deref().unwrap().contains("env"));
         let again = plan_json(&plan.new_text, "archway-data", "/new", &args(), true).unwrap();
         assert_eq!(again.new_text, plan.new_text);
         assert!(plan_json("[]", "archway-data", "/new", &args(), false).is_err());

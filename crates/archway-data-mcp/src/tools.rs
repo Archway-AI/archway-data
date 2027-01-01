@@ -277,7 +277,7 @@ pub fn call_tool(
         "data_doctor" => pinned().and_then(|m| data_doctor(m, &env, arguments)),
         "data_list_packs" => data_list_packs(arguments),
         "data_reconcile" => pinned().and_then(|m| data_reconcile(m, &env, arguments)),
-        "data_scaffold_source" => data_scaffold_source(config, arguments),
+        "data_scaffold_source" => data_scaffold_source(config, &budget, arguments),
         _ => return None,
     };
     Some(finish(&budget, name, result))
@@ -929,7 +929,54 @@ fn relative_to(path: &Path, roots: &[&Path]) -> String {
         .into_owned()
 }
 
-fn data_scaffold_source(config: &McpServerConfig, arguments: &Value) -> ToolResult {
+/// A drafted scaffold's report, or a compact success receipt when the full report would
+/// not fit the frame: the files already exist, so a successful write never turns into a
+/// tool error.
+fn scaffold_receipt(budget: &FrameBudget<'_>, full: Value) -> Value {
+    if budget.fits(&full) {
+        return full;
+    }
+    let files: Vec<Value> = full["files"].as_array().cloned().unwrap_or_default();
+    let mut receipt = json!({
+        "contract": AGENT_SURFACE_CONTRACT,
+        "tool": "data_scaffold_source",
+        "status": "drafted",
+        "compact": true,
+        "connector": full["name"],
+        "template": full["template"],
+        "dir": full["dir"],
+        "files_created": files.len(),
+        "files": [],
+        "files_truncated": false,
+    });
+    // Keep as many relative paths as fit, in order.
+    let mut shown = Vec::new();
+    for file in &files {
+        shown.push(file.clone());
+        receipt["files"] = Value::Array(shown.clone());
+        if !budget.fits(&receipt) {
+            shown.pop();
+            break;
+        }
+    }
+    receipt["files_truncated"] = json!(shown.len() < files.len());
+    receipt["files"] = Value::Array(shown);
+    if budget.fits(&receipt) {
+        return receipt;
+    }
+    json!({
+        "status": "drafted",
+        "connector": full["name"],
+        "template": full["template"],
+        "files_created": files.len(),
+    })
+}
+
+fn data_scaffold_source(
+    config: &McpServerConfig,
+    budget: &FrameBudget<'_>,
+    arguments: &Value,
+) -> ToolResult {
     let Some(root) = config.allow_scaffold_root.as_ref() else {
         return Err(ToolError::new(
             "scaffold_disabled",
@@ -984,18 +1031,21 @@ fn data_scaffold_source(config: &McpServerConfig, arguments: &Value) -> ToolResu
         if !confined(&report.dir) {
             return Err(unsafe_root());
         }
-        return Ok(json!({
-            "contract": AGENT_SURFACE_CONTRACT,
-            "tool": "data_scaffold_source",
-            "status": "drafted",
-            "template": template,
-            "name": report.name,
-            "dir": relative_to(&report.dir, &roots),
-            "files": report.files.iter().map(|f| relative_to(f, &roots)).collect::<Vec<_>>(),
-            "api_key_env": report.api_key_env,
-            "manifest_snippet": report.manifest_snippet,
-            "note": "Draft only: review the generated files, then add the connector to the manifest through the normal change process.",
-        }));
+        return Ok(scaffold_receipt(
+            budget,
+            json!({
+                "contract": AGENT_SURFACE_CONTRACT,
+                "tool": "data_scaffold_source",
+                "status": "drafted",
+                "template": template,
+                "name": report.name,
+                "dir": relative_to(&report.dir, &roots),
+                "files": report.files.iter().map(|f| relative_to(f, &roots)).collect::<Vec<_>>(),
+                "api_key_env": report.api_key_env,
+                "manifest_snippet": report.manifest_snippet,
+                "note": "Draft only: review the generated files, then add the connector to the manifest through the normal change process.",
+            }),
+        ));
     }
     let report = scaffold_rest_source(name, Some(template), root, force)
         .map_err(|e| ToolError::new("scaffold_refused", e.to_string()))?;
@@ -1007,23 +1057,26 @@ fn data_scaffold_source(config: &McpServerConfig, arguments: &Value) -> ToolResu
         .get("required_env")
         .cloned()
         .unwrap_or(Value::Array(Vec::new()));
-    Ok(json!({
-        "contract": AGENT_SURFACE_CONTRACT,
-        "tool": "data_scaffold_source",
-        "status": "drafted",
-        "template": template,
-        "name": name,
-        "dir": relative_to(&report.directory, &roots),
-        "files": report.files.iter().map(|f| relative_to(f, &roots)).collect::<Vec<_>>(),
-        "required_env": required_env,
-        "manifest_snippet": report.manifest_snippet,
-        "next_steps": [
-            "archway-data test-connector --spec source.rest.json --fixtures fixtures",
-            "add manifest-snippet.json to the manifest through the normal change process",
-            "archway-data connect --manifest <manifest> --live-probe --require-readonly",
-        ],
-        "note": "Draft only: review the generated files, then add the connector to the manifest through the normal change process.",
-    }))
+    Ok(scaffold_receipt(
+        budget,
+        json!({
+            "contract": AGENT_SURFACE_CONTRACT,
+            "tool": "data_scaffold_source",
+            "status": "drafted",
+            "template": template,
+            "name": name,
+            "dir": relative_to(&report.directory, &roots),
+            "files": report.files.iter().map(|f| relative_to(f, &roots)).collect::<Vec<_>>(),
+            "required_env": required_env,
+            "manifest_snippet": report.manifest_snippet,
+            "next_steps": [
+                "archway-data test-connector --spec source.rest.json --fixtures fixtures",
+                "add manifest-snippet.json to the manifest through the normal change process",
+                "archway-data connect --manifest <manifest> --live-probe --require-readonly",
+            ],
+            "note": "Draft only: review the generated files, then add the connector to the manifest through the normal change process.",
+        }),
+    ))
 }
 
 #[cfg(test)]

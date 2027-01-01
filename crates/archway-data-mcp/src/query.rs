@@ -146,12 +146,27 @@ pub(crate) fn resolve_target(
             transform.analytics_database_filename.as_str(),
             "analytics",
         )?;
-        // `symlink_metadata`: a planted symlink still resolves here and is refused by the pin.
-        if std::fs::symlink_metadata(&analytics.path).is_ok() {
+        if analytics_or_raw(&analytics.path)? {
             return Ok(analytics);
         }
     }
     raw_target(manifest, connector)
+}
+
+/// Whether a transform connector's analytics database should be queried (`true`) or the
+/// connector falls back to its raw DuckDB (`false`). Only a missing analytics file
+/// (`NotFound`) falls back; any other inspection error (permission denied, a file where a
+/// directory is expected, ...) is reported instead of silently switching datasets.
+/// `symlink_metadata`: a planted symlink still resolves here and is refused by the pin.
+fn analytics_or_raw(path: &std::path::Path) -> Result<bool, ToolError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(ToolError::new(
+            "database_unreadable",
+            "cannot inspect the connector's analytics database; refusing to fall back to raw data",
+        )),
+    }
 }
 
 pub(crate) fn open_readonly(path: &std::path::Path) -> Result<Connection, ToolError> {
@@ -666,4 +681,46 @@ pub(crate) fn describe_schema(
         true,
         counts_complete,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::analytics_or_raw;
+
+    #[test]
+    fn analytics_falls_back_to_raw_only_when_the_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let present = dir.path().join("shop_analytics.duckdb");
+        std::fs::write(&present, b"").unwrap();
+        assert!(analytics_or_raw(&present).unwrap());
+        assert!(!analytics_or_raw(&dir.path().join("missing.duckdb")).unwrap());
+
+        // A regular file where a directory is expected (ENOTDIR) is an error, not raw data.
+        let not_dir = present.join("nested.duckdb");
+        let err = analytics_or_raw(&not_dir).unwrap_err();
+        assert_eq!(err.code, "database_unreadable");
+
+        // Permission denied on the parent directory is an error too (root bypasses it).
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = analytics_or_raw(&locked.join("shop_analytics.duckdb"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if !running_as_root() {
+            assert_eq!(denied.unwrap_err().code, "database_unreadable");
+        }
+    }
+
+    /// Root can list a `0o000` directory, so the permission case cannot be exercised.
+    fn running_as_root() -> bool {
+        let probe = tempfile::tempdir().unwrap();
+        let locked = probe.path().join("p");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&locked).is_ok();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        readable
+    }
 }

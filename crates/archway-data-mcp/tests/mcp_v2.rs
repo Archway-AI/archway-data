@@ -4,6 +4,7 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use archway_data_ledger::SyncLedger;
 use archway_data_mcp::{McpServer, McpServerConfig};
@@ -472,6 +473,39 @@ fn list_packs_reports_builtin_packs_bundles_and_compat_views() {
     );
 }
 
+/// One filesystem entry: relative path, kind, mode, size, mtime and full contents.
+type FileSnapshot = (PathBuf, &'static str, u32, u64, Option<SystemTime>, Vec<u8>);
+
+/// Every entry under `dirs` (recursive, symlinks not followed), sorted by path.
+fn snapshot_tree(base: &Path, dirs: &[&str]) -> Vec<FileSnapshot> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<FileSnapshot>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let rel = path.strip_prefix(base).unwrap().to_path_buf();
+            let mode = meta.permissions().mode();
+            let mtime = meta.modified().ok();
+            if meta.is_dir() {
+                out.push((rel, "dir", mode, 0, None, Vec::new()));
+                walk(base, &path, out);
+            } else if meta.file_type().is_symlink() {
+                let target = fs::read_link(&path).unwrap();
+                let bytes = target.as_os_str().as_encoded_bytes().to_vec();
+                out.push((rel, "symlink", mode, meta.len(), mtime, bytes));
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                out.push((rel, "file", mode, meta.len(), mtime, bytes));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for dir in dirs {
+        walk(base, &base.join(dir), &mut out);
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 #[test]
 fn reconcile_runs_live_checks_without_writing_the_ledger() {
     let fx = fixture();
@@ -481,6 +515,14 @@ fn reconcile_runs_live_checks_without_writing_the_ledger() {
         .join("state")
         .join(archway_data_ledger::LEDGER_FILENAME);
     let before = fs::read(&ledger_file).unwrap();
+    // work/ includes the raw DuckDB directory (work/duckdb), asserted just below.
+    let watched = ["work", "state", "receipts"];
+    let tree_before = snapshot_tree(&fx.root, &watched);
+    assert!(
+        tree_before
+            .iter()
+            .any(|e| e.0.ends_with("sales_raw.duckdb") && e.1 == "file")
+    );
     let v = call_ok(&s, "data_reconcile", json!({}));
     assert_eq!(v["ledger_written"], false);
     assert_eq!(v["receipt"]["schema"], "archway.reconcile-receipt/1");
@@ -496,6 +538,14 @@ fn reconcile_runs_live_checks_without_writing_the_ledger() {
         call_err(&s, "data_reconcile", json!({"connector": "nope"}))["error"],
         "unknown_connector"
     );
+
+    // Zero mutations: no file added, removed, resized, re-timed, re-moded or rewritten.
+    let tree_after = snapshot_tree(&fx.root, &watched);
+    let names = |t: &[FileSnapshot]| t.iter().map(|e| e.0.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&tree_after), names(&tree_before));
+    for (a, b) in tree_before.iter().zip(&tree_after) {
+        assert!(a == b, "{} changed during data_reconcile", a.0.display());
+    }
 
     let ledger = SyncLedger::open_read_only(fx.root.join("state")).unwrap();
     assert!(
@@ -705,6 +755,39 @@ fn resources_list_and_read_schema_erd_audit_and_freshness() {
 
     let fresh = resource_text(&s, "archway://freshness");
     assert_eq!(fresh["schema"], "archway.sync-health/1");
+}
+
+#[test]
+fn erd_audit_resources_are_listed_only_when_readable() {
+    let fx = fixture();
+    let s = fx.server();
+    let erd_uris = |s: &McpServer| -> Vec<String> {
+        let list = s
+            .handle_value(request(1, "resources/list", json!({})))
+            .unwrap();
+        list["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["uri"].as_str())
+            .filter(|u| u.starts_with("archway://erd-audit/"))
+            .map(str::to_string)
+            .collect()
+    };
+    // `sales` has a spec file but no built-in blueprint for its provider: once its
+    // erd-audit.json is gone it must not be advertised. `billing` keeps its blueprint.
+    fs::remove_file(fx.root.join("sources/sales/erd-audit.json")).unwrap();
+    assert_eq!(erd_uris(&s), ["archway://erd-audit/billing"]);
+    assert!(
+        [-32002, -32603].contains(
+            &resource_error(&s, json!({"uri": "archway://erd-audit/sales"}))["code"]
+                .as_i64()
+                .unwrap()
+        )
+    );
+    // A directory named erd-audit.json is not a readable audit either.
+    fs::create_dir(fx.root.join("sources/sales/erd-audit.json")).unwrap();
+    assert_eq!(erd_uris(&s), ["archway://erd-audit/billing"]);
 }
 
 #[test]
