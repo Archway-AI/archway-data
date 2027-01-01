@@ -160,6 +160,7 @@ input[type=checkbox] { accent-color:#a5480a; width:16px; height:16px; flex-shrin
       <p id="sync-intro">Load data into your local DuckDB project. Large stores can take a few minutes.</p>
       <div id="results" class="panel"></div>
       <p id="summary" role="status"></p>
+      <p id="parity-detail" role="alert" class="bad"></p>
       <div class="actions" id="sync-actions">
         <button id="back">Back to tests</button>
         <button class="primary" id="sync">Run first sync</button>
@@ -290,6 +291,7 @@ function credentials() {
     const panel = node('div','','panel');
     panel.append(node('h2',nameOf(name)));
     for (const key of [...pack.required_env,...pack.optional_env]) {
+      if (!Object.hasOwn(project.env,key)) continue;
       if (seen.has(key)) {
         panel.append(node('p', key + ' uses the same value as above.', 'item'));
         continue;
@@ -365,7 +367,9 @@ byId('edit').onclick = () => show(2);
 byId('test').onclick = () => run('Testing live connections…', async () => {
   const {connectors} = await api('probe',{connectors:project.connectors});
   results('checks',connectors,c => c.ok ? ['Connected','good'] : [
-    'Failed','bad',c.missing_env.length ? 'Add ' + c.missing_env.join(', ') + ' in Credentials.' : 'Check your account details and read permissions, then retry.'
+    'Failed','bad',c.missing_env.length ? 'Add ' + c.missing_env.join(', ') + ' in Credentials.' :
+      c.missing_scopes?.length ? 'Grant ' + c.missing_scopes.join(', ') + ' in Shopify, then retry.' :
+        'Check your account details and read permissions, then retry.'
   ]);
   const passed = connectors.length === project.connectors.length && connectors.every(c => c.ok);
   byId('next').hidden = !passed;
@@ -376,23 +380,43 @@ byId('test').onclick = () => run('Testing live connections…', async () => {
 byId('next').onclick = () => {
   results('results',project.connectors.map(name => ({name})),() => ['Ready','']);
   byId('summary').textContent = '';
+  byId('parity-detail').textContent = '';
+  byId('sync-title').textContent = 'Run first sync';
+  byId('sync-intro').hidden = false;
+  byId('sync').textContent = 'Run first sync';
   byId('commands').hidden = true;
   show(4);
 };
 byId('back').onclick = () => show(3);
+function parityPassed(status) {
+  return ['ok','disabled','skipped'].includes(status);
+}
 byId('sync').onclick = () => run('Syncing data… Keep this page open.', async () => {
   const report = await api('sync',{connectors:project.connectors});
   results('results',report.connectors,c => [
-    c.status, c.status === 'ok' ? 'good' : 'bad',
+    c.status !== 'ok' ? 'Sync failed' : parityPassed(c.parity) ? 'Sync succeeded' : 'Check parity',
+    c.status === 'ok' && parityPassed(c.parity) ? 'good' : 'bad',
     [(c.rows ?? 0).toLocaleString() + ' rows',c.wall_ms + ' ms','Schema ' + c.schema_status,'Parity ' + c.parity].join(' · ')
   ]);
   byId('summary').textContent = 'Sync ' + report.status + ' · ' + report.wall_ms + ' ms · Parity ' + report.parity;
-  byId('sync').textContent = 'Retry sync';
-  if (report.status === 'ok') {
-    byId('sync-title').textContent = 'First sync complete';
-    byId('sync-actions').hidden = byId('sync-intro').hidden = true;
+  if (report.local_count_only) {
+    byId('summary').textContent += ' · Local counts only. Supply an independent count to detect missing rows.';
   }
-  byId('commands').hidden = false;
+  byId('sync').textContent = 'Retry sync';
+  const synced = report.status === 'ok';
+  const complete = synced && parityPassed(report.parity);
+  const unverified = report.parity === 'unverified';
+  const title = !synced ? 'Sync failed' : complete ? 'First sync complete' :
+    unverified ? 'Sync succeeded · Parity unverified' : 'Sync succeeded · Parity failed';
+  byId('sync-title').textContent = title;
+  byId('sync-actions').hidden = complete;
+  byId('sync-intro').hidden = true;
+  const issues = report.parity_issues.map(c => c.name + ' (' + c.status + ')').join(', ');
+  const advice = unverified ? 'No rows were found. Check permissions and the date range. Confirm zero with an independent count or retry the sync.' :
+    report.parity === 'mismatch' ? 'Compare the source totals and time range with the loaded data. Update the reference if it is stale, then retry.' :
+      'Check the reconciliation queries and reference settings in store-manifest.json, then retry.';
+  byId('parity-detail').textContent = parityPassed(report.parity) ? '' : [issues,advice].filter(Boolean).join('. ');
+  byId('commands').hidden = !complete;
   byId('ui-command').textContent = project.ui_command;
   byId('daemon-command').textContent = project.daemon_command;
   show(4);

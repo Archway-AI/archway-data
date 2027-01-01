@@ -124,7 +124,7 @@ impl Order {
             "totalPriceSet":money(self.total()),"currentTotalPriceSet":money(self.total()-self.refund),
             "currentSubtotalPriceSet":money(self.subtotal-self.refund),
             "currentTotalDiscountsSet":money(self.discount),"currentTotalTaxSet":money(0),
-            "sourceName":"web","test":false,"confirmed":true,"tags":["online"],
+            "sourceName":"web","test":false,"taxesIncluded":false,"confirmed":true,"tags":["online"],
             "discountCodes":if self.discount > 0 {vec!["WELCOME10"]} else {vec![]},
             "transactions":transactions,"fulfillments":[{"id":format!("gid://shopify/Fulfillment/{id}"),
                 "status":"SUCCESS","displayStatus":"DELIVERED","createdAt":created,"updatedAt":updated,
@@ -160,7 +160,8 @@ impl Order {
         let date = timestamp(self.day + 1);
         json!([{
             "id":format!("gid://shopify/Refund/{id}"),"createdAt":date,"processedAt":date,
-            "totalRefundedSet":money(self.refund)
+            "totalRefundedSet":money(self.refund),
+            "orderAdjustments":{"nodes":[], "pageInfo":{"hasNextPage":false}}
         }])
     }
 }
@@ -362,7 +363,7 @@ fn stripe() -> Router {
             "charges",
             json!({"id":charge,"customer":customer,"payment_intent":intent,"balance_transaction":txn,
             "invoice":invoice,"amount":amount,"amount_refunded":o.refund,"currency":"usd","status":"succeeded",
-            "paid":true,"captured":true,"refunded":false,"created":created,"metadata":{"shopify_order_id":id}}),
+            "paid":true,"captured":true,"refunded":false,"livemode":true,"created":created,"metadata":{"shopify_order_id":id}}),
         );
         push(
             "balance_transactions",
@@ -388,7 +389,7 @@ fn stripe() -> Router {
         if let Some(sub) = subscription {
             push(
                 "subscriptions",
-                json!({"id":sub,"customer":customer,"status":"active","currency":"usd",
+                json!({"id":sub,"customer":customer,"status":"active","currency":"usd","livemode":true,
                 "collection_method":"charge_automatically","cancel_at_period_end":false,
                 "start_date":created,"created":created,"current_period_start":created,"current_period_end":created+31*86400}),
             );

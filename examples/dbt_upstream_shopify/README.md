@@ -1,69 +1,65 @@
-# Run the upstream Shopify, Stripe and Klaviyo packages on DuckDB
+# Test two sync cycles with Shopify, Stripe and Klaviyo on DuckDB
 
-This example builds the unmodified `fivetran/shopify` 1.12.0 package against
-the `shopify_fivetran` REST views. dbt writes its reporting models into a copy
-of the demo database. Some optional entities have no rows in the demo.
-
-The demo has no sales tax. `prepare_shopify.py` adds 5% tax to the $24 sale
-on order 1006 in the reporting copy. The script replaces that copy each run.
-The original demo database stays unchanged.
-
-From the repository root, with Python 3.12 and `archway-data` on your path,
-start with a new demo directory.
+Run the unmodified Fivetran packages against the demo's compatibility views.
+Use Python 3.12, Bash and an `archway-data` binary on your path.
+Start in the repository root with a new demo directory.
 
 ```bash
+set -euo pipefail
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r examples/dbt_commerce_smoke/requirements.txt
 export DBT_SEND_ANONYMOUS_USAGE_STATS=false DO_NOT_TRACK=1
 archway-data demo --dir ./archway-demo
-export SHOPIFY_DUCKDB="$PWD/archway-demo/shopify_reporting.duckdb"
 export DEMO_WORK_DIR="$PWD/archway-demo/work"
-export DBT_PROJECT_DIR="$PWD/examples/dbt_upstream_shopify"
-export DBT_PROFILES_DIR="$DBT_PROJECT_DIR"
-python "$DBT_PROJECT_DIR/prepare_shopify.py"
-dbt deps
-dbt build
-python "$DBT_PROJECT_DIR/check_results.py" shopify "$DBT_PROJECT_DIR/target/run_results.json"
-```
-
-The check reads dbt's build results and requires 103 successful upstream models
-and 104 passing upstream data tests. It queries `shopify__orders`,
-`shopify__order_lines` and `shopify__refunds` independently. For 24 orders and 12 customers, expect
-$1,844 gross sales, $43 discounts, $162 returns, $1,639 net sales, $120
-shipping, $1.20 tax and three restocked units across three refunds.
-
-## Build Stripe
-
-The Stripe project runs unmodified `fivetran/stripe` 1.12.0 against
-`stripe_fivetran`. Using the same demo and Python environment, run the
-following commands from the repository root.
-
-```bash
+export SHOPIFY_DUCKDB="$PWD/archway-demo/shopify_reporting.duckdb"
 export STRIPE_DUCKDB="$PWD/archway-demo/stripe_reporting.duckdb"
-cp ./archway-demo/work/duckdb/stripe_raw.duckdb "$STRIPE_DUCKDB"
-export DBT_PROJECT_DIR="$PWD/examples/dbt_upstream_shopify/stripe"
-export DBT_PROFILES_DIR="$DBT_PROJECT_DIR"
-dbt deps
-dbt build
-python "$DBT_PROJECT_DIR/../check_results.py" stripe "$DBT_PROJECT_DIR/target/run_results.json"
-```
-
-Expect 63 successful models and 48 passing data tests.
-
-## Build Klaviyo
-
-Use the same demo to run unmodified `fivetran/klaviyo` 1.6.0 against
-`klaviyo_fivetran`. Its event view converts epoch seconds to timestamps.
-
-```bash
 export KLAVIYO_DUCKDB="$PWD/archway-demo/klaviyo_reporting.duckdb"
+root="$PWD/examples/dbt_upstream_shopify"
+python "$root/prepare_shopify.py"
+cp "$DEMO_WORK_DIR/duckdb/stripe_raw.duckdb" "$STRIPE_DUCKDB"
 cp "$DEMO_WORK_DIR/duckdb/klaviyo_raw.duckdb" "$KLAVIYO_DUCKDB"
-export DBT_PROJECT_DIR="$PWD/examples/dbt_upstream_shopify/klaviyo"
-export DBT_PROFILES_DIR="$DBT_PROJECT_DIR"
-dbt deps
-dbt build
-python "$DBT_PROJECT_DIR/../check_results.py" klaviyo "$DBT_PROJECT_DIR/target/run_results.json"
+
+for cycle in 1 2; do
+  if [[ "$cycle" == 2 ]]; then python "$root/evolve.py"; fi
+  for package in shopify stripe klaviyo; do
+    export DBT_PROJECT_DIR="$root"
+    if [[ "$package" != shopify ]]; then export DBT_PROJECT_DIR="$root/$package"; fi
+    export DBT_PROFILES_DIR="$DBT_PROJECT_DIR"
+    if [[ "$cycle" == 1 ]]; then dbt deps; fi
+    dbt build
+    python "$root/check_results.py" "$package" "$DBT_PROJECT_DIR/target/run_results.json" "$cycle"
+  done
+done
 ```
 
-Expect 18 successful models and 20 passing data tests.
+Each cycle must pass every upstream model and test.
+
+| Package | Models | Data tests | Cycle 1 | Cycle 2 |
+| --- | ---: | ---: | --- | --- |
+| `fivetran/shopify` 1.12.0 | 103 | 104 | $1,639 net sales, 3 restocks | $1,591.50 net sales, 4 restocks |
+| `fivetran/stripe` 1.12.0 | 63 | 48 | $1,696.05 net before payouts, 3 active subscriptions | $1,647.10 net before payouts, 3 active subscriptions |
+| `fivetran/klaviyo` 1.6.0 | 18 | 20 | 24 events worth $1,801 | 25 events worth $1,840.50 |
+
+Cycle 1 uses reporting copies. `prepare_shopify.py` adds $1.20 tax to order
+1006 in the Shopify copy. The original demo files stay unchanged.
+
+The native `stripe` pack extracts Boolean `livemode` for charges and
+subscriptions. Unmodified `fivetran/dbt_stripe` reads `stripe_fivetran.charge`
+and `stripe_fivetran.subscription_history` directly with its default
+`stripe__using_livemode: true`. Cycle 2 verifies that `stg_stripe__charge`
+keeps all 25 live charges and excludes `ch_test_excluded`, which has
+`livemode = false`.
+
+Cycle 2 simulates a second sync by changing raw rows in the same copies.
+`evolve.py` adds a $39.50 shirt to order 1003 and refunds $87 for one
+restocked pack from order 1002. Stripe records the charge, a $1.45 fee and
+the refund. Klaviyo records a $39.50 event for an existing profile. The two
+campaigns and 12 people stay in the marts.
+
+Shopify's REST package defaults to tables. The local `dbt_project.yml` selects
+incremental `delete+insert` writes for `shopify__orders` and
+`shopify__order_lines` using their upstream unique keys. The upstream SQL
+still reads all input rows. The second check verifies that both tables kept
+their cycle 1 comments and the edited rows appear exactly once. A full
+refresh would lose those comments.

@@ -203,7 +203,21 @@ fn reference_database_and_missing_env() {
     let env = ReferenceEnv::from([("REF_DB".into(), path.display().to_string())]);
     let result = run_reconcile(&m, &env, None, None).unwrap();
     assert_eq!(result.status, "ok");
+    assert_eq!(
+        serde_json::to_value(&result).unwrap()["checks"][0]["category"],
+        "independent_parity"
+    );
     assert!(!serde_json::to_string(&result).unwrap().contains(".duckdb"));
+    let check = &mut m.reconcile.checks[0];
+    check.kind = ReconcileCheckKind::RowCountParity;
+    check.duckdb_sql = "SELECT count(*) FROM totals WHERE false".into();
+    check.reference_sql = Some("SELECT count(*) FROM comparison WHERE false".into());
+    assert_eq!(run_reconcile(&m, &env, None, None).unwrap().status, "ok");
+    m.reconcile.checks[0].reference_sql = Some("SELECT count(*) FROM comparison".into());
+    assert_eq!(
+        run_reconcile(&m, &env, None, None).unwrap().status,
+        "mismatch"
+    );
     m.reconcile.enabled = false;
     let result = run_reconcile(&m, &ReferenceEnv::new(), None, None).unwrap();
     assert_eq!(result.status, "skipped");
@@ -248,4 +262,125 @@ printf '[["1.00"]]'
             .unwrap()
             .contains("synthetic-scoped-value")
     );
+}
+
+#[test]
+fn unconfirmed_empty_counts_never_pass_or_mask_failures() {
+    let (_dir, mut m) = setup();
+    let ledger = SyncLedger::open(&m.state_root).unwrap();
+    let count = ReconcileCheckSpec {
+        name: "coverage".into(),
+        connector: "orders".into(),
+        kind: ReconcileCheckKind::RowCountParity,
+        duckdb_sql: "SELECT count(*) FROM totals WHERE false".into(),
+        reference_sql: Some("SELECT 0.00".into()),
+        tolerance: None,
+    };
+    let env = ReferenceEnv::new();
+    m.reconcile.checks.push(count);
+    let result = run_reconcile(&m, &env, Some(&ledger), None).unwrap();
+    assert_eq!(result.status, "unverified");
+    assert_eq!(result.checks[0].status, "unverified_empty");
+    let receipt = serde_json::to_value(result).unwrap();
+    assert_eq!(receipt["checks"][0]["category"], "extraction_completeness");
+    assert_eq!(receipt["checks"][1]["category"], "internal_consistency");
+    assert_eq!(
+        ledger
+            .get_connector_state("orders")
+            .unwrap()
+            .unwrap()
+            .last_parity_status
+            .as_deref(),
+        Some("unverified")
+    );
+    for (query, status) in [("SELECT 2", "mismatch"), ("SELECT missing", "error")] {
+        m.reconcile.checks[0].reference_sql = Some(query.into());
+        assert_eq!(run_reconcile(&m, &env, None, None).unwrap().status, status);
+    }
+
+    m.reconcile.checks.remove(0);
+    let zero = |_: &str, _: &ReferenceEnv| Ok(vec![vec![Value::BigInt(0)]]);
+    assert_eq!(
+        run_reconcile(&m, &env, None, Some(&zero)).unwrap().status,
+        "ok"
+    );
+    m.reconcile.reference_env = vec!["REF_DB".into()];
+    let raw = connector_db_path(&m, &m.connectors[0]).unwrap();
+    let env = ReferenceEnv::from([("REF_DB".into(), raw.display().to_string())]);
+    assert_eq!(
+        run_reconcile(&m, &env, None, None).unwrap().status,
+        "unverified"
+    );
+}
+
+#[test]
+fn shopify_provider_count_is_additional_to_the_local_line_check() {
+    let (_dir, mut m) = setup();
+    m.reconcile.reference_env = vec!["SHOPIFY_ORDERS_COUNT".into()];
+    let check = &mut m.reconcile.checks[0];
+    check.kind = ReconcileCheckKind::RowCountParity;
+    check.duckdb_sql = "SELECT count(*) FROM totals".into();
+    check.reference_sql = Some("SELECT count(DISTINCT id) FROM totals".into());
+    let reconcile = |m: &StoreManifest, expected: Option<&str>| {
+        let env = expected
+            .map(|s| ReferenceEnv::from([("SHOPIFY_ORDERS_COUNT".into(), s.into())]))
+            .unwrap_or_default();
+        let result = run_reconcile(m, &env, None, None).unwrap();
+        let reference = if expected.is_some() {
+            "provider_count"
+        } else {
+            "local"
+        };
+        assert_eq!(
+            serde_json::to_value(&result).unwrap()["checks"][0]["reference"],
+            reference
+        );
+        result.status
+    };
+    assert_eq!(reconcile(&m, None), "ok");
+    assert_eq!(reconcile(&m, Some("1")), "ok");
+    assert_eq!(reconcile(&m, Some("2")), "mismatch");
+    assert_eq!(reconcile(&m, Some("0")), "mismatch");
+    for count in ["-1", "1.5", "unavailable", "1e2"] {
+        assert_eq!(reconcile(&m, Some(count)), "error");
+    }
+    m.reconcile.checks[0].reference_sql = Some("SELECT 0".into());
+    assert_eq!(reconcile(&m, Some("1")), "mismatch");
+    m.reconcile.checks[0].duckdb_sql.push_str(" WHERE false");
+    assert_eq!(reconcile(&m, None), "unverified");
+    assert_eq!(reconcile(&m, Some("0")), "ok");
+    assert_eq!(reconcile(&m, Some("1")), "mismatch");
+
+    m.reconcile.checks[0].reference_sql = None;
+    assert_eq!(reconcile(&m, Some("0")), "ok");
+    assert_eq!(reconcile(&m, Some("1")), "mismatch");
+    assert_eq!(reconcile(&m, None), "error");
+}
+
+#[test]
+fn comparing_two_empty_local_result_sets_does_not_prove_completeness() {
+    let (_dir, mut m) = setup();
+    let check = &mut m.reconcile.checks[0];
+    check.kind = ReconcileCheckKind::SqlEquality;
+    check.duckdb_sql = "SELECT id FROM totals WHERE false".into();
+    check.reference_sql = Some("SELECT id FROM totals WHERE false".into());
+    let result = run_reconcile(&m, &ReferenceEnv::new(), None, None).unwrap();
+    assert_eq!(result.status, "unverified");
+    assert_eq!(result.checks[0].status, "unverified_empty");
+}
+
+#[test]
+fn scalar_sql_counts_and_zero_deltas_have_distinct_meanings() {
+    let (_dir, mut m) = setup();
+    for (expression, expected) in [
+        ("count(*)::bigint AS n", "unverified"),
+        ("coalesce(sum(amount), 0)", "ok"),
+    ] {
+        let check = &mut m.reconcile.checks[0];
+        check.kind = ReconcileCheckKind::SqlEquality;
+        check.duckdb_sql = format!("SELECT {expression} FROM totals WHERE false");
+        check.reference_sql = Some("SELECT 0".into());
+        let receipt = run_reconcile(&m, &ReferenceEnv::new(), None, None).unwrap();
+        assert_eq!(receipt.status, expected);
+    }
 }

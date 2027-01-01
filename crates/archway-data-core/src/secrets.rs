@@ -325,7 +325,7 @@ const WORKER_RESULT_FIXED_FIELDS: &[&str] = &["schema", "status", "diagnostic_co
 
 /// Closed set of recognised `status` literals. Only these are preserved verbatim when a
 /// secret collides with them; any other `status` string is treated as free text and scrubbed.
-/// Mirrored by `KNOWN_STATUSES` in `python/archway_data_worker/server.py`.
+/// The Python worker keeps its subset in `KNOWN_STATUSES` in `python/archway_data_worker/server.py`.
 pub const KNOWN_STATUS_LITERALS: &[&str] = &[
     "ok",
     "native_loaded",
@@ -343,6 +343,8 @@ pub const KNOWN_STATUS_LITERALS: &[&str] = &[
     "unavailable",
     "timeout",
     "mismatch",
+    "unverified",
+    "unverified_empty",
     "match",
     "healthy",
     "degraded",
@@ -622,6 +624,19 @@ mod tests {
         assert_eq!(v["transform"]["checksums_path"], "/x");
         assert_eq!(v["error"], "[REDACTED] [REDACTED] failed");
         assert!(v.get("note-[REDACTED]").is_some() && v.get("note-status").is_none());
+    }
+
+    #[test]
+    fn protocol_scrub_preserves_unverified_reconcile_statuses() {
+        let mut receipt = json!({
+            "status": "unverified",
+            "checks": [{"status": "unverified_empty"}],
+            "error": "unverified",
+        });
+        scrub_protocol_json(&mut receipt, &["unverified".into()]);
+        assert_eq!(receipt["status"], "unverified");
+        assert_eq!(receipt["checks"][0]["status"], "unverified_empty");
+        assert_eq!(receipt["error"], "[REDACTED]");
     }
 
     #[test]

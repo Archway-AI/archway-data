@@ -4,3 +4,4 @@ profile: dbt_upstream_stripe
 
 vars:
   stripe_schema: stripe_fivetran
+  stripe__using_subscription_history: true

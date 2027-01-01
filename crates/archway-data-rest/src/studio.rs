@@ -27,6 +27,53 @@ use crate::{
     spec::source_name,
 };
 
+/// Parse the access-scope response shared by native and packaged Shopify connectors.
+pub fn shopify_scope_handles(payload: &Value) -> Result<Vec<String>> {
+    let invalid = || RestError::Response("invalid Shopify access scopes");
+    payload["access_scopes"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|scope| {
+            scope["handle"]
+                .as_str()
+                .map(str::trim)
+                .filter(|handle| !handle.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(invalid)
+        })
+        .collect()
+}
+
+/// Fetch only the scope handles. The generic probe discards records after counting them.
+pub async fn probe_shopify_scopes(
+    spec: &RestSourceSpec,
+    env: &BTreeMap<String, String>,
+    options: ExecutionOptions,
+) -> Result<(Vec<String>, u64)> {
+    spec.validate_for(options.allow_loopback_http)?;
+    let source = crate::vars::resolve(spec, Some(env))?;
+    source.validate_resolved(options.allow_loopback_http)?;
+    let secrets = crate::vars::secret_env(spec, env)?;
+    let mut auth = crate::auth::AuthResolver::new(&source.auth, &secrets)?;
+    let mut http = crate::http::Transport::new(options)?;
+    let url = crate::page::endpoint(&source.base_url, "/admin/oauth/access_scopes.json")?;
+    let (_, payload) = http
+        .request(
+            &mut auth,
+            crate::HttpMethod::Get,
+            url,
+            &source.default_headers,
+            None,
+        )
+        .await?;
+    let mut handles = shopify_scope_handles(&payload)?;
+    for handle in &mut handles {
+        *handle = auth.scrub(handle);
+    }
+    Ok((handles, http.requests_made))
+}
+
 #[derive(Debug, Serialize)]
 pub struct RestScaffoldReport {
     pub directory: PathBuf,
@@ -265,6 +312,121 @@ pub fn scaffold_destination_plugin(
     })
 }
 
+// Compare each order on Shopify's subtotal basis. The check uses the refund
+// snapshot, while the demo reports the fully paginated child rows.
+fn order_sales(adjustments: &str) -> String {
+    format!(
+        "WITH lines AS (
+        SELECT order_id, sum(price * quantity) AS gross
+        FROM src_shopify.order_line_items GROUP BY order_id
+    ), credits AS (
+        SELECT refund_id, subtotal AS merchandise FROM src_shopify.order_line_refunds
+        UNION ALL
+        SELECT refund_id, amount FROM ({adjustments}) AS adjustments
+        WHERE lower(replace(reason, ' ', '_')) IN ('restock','restocking_fee','return_fee')
+    ), refunded AS (
+        SELECT r.order_id, sum(c.merchandise) AS merchandise
+        FROM src_shopify.refunds r JOIN credits c ON c.refund_id = r.id GROUP BY r.order_id
+    )
+    SELECT o.id, o.currency, l.gross AS gross_sales, o.total_discounts AS discounts,
+           o.subtotal_price AS subtotal, o.current_subtotal_price,
+           coalesce(r.merchandise, 0) AS merchandise_returns,
+           o.subtotal_price - coalesce(r.merchandise, 0) AS net_sales
+    FROM src_shopify.orders o LEFT JOIN lines l ON l.order_id = o.id
+    LEFT JOIN refunded r ON r.order_id = o.id
+    WHERE NOT coalesce(cast(json_extract_string(to_json(o), 'test') AS BOOLEAN), false)"
+    )
+}
+
+/// USD lifetime KPIs for the offline demo. Aggregate refunds separately so
+/// two shipping lines cannot duplicate an item or an adjustment.
+pub fn shopify_demo_sales_sql() -> String {
+    let sales = order_sales("SELECT refund_id, reason, amount FROM src_shopify.order_adjustments");
+    format!("WITH sales AS ({sales}), usd AS (
+        SELECT s.*, o.taxes_included FROM sales s JOIN src_shopify.orders o ON s.id = o.id
+        WHERE s.currency = 'USD'
+    ), excluded AS (
+        SELECT
+            coalesce(sum(CASE WHEN l.gift_card THEN l.price * l.quantity ELSE 0 END), 0) AS cards,
+            coalesce(sum(CASE WHEN l.gift_card THEN coalesce((
+                SELECT sum(cast(json_extract_string(d.value, '$.allocatedAmountSet.shopMoney.amount') AS DECIMAL(18,4)))
+                FROM json_each(l.discount_allocations) d
+            ), l.total_discount, 0) ELSE 0 END), 0) AS card_discounts,
+            coalesce(sum(CASE WHEN o.taxes_included THEN (
+                SELECT sum(cast(json_extract_string(t.value, '$.priceSet.shopMoney.amount') AS DECIMAL(18,4)))
+                FROM json_each(l.tax_lines) t
+            ) ELSE 0 END), 0) AS included_tax
+        FROM src_shopify.order_line_items l JOIN usd o ON o.id = l.order_id
+    ), refunds AS (
+        SELECT r.id, r.order_id, r.total_refunded, o.taxes_included
+        FROM src_shopify.refunds r JOIN usd o ON o.id = r.order_id
+    ), excluded_returns AS (
+        SELECT coalesce(sum(CASE WHEN l.gift_card THEN c.subtotal
+            WHEN r.taxes_included THEN c.total_tax ELSE 0 END), 0) AS amount
+        FROM src_shopify.order_line_refunds c JOIN refunds r ON r.id = c.refund_id
+        LEFT JOIN src_shopify.order_line_items l ON l.order_id = r.order_id AND l.id = c.order_line_id
+    ), credits AS (
+        SELECT refund_id, 0 AS shipping, total_tax AS tax FROM src_shopify.order_line_refunds
+        UNION ALL
+        SELECT refund_id, subtotal - CASE WHEN r.taxes_included THEN total_tax ELSE 0 END, total_tax
+        FROM src_shopify.refund_shipping_lines f JOIN refunds r ON r.id = f.refund_id
+        UNION ALL
+        SELECT refund_id, CASE WHEN kind = 'shipping_refund' THEN amount ELSE 0 END,
+               CASE WHEN kind = 'tax_refund' THEN coalesce(nullif(tax_amount, 0), amount)
+                    WHEN kind IN ('refund_discrepancy', 'pending_refund_discrepancy', 'full_return_balancing_adjustment') THEN -tax_amount ELSE tax_amount END
+        FROM (SELECT refund_id, lower(replace(reason, ' ', '_')) AS kind, amount, tax_amount
+              FROM src_shopify.order_adjustments) AS adjustments
+    )
+    SELECT count(*) AS orders,
+         coalesce(sum(gross_sales), 0) - (SELECT cards + included_tax FROM excluded) AS gross_sales,
+         coalesce(sum(discounts), 0) - (SELECT card_discounts FROM excluded) AS discounts,
+         coalesce(sum(subtotal), 0) - (SELECT cards - card_discounts + included_tax FROM excluded) AS subtotal,
+         (SELECT coalesce(sum(total_refunded), 0) FROM refunds) AS total_refunded,
+         coalesce(sum(merchandise_returns), 0) - (SELECT amount FROM excluded_returns) AS merchandise_returns,
+         (SELECT coalesce(sum(shipping), 0) FROM credits JOIN refunds ON refund_id = id) AS shipping_refunds,
+         (SELECT coalesce(sum(tax), 0) FROM credits JOIN refunds ON refund_id = id) AS tax_refunds,
+         coalesce(sum(net_sales), 0) - (SELECT cards - card_discounts + included_tax FROM excluded)
+             + (SELECT amount FROM excluded_returns) AS net_sales
+         FROM usd")
+}
+
+pub fn shopify_reconcile() -> Value {
+    // Legacy refunds have no snapshot. Reject a partial snapshot, even if
+    // none of the visible adjustments affect the subtotal.
+    let sales = order_sales("
+        SELECT f.id AS refund_id, json_extract_string(a.value, 'reason') AS reason,
+               cast(json_extract_string(a.value, '$.amountSet.shopMoney.amount') AS DECIMAL(18,4)) AS amount
+        FROM (SELECT id, json_extract_string(to_json(r), '_archway_raw_json') AS raw
+              FROM src_shopify.refunds r) f
+        CROSS JOIN json_each(CASE
+            WHEN json_extract_string(f.raw, '$.orderAdjustments.pageInfo.hasNextPage') = 'true'
+                THEN error('incomplete adjustment snapshot')
+            ELSE json_extract(f.raw, '$.orderAdjustments.nodes') END) a").replace('\n', " ");
+    json!({
+        "enabled": true, "reference_kind": "duckdb", "reference_env": ["SHOPIFY_ORDERS_COUNT"],
+        "checks": [
+            {
+                "name": "shopify_orders_line_parity", "connector": "shopify", "kind": "row_count_parity",
+                "duckdb_sql": "SELECT count(*) AS extraction_completeness FROM src_shopify.orders",
+                "reference_sql": "SELECT count(*) FROM src_shopify.orders o \
+                    JOIN (SELECT DISTINCT order_id FROM src_shopify.order_line_items) l ON l.order_id = o.id"
+            },
+            {
+                "name": "shopify_gross_sales_parity", "connector": "shopify", "kind": "money_parity",
+                "duckdb_sql": format!("SELECT coalesce(max(abs(gross_sales - subtotal - discounts)), 0) \
+                    AS internal_consistency FROM ({sales}) AS sales"),
+                "reference_sql": "SELECT 0"
+            },
+            {
+                "name": "shopify_net_sales_parity", "connector": "shopify", "kind": "money_parity",
+                "duckdb_sql": format!("SELECT coalesce(max(abs(net_sales - current_subtotal_price)), 0) \
+                    AS internal_consistency FROM ({sales}) AS sales"),
+                "reference_sql": "SELECT 0"
+            }
+        ]
+    })
+}
+
 pub fn init_project(
     dir: &Path,
     merchant_id: &str,
@@ -308,36 +470,7 @@ pub fn init_project(
         "work_root":root.join("work"),"state_root":root.join("state"),"receipt_dir":root.join("receipts"),
         "destination":{"kind":"duckdb","raw_subdir":"duckdb","analytics_subdir":"analytics"},"connectors":connectors});
     if pack_names.contains(&"shopify") {
-        manifest["reconcile"] = json!({
-            "enabled": true, "reference_kind": "duckdb", "reference_env": [],
-            "checks": [
-                {
-                    "name": "shopify_orders_line_parity", "connector": "shopify", "kind": "row_count_parity",
-                    "duckdb_sql": "SELECT count(*) FROM src_shopify.orders",
-                    "reference_sql": "SELECT count(*) FROM src_shopify.orders o \
-                        JOIN (SELECT DISTINCT order_id FROM src_shopify.order_line_items) l ON l.order_id = o.id"
-                },
-                {
-                    "name": "shopify_gross_sales_parity", "connector": "shopify", "kind": "money_parity",
-                    "duckdb_sql": "SELECT coalesce(max(abs(l.gross - o.subtotal_price - o.total_discounts)), 0) \
-                        FROM src_shopify.orders o \
-                        JOIN (SELECT order_id, sum(price * quantity) AS gross \
-                              FROM src_shopify.order_line_items GROUP BY order_id) l ON l.order_id = o.id",
-                    "reference_sql": "SELECT 0"
-                },
-                {
-                    "name": "shopify_net_sales_parity", "connector": "shopify", "kind": "money_parity",
-                    "duckdb_sql": "SELECT coalesce(max(abs(o.subtotal_price - coalesce(r.merchandise, 0) \
-                                                         - o.current_subtotal_price)), 0) \
-                        FROM src_shopify.orders o \
-                        LEFT JOIN (SELECT f.order_id, sum(l.subtotal) AS merchandise \
-                                   FROM src_shopify.refunds f \
-                                   JOIN src_shopify.order_line_refunds l ON l.refund_id = f.id \
-                                   GROUP BY f.order_id) r ON r.order_id = o.id",
-                    "reference_sql": "SELECT 0"
-                }
-            ]
-        });
+        manifest["reconcile"] = shopify_reconcile();
     }
     files.push(("store-manifest.json".into(), pretty(&manifest)?));
     files.push((".env.example".into(), env_example(&all, &required)));

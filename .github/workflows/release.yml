@@ -181,17 +181,86 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  publish-release:
+  verify-artifacts:
     needs: [prepare, assemble]
-    if: github.ref_type == 'tag' && (github.event_name == 'push' || !inputs.dry-run)
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-assets
           path: dist
+      - name: Verify the checksums and run the packaged CLI without a checkout
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            (cd dist && shasum -a 256 -c SHA256SUMS.txt)
+            ruby -c dist/archway-data.rb
+          else
+            (cd dist && sha256sum -c SHA256SUMS.txt)
+          fi
+          TMP=$(mktemp -d "$RUNNER_TEMP/verify.XXXXXXXX")
+          tar -xzf "dist/archway-data-$TAG-$TARGET.tar.gz" -C "$TMP"
+          cd "$TMP"
+          [[ "$(./archway-data --version)" == "archway-data ${TAG#v}" ]]
+          env -i ./archway-data demo --dir "$TMP/demo" | jq -e '.status == "ok" and .kpis.reconcile_status == "ok"'
+          env -i ./archway-data doctor --manifest "$TMP/demo/store-manifest.json" | jq -e '.summary.fail == 0'
+          env -i ./archway-data reconcile --manifest "$TMP/demo/store-manifest.json" | jq -e '.status == "ok"'
+          env -i ./archway-data estimate-savings --mar 5000000 --format json |
+            jq -e '.schema == "archway.savings/1" and .total_mar == 5000000'
+          test -f skills/archway-data/SKILL.md
+          python3 -c "import py_compile; py_compile.compile('python/archway_data_worker/server.py', doraise=True)"
+
+  publish-release:
+    needs: [prepare, assemble, verify-artifacts]
+    if: github.ref_type == 'tag' && (github.event_name == 'push' || !inputs.dry-run)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-assets
+          path: dist
+      # Wait for main CI to pass before pushing the release tag, or rerun this workflow after CI passes.
+      - name: Require all main CI jobs on the exact release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          runs="repos/$GH_REPO/actions/workflows/ci.yml/runs"
+          run_id=$(gh api "$runs?head_sha=$GITHUB_SHA&event=push&branch=main&per_page=1" |
+            jq -er --arg sha "$GITHUB_SHA" '
+              .workflow_runs[0] |
+              select(.head_sha == $sha and .status == "completed" and .conclusion == "success") |
+              .id // error("No successful CI run")') || {
+                echo "::error::Missing, unfinished or failing main CI run for $GITHUB_SHA."
+                exit 1
+              }
+          gh api --paginate --slurp "repos/$GH_REPO/actions/runs/$run_id/jobs?filter=latest&per_page=100" |
+            jq -e --arg sha "$GITHUB_SHA" '
+              ["workflow-validation", "secret-scan", "rust-test-and-clippy (ubuntu-24.04)",
+               "rust-test-and-clippy (macos-15)", "postgres-integration", "dbt-compat", "docker-smoke"] as $required |
+              [.[].jobs[]] as $jobs |
+              ($required - [$jobs[].name]) as $missing |
+              [$jobs[] | select(.head_sha != $sha or .status != "completed" or .conclusion != "success") | .name] as $failed |
+              if $missing == [] and $failed == [] then true
+              else error("Missing CI jobs \($missing), unsuccessful or mismatched jobs \($failed)") end'
       - name: Publish verified assets for the built commit
         working-directory: dist
         env:
