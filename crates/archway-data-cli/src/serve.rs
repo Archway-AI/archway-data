@@ -243,10 +243,6 @@ pub fn mcp(
 
 /// `mcp install --client` value.
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "dispatched by the main.rs mcp hook")
-)]
 pub enum McpClientArg {
     /// Claude Code (`~/.claude.json`), or Claude Desktop with `--desktop`.
     Claude,
@@ -269,10 +265,6 @@ impl From<McpClientArg> for InstallClient {
 /// `archway-data mcp install`: register this binary as a stdio MCP server pinned to one
 /// validated manifest. Dry run unless `--write`.
 #[derive(clap::Args, Debug, Clone)]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "dispatched by the main.rs mcp hook")
-)]
 pub struct McpInstallArgs {
     /// MCP client to configure.
     #[arg(long, value_enum)]
@@ -297,25 +289,14 @@ pub struct McpInstallArgs {
     pub write: bool,
 }
 
-/// `archway-data mcp` subcommands. Hook: add `#[command(subcommand)] action:
-/// Option<serve::McpCommand>` to `Command::Mcp` (with `args_conflicts_with_subcommands`
-/// and `manifest` made optional) and dispatch `Some(McpCommand::Install(a))` to
-/// [`run_mcp_install`].
+/// `archway-data mcp` subcommands.
 #[derive(clap::Subcommand, Debug, Clone)]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "dispatched by the main.rs mcp hook")
-)]
 pub enum McpCommand {
     /// Register archway-data as an MCP server for Claude, Cursor or Codex.
     Install(McpInstallArgs),
 }
 
 /// Run `mcp install` and print its JSON report line on stdout.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "dispatched by the main.rs mcp hook")
-)]
 pub fn run_mcp_install(
     args: &McpInstallArgs,
     env: &HashMap<String, String>,
@@ -334,10 +315,6 @@ fn absolute(path: &std::path::Path, what: &str) -> Result<PathBuf, CliError> {
     std::path::absolute(path).map_err(|e| CliError::failure(format!("cannot resolve {what}: {e}")))
 }
 
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "dispatched by the main.rs mcp hook")
-)]
 fn mcp_install(
     args: &McpInstallArgs,
     env: &HashMap<String, String>,

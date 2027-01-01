@@ -22,7 +22,7 @@ archway-data init --dir shop --bundle shopify-growth     # manifest plus 5 nativ
 archway-data init --dir crm --pack hubspot --pack linear # or pick packs one by one
 ```
 
-Bundles: `shopify-growth` and `shopify-subs` (adds `recharge`). If `archway-data setup --help` works in your build, it walks through the same steps interactively.
+Bundles: `shopify-growth` and `shopify-subs` (adds `recharge`). `archway-data setup --dir shop` opens a loopback setup wizard (default `127.0.0.1:4120`) that walks through the same steps in the browser.
 
 ## Author a connector without Python
 
@@ -69,7 +69,7 @@ archway-data mcp install --client claude --desktop --manifest store-manifest.jso
 - Use `--name` to register several stores under different names. Use `--config-path` to edit a specific file.
 - Restart the client afterwards. The server starts with the client's environment, so credentials must be exported there.
 
-If your build lacks `mcp install`, register the server by hand:
+For any other MCP client, register the server by hand:
 
 ```json
 {"mcpServers": {"archway-data": {"command": "/abs/path/archway-data", "args": ["mcp", "--manifest", "/abs/path/store-manifest.json"]}}}

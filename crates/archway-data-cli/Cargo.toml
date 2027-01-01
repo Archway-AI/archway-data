@@ -43,6 +43,7 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
 tokio = { version = "1", features = ["net"] }
+toml_edit = { version = "0.25.22", default-features = false, features = ["parse"] }
 
 [lints]
 workspace = true
