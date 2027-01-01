@@ -1091,7 +1091,7 @@ async fn reports_keep_both_item_categories_and_clear_an_empty_ads_account() {
             let daily = provider == "ga4" || stream.name.ends_with("_stats");
             assert_eq!(
                 stream.replace_window.as_ref().map(|w| w.lookback_days),
-                daily.then_some(30)
+                daily.then_some(28)
             );
         }
         spec.streams.retain(|s| s.name == name);

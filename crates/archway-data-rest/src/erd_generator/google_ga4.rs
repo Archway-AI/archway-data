@@ -184,7 +184,7 @@ impl RestStreamSpec {
 fn report_window(partition_columns: Vec<String>) -> ReplaceWindowSpec {
     ReplaceWindowSpec {
         date_column: "date".into(),
-        lookback_days: 30,
+        lookback_days: 28,
         partition_columns,
     }
 }
@@ -209,7 +209,7 @@ fn ad_stats() -> Vec<StreamBlueprint> {
         let mut contract = entity(table, grain, &pk, &[])
             .cursor("date")
             .alias("_archway_pk", "_fivetran_id")
-            .deletes("Replace the customer’s last 30 complete days, including omitted zero rows.");
+            .deletes("Replace customer rows dated on or after the UTC date 28 days ago.");
         for (key, target) in [
             ("customer_id", "accounts.id"),
             ("campaign_id", "campaigns.id"),
@@ -408,7 +408,7 @@ fn ga4_report(
             .pii(pii)
             .cursor("date")
             .alias("_archway_pk", "_fivetran_id")
-            .deletes("Replace the last 30 complete days, including missing or suppressed rows."),
+            .deletes("Replace rows dated on or after the UTC date 28 days ago."),
         json!({
             "dimensionHeaders": headers(dimensions), "metricHeaders": headers(metrics),
             "rows": [{"dimensionValues": values(dimensions), "metricValues": values(metrics)}],

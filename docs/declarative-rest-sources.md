@@ -161,13 +161,15 @@ For a report that omits zero values, use `merge` with `replace_window`. This exa
   "column_types": {"day": "date", "account_id": "bigint", "spend": "decimal"},
   "replace_window": {
     "date_column": "day",
-    "lookback_days": 30,
+    "lookback_days": 28,
     "partition_columns": ["account_id"]
   }
 }
 ```
 
-The loader stages all pages. On completion it deletes rows dated on or after the UTC date minus `lookback_days`, then merges the staged rows in the same transaction. A failed fetch or insert preserves the previous report. This setting controls the local write. Configure the provider request to cover the same dates.
+The loader stages all pages. On completion it deletes rows dated on or after the UTC date minus `lookback_days`, then merges the staged rows in the same transaction. A failed fetch or insert preserves the previous report.
+
+Choose a cutoff inside the provider's query window. Google Ads and GA4 request 30 days in the account or property time zone. East of UTC, the first requested date can be only 29 days before today in UTC. A 28-day lookback preserves the unrequested date 30 days ago. Older rows still merge by primary key when the provider returns them.
 
 Declare a `date` column, a positive lookback, and types for all partition columns. Each returned row needs a date and every partition value. Only partition tuples present in the report are replaced. Google Ads supplies its customer ID in the request path even when the report is empty. Omit `partition_columns` to replace the whole window, including on an empty response.
 

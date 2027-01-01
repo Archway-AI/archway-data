@@ -45,7 +45,9 @@ When you change a merge table to `scd2`, keep the same primary key and projectio
 
 ## Replace a reporting window
 
-Google Ads statistics and GA4 reports use [`replace_window`](declarative-rest-sources.md#keep-history-or-replace-a-reporting-window) with a 30-day lookback. After the last page, DuckDB replaces the window in one transaction. This removes stale spend and revenue when a provider omits a row. A failed page leaves the old report intact. Google Ads scopes deletion to the requested customer, even on an empty response. Use one GA4 property per dataset.
+Google Ads statistics (`LAST_30_DAYS`) and GA4 reports (`30daysAgo` through `yesterday`) request 30 days in the account or property time zone. Both packs set [`replace_window`](declarative-rest-sources.md#keep-history-or-replace-a-reporting-window) to a 28-day lookback. This keeps the UTC cutoff inside the query window even when an account east of UTC starts its report 29 days before today in UTC.
+
+After the last page, DuckDB replaces rows from the cutoff onward and merges all returned rows in one transaction. This removes stale spend and revenue when a provider omits a row within the replacement window. A failed page leaves the old report intact. Google Ads scopes deletion to the requested customer, even on an empty response. Use one GA4 property per dataset.
 
 ## Read the audit before connecting
 
