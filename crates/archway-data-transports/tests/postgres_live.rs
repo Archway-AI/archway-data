@@ -1,5 +1,5 @@
-//! A loopback PostgreSQL v3 peer exercises the driver. The ignored compatibility
-//! test uses a real local server to check view dependencies across table swaps.
+//! A loopback PostgreSQL v3 peer exercises the driver. The ignored tests check
+//! published data and view dependencies on a disposable PostgreSQL server.
 use archway_data_destinations::{
     CompatViewsPlan, DestinationBackend, DestinationError, DestinationPublishRequest,
     PostgresDestination, PostgresTransport, RowBatch, TransportErrorCode as Code, TransportFailure,
@@ -322,28 +322,7 @@ fn publish_replay_and_rollback() {
 #[tokio::test]
 #[ignore = "requires ARCHWAY_COMPAT_TEST_PORT for an isolated local PostgreSQL server"]
 async fn postgres_compat_views_survive_replacement() {
-    let port: u16 = std::env::var("ARCHWAY_COMPAT_TEST_PORT")
-        .unwrap()
-        .parse()
-        .unwrap();
-    let dsn = format!("postgresql://lease_test@127.0.0.1:{port}/postgres?sslmode=disable");
-    let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
-        .await
-        .unwrap();
-    tokio::spawn(connection);
-    let transport = LivePostgresTransport::connect(&dsn, Default::default()).unwrap();
-    let spec = DestinationSpec::Postgres {
-        dsn_env: "PG_DSN".into(),
-        schema_prefix: "raw".into(),
-    };
-    let mut dest = PostgresDestination::from_spec(
-        &spec,
-        &BTreeMap::from([("PG_DSN".into(), dsn)]),
-        Some(Box::new(transport)),
-    )
-    .unwrap();
-    let provider = format!("shop_{}", rand::random::<u64>());
-    let source = dest.target_schema(&provider).unwrap();
+    let (client, mut dest, provider, source) = live_compat_fixture("orders").await;
     let schema = format!("{provider}_fivetran");
     let view = format!(r#""{schema}"."order""#);
     let plan = CompatViewsPlan {
@@ -351,27 +330,55 @@ async fn postgres_compat_views_survive_replacement() {
         schema_statement: format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#),
         drop_statements: vec![format!("DROP VIEW IF EXISTS {view}")],
         create_statements: vec![format!(
-            r#"CREATE VIEW {view} AS SELECT "_archway_extracted_at" AS "_fivetran_synced", "id" FROM "{source}"."orders""#
+            r#"CREATE VIEW {view} AS SELECT "_archway_extracted_at" AS "_fivetran_synced", "id", "amount" FROM "{source}"."orders""#
         )],
         view_count: 1,
     };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("source.duckdb");
-    let prepare = |id: i64| {
-        duckdb::Connection::open(&path).unwrap().execute_batch(&format!(
-            "CREATE OR REPLACE TABLE orders AS SELECT {id}::BIGINT AS id, 'batch' AS _archway_extracted_at"
-        )).unwrap();
+    let prepare = |id: i64, amount: &str| {
+        duckdb::Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE OR REPLACE TABLE orders AS
+                 SELECT {id}::BIGINT AS id, {amount}::DECIMAL(18,2) AS amount, 'batch' AS _archway_extracted_at
+                 UNION ALL SELECT 9, -2.35, 'batch'"
+            ))
+            .unwrap();
         DestinationPublishRequest::new(&provider, &path)
     };
-    let check_view = async |id: i64| {
-        let row = client
-            .query_one(&format!("SELECT id, _fivetran_synced FROM {view}"), &[])
+    let check_reader = async |id: i64, amount: &str, total: &str| {
+        for relation in [format!("{source}.orders"), view.clone()] {
+            let row = client
+                .query_one(
+                    &format!("SELECT count(*), sum(amount)::text FROM {relation}"),
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, i64>(0), 2);
+            assert_eq!(row.get::<_, &str>(1), total);
+        }
+        let rows = client
+            .query(
+                &format!("SELECT id, amount::text, _fivetran_synced FROM {view} ORDER BY id"),
+                &[],
+            )
             .await
             .unwrap();
-        assert_eq!(row.get::<_, i64>(0), id);
-        assert_eq!(row.get::<_, &str>(1), "batch");
+        let actual: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get::<_, i64>(0),
+                    row.get::<_, &str>(1),
+                    row.get::<_, &str>(2),
+                )
+            })
+            .collect();
+        assert_eq!(actual, [(id, amount, "batch"), (9, "-2.35", "batch")]);
     };
-    let first = prepare(1);
+    let first = prepare(1, "12.34");
     let tables = dest.publish(&first).unwrap();
     assert_eq!(tables.compat_views_applied, 0);
     assert_eq!(tables.tables_published, ["orders"]);
@@ -384,9 +391,9 @@ async fn postgres_compat_views_survive_replacement() {
     assert_eq!(healed.rows_exported, tables.rows_exported);
     assert_eq!(healed.bytes_written, tables.bytes_written);
     assert_eq!(healed.checksums, tables.checksums);
-    check_view(1).await;
+    check_reader(1, "12.34", "9.99").await;
 
-    let replace = prepare(2);
+    let replace = prepare(2, "27.45");
     let mut broken = plan.clone();
     broken.create_statements[0] = format!("CREATE VIEW {view} AS SELECT * FROM {source}.missing");
     let error = dest
@@ -399,12 +406,7 @@ async fn postgres_compat_views_survive_replacement() {
             code: Code::TableNotFound,
         })
     );
-    let old = client
-        .query_one(&format!("SELECT id FROM {source}.orders"), &[])
-        .await
-        .unwrap();
-    assert_eq!(old.get::<_, i64>(0), 1);
-    check_view(1).await;
+    check_reader(1, "12.34", "9.99").await;
 
     // A view published under an earlier name still reads the table being replaced.
     let renamed = format!(r#""{schema}"."order_renamed""#);
@@ -414,12 +416,13 @@ async fn postgres_compat_views_survive_replacement() {
         ))
         .await
         .unwrap();
-    let receipt = dest
-        .publish(&replace.with_compat_views(Some(plan)))
-        .unwrap();
-    assert!(!receipt.replayed);
-    assert_eq!(receipt.compat_views_applied, 1);
-    check_view(2).await;
+    let retry = replace.with_compat_views(Some(plan));
+    for replayed in [false, true] {
+        let receipt = dest.publish(&retry).unwrap();
+        assert_eq!(receipt.replayed, replayed);
+        assert_eq!(receipt.compat_views_applied, 1);
+        check_reader(2, "27.45", "25.10").await;
+    }
     let stale = client
         .query_one(
             "SELECT count(*) FROM pg_views WHERE schemaname = $1 AND viewname = 'order_renamed'",
@@ -436,28 +439,7 @@ async fn postgres_compat_views_survive_replacement() {
 #[tokio::test]
 #[ignore = "requires ARCHWAY_COMPAT_TEST_PORT for an isolated local PostgreSQL server"]
 async fn postgres_stale_compat_views_drop_deepest_first_and_only_in_their_schema() {
-    let port: u16 = std::env::var("ARCHWAY_COMPAT_TEST_PORT")
-        .unwrap()
-        .parse()
-        .unwrap();
-    let dsn = format!("postgresql://lease_test@127.0.0.1:{port}/postgres?sslmode=disable");
-    let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
-        .await
-        .unwrap();
-    tokio::spawn(connection);
-    let transport = LivePostgresTransport::connect(&dsn, Default::default()).unwrap();
-    let spec = DestinationSpec::Postgres {
-        dsn_env: "PG_DSN".into(),
-        schema_prefix: "raw".into(),
-    };
-    let mut dest = PostgresDestination::from_spec(
-        &spec,
-        &BTreeMap::from([("PG_DSN".into(), dsn)]),
-        Some(Box::new(transport)),
-    )
-    .unwrap();
-    let provider = format!("shop_{}", rand::random::<u64>());
-    let source = dest.target_schema(&provider).unwrap();
+    let (client, mut dest, provider, source) = live_compat_fixture("stale").await;
     let schema = format!("{provider}_fivetran");
     let user = format!("{provider}_reports");
     let dir = tempfile::tempdir().unwrap();
@@ -612,28 +594,7 @@ async fn postgres_stale_compat_views_drop_deepest_first_and_only_in_their_schema
 #[tokio::test]
 #[ignore = "requires ARCHWAY_COMPAT_TEST_PORT for an isolated local PostgreSQL server"]
 async fn postgres_kept_compat_view_is_dropped_after_its_removed_dependent() {
-    let port: u16 = std::env::var("ARCHWAY_COMPAT_TEST_PORT")
-        .unwrap()
-        .parse()
-        .unwrap();
-    let dsn = format!("postgresql://lease_test@127.0.0.1:{port}/postgres?sslmode=disable");
-    let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
-        .await
-        .unwrap();
-    tokio::spawn(connection);
-    let transport = LivePostgresTransport::connect(&dsn, Default::default()).unwrap();
-    let spec = DestinationSpec::Postgres {
-        dsn_env: "PG_DSN".into(),
-        schema_prefix: "raw".into(),
-    };
-    let mut dest = PostgresDestination::from_spec(
-        &spec,
-        &BTreeMap::from([("PG_DSN".into(), dsn)]),
-        Some(Box::new(transport)),
-    )
-    .unwrap();
-    let provider = format!("shop_{}", rand::random::<u64>());
-    let source = dest.target_schema(&provider).unwrap();
+    let (client, mut dest, provider, source) = live_compat_fixture("kept").await;
     let schema = format!("{provider}_fivetran");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("source.duckdb");
@@ -734,7 +695,9 @@ async fn postgres_kept_compat_view_is_dropped_after_its_removed_dependent() {
 }
 
 /// A live destination over `ARCHWAY_COMPAT_TEST_PORT`, a side client, and a fresh provider.
-async fn live_compat_fixture() -> (tokio_postgres::Client, PostgresDestination, String, String) {
+async fn live_compat_fixture(
+    case: &str,
+) -> (tokio_postgres::Client, PostgresDestination, String, String) {
     let port: u16 = std::env::var("ARCHWAY_COMPAT_TEST_PORT")
         .unwrap()
         .parse()
@@ -755,7 +718,7 @@ async fn live_compat_fixture() -> (tokio_postgres::Client, PostgresDestination, 
         Some(Box::new(transport)),
     )
     .unwrap();
-    let provider = format!("shop_{}", rand::random::<u64>());
+    let provider = format!("shop_{case}_{}", rand::random::<u64>());
     let source = dest.target_schema(&provider).unwrap();
     (client, dest, provider, source)
 }
@@ -776,7 +739,7 @@ async fn compat_view_names(client: &tokio_postgres::Client, schema: &str) -> Vec
 #[tokio::test]
 #[ignore = "requires ARCHWAY_COMPAT_TEST_PORT for an isolated local PostgreSQL server"]
 async fn postgres_stale_multi_column_diamond_views_drop_in_linear_time() {
-    let (client, mut dest, provider, source) = live_compat_fixture().await;
+    let (client, mut dest, provider, source) = live_compat_fixture("diamond").await;
     let schema = format!("{provider}_fivetran");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("source.duckdb");
@@ -840,7 +803,7 @@ async fn postgres_stale_multi_column_diamond_views_drop_in_linear_time() {
 #[tokio::test]
 #[ignore = "requires ARCHWAY_COMPAT_TEST_PORT for an isolated local PostgreSQL server"]
 async fn postgres_plain_drop_view_succeeds_after_the_stale_sweep_dropped_it() {
-    let (client, mut dest, provider, source) = live_compat_fixture().await;
+    let (client, mut dest, provider, source) = live_compat_fixture("plain").await;
     let schema = format!("{provider}_fivetran");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("source.duckdb");

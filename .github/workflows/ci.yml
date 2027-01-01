@@ -85,7 +85,7 @@ jobs:
 
   postgres-integration:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
     services:
       postgres:
         image: postgres:17-alpine
@@ -107,10 +107,11 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: rustup default stable
       - run: ARCHWAY_LEASE_TEST_PORT=5432 cargo test --locked -p archway-data-ledger --test leases -- --ignored
+      - run: ARCHWAY_COMPAT_TEST_PORT=5432 cargo test --locked -p archway-data-transports --test postgres_live -- --ignored
 
   dbt-compat:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 120
     env:
       DBT_PROJECT_DIR: ${{ github.workspace }}/examples/dbt_commerce_smoke
       DBT_PROFILES_DIR: ${{ github.workspace }}/examples/dbt_commerce_smoke
@@ -123,7 +124,9 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo build --locked -p archway-data-cli --bin archway-data
+      - run: cargo build --locked -p archway-data-cli -p archway-data-bench
+      - name: Verify paginated Shopify extraction and exact reconciliation after HTTP 429
+        run: ./target/debug/archway-data-bench --shopify-e2e --quick --json
       - name: Install dbt and DuckDB
         run: |
           python3.12 -m venv "$RUNNER_TEMP/dbt-venv"
@@ -164,7 +167,7 @@ jobs:
           ./target/debug/archway-data transform --no-skip-unchanged --connector shopify \
             --manifest "$RUNNER_TEMP/demo/shopify-manifest.json" | tee "$RUNNER_TEMP/transform.json"
           python3 "$DBT_PROJECT_DIR/check_parity.py" < "$RUNNER_TEMP/transform.json"
-      - name: Check upstream fivetran/shopify 1.12.0 sales, tax and restocks
+      - name: Cycle 1 with fivetran/shopify 1.12.0
         env:
           DBT_PROJECT_DIR: ${{ github.workspace }}/examples/dbt_upstream_shopify
           DBT_PROFILES_DIR: ${{ github.workspace }}/examples/dbt_upstream_shopify
@@ -175,7 +178,7 @@ jobs:
           git -C "$DBT_PROJECT_DIR" diff --exit-code HEAD -- package-lock.yml
           dbt build
           python3 "$DBT_PROJECT_DIR/check_results.py" shopify "$DBT_PROJECT_DIR/target/run_results.json"
-      - name: Build and test upstream fivetran/stripe 1.12.0
+      - name: Cycle 1 with fivetran/stripe 1.12.0
         env:
           DBT_PROJECT_DIR: ${{ github.workspace }}/examples/dbt_upstream_shopify/stripe
           DBT_PROFILES_DIR: ${{ github.workspace }}/examples/dbt_upstream_shopify/stripe
@@ -186,7 +189,7 @@ jobs:
           git -C "$DBT_PROJECT_DIR" diff --exit-code HEAD -- package-lock.yml
           dbt build
           python3 "$DBT_PROJECT_DIR/../check_results.py" stripe "$DBT_PROJECT_DIR/target/run_results.json"
-      - name: Build and test upstream fivetran/klaviyo 1.6.0
+      - name: Cycle 1 with fivetran/klaviyo 1.6.0
         env:
           DBT_PROJECT_DIR: ${{ github.workspace }}/examples/dbt_upstream_shopify/klaviyo
           DBT_PROFILES_DIR: ${{ github.workspace }}/examples/dbt_upstream_shopify/klaviyo
@@ -225,6 +228,20 @@ jobs:
                   assert actual == expected, (path, query, actual, expected)
                   print(f"{path}: {actual}")
           PY
+      - name: Cycle 2 with late edits, refunds, a charge and a profile event
+        run: |
+          set -euo pipefail
+          root="$GITHUB_WORKSPACE/examples/dbt_upstream_shopify"
+          python3 "$root/evolve.py"
+          for package in shopify stripe klaviyo; do
+            export DBT_PROJECT_DIR="$root"
+            if [[ "$package" != shopify ]]; then
+              export DBT_PROJECT_DIR="$root/$package"
+            fi
+            export DBT_PROFILES_DIR="$DBT_PROJECT_DIR"
+            dbt build
+            python3 "$root/check_results.py" "$package" "$DBT_PROJECT_DIR/target/run_results.json" 2
+          done
 
   docker-smoke:
     runs-on: ubuntu-24.04
