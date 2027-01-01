@@ -848,12 +848,17 @@ fn refuse_legacy_parent_keys(tx: &Connection, target: &str, stream: &RestStreamS
         return Ok(());
     };
     let fk = quote(fk);
-    let element = format!("'$[{index}]'");
+    let path = format!("'$[{index}]'");
+    let element = format!("json_extract(_archway_pk, {path})");
+    // Every row is checked, NULL parents included: a NULL parent column beside a
+    // non-null key element would escape the delete and duplicate on the next merge.
     let legacy: i64 = tx.query_row(
         &format!(
-            "SELECT count(*) FROM {target} WHERE {fk} IS NOT NULL AND (
-               coalesce(json_type(json_extract(_archway_pk, {element})), '') <> 'VARCHAR'
-               OR coalesce(json_extract_string(_archway_pk, {element}), '') <> CAST({fk} AS VARCHAR))"
+            "SELECT count(*) FROM {target} WHERE NOT coalesce(CASE
+               WHEN {fk} IS NULL THEN {element} IS NULL OR json_type({element}) = 'NULL'
+               ELSE json_type({element}) = 'VARCHAR'
+                    AND json_extract_string(_archway_pk, {path}) = CAST({fk} AS VARCHAR)
+             END, false)"
         ),
         [],
         |r| r.get(0),
@@ -1229,6 +1234,39 @@ mod tests {
                 assert!(
                     matches!(failed, Err(RestError::Invalid(m)) if m.contains("non-canonical parent key")),
                     "{legacy} {refreshed:?}: {failed:?}"
+                );
+                assert_eq!(stored(&conn), before, "{legacy} {refreshed:?}");
+            }
+        }
+        // A NULL parent column is checked too: its key element must be a JSON null, or
+        // the delete by parent would miss the row and the merge would duplicate it.
+        for (legacy, product_id) in [
+            (r#"[1,"a"]"#, None),
+            (r#"["01","a"]"#, None),
+            (r#"["1","a"]"#, None),
+            (r#"[null,"a"]"#, Some(1)),
+        ] {
+            let (_dir, mut conn) = database();
+            let stream = variants(ColumnType::Bigint);
+            run(
+                &mut conn,
+                &stream,
+                vec![json!({"product_id": "2", "id": "x"})],
+                None,
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO src.variants (_archway_pk, product_id, id) VALUES (?, ?, 'a')",
+                duckdb::params![legacy, product_id],
+            )
+            .unwrap();
+            let before = stored(&conn);
+            for refreshed in [None, Some(vec![json!("1")])] {
+                let rows = vec![json!({"product_id": "1", "id": "a"})];
+                let failed = run(&mut conn, &stream, rows, refreshed.clone());
+                assert!(
+                    matches!(failed, Err(RestError::Invalid(m)) if m.contains("non-canonical parent key")),
+                    "{legacy} {product_id:?} {refreshed:?}: {failed:?}"
                 );
                 assert_eq!(stored(&conn), before, "{legacy} {refreshed:?}");
             }

@@ -567,7 +567,7 @@ async fn postgres_stale_compat_views_drop_deepest_first_and_only_in_their_schema
         .await
         .unwrap();
     guarded.push(&through_compat);
-    for (id, operation) in [(4, "drop_dependent_compat_views"), (5, "swap")] {
+    for (id, operation) in [(4, "drop_stale_compat_views"), (5, "swap")] {
         if id == 5 {
             client
                 .batch_execute(&format!(
@@ -725,6 +725,170 @@ async fn postgres_kept_compat_view_is_dropped_after_its_removed_dependent() {
         .unwrap();
     assert_eq!(views().await, ["v_child", "v_parent"]);
     assert_eq!(read("v_child").await, 6);
+    client
+        .batch_execute(&format!(
+            r#"DROP SCHEMA "{schema}" CASCADE; DROP SCHEMA "{source}" CASCADE"#
+        ))
+        .await
+        .unwrap();
+}
+
+/// A live destination over `ARCHWAY_COMPAT_TEST_PORT`, a side client, and a fresh provider.
+async fn live_compat_fixture() -> (tokio_postgres::Client, PostgresDestination, String, String) {
+    let port: u16 = std::env::var("ARCHWAY_COMPAT_TEST_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let dsn = format!("postgresql://lease_test@127.0.0.1:{port}/postgres?sslmode=disable");
+    let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let transport = LivePostgresTransport::connect(&dsn, Default::default()).unwrap();
+    let spec = DestinationSpec::Postgres {
+        dsn_env: "PG_DSN".into(),
+        schema_prefix: "raw".into(),
+    };
+    let dest = PostgresDestination::from_spec(
+        &spec,
+        &BTreeMap::from([("PG_DSN".into(), dsn)]),
+        Some(Box::new(transport)),
+    )
+    .unwrap();
+    let provider = format!("shop_{}", rand::random::<u64>());
+    let source = dest.target_schema(&provider).unwrap();
+    (client, dest, provider, source)
+}
+
+async fn compat_view_names(client: &tokio_postgres::Client, schema: &str) -> Vec<String> {
+    client
+        .query(
+            "SELECT viewname::text FROM pg_views WHERE schemaname = $1 ORDER BY 1",
+            &[&schema],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires ARCHWAY_COMPAT_TEST_PORT for an isolated local PostgreSQL server"]
+async fn postgres_stale_multi_column_diamond_views_drop_in_linear_time() {
+    let (client, mut dest, provider, source) = live_compat_fixture().await;
+    let schema = format!("{provider}_fivetran");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("source.duckdb");
+    let publish = |id: i64| {
+        duckdb::Connection::open(&path).unwrap().execute_batch(&format!(
+            "CREATE OR REPLACE TABLE inventory_levels AS SELECT {id}::BIGINT AS id, 'v' AS val, 'batch' AS _archway_extracted_at"
+        )).unwrap();
+        DestinationPublishRequest::new(&provider, &path).with_publish_id(format!("run-{id}"))
+    };
+    let view = |name: &str| format!(r#""{schema}"."{name}""#);
+    dest.publish(&publish(1)).unwrap();
+    // 20 levels of two views, each reading both views below it on two columns. A path
+    // walk visits 2^20 paths per top view (times its column edges); a set walk visits 40.
+    let mut ddl = format!(r#"CREATE SCHEMA "{schema}";"#);
+    let table = format!(r#""{source}"."inventory_levels""#);
+    let mut below = [table.clone(), table];
+    for level in 0..20 {
+        let names = ["a", "b"].map(|side| view(&format!("d{level:02}_{side}")));
+        for name in &names {
+            ddl.push_str(&format!(
+                r#"CREATE VIEW {name} AS SELECT "id", "val" FROM {} UNION ALL SELECT "id", "val" FROM {};"#,
+                below[0], below[1]
+            ));
+        }
+        below = names;
+    }
+    client.batch_execute(&ddl).await.unwrap();
+    assert_eq!(compat_view_names(&client, &schema).await.len(), 40);
+    let level = view("level");
+    let plan = CompatViewsPlan {
+        view_schema: schema.clone(),
+        schema_statement: format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#),
+        drop_statements: vec![format!("DROP VIEW IF EXISTS {level}")],
+        create_statements: vec![format!(
+            r#"CREATE VIEW {level} AS SELECT "id", "val" FROM "{source}"."inventory_levels""#
+        )],
+        view_count: 1,
+    };
+    let started = std::time::Instant::now();
+    let receipt = dest
+        .publish(&publish(2).with_compat_views(Some(plan)))
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
+    assert_eq!(receipt.compat_views_applied, 1);
+    assert_eq!(compat_view_names(&client, &schema).await, ["level"]);
+    let id: i64 = client
+        .query_one(&format!("SELECT id FROM {level}"), &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(id, 2);
+    client
+        .batch_execute(&format!(
+            r#"DROP SCHEMA "{schema}" CASCADE; DROP SCHEMA "{source}" CASCADE"#
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires ARCHWAY_COMPAT_TEST_PORT for an isolated local PostgreSQL server"]
+async fn postgres_plain_drop_view_succeeds_after_the_stale_sweep_dropped_it() {
+    let (client, mut dest, provider, source) = live_compat_fixture().await;
+    let schema = format!("{provider}_fivetran");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("source.duckdb");
+    let publish = |id: i64| {
+        duckdb::Connection::open(&path).unwrap().execute_batch(&format!(
+            "CREATE OR REPLACE TABLE inventory_levels AS SELECT {id}::BIGINT AS id, 'batch' AS _archway_extracted_at"
+        )).unwrap();
+        DestinationPublishRequest::new(&provider, &path).with_publish_id(format!("run-{id}"))
+    };
+    let view = |name: &str| format!(r#""{schema}"."{name}""#);
+    dest.publish(&publish(1)).unwrap();
+    // A stale `v_child` reads `v_parent`, which reads the replaced table.
+    client
+        .batch_execute(&format!(
+            r#"CREATE SCHEMA "{schema}";
+            CREATE VIEW {} AS SELECT "id" FROM "{source}"."inventory_levels";
+            CREATE VIEW {} AS SELECT "id" FROM {}"#,
+            view("v_parent"),
+            view("v_child"),
+            view("v_parent"),
+        ))
+        .await
+        .unwrap();
+    let plan = |drop: &str| CompatViewsPlan {
+        view_schema: schema.clone(),
+        schema_statement: format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#),
+        // No `IF EXISTS`: the sweep has already dropped `v_parent` by the time this runs.
+        drop_statements: vec![format!("DROP VIEW {}", view(drop))],
+        create_statements: vec![format!(
+            r#"CREATE VIEW {} AS SELECT "id" FROM "{source}"."inventory_levels""#,
+            view("v_parent")
+        )],
+        view_count: 1,
+    };
+    let receipt = dest
+        .publish(&publish(2).with_compat_views(Some(plan("v_parent"))))
+        .unwrap();
+    assert_eq!(receipt.compat_views_applied, 1);
+    assert_eq!(compat_view_names(&client, &schema).await, ["v_parent"]);
+    // A plain drop of a view the sweep never dropped still runs and still fails.
+    let error = dest
+        .publish(&publish(3).with_compat_views(Some(plan("never_existed"))))
+        .unwrap_err();
+    assert!(
+        matches!(&error, DestinationError::Transport(f) if f.operation == "apply_compat_views"),
+        "{error:?}"
+    );
+    assert_eq!(compat_view_names(&client, &schema).await, ["v_parent"]);
     client
         .batch_execute(&format!(
             r#"DROP SCHEMA "{schema}" CASCADE; DROP SCHEMA "{source}" CASCADE"#
