@@ -702,6 +702,57 @@ fn tables_stops_at_its_deadline_and_reports_the_timeout() {
     );
 }
 
+#[test]
+fn tables_times_out_when_the_deadline_passes_during_the_final_count() {
+    let fx = fixture();
+    // The slow view is the last relation of the last database: every other count is
+    // taken, and the budget runs out on the final one.
+    duckdb::Connection::open(fx.raw("pay_raw.duckdb"))
+        .unwrap()
+        .execute_batch(
+            "CREATE VIEW src_pay.zz_slow AS
+               SELECT a.range AS x FROM range(100000000) AS a, range(100000000) AS b;
+             CHECKPOINT;",
+        )
+        .unwrap();
+    let out = fx.run(&[
+        "tables",
+        "--manifest",
+        "manifest.json",
+        "--timeout-seconds",
+        "1",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out.code, 2, "{out:?}");
+    let doc: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(doc["status"], "timed_out");
+    assert_eq!(doc["timed_out"], true);
+    assert_eq!(doc["skipped"], json!([]));
+    let tables = doc["tables"].as_array().unwrap();
+    let (last, counted) = tables.split_last().unwrap();
+    assert_eq!(last["name"], "zz_slow", "{doc}");
+    assert_eq!(last["rows"], Value::Null);
+    assert!(counted.iter().all(|t| t["rows"].is_i64()), "{doc}");
+
+    // Restricted to that one connector, it is the only count left to fail.
+    let out = fx.run(&[
+        "tables",
+        "--manifest",
+        "manifest.json",
+        "--connector",
+        "pay",
+        "--timeout-seconds",
+        "1",
+    ]);
+    assert_eq!(out.code, 2, "{out:?}");
+    assert!(
+        out.stdout
+            .ends_with("error: inspection timed out after 1s; the listing is incomplete\n"),
+        "{out:?}"
+    );
+}
+
 // ---------------------------------------------------------------- generations
 
 #[test]

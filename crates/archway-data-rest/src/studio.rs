@@ -745,7 +745,22 @@ pub async fn test_rest_source_offline(
     fixtures_dir: &Path,
 ) -> Result<OfflineTestReport> {
     let temp = tempfile::tempdir()?;
-    let path = temp.path().canonicalize()?.join("offline.duckdb");
+    let report = test_rest_source_offline_in_dir(spec_path, fixtures_dir, temp.path()).await;
+    // Closed here, not dropped, so a directory that cannot be removed is an error.
+    let removed = temp.close();
+    let report = report?;
+    removed.map_err(|_| RestError::Io)?;
+    Ok(report)
+}
+
+/// [`test_rest_source_offline`] with its DuckDB created inside the existing directory
+/// `dir`, which the caller owns and removes.
+pub async fn test_rest_source_offline_in_dir(
+    spec_path: &Path,
+    fixtures_dir: &Path,
+    dir: &Path,
+) -> Result<OfflineTestReport> {
+    let path = dir.canonicalize()?.join("offline.duckdb");
     test_rest_source_offline_at(spec_path, fixtures_dir, &path, "studio").await
 }
 

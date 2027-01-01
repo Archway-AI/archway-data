@@ -24,7 +24,8 @@ use archway_data_ops::{
 use archway_data_rest::{
     CompatViewOptions, GeneratedPack, OfflineTestReport, SqlDialect as ViewDialect, builtin_pack,
     builtin_pack_names, generate_openapi_pack_with_views, list_bundles, list_erd_packs,
-    resolve_bundle, scaffold_rest_source, test_rest_source_offline, write_generated_pack,
+    resolve_bundle, scaffold_rest_source, studio::test_rest_source_offline_in_dir,
+    write_generated_pack,
 };
 use chrono::{NaiveDate, Utc};
 use serde_json::{Map, Value, json};
@@ -1199,9 +1200,10 @@ impl Drop for Staging {
 }
 
 /// Replay the pack's fixtures twice into an ephemeral DuckDB (the same check as
-/// `archway-data generate-source --from-openapi --verify`). Nothing outside a private
-/// temporary directory is written, and that directory is removed before this returns,
-/// whether the replay passed or failed; a directory that cannot be removed is an error.
+/// `archway-data generate-source --from-openapi --verify`). The staged pack and the
+/// replay's DuckDB both live in one private staging directory, which is removed before
+/// this returns, whether the replay passed or failed; a directory that cannot be removed
+/// is an error.
 fn replay_openapi_pack(pack: &GeneratedPack) -> Result<OfflineTestReport, ToolError> {
     let staging = Staging::new()?;
     let replayed = replay_staged_pack(pack, &staging.0);
@@ -1230,6 +1232,16 @@ fn replay_staged_pack(
     let root = staging.join("pack");
     write_generated_pack(pack, &root, false)
         .map_err(|_| failed("cannot stage the generated pack"))?;
+    // The replay's DuckDB is staged next to the pack, so the one staging directory
+    // holds everything the replay writes.
+    let replay = staging.join("replay");
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&replay)
+            .map_err(|_| failed("cannot stage the offline replay database"))?;
+    }
     // A dedicated thread and runtime: this may run inside the HTTP transport's runtime.
     let report = std::thread::scope(|scope| {
         scope
@@ -1238,9 +1250,10 @@ fn replay_staged_pack(
                     .enable_all()
                     .build()
                     .map_err(|_| failed("cannot start the offline replay runtime"))?
-                    .block_on(test_rest_source_offline(
+                    .block_on(test_rest_source_offline_in_dir(
                         &root.join("source.rest.json"),
                         &root.join("fixtures"),
+                        &replay,
                     ))
                     .map_err(|e| failed(&e.to_string()))
             })
@@ -1587,8 +1600,34 @@ mod tests {
         assert!(replay_openapi_pack(&pack).is_ok_and(|report| report.passed));
         assert_eq!(staging_dirs(), Vec::<PathBuf>::new());
 
+        // The replay's DuckDB lives inside the one staging directory, next to the staged
+        // pack, so closing that directory removes both.
+        let staged_replay = |pack: &GeneratedPack| {
+            let staging = Staging::new().unwrap();
+            let dir = staging.0.clone();
+            let replayed = replay_staged_pack(pack, &dir);
+            assert!(dir.join("pack/source.rest.json").is_file());
+            assert!(dir.join("replay/offline.duckdb").is_file());
+            staging.close().unwrap();
+            assert!(!dir.exists());
+            assert_eq!(staging_dirs(), Vec::<PathBuf>::new());
+            replayed
+        };
+        assert!(staged_replay(&pack).is_ok_and(|report| report.passed));
+
         // No input the generator accepts fails its own replay, so break the pack here:
-        // without fixtures the replay loads nothing.
+        // with empty fixture pages the replay creates its database and loads nothing.
+        for page in pack.fixtures.values_mut() {
+            *page = json!([]);
+        }
+        let Err(failure) = replay_openapi_pack(&pack) else {
+            panic!("a pack with empty fixtures passed verification");
+        };
+        assert_eq!(failure.code, "verification_failed");
+        assert_eq!(staging_dirs(), Vec::<PathBuf>::new());
+        assert!(staged_replay(&pack).is_err_and(|e| e.code == "verification_failed"));
+
+        // Without fixtures the replay fails before it creates a database.
         pack.fixtures.clear();
         let Err(failure) = replay_openapi_pack(&pack) else {
             panic!("a pack without fixtures passed verification");

@@ -539,14 +539,44 @@ const AD_PROVIDERS: &[AdProvider] = &[
     },
 ];
 
-/// Every account of the ad source grouped by currency, unknown (null or blank) first.
-/// The source is attributable only when this returns exactly one row with a currency.
+/// More distinct raw account currency values than this cannot be one currency.
+const MAX_CURRENCY_SPELLINGS: usize = 64;
+
+/// The raw currency value of every account of the ad source, one row per distinct value.
+/// The values are judged in Rust by [`single_currency`], never by SQL string functions.
 fn currency_sql(schema: &str, column: &str) -> String {
     format!(
-        "SELECT nullif(trim(CAST({col} AS VARCHAR)), '') AS currency, count(*) AS accounts \
-         FROM {schema}.\"accounts\" GROUP BY 1 ORDER BY 1 NULLS FIRST LIMIT 3",
-        col = quote_ident(column)
+        "SELECT CAST({col} AS VARCHAR) AS currency, count(*) AS accounts \
+         FROM {schema}.\"accounts\" GROUP BY 1 ORDER BY 1 NULLS FIRST LIMIT {limit}",
+        col = quote_ident(column),
+        limit = MAX_CURRENCY_SPELLINGS + 1
     )
+}
+
+/// The ISO 4217 code of a raw account currency: three ASCII letters once all surrounding
+/// Unicode whitespace is trimmed, upper-cased. `None` for null, blank or anything else.
+fn iso_currency(raw: Option<&str>) -> Option<String> {
+    let code = raw?.trim();
+    (code.len() == 3 && code.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then(|| code.to_ascii_uppercase())
+}
+
+/// The one currency every account reports, or the reason the source cannot be blended.
+fn single_currency(accounts: &[Option<String>]) -> Result<String, &'static str> {
+    if accounts.is_empty() {
+        return Err("currency_unknown");
+    }
+    // An account without a currency: its share of the spend cannot be attributed.
+    let codes: Option<BTreeSet<String>> = accounts
+        .iter()
+        .map(|raw| iso_currency(raw.as_deref()))
+        .collect();
+    let codes = codes.ok_or("currency_incomplete")?;
+    let mut codes = codes.into_iter();
+    match (codes.next(), codes.next()) {
+        (Some(one), None) if accounts.len() <= MAX_CURRENCY_SPELLINGS => Ok(one),
+        _ => Err("currency_ambiguous"),
+    }
 }
 
 /// One ad connector: its report, the queries that ran, and, only when it is blended,
@@ -656,13 +686,12 @@ fn load_ad_source(
             stmt.query_map([], |r| r.get::<_, Option<String>>(0))?
                 .collect()
         });
-    let currency = match accounts.as_deref() {
-        Ok([Some(one)]) => scrub_str(one, secrets),
-        Ok([]) => return refuse(source, "currency_unknown"),
-        // An account without a currency: its share of the spend cannot be attributed.
-        Ok([None, ..]) => return refuse(source, "currency_incomplete"),
-        Ok(_) => return refuse(source, "currency_ambiguous"),
-        Err(_) => return refuse(source, "query_failed"),
+    let Ok(accounts) = accounts else {
+        return refuse(source, "query_failed");
+    };
+    let currency = match single_currency(&accounts) {
+        Ok(currency) => scrub_str(&currency, secrets),
+        Err(reason) => return refuse(source, reason),
     };
     source.currency = Some(currency.clone());
     if req.currency.is_some_and(|wanted| wanted != currency) {
@@ -939,7 +968,7 @@ fn blending_formula(sources: &[AdSource]) -> Value {
         "blended_sources": sources.iter().filter_map(|s| s.blended_currency().map(|currency| json!({
             "provider": s.provider, "connector": s.connector, "currency": currency,
         }))).collect::<Vec<_>>(),
-        "eligibility": "An ad source is blended only when its currency_sql returns exactly one row and that row's currency is not null (every account reports the same non-blank currency), and that currency passes the currency filter. Its daily sql runs only then.",
+        "eligibility": "An ad source is blended only when every row of its currency_sql is a three-letter ASCII ISO 4217 code once surrounding whitespace (tabs and line breaks included) is trimmed, all rows are the same code ignoring letter case, and that code passes the currency filter. A null, blank or non-ISO account currency refuses the whole source (currency_incomplete); two codes, or more than 64 distinct raw values, refuse it as currency_ambiguous. Its daily sql runs only then.",
         "row_keys": "FULL OUTER union of (event_date, currency) over the shopify_sql rows and every blended source's sql rows taken in that source's currency; granularity \"summary\" unions by currency and widens first_event_date/last_event_date to the ad days. A key without a shopify_sql row has zero Shopify amounts and counts and has_shopify_events false. Ad days are the ad platform's own reporting dates, not converted to store_timezone.",
         "ad_spend": "Sum of spend over the blended sources' sql rows of the row's currency on its event_date (every date for a summary); 0.0000 when none; null when no blended source reports the row's currency.",
         "attributed_ad_revenue": "Sum of revenue over the same rows, with the same nulls.",
@@ -1205,6 +1234,46 @@ mod tests {
         );
         assert!(ny.windows(2).all(|w| w[0].1 == w[1].0));
         assert!(utc_offsets("Mars/Olympus").is_err());
+    }
+
+    #[test]
+    fn one_currency_needs_every_account_to_report_the_same_iso_code() {
+        let judge = |raw: &[Option<&str>]| {
+            let accounts: Vec<Option<String>> = raw.iter().map(|c| c.map(str::to_owned)).collect();
+            single_currency(&accounts)
+        };
+        assert_eq!(judge(&[]), Err("currency_unknown"));
+        assert_eq!(judge(&[Some("USD")]), Ok("USD".into()));
+        assert_eq!(
+            judge(&[Some("\tusd\r\n"), Some("USD"), Some("\u{a0}Usd ")]),
+            Ok("USD".into())
+        );
+        for blank in [
+            "", " ", "\t", "\n", "\r\n", "\u{a0}", "US", "USDX", "U D", "U\tD", "US1", "ÜSD",
+        ] {
+            assert_eq!(
+                judge(&[Some(blank)]),
+                Err("currency_incomplete"),
+                "{blank:?}"
+            );
+            assert_eq!(
+                judge(&[Some("USD"), Some(blank), Some("EUR")]),
+                Err("currency_incomplete"),
+                "{blank:?}"
+            );
+        }
+        assert_eq!(judge(&[None, Some("USD")]), Err("currency_incomplete"));
+        assert_eq!(
+            judge(&[Some("USD"), Some("EUR")]),
+            Err("currency_ambiguous")
+        );
+        // More spellings than the query returns in full cannot be proven to be one code.
+        let spellings: Vec<String> = (0..=MAX_CURRENCY_SPELLINGS)
+            .map(|n| format!("{}USD", " ".repeat(n)))
+            .collect();
+        let spellings: Vec<Option<&str>> = spellings.iter().map(|s| Some(s.as_str())).collect();
+        assert_eq!(judge(&spellings[1..]), Ok("USD".into()));
+        assert_eq!(judge(&spellings), Err("currency_ambiguous"));
     }
 
     #[test]

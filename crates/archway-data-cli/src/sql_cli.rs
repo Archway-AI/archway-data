@@ -641,8 +641,8 @@ fn quote_ident(name: &str) -> String {
 /// `(schema, name, is_view, columns, rows)` of every non-internal relation.
 type Relation = (String, String, bool, i64, Option<i64>);
 
-/// One database's relations. `timed_out` means the deadline passed before every row
-/// count was taken: the counts not reached stay `None`.
+/// One database's relations. `timed_out` means the deadline passed before the listing
+/// was finished: the counts not reached or interrupted stay `None`.
 struct Listing {
     relations: Vec<Relation>,
     truncated: bool,
@@ -667,15 +667,22 @@ fn catalog(con: &Connection) -> Result<(Vec<Relation>, bool), duckdb::Error> {
     Ok((out, false))
 }
 
-fn relations(con: &Connection, deadline: Instant) -> Result<Listing, duckdb::Error> {
+/// The relations of one open database and their row counts. The deadline is read from
+/// `now` after the catalog query and before and after every count, the last included,
+/// while the watchdog interrupts whichever statement is running when it passes.
+fn relations(
+    con: &Connection,
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+) -> Result<Listing, duckdb::Error> {
     let watchdog = Watchdog::start(con, deadline);
-    let expired = || watchdog.fired() || Instant::now() >= deadline;
+    let expired = || watchdog.fired() || now() >= deadline;
     let (mut relations, truncated) = match catalog(con) {
         Ok(found) => found,
-        Err(_) if watchdog.fired() => (Vec::new(), false),
+        Err(_) if expired() => (Vec::new(), false),
         Err(e) => return Err(e),
     };
-    let mut timed_out = watchdog.fired();
+    let mut timed_out = expired();
     for relation in &mut relations {
         if timed_out || expired() {
             timed_out = true;
@@ -689,13 +696,13 @@ fn relations(con: &Connection, deadline: Instant) -> Result<Listing, duckdb::Err
         if validate_readonly_query(&count, Dialect::DuckDb).is_err() {
             continue;
         }
-        match con.query_row(&count, [], |r| r.get::<_, i64>(0)) {
-            Ok(rows) => relation.4 = Some(rows),
-            // Interrupted by the deadline: a timeout, not an uncountable relation.
-            Err(_) if watchdog.fired() => timed_out = true,
-            // A relation that cannot be counted (a view over a dropped table).
-            Err(_) => {}
+        // An error is a relation that cannot be counted (a view over a dropped table),
+        // or the watchdog's interrupt, which the check below reports as the timeout.
+        if let Ok(rows) = con.query_row(&count, [], |r| r.get::<_, i64>(0)) {
+            relation.4 = Some(rows);
         }
+        // A count that finished past the deadline still exhausted the budget.
+        timed_out = expired();
     }
     Ok(Listing {
         relations,
@@ -723,7 +730,16 @@ pub(crate) fn tables(args: TablesArgs, env: &HashMap<String, String>) -> Result<
             skipped.push(json!({"connector": spec.name, "reason": "timed_out"}));
             continue;
         }
-        let con = match database_path(&manifest, spec, false).and_then(|p| open_readonly(&p)) {
+        let opened = database_path(&manifest, spec, false).and_then(|p| open_readonly(&p));
+        // No statement runs during the open, so nothing can interrupt it: the deadline
+        // is read again as soon as it returns.
+        let expired = Instant::now() >= deadline;
+        timed_out |= expired;
+        let con = match opened {
+            Ok(_) if expired => {
+                skipped.push(json!({"connector": spec.name, "reason": "timed_out"}));
+                continue;
+            }
             Ok(con) => con,
             // A connector asked for by name must be inspectable; only the default
             // every-connector listing skips.
@@ -741,7 +757,8 @@ pub(crate) fn tables(args: TablesArgs, env: &HashMap<String, String>) -> Result<
                 continue;
             }
         };
-        let found = relations(&con, deadline).map_err(|e| driver_error(&e, &secrets))?;
+        let found =
+            relations(&con, deadline, Instant::now).map_err(|e| driver_error(&e, &secrets))?;
         truncated |= found.truncated;
         timed_out |= found.timed_out;
         for (schema, name, view, columns, rows) in found.relations {
@@ -939,6 +956,65 @@ mod tests {
         assert_eq!(unique(&["a", "a", "a_2", "a"]), ["a", "a_3", "a_2", "a_4"]);
         assert_eq!(unique(&["a_2", "a", "a"]), ["a_2", "a", "a_3"]);
         assert_eq!(unique(&["", ""]), ["", "_2"]);
+    }
+
+    /// `relations` under a clock that reads as past the deadline from its `expires_at`-th
+    /// reading on. Returns the listing and how often the clock was read.
+    fn listed_with_expiry(con: &Connection, expires_at: usize) -> (Listing, usize) {
+        let start = Instant::now();
+        // Far enough away that the watchdog never interrupts: only the clock expires.
+        let deadline = start + Duration::from_secs(3600);
+        let readings = std::cell::Cell::new(0);
+        let listing = relations(con, deadline, || {
+            readings.set(readings.get() + 1);
+            if readings.get() >= expires_at {
+                deadline
+            } else {
+                start
+            }
+        })
+        .unwrap();
+        (listing, readings.get())
+    }
+
+    #[test]
+    fn a_deadline_passing_at_any_point_of_a_listing_times_it_out() {
+        let con = Connection::open_in_memory().unwrap();
+        con.execute_batch(
+            "CREATE TABLE first AS SELECT 1 AS id;
+             CREATE TABLE last AS SELECT * FROM range(3);",
+        )
+        .unwrap();
+        let counted = |l: &Listing| l.relations.iter().filter(|r| r.4.is_some()).count();
+        let mut timed_out_after_the_final_count = false;
+        let mut expires_at = 1;
+        loop {
+            let (listing, readings) = listed_with_expiry(&con, expires_at);
+            assert_eq!(listing.relations.len(), 2);
+            if readings < expires_at {
+                // The deadline never passed: the listing is complete.
+                assert!(!listing.timed_out);
+                assert_eq!(listing.relations[0].4, Some(1));
+                assert_eq!(listing.relations[1].4, Some(3));
+                break;
+            }
+            assert!(
+                listing.timed_out,
+                "deadline passed at clock reading {expires_at} of {readings}, yet the listing \
+                 is reported complete"
+            );
+            timed_out_after_the_final_count |= counted(&listing) == 2;
+            expires_at += 1;
+        }
+        // The budget can run out during the very last count: that is a timeout too.
+        assert!(timed_out_after_the_final_count);
+        // It is checked before the first count and after the last, not only in between.
+        assert!(expires_at > 2, "{expires_at}");
+
+        // A database without relations still honours the deadline.
+        let empty = Connection::open_in_memory().unwrap();
+        assert!(listed_with_expiry(&empty, 1).0.timed_out);
+        assert!(!listed_with_expiry(&empty, usize::MAX).0.timed_out);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use archway_data_ledger::SyncLedger;
@@ -651,12 +652,22 @@ fn assert_provenance_reproduces(fx: &Fx, doc: &Value) -> usize {
             let con = database(entry);
             let (_, accounts) =
                 replay_sql(&con, &entry["currency_sql"], &entry["currency_parameters"]);
-            // Blended only with one row, a known currency, inside the currency filter.
-            let currency = match accounts.as_slice() {
-                [only] => only[0].clone().filter(|c| !c.trim().is_empty()),
-                _ => None,
-            }
-            .filter(|c| filter.is_none_or(|f| f == c));
+            // Blended only when every row is an ISO code after trimming, all rows agree,
+            // and that code is inside the currency filter.
+            let codes: Option<BTreeSet<String>> = accounts
+                .iter()
+                .map(|row| {
+                    row[0]
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_alphabetic()))
+                        .map(str::to_ascii_uppercase)
+                })
+                .collect();
+            let currency = codes
+                .filter(|codes| codes.len() == 1)
+                .and_then(|codes| codes.into_iter().next())
+                .filter(|c| filter.is_none_or(|f| f == c));
             let Some(currency) = currency else {
                 assert!(entry.get("sql").is_none(), "{entry}");
                 continue;
@@ -1306,6 +1317,100 @@ fn missing_tables_and_symlinked_databases_are_refused() {
 }
 
 #[test]
+fn account_currencies_are_trimmed_and_validated_as_iso_codes_before_blending() {
+    let fx = fixture();
+    let meta = duckdb::Connection::open(fx.raw("meta_raw.duckdb")).unwrap();
+    let meta_source = |accounts: &[&str]| -> (String, Value) {
+        let values: Vec<String> = accounts
+            .iter()
+            .enumerate()
+            .map(|(i, currency)| format!("('act_{i}', {currency})"))
+            .collect();
+        meta.execute_batch(&format!(
+            "DELETE FROM src_meta.accounts;
+             INSERT INTO src_meta.accounts VALUES {}; CHECKPOINT;",
+            values.join(", ")
+        ))
+        .unwrap();
+        let doc = metrics(&fx.server(), json!({}));
+        assert_provenance_reproduces(&fx, &doc);
+        let source = line(
+            &doc["ad_sources"][0],
+            &["connector", "currency", "status", "ad_blending_skipped"],
+        );
+        (source, doc)
+    };
+    const TAB: &str = "chr(9)";
+    const NEWLINE: &str = "chr(10)";
+    const CRLF: &str = "chr(13) || chr(10)";
+
+    // Whitespace DuckDB's trim() leaves alone is still no currency, and anything that
+    // is not a three-letter code is not one either.
+    for accounts in [
+        &[TAB, TAB][..],
+        &[TAB],
+        &[NEWLINE],
+        &[CRLF],
+        &["'  '"],
+        &["' ' || chr(9) || chr(13) || chr(10)"],
+        &["'USD'", TAB],
+        &["'USD'", CRLF],
+        &["'USD' || chr(10)", CRLF],
+        &["'US'"],
+        &["'USDX'"],
+        &["'U$D'"],
+        &["'US1'"],
+        &["'U' || chr(9) || 'D'"],
+        &["'USD'", "'dollars'"],
+        &["'USD'", "'EUR'", "''"],
+    ] {
+        let (source, doc) = meta_source(accounts);
+        assert_eq!(source, "meta|null|currency_incomplete|true", "{accounts:?}");
+        // Never blended: no row of any currency carries Meta's spend, and no row is
+        // keyed by the raw account value.
+        for r in doc["rows"].as_array().unwrap() {
+            let currency = r["currency"].as_str().unwrap();
+            assert!(
+                currency.len() == 3 && currency.bytes().all(|b| b.is_ascii_uppercase()),
+                "{accounts:?}: {r}"
+            );
+            if currency == "USD" {
+                assert_eq!(r["ad_spend"], Value::Null, "{accounts:?}: {r}");
+                assert_eq!(r["blended_roas"], Value::Null, "{accounts:?}: {r}");
+                assert_eq!(r["mer"], Value::Null, "{accounts:?}: {r}");
+            }
+        }
+        assert_eq!(
+            doc["sql_provenance"]["blending_formula"]["blended_sources"],
+            json!([{"provider": "google_ads", "connector": "gads", "currency": "EUR"}]),
+            "{accounts:?}"
+        );
+    }
+
+    // Surrounding whitespace and letter case do not make a second currency.
+    for accounts in [
+        &["'USD'", "'USD' || chr(10)"][..],
+        &["chr(9) || 'USD' || chr(13) || chr(10)"],
+        &["' usd '", "'USD'", "'Usd' || chr(9)"],
+    ] {
+        let (source, doc) = meta_source(accounts);
+        assert_eq!(source, "meta|USD|ok|false", "{accounts:?}");
+        assert!(
+            doc["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["currency"] == "USD" && r["ad_spend"].is_string()),
+            "{accounts:?}: {doc}"
+        );
+    }
+
+    // Two real currencies stay ambiguous.
+    let (source, _) = meta_source(&["'USD'", "'cad' || chr(10)"]);
+    assert_eq!(source, "meta|null|currency_ambiguous|true");
+}
+
+#[test]
 fn ad_sources_without_a_single_known_currency_are_never_blended() {
     let fx = fixture();
     duckdb::Connection::open(fx.raw("meta_raw.duckdb"))
@@ -1401,11 +1506,28 @@ fn openapi_fixture() -> Fx {
 fn openapi_dry_run_previews_and_verifies_offline_without_writing() {
     let fx = openapi_fixture();
     let before = tree(&fx.root);
-    let doc = ok(
-        &fx.server(),
-        "data_generate_from_openapi",
-        json!({"openapi_path": "specs/catalog.json"}),
-    );
+    // While the replay runs, its DuckDB sits inside the one private staging directory,
+    // so removing that directory removes the database with it.
+    let done = AtomicBool::new(false);
+    let (doc, replay_database_seen) = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let mut seen = false;
+            while !seen && !done.load(Ordering::SeqCst) {
+                seen = staging_dirs()
+                    .iter()
+                    .any(|dir| dir.join("replay/offline.duckdb").is_file());
+            }
+            seen
+        });
+        let doc = ok(
+            &fx.server(),
+            "data_generate_from_openapi",
+            json!({"openapi_path": "specs/catalog.json"}),
+        );
+        done.store(true, Ordering::SeqCst);
+        (doc, watcher.join().unwrap())
+    });
+    assert!(replay_database_seen, "the replay database was not staged");
     assert_eq!(doc["tool"], "data_generate_from_openapi");
     assert_eq!(doc["status"], "preview");
     assert_eq!(doc["dry_run"], true);
