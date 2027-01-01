@@ -90,9 +90,23 @@ async fn shopify_readonly_scopes_verify() {
 }
 
 #[tokio::test]
+async fn shopify_without_order_access_fails_even_when_readonly_is_optional() {
+    let (report, _) = shopify_check(Reply::json(200, scopes(&["read_products"])), false).await;
+    assert_eq!(report.status, "probe_failed");
+    let probe = &report.connector("shop").unwrap()["probe"];
+    assert_eq!(probe["ok"], false);
+    assert_eq!(probe["error"], "missing_shopify_scopes");
+    assert_eq!(probe["granted_scopes"], json!(["read_products"]));
+    assert_eq!(probe["missing_scopes"], json!(["read_orders"]));
+}
+
+#[tokio::test]
 async fn shopify_write_scope_without_require_readonly_is_ok() {
     let (report, _server) = shopify_check(
-        Reply::json(200, scopes(&["unauthenticated_write_checkouts"])),
+        Reply::json(
+            200,
+            scopes(&["read_orders", "unauthenticated_write_checkouts"]),
+        ),
         false,
     )
     .await;
@@ -154,11 +168,41 @@ async fn malformed_scope_payload_and_oversized_body_fail_closed() {
 #[tokio::test]
 async fn secrets_echoed_by_a_hostile_server_are_scrubbed() {
     let handle = format!("write_{TOKEN}");
-    let (report, _s) = shopify_check(Reply::json(200, scopes(&[&handle])), true).await;
+    let (report, _s) =
+        shopify_check(Reply::json(200, scopes(&["read_orders", &handle])), true).await;
     let text = report.to_value().to_string();
     assert!(!text.contains(TOKEN), "{text}");
     assert!(text.contains("[REDACTED]"));
     assert_eq!(report.status, "readonly_scope_violation");
+}
+
+#[tokio::test]
+async fn shopify_backfill_older_than_sixty_days_requires_all_orders() {
+    let server = MockServer::start(|_| Reply::json(200, scopes(&["read_orders"]))).await;
+    let (_tmp, root) = temp_root();
+    for days in [60, 61] {
+        let mut connector = shopify("shop", &server.url());
+        let start = chrono::Utc::now().date_naive() - chrono::Duration::days(days);
+        connector["backfill"] = json!({"enabled":true, "start_date":start.to_string()});
+        let manifest = load_manifest(&write_manifest(&root, vec![connector], json!({}))).unwrap();
+        let report = connect_check(
+            &manifest,
+            &env(&[("SHOPIFY_ADMIN_ACCESS_TOKEN", TOKEN)]),
+            &live(true),
+        )
+        .await
+        .unwrap();
+        let probe = &report.connector("shop").unwrap()["probe"];
+        assert_eq!(probe["granted_scopes"], json!(["read_orders"]));
+        if days == 60 {
+            assert_eq!(report.status, "ok");
+            assert_eq!(probe["missing_scopes"], json!([]));
+        } else {
+            assert_eq!(report.status, "probe_failed");
+            assert_eq!(probe["error"], "missing_shopify_scopes");
+            assert_eq!(probe["missing_scopes"], json!(["read_all_orders"]));
+        }
+    }
 }
 
 #[tokio::test]
@@ -460,6 +504,16 @@ fn shopify_bulk_manifest_with(
         }
     }
     mutate(&mut spec);
+    native_shopify_manifest(root, spec)
+}
+
+fn native_shopify_manifest(
+    root: &std::path::Path,
+    spec: Value,
+) -> (
+    archway_data_manifest::StoreManifest,
+    std::collections::HashMap<String, String>,
+) {
     let parsed: archway_data_rest::RestSourceSpec = serde_json::from_value(spec.clone()).unwrap();
     std::fs::write(root.join("source.json"), spec.to_string()).unwrap();
     let connector = json!({
@@ -476,6 +530,113 @@ fn shopify_bulk_manifest_with(
         credentials.insert(name.to_owned(), "example-value".to_owned());
     }
     (load_manifest(&path).unwrap(), credentials)
+}
+
+#[tokio::test]
+async fn native_shopify_audits_only_selected_streams_and_reports_exact_missing_scopes() {
+    let server = MockServer::start(|_| {
+        Reply::json(
+            200,
+            scopes(&["read_products", "read_orders", "read_orders"]),
+        )
+    })
+    .await;
+    let (_tmp, root) = temp_root();
+    let mut spec = archway_data_rest::generate_erd_pack("shopify")
+        .unwrap()
+        .spec;
+    spec.base_url = server.url();
+    for full in [true, false] {
+        if !full {
+            spec.streams
+                .retain(|s| matches!(s.name.as_str(), "orders" | "products"));
+            spec.streams[0].incremental.as_mut().unwrap().initial_value =
+                Some(chrono::Utc::now().to_rfc3339());
+        }
+        let (mut manifest, credentials) =
+            native_shopify_manifest(&root, serde_json::to_value(&spec).unwrap());
+        // A recent backfill does not restrict the first live sync.
+        manifest.connectors[0].backfill.start_date = Some(chrono::Utc::now().date_naive());
+        let report = connect_check(&manifest, &credentials, &live(false))
+            .await
+            .unwrap();
+        let probe = &report.connector("shop").unwrap()["probe"];
+        assert_eq!(
+            probe["granted_scopes"],
+            json!(["read_orders", "read_products"])
+        );
+        assert_eq!(probe["requests_made"], 1);
+        assert_eq!(probe["readonly_verified"], false);
+        if full {
+            assert_eq!(report.status, "probe_failed");
+            assert_eq!(report.exit_code(), 2);
+            assert_eq!(probe["error"], "missing_shopify_scopes");
+            assert_eq!(
+                probe["missing_scopes"],
+                json!([
+                    "read_all_orders",
+                    "read_checkouts",
+                    "read_customers",
+                    "read_inventory",
+                    "read_locations"
+                ])
+            );
+        } else {
+            assert_eq!(report.status, "ok");
+            assert_eq!(probe["missing_scopes"], json!([]));
+        }
+    }
+    for req in server.requests() {
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.path, "/admin/oauth/access_scopes.json");
+    }
+}
+
+#[tokio::test]
+async fn native_shopify_bulk_uses_oauth_and_requires_all_orders_even_without_a_backfill() {
+    for history in [false, true] {
+        let server = MockServer::start(move |req| {
+            if req.path == "/admin/oauth/access_token" {
+                return Reply::json(200, json!({"access_token":TOKEN}));
+            }
+            if history {
+                Reply::json(200, scopes(&["read_orders", "read_all_orders"]))
+            } else {
+                Reply::json(200, scopes(&["read_orders", &format!("read_{TOKEN}")]))
+            }
+        })
+        .await;
+        let (_tmp, root) = temp_root();
+        let mut spec = serde_json::to_value(
+            archway_data_rest::generate_erd_pack("shopify_bulk")
+                .unwrap()
+                .spec,
+        )
+        .unwrap();
+        spec["base_url"] = json!(server.url());
+        spec["auth"]["token_url"] = json!(format!("{}/admin/oauth/access_token", server.url()));
+        let (manifest, credentials) = native_shopify_manifest(&root, spec);
+        let report = connect_check(&manifest, &credentials, &live(false))
+            .await
+            .unwrap();
+        assert!(!report.to_value().to_string().contains(TOKEN));
+        let probe = &report.connector("shop").unwrap()["probe"];
+        assert_eq!(probe["readonly_verified"], false);
+        if history {
+            assert_eq!(report.status, "ok");
+            assert_eq!(probe["missing_scopes"], json!([]));
+        } else {
+            assert_eq!(report.status, "probe_failed");
+            assert_eq!(probe["error"], "missing_shopify_scopes");
+            assert_eq!(probe["missing_scopes"], json!(["read_all_orders"]));
+        }
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].path, "/admin/oauth/access_scopes.json");
+        assert!(requests[1].headers["x-shopify-access-token"] == TOKEN);
+    }
 }
 
 #[tokio::test]

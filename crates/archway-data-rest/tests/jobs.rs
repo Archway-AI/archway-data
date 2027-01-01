@@ -330,8 +330,14 @@ async fn bulk_source(url: Option<String>, failure: Option<&'static str>) -> Rest
             bulkOperation { id } userErrors { message }
         }
     }"#;
-    const POLL: &str =
-        "query Status($id: ID!) { node(id: $id) { ... on BulkOperation { status url } } }";
+    let poll = if matches!(
+        failure,
+        Some("missing_count" | "missing_root" | "null_root")
+    ) {
+        "query Status($id: ID!) { node(id: $id) { ... on BulkOperation { status objectCount rootObjectCount url } } }"
+    } else {
+        "query Status($id: ID!) { node(id: $id) { ... on BulkOperation { status url } } }"
+    };
     const ID: &str = "gid://shopify/BulkOperation/1";
     let calls = Arc::new(AtomicUsize::new(0));
     let handler = post(move |headers: HeaderMap, Json(body): Json<Value>| {
@@ -359,7 +365,7 @@ async fn bulk_source(url: Option<String>, failure: Option<&'static str>) -> Rest
                 }
                 return Ok(Json(response));
             }
-            if body != json!({"query":POLL,"variables":{"id":ID}}) {
+            if body != json!({"query":poll,"variables":{"id":ID}}) {
                 return Err(StatusCode::BAD_REQUEST);
             }
             if failure == Some("poll") {
@@ -373,10 +379,24 @@ async fn bulk_source(url: Option<String>, failure: Option<&'static str>) -> Rest
                 ));
             }
             let status = if call == 1 { "RUNNING" } else { "COMPLETED" };
-            Ok(Json(json!({"data":{"node":{"status":status,"url":url}}})))
+            let mut node = json!({"status":status,"url":url});
+            if url.is_none() {
+                node["objectCount"] = json!("0");
+            } else if failure == Some("missing_count") {
+                node["rootObjectCount"] = json!("1");
+            } else if matches!(failure, Some("missing_root" | "null_root")) {
+                node["objectCount"] = json!("1");
+                if failure == Some("null_root") {
+                    node["rootObjectCount"] = Value::Null;
+                }
+            }
+            Ok(Json(json!({"data":{"node":node}})))
         }
     });
-    let mut spec = source(Router::new().route("/api/graphql", handler), "ndjson").await;
+    let router = Router::new()
+        .route("/api/graphql", handler)
+        .route("/download", get(|| async { r#"{"id":"o1"}"# }));
+    let mut spec = source(router, "ndjson").await;
     spec.default_headers
         .insert("X-Scope".into(), "orders".into());
     spec.auth = serde_json::from_value(
@@ -389,7 +409,7 @@ async fn bulk_source(url: Option<String>, failure: Option<&'static str>) -> Rest
         "submit_path":"/graphql","submit_method":"POST","submit_body":{"query":START},
         "job_id_path":"data.bulkOperationRunQuery.bulkOperation.id",
         "submit_errors_path":"data.bulkOperationRunQuery.userErrors",
-        "poll_path":"/graphql","poll_method":"POST","poll_body":{"query":POLL,"variables":{"id":"{{job_id}}"}},
+        "poll_path":"/graphql","poll_method":"POST","poll_body":{"query":poll,"variables":{"id":"{{job_id}}"}},
         "status_path":"data.node.status","done_values":["COMPLETED"],"failed_values":["FAILED"],
         "download_url_path":"data.node.url","allowed_download_hosts":["127.0.0.1"],
         "allow_empty_download":true,"format":"ndjson","ndjson_parent_id_field":"__parentId",
@@ -408,6 +428,31 @@ async fn bulk_source(url: Option<String>, failure: Option<&'static str>) -> Rest
 
 fn bulk_env() -> BTreeMap<String, String> {
     BTreeMap::from([("ACCESS".into(), "test_placeholder".into())])
+}
+
+#[tokio::test]
+async fn bulk_rejects_missing_requested_object_count_even_with_matching_root_count() {
+    let spec = bulk_source(Some("/download".into()), Some("missing_count")).await;
+    let result = RestSourceExecutor::probe(&spec, &bulk_env(), options()).await;
+    assert!(matches!(
+        result,
+        Err(RestError::Response("bulk object count mismatch"))
+    ));
+}
+
+#[tokio::test]
+async fn bulk_rejects_missing_or_null_requested_root_count() {
+    for failure in ["missing_root", "null_root"] {
+        let spec = bulk_source(Some("/download".into()), Some(failure)).await;
+        let result = RestSourceExecutor::probe(&spec, &bulk_env(), options()).await;
+        assert!(
+            matches!(
+                result,
+                Err(RestError::Response("bulk root object count mismatch"))
+            ),
+            "{failure} {result:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1008,6 +1053,105 @@ async fn interrupted_bulk_download_only_retries_before_emitting_rows() {
         } else {
             assert_eq!(result.unwrap().records_found, 1001);
             assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn bulk_requires_exact_download_and_root_counts_before_applying_caps() {
+    const RECORDS: &str = r#"{"id":"l","kind":"lines","__parentId":"b"}
+{"id":"a"}
+{"id":"b"}"#;
+    for (payload, counts, expected) in [
+        (
+            Some(RECORDS),
+            json!({"objectCount":"3","rootObjectCount":2}),
+            true,
+        ),
+        (Some(RECORDS), json!({"objectCount":4}), false),
+        (Some(RECORDS), json!({"rootObjectCount":"1"}), false),
+        (
+            Some(RECORDS),
+            json!({"objectCount":3,"rootObjectCount":-1}),
+            false,
+        ),
+        (Some(""), json!({"objectCount":"1"}), false),
+        (Some(""), json!({"objectCount":"0"}), true),
+        (None, json!({"objectCount":"1"}), false),
+        (None, json!({"objectCount":"0","rootObjectCount":1}), false),
+        (None, json!({"objectCount":null}), false),
+        (None, json!({"rootObjectCount":"0"}), false),
+        (None, json!({}), false),
+        (None, json!({"objectCount":0}), true),
+    ] {
+        let mut node = counts.clone();
+        node["state"] = json!("done");
+        node["url"] = json!(payload.map(|_| "/download"));
+        let router = Router::new()
+            .route(
+                "/api/jobs/42",
+                get(move || async move { Json(json!({"job":node})) }),
+            )
+            .route(
+                "/download",
+                get(move || async move { payload.unwrap_or("") }),
+            );
+        let mut spec = source(router, "ndjson").await;
+        let stream = &mut spec.streams[0];
+        stream.max_records = Some(1);
+        let job = stream.async_job.as_mut().unwrap();
+        job.download_url_path = Some("job.url".into());
+        job.allow_empty_download = true;
+        job.ndjson_parent_id_field = Some("__parentId".into());
+        stream.child_tables = serde_json::from_value(json!([{
+            "name":"lines","array_path":"lines","primary_key":["id"],"parent_fk_column":"order_id"
+        }]))
+        .unwrap();
+        let result = RestSourceExecutor::probe(&spec, &BTreeMap::new(), options()).await;
+        if expected {
+            assert_eq!(
+                result.unwrap().records_found,
+                u64::from(payload == Some(RECORDS))
+            );
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(RestError::Response("bulk object count mismatch"))
+                ),
+                "{counts} {result:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn counted_flat_download_checks_records_past_the_root_limit() {
+    for (count, success) in [(2, true), (3, false)] {
+        let router = Router::new()
+            .route(
+                "/api/jobs/42",
+                get(move || async move {
+                    Json(json!({"job":{"state":"done", "url":"/download", "objectCount":count}}))
+                }),
+            )
+            .route("/download", get(|| async { "{\"id\":1}\n{\"id\":2}" }));
+        let mut spec = source(router, "ndjson").await;
+        let stream = &mut spec.streams[0];
+        stream.max_records = Some(1);
+        let job = stream.async_job.as_mut().unwrap();
+        job.download_url_path = Some("job.url".into());
+        let result = RestSourceExecutor::probe(&spec, &BTreeMap::new(), options()).await;
+        if success {
+            assert_eq!(result.unwrap().records_found, 1);
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(RestError::Response("bulk object count mismatch"))
+                ),
+                "{result:?}"
+            );
         }
     }
 }

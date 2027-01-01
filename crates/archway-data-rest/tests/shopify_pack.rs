@@ -187,6 +187,9 @@ fn shopify_replaces_removable_children_by_parent() {
         [
             ("order_line_items", "order_id"),
             ("order_shipping_lines", "order_id"),
+            ("order_line_refunds", "refund_id"),
+            ("order_adjustments", "refund_id"),
+            ("refund_shipping_lines", "refund_id"),
             ("product_variants", "product_id"),
             ("inventory_levels", "inventory_item_id"),
         ]
@@ -332,8 +335,9 @@ async fn shopify_bulk_polls_the_submitted_operation() {
             }
             assert!(query.contains("node(id: $id)"));
             assert!(query.contains("... on BulkOperation"));
+            assert!(query.contains("objectCount") && query.contains("rootObjectCount"));
             assert_eq!(body["variables"], json!({"id":ID}));
-            Json(json!({"data":{"node":{"id":ID,"status":"COMPLETED","url":null}}}))
+            Json(json!({"data":{"node":{"id":ID,"status":"COMPLETED","url":null,"objectCount":"0","rootObjectCount":0}}}))
         }),
     );
     let dir = tempfile::tempdir().unwrap();
@@ -370,4 +374,188 @@ async fn sync_shopify(
     .unwrap();
     server.abort();
     receipt
+}
+
+#[tokio::test]
+async fn bulk_download_links_paginated_refunds_to_orders_and_shipping() {
+    let mut pack = generate_erd_pack("shopify_bulk").unwrap();
+    pack.spec.streams[0]
+        .headers
+        .insert("x-admin".into(), "shop".into());
+    pack.spec.streams[0]
+        .async_job
+        .as_mut()
+        .unwrap()
+        .allowed_download_hosts = vec!["127.0.0.1".into()];
+    let pages = pack.fixtures;
+    let ndjson = pages["orders_page3.json"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let storage = Router::new().route(
+        "/download",
+        get(move |headers: axum::http::HeaderMap| async move {
+            assert!(!headers.contains_key("x-admin"));
+            ndjson
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let download = format!("http://{}/download", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, storage).await.unwrap() });
+    let app = Router::new().route(
+        "/admin/api/2026-10/graphql.json",
+        post(
+            move |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["x-admin"], "shop");
+                let query = body["query"].as_str().unwrap();
+                if query.starts_with("mutation") {
+                    for field in [
+                        "shippingLines",
+                        "refunds",
+                        "transactions",
+                        "lineItems",
+                        "taxesIncluded",
+                    ] {
+                        assert!(query.contains(field), "missing {field}");
+                    }
+                    return Json(pages["orders_page1.json"].clone());
+                }
+                if query.contains("PollBulk") {
+                    let mut page = pages["orders_page2.json"].clone();
+                    page["data"]["node"]["url"] = json!(download);
+                    return Json(page);
+                }
+                let vars = &body["variables"];
+                assert_eq!(vars["id"], "gid://shopify/Refund/501");
+                assert!(
+                    query.contains("refundLineItems")
+                        && query.contains("orderAdjustments")
+                        && query.contains("refundShippingLines")
+                );
+                let mut page = pages["orders_page4.json"].clone();
+                let refund = &mut page["data"]["refund"];
+                if vars["lines"].is_null() {
+                    assert_eq!(vars["fetchAdjustments"], true);
+                    refund["refundLineItems"]["pageInfo"] =
+                        json!({"hasNextPage":true,"endCursor":"more"});
+                } else {
+                    assert_eq!(vars["lines"], "more");
+                    assert_eq!(vars["fetchAdjustments"], false);
+                    assert_eq!(vars["fetchShipping"], false);
+                    refund["refundLineItems"]["nodes"][0]["id"] =
+                        json!("gid://shopify/RefundLineItem/505");
+                    refund["refundLineItems"]["nodes"][0]["subtotalSet"]["shopMoney"]["amount"] =
+                        json!("3.50");
+                    refund.as_object_mut().unwrap().remove("orderAdjustments");
+                    refund
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("refundShippingLines");
+                }
+                Json(page)
+            },
+        ),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("financial.duckdb");
+    let receipt = sync_shopify(pack.spec, app, &path, "bulk").await;
+    server.abort();
+    assert_eq!(receipt.requests_made, 5);
+    let db = duckdb::Connection::open(path).unwrap();
+    let summary: (String, String, String, String) = db.query_row(
+        "SELECT SUM(l.subtotal)::VARCHAR, MIN(a.reason), MIN(s.discounted_price)::VARCHAR, MIN(t.amount)::VARCHAR
+         FROM bulk.orders o
+         JOIN bulk.transactions t ON t.order_id = o.id
+         JOIN bulk.refunds r ON r.order_id = o.id
+         JOIN bulk.order_line_refunds l ON l.refund_id = r.id
+         JOIN bulk.order_line_items i ON i.id = l.order_line_id AND i.order_id = o.id
+         JOIN bulk.order_adjustments a ON a.refund_id = r.id
+         JOIN bulk.refund_shipping_lines f ON f.refund_id = r.id
+         JOIN bulk.order_shipping_lines s ON s.id = f.shipping_line_id AND s.order_id = o.id
+         WHERE o.id = 101 AND NOT o.taxes_included", [],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))
+    ).unwrap();
+    assert_eq!(
+        summary,
+        (
+            "23.5000".into(),
+            "REFUND_DISCREPANCY".into(),
+            "5.0000".into(),
+            "110.2500".into()
+        )
+    );
+}
+
+#[tokio::test]
+async fn refreshing_a_refund_removes_its_stale_children() {
+    let mut pack = generate_erd_pack("shopify").unwrap();
+    pack.spec.compat_views = None;
+    let children = [
+        "order_line_refunds",
+        "order_adjustments",
+        "refund_shipping_lines",
+    ];
+    pack.spec.streams.retain(|s| {
+        matches!(s.name.as_str(), "orders" | "refunds") || children.contains(&s.name.as_str())
+    });
+    for stream in &mut pack.spec.streams {
+        stream
+            .headers
+            .insert("x-stream".into(), stream.name.clone());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("replay.duckdb");
+    for before in [true, false] {
+        let pages = pack.fixtures.clone();
+        let app = Router::new().route(
+            "/admin/api/2026-10/graphql.json",
+            post(move |headers: axum::http::HeaderMap| async move {
+                let name = headers["x-stream"].to_str().unwrap();
+                let mut page = pages[&format!("{name}_page1.json")].clone();
+                if !before && children.contains(&name) {
+                    let connection = page["data"]["refund"]
+                        .as_object_mut()
+                        .unwrap()
+                        .values_mut()
+                        .next()
+                        .unwrap();
+                    connection["nodes"] = json!([]);
+                }
+                Json(page)
+            }),
+        );
+        sync_shopify(pack.spec.clone(), app, &path, "refunds_test").await;
+        let db = duckdb::Connection::open(&path).unwrap();
+        for table in children {
+            let count: u64 = db
+                .query_row(
+                    &format!("SELECT count(*) FROM refunds_test.{table}"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, u64::from(before), "{table}");
+        }
+    }
+}
+
+#[test]
+fn bulk_fails_when_refund_details_are_partial() {
+    let mut pack = generate_erd_pack("shopify_bulk").unwrap();
+    pack.fixtures.get_mut("orders_page4.json").unwrap()["data"]["refund"]["orderAdjustments"]["pageInfo"] =
+        json!({"hasNextPage":true,"endCursor":null});
+    assert!(matches!(
+        verify_erd_pack_offline(&pack),
+        Err(RestError::Response("invalid bulk refund cursor"))
+    ));
+    pack.fixtures.get_mut("orders_page4.json").unwrap()["data"]["refund"]["id"] =
+        json!("gid://shopify/Refund/other");
+    assert!(matches!(
+        verify_erd_pack_offline(&pack),
+        Err(RestError::Response("failed bulk refund query"))
+    ));
 }

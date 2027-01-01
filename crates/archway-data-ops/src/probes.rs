@@ -20,7 +20,10 @@ use archway_data_manifest::{
     ConnectorKind, ConnectorSpec, DltEntrypoint, Provider, StoreManifest,
     ensure_destination_enabled, urlsplit, validate_service_url, validate_webhook_url,
 };
-use archway_data_rest::{HttpMethod, RestSourceExecutor, RestStreamSpec};
+use archway_data_rest::{
+    HttpMethod, RestError, RestSourceExecutor, RestSourceSpec, RestStreamSpec,
+    probe_shopify_scopes, shopify_scope_handles,
+};
 use archway_data_sql_source::SqlSourceError;
 use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -243,7 +246,7 @@ pub async fn connect_check(
             && conn_missing.is_empty()
         {
             let mut probe = if let Some(source) = &native {
-                probe_native(source, env, timeout, opts.require_readonly).await
+                probe_native(conn, source, env, timeout, opts.require_readonly).await
             } else {
                 let scoped = conn
                     .required_env
@@ -303,6 +306,7 @@ pub async fn connect_check(
 }
 
 async fn probe_native(
+    conn: &ConnectorSpec,
     source: &NativeSpec,
     env: &HashMap<String, String>,
     timeout: Duration,
@@ -338,6 +342,25 @@ async fn probe_native(
             };
             options.max_retries = 0;
             options.max_response_bytes = MAX_PROBE_BYTES;
+            if spec.probe.as_ref().is_some_and(|probe| {
+                probe.method == HttpMethod::Get
+                    && probe.path.trim_start_matches('/') == "admin/oauth/access_scopes.json"
+            }) {
+                let probe = probe_shopify_scopes(spec, &scoped, options);
+                return match tokio::time::timeout(timeout, probe).await {
+                    Ok(Ok((handles, requests))) => {
+                        let mut report = shopify_scope_report(conn, Some(spec), handles, proven);
+                        report["requests_made"] = json!(requests);
+                        report["readonly_proven"] = report["readonly_verified"].clone();
+                        report
+                    }
+                    Ok(Err(RestError::Response("invalid Shopify access scopes"))) => {
+                        failed("invalid_shopify_scopes_response")
+                    }
+                    Ok(Err(_)) => failed("rest_probe_failed"),
+                    Err(_) => failed("probe_timeout"),
+                };
+            }
             match tokio::time::timeout(timeout, RestSourceExecutor::probe(spec, &scoped, options))
                 .await
             {
@@ -360,6 +383,108 @@ async fn probe_native(
             }
         }
     }
+}
+
+fn required_shopify_scopes(
+    conn: &ConnectorSpec,
+    source: Option<&RestSourceSpec>,
+) -> BTreeSet<&'static str> {
+    let mut required = BTreeSet::new();
+    if let Some(spec) = source {
+        for stream in &spec.streams {
+            let scope = match stream.name.as_str() {
+                "orders"
+                | "order_line_items"
+                | "order_shipping_lines"
+                | "refunds"
+                | "order_line_refunds"
+                | "order_adjustments"
+                | "refund_shipping_lines"
+                | "transactions"
+                | "fulfillments"
+                | "order_discount_codes" => "read_orders",
+                "customers" => "read_customers",
+                "products" | "product_variants" | "collections" => "read_products",
+                "inventory_items" | "inventory_levels" => "read_inventory",
+                "locations" => "read_locations",
+                "abandoned_checkouts" | "checkouts" => "read_checkouts",
+                _ => continue,
+            };
+            required.insert(scope);
+        }
+    } else {
+        // The packaged connector exposes order windows but no stream list.
+        required.insert("read_orders");
+    }
+    let bulk = conn.provider == "shopify_bulk"
+        || source.is_some_and(|spec| {
+            spec.name == "shopify_bulk" || spec.streams.iter().any(|s| s.async_job.is_some())
+        });
+    let initial = match source {
+        Some(spec) => spec
+            .streams
+            .iter()
+            .find(|s| s.name == "orders")
+            .and_then(|s| s.incremental.as_ref())
+            .and_then(|cursor| cursor.initial_value.as_deref()),
+        None => conn
+            .incremental
+            .get("created_at_min")
+            .and_then(Value::as_str),
+    };
+    let initial_date = initial.and_then(|timestamp| {
+        chrono::DateTime::parse_from_rfc3339(timestamp)
+            .map(|dt| dt.naive_utc().date())
+            .or_else(|_| {
+                chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%dT%H:%M:%S%.f")
+                    .map(|dt| dt.date())
+            })
+            .ok()
+    });
+    let today = chrono::Utc::now().date_naive();
+    let historical = [conn.backfill.start_date, initial_date]
+        .into_iter()
+        .flatten()
+        .any(|start| today.signed_duration_since(start).num_days() > 60);
+    if bulk || historical {
+        required.extend(["read_orders", "read_all_orders"]);
+    }
+    required
+}
+
+fn shopify_scope_report(
+    conn: &ConnectorSpec,
+    source: Option<&RestSourceSpec>,
+    handles: Vec<String>,
+    readonly_methods: bool,
+) -> Value {
+    let records_found = handles.len();
+    let granted: BTreeSet<_> = handles.into_iter().collect();
+    let missing: Vec<_> = required_shopify_scopes(conn, source)
+        .into_iter()
+        .filter(|scope| !granted.contains(*scope))
+        .collect();
+    let writes: Vec<_> = granted
+        .iter()
+        .filter(|handle| {
+            let name = handle.to_ascii_lowercase();
+            name.starts_with("write_") || name.contains("_write_")
+        })
+        .collect();
+    let mut report = json!({
+        "ok": missing.is_empty(),
+        "http_status": 200,
+        "readonly_verified": readonly_methods && writes.is_empty(),
+        "write_scopes": writes,
+        "granted_scopes": granted,
+        "missing_scopes": missing,
+        "total_scopes": granted.len(),
+        "records_found": records_found,
+    });
+    if !missing.is_empty() {
+        report["error"] = json!("missing_shopify_scopes");
+    }
+    report
 }
 
 /// Why a probe could not produce a provider verdict.
@@ -509,34 +634,10 @@ impl Ctx<'_> {
         let Some(payload) = read_bounded_json(resp).await else {
             return Ok(invalid);
         };
-        let Some(Value::Array(scopes)) = payload.get("access_scopes") else {
+        let Ok(handles) = shopify_scope_handles(&Value::Object(payload)) else {
             return Ok(invalid);
         };
-        let mut handles = BTreeSet::new();
-        for item in scopes {
-            match item.get("handle").and_then(Value::as_str).map(str::trim) {
-                Some(h) if !h.is_empty() => {
-                    handles.insert(h.to_string());
-                }
-                _ => return Ok(invalid),
-            }
-        }
-        let write_scopes: Vec<&String> = handles
-            .iter()
-            .filter(|s| {
-                let l = s.to_lowercase();
-                l.starts_with("write_")
-                    || l.starts_with("unauthenticated_write_")
-                    || l.contains("_write_")
-            })
-            .collect();
-        Ok(json!({
-            "ok": true,
-            "http_status": 200,
-            "readonly_verified": write_scopes.is_empty(),
-            "write_scopes": write_scopes,
-            "total_scopes": handles.len(),
-        }))
+        Ok(shopify_scope_report(self.conn, None, handles, true))
     }
 
     async fn klaviyo(&self) -> ProbeResult {

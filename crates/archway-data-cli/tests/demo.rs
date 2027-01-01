@@ -189,7 +189,7 @@ fn offline_demo_syncs_publishes_and_reconciles_real_databases() {
         "healthy"
     );
 
-    // A real change in the raw database must break the independent reference check.
+    // A changed subtotal breaks both per-order consistency checks.
     let path = connector_db_path(&manifest, manifest.connector("shopify").unwrap()).unwrap();
     Connection::open(path)
         .unwrap()
@@ -233,14 +233,18 @@ fn sales_fixture(fixture: &str) -> Connection {
         "CREATE SCHEMA src_shopify;
          SET schema = 'src_shopify';
          CREATE TABLE orders (id BIGINT, currency VARCHAR, total_discounts DECIMAL(18,4),
-                              subtotal_price DECIMAL(18,4));
-         CREATE TABLE order_line_items (order_id BIGINT, price DECIMAL(18,4), quantity BIGINT);
+                              subtotal_price DECIMAL(18,4), current_subtotal_price DECIMAL(18,4),
+                              test BOOLEAN DEFAULT false, taxes_included BOOLEAN DEFAULT false);
+         CREATE TABLE order_line_items (order_id BIGINT, price DECIMAL(18,4), quantity BIGINT,
+             id VARCHAR, gift_card BOOLEAN DEFAULT false, discount_allocations JSON,
+             total_discount DECIMAL(18,4), tax_lines JSON);
          CREATE TABLE refunds (id VARCHAR, order_id BIGINT, total_refunded DECIMAL(18,4));
-         CREATE TABLE order_line_refunds (refund_id VARCHAR, subtotal DECIMAL(18,4), total_tax DECIMAL(18,4));
+         CREATE TABLE order_line_refunds (refund_id VARCHAR, subtotal DECIMAL(18,4),
+             total_tax DECIMAL(18,4), order_line_id VARCHAR);
          CREATE TABLE refund_shipping_lines (refund_id VARCHAR, subtotal DECIMAL(18,4), total_tax DECIMAL(18,4));
          CREATE TABLE order_adjustments (refund_id VARCHAR, reason VARCHAR, amount DECIMAL(18,4), tax_amount DECIMAL(18,4));
-         INSERT INTO orders VALUES (1, 'USD', 10, 90);
-         INSERT INTO order_line_items VALUES (1, 50, 2);",
+         INSERT INTO orders (id,currency,total_discounts,subtotal_price) VALUES (1, 'USD', 10, 90);
+         INSERT INTO order_line_items (order_id,price,quantity) VALUES (1, 50, 2);",
     )
     .unwrap();
     db.execute_batch(fixture).unwrap();
@@ -284,7 +288,7 @@ fn shipping_only_refund_preserves_net_sales() {
 fn tax_only_refund_preserves_net_sales() {
     check_sales(
         "INSERT INTO refunds VALUES ('a', 1, 3.4567);
-         INSERT INTO order_line_refunds VALUES ('a', 0, 1.2345);
+         INSERT INTO order_line_refunds (refund_id,subtotal,total_tax) VALUES ('a', 0, 1.2345);
          INSERT INTO order_adjustments VALUES ('a', 'Tax refund', 2.2222, 0);",
         ["0.0000", "0.0000", "3.4567", "3.4567", "90.0000"],
     );
@@ -326,7 +330,7 @@ fn refund_without_a_breakdown_does_not_imply_a_merchandise_return() {
 fn partial_return_uses_the_discounted_line_subtotal_once() {
     check_sales(
         "INSERT INTO refunds VALUES ('a', 1, 48.2501);
-         INSERT INTO order_line_refunds VALUES ('a', 45, 2);
+         INSERT INTO order_line_refunds (refund_id,subtotal,total_tax) VALUES ('a', 45, 2);
          INSERT INTO order_adjustments VALUES ('a', 'Restocking fee', -2, 0),
                                               ('a', 'Shipping refund', 3, 0.2501);",
         ["43.0000", "3.0000", "2.2501", "48.2501", "47.0000"],
@@ -337,7 +341,7 @@ fn partial_return_uses_the_discounted_line_subtotal_once() {
 fn shipping_lines_and_tax_credits_do_not_multiply_returned_merchandise() {
     check_sales(
         "INSERT INTO refunds VALUES ('a', 1, 53.9501);
-         INSERT INTO order_line_refunds VALUES ('a', 45, 2);
+         INSERT INTO order_line_refunds (refund_id,subtotal,total_tax) VALUES ('a', 45, 2);
          INSERT INTO refund_shipping_lines VALUES ('a', 4, 0.15), ('a', 1, 0.05);
          INSERT INTO order_adjustments VALUES ('a', 'Restocking fee', -2, 0),
                                               ('a', 'Shipping refund', 3, 0.2501),
@@ -349,10 +353,10 @@ fn shipping_lines_and_tax_credits_do_not_multiply_returned_merchandise() {
 #[test]
 fn usd_sales_exclude_eur_orders_lines_and_refunds() {
     check_sales(
-        "INSERT INTO orders VALUES (2, 'EUR', 1, 19);
-         INSERT INTO order_line_items VALUES (2, 20, 1);
+        "INSERT INTO orders (id,currency,total_discounts,subtotal_price) VALUES (2, 'EUR', 1, 19);
+         INSERT INTO order_line_items (order_id,price,quantity) VALUES (2, 20, 1);
          INSERT INTO refunds VALUES ('b', 2, 15);
-         INSERT INTO order_line_refunds VALUES ('b', 10, 1);
+         INSERT INTO order_line_refunds (refund_id,subtotal,total_tax) VALUES ('b', 10, 1);
          INSERT INTO order_adjustments VALUES ('b', 'shipping', 4, 0);",
         ["0.0000", "0.0000", "0.0000", "0.0000", "90.0000"],
     );

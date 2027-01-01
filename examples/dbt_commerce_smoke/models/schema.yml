@@ -60,7 +60,18 @@ models:
                 to: ref('stg_shopify_orders')
                 field: id
 
+  - name: fct_shopify_financial_events
+    columns:
+      - name: event_date
+        data_tests: [not_null]
+      - name: currency
+        data_tests: [not_null]
+      - name: net_sales
+        data_tests: [not_null]
+
   - name: fct_daily_commerce
     columns:
-      - name: commerce_date
-        data_tests: [unique, not_null]
+      - name: event_date
+        data_tests: [not_null]
+      - name: currency
+        data_tests: [not_null]

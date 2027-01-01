@@ -1,11 +1,11 @@
 use std::{collections::BTreeMap, iter::Peekable, str::Chars, time::Duration};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout_at};
 use url::Url;
 
 use crate::{
-    AsyncDownloadFormat, AsyncJobSpec,
+    AsyncDownloadFormat, AsyncJobSpec, HttpMethod,
     RestError::Response,
     RestStreamSpec, Result,
     auth::AuthResolver,
@@ -15,6 +15,67 @@ use crate::{
 };
 
 mod ndjson;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Counts {
+    objects: Option<u64>,
+    roots: Option<u64>,
+}
+
+const MISMATCH: crate::RestError = Response("bulk object count mismatch");
+
+impl Counts {
+    fn parse(status: &Value, job: &AsyncJobSpec) -> Result<Self> {
+        let parent = job
+            .status_path
+            .rsplit_once('.')
+            .map_or("", |(path, _)| path);
+        let node = field(status, parent, true).ok_or(MISMATCH)?;
+        let count = |name: &str| {
+            node.get(name)
+                .map(|value| match value {
+                    Value::String(s) if s.bytes().all(|b| b.is_ascii_digit()) => {
+                        s.parse().map_err(|_| MISMATCH)
+                    }
+                    _ => value.as_u64().ok_or(MISMATCH),
+                })
+                .transpose()
+        };
+        let objects = count("objectCount")?;
+        let query = job
+            .poll_body
+            .as_ref()
+            .and_then(|body| body["query"].as_str())
+            .unwrap_or_default();
+        if job.job_id_path == "data.bulkOperationRunQuery.bulkOperation.id"
+            || query.contains("BulkOperation")
+        {
+            let requests = |field: &str| {
+                query
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|name| name == field)
+            };
+            let requires_roots = requests("rootObjectCount");
+            if objects.is_none() && (requires_roots || requests("objectCount")) {
+                return Err(MISMATCH);
+            }
+            if requires_roots && node["rootObjectCount"].is_null() {
+                return Err(Response("bulk root object count mismatch"));
+            }
+        }
+        Ok(Self {
+            objects,
+            roots: count("rootObjectCount")?,
+        })
+    }
+
+    fn verify(self, objects: u64, roots: u64) -> Result<()> {
+        if self.objects.is_some_and(|n| n != objects) || self.roots.is_some_and(|n| n != roots) {
+            return Err(MISMATCH);
+        }
+        Ok(())
+    }
+}
 
 pub(crate) struct Job<'a> {
     pub stream: &'a RestStreamSpec,
@@ -37,10 +98,12 @@ impl Job<'_> {
         let deadline =
             Instant::now() + Duration::from_secs(self.spec.timeout_seconds.unwrap_or(300));
         timeout_at(deadline, async {
+            let mut counts = Counts::default();
             if first {
-                let Some(url) = self.submit_and_poll(http, auth, page).await? else {
+                let Some((url, expected)) = self.submit_and_poll(http, auth, page).await? else {
                     return Reply::extract(Default::default(), Value::Array(vec![]), "", true);
                 };
+                counts = expected;
                 page.url = url;
                 page.body = None;
             }
@@ -60,17 +123,29 @@ impl Job<'_> {
                 return Err(Response("cross-origin job download"));
             };
             if self.spec.format == AsyncDownloadFormat::Ndjson {
-                return http
+                let (mut reply, spool) = http
                     .request_stream(request, deadline, async |download| {
-                        ndjson::read(
-                            download,
-                            self.stream,
-                            self.spec.ndjson_parent_id_field.as_deref(),
-                            &mut emit,
-                        )
-                        .await
+                        ndjson::read(download, self.stream, counts, &mut emit).await
                     })
-                    .await;
+                    .await?;
+                if let Some(spool) = spool {
+                    let refund_query = self.shopify_refund_query();
+                    spool
+                        .emit(
+                            self.stream.max_records,
+                            &mut reply,
+                            emit,
+                            async |root, remaining| match &refund_query {
+                                Some(query) => {
+                                    self.refund_details(http, auth, query, root, remaining)
+                                        .await
+                                }
+                                None => Ok(0),
+                            },
+                        )
+                        .await?;
+                }
+                return Ok(reply);
             }
             // JSON and CSV exports share the async download cap, not the page cap. Their
             // pagination (`next_link`) reads the body, so response headers are not needed.
@@ -101,7 +176,7 @@ impl Job<'_> {
         http: &mut Transport,
         auth: &mut AuthResolver<'_>,
         submit: &Page,
-    ) -> Result<Option<Url>> {
+    ) -> Result<Option<(Url, Counts)>> {
         let job = self.spec;
         let (_, submitted) = http
             .request(
@@ -154,20 +229,121 @@ impl Job<'_> {
                 return Err(Response("async job failed"));
             }
             if job.done_values.contains(&state) {
-                return match (&job.download_path, &job.download_url_path) {
-                    (Some(path), None) => job_url(path).map(Some),
+                let counts = if job.format == AsyncDownloadFormat::Ndjson {
+                    Counts::parse(&status, job)?
+                } else {
+                    Counts::default()
+                };
+                let url = match (&job.download_path, &job.download_url_path) {
+                    (Some(path), None) => job_url(path)?,
                     (None, Some(key))
                         if job.allow_empty_download
                             && field(&status, key, true) == Some(&Value::Null) =>
                     {
-                        Ok(None)
+                        if job.format == AsyncDownloadFormat::Ndjson {
+                            if counts.objects != Some(0) {
+                                return Err(MISMATCH);
+                            }
+                            counts.verify(0, 0)?;
+                        }
+                        return Ok(None);
                     }
-                    (None, Some(key)) => download_url(&poll, &status, key).map(Some),
-                    _ => Err(crate::RestError::Invalid("job download endpoint")),
+                    (None, Some(key)) => download_url(&poll, &status, key)?,
+                    _ => return Err(crate::RestError::Invalid("job download endpoint")),
                 };
+                return Ok(Some((url, counts)));
             }
         }
         Err(Response("async job poll limit exceeded"))
+    }
+
+    // Keep follow-ups on the authenticated submission endpoint. Neither the download
+    // URL nor any value from the NDJSON participates in composing that endpoint.
+    async fn refund_details(
+        &self,
+        http: &mut Transport,
+        auth: &mut AuthResolver<'_>,
+        query: &str,
+        root: &mut Value,
+        budget: usize,
+    ) -> Result<usize> {
+        let refunds = root["refunds"]
+            .as_array()
+            .ok_or(Response("invalid bulk refund details"))?
+            .len();
+        let url = endpoint(self.base, &self.spec.submit_path)?;
+        let mut added = 0;
+        for i in 0..refunds {
+            let id = root["refunds"][i]["id"]
+                .as_str()
+                .filter(|id| id.starts_with("gid://shopify/Refund/"))
+                .ok_or(Response("missing bulk refund ID"))?
+                .to_owned();
+            let mut variables =
+                json!({"id":id,"fetchLines":true,"fetchShipping":true,"fetchAdjustments":true});
+            for page in 1..=10_000 {
+                let body = json!({"query":query, "variables":variables});
+                let (_, mut response) = http
+                    .request(
+                        auth,
+                        HttpMethod::Post,
+                        url.clone(),
+                        self.headers,
+                        Some(&body),
+                    )
+                    .await?;
+                if has_errors(&response) || response["data"]["refund"]["id"] != id {
+                    return Err(Response("failed bulk refund query"));
+                }
+                let mut more = false;
+                for (connection, cursor, fetch) in [
+                    ("refundLineItems", "lines", "fetchLines"),
+                    ("refundShippingLines", "shipping", "fetchShipping"),
+                    ("orderAdjustments", "adjustments", "fetchAdjustments"),
+                ] {
+                    if variables[fetch] == false {
+                        continue;
+                    }
+                    let data = &mut response["data"]["refund"][connection];
+                    let info = &data["pageInfo"];
+                    match info["hasNextPage"].as_bool() {
+                        Some(true) => {
+                            let next = info["endCursor"]
+                                .as_str()
+                                .filter(|v| !v.is_empty() && variables[cursor] != *v)
+                                .ok_or(Response("invalid bulk refund cursor"))?;
+                            variables[cursor] = json!(next);
+                            more = true;
+                        }
+                        Some(false) => variables[fetch] = json!(false),
+                        None => return Err(Response("missing bulk refund page info")),
+                    }
+                    let target = root[connection]["nodes"]
+                        .as_array_mut()
+                        .ok_or(Response("missing bulk refund table"))?;
+                    let nodes = data["nodes"]
+                        .as_array_mut()
+                        .ok_or(Response("missing bulk refund nodes"))?;
+                    for mut item in nodes.drain(..) {
+                        item.as_object_mut()
+                            .ok_or(Response("invalid bulk refund item"))?
+                            .insert("refund_id".into(), json!(id));
+                        added += ndjson::node_weight(&item) + item.to_string().len();
+                        if added > budget {
+                            return Err(Response("NDJSON root exceeds memory limit"));
+                        }
+                        target.push(item);
+                    }
+                }
+                if !more {
+                    break;
+                }
+                if page == 10_000 {
+                    return Err(Response("bulk refund page limit exceeded"));
+                }
+            }
+        }
+        Ok(added)
     }
 }
 
