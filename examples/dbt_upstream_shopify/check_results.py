@@ -113,6 +113,16 @@ elif package == "stripe":
     with duckdb.connect(os.environ["STRIPE_DUCKDB"], read_only=True) as db:
         check_values(
             db,
+            "stg_stripe__charge",
+            """
+            select count(*) as row_count,
+                   count(*) filter (where charge_id = 'ch_test_excluded') as excluded_test_charges
+            from main_stg_stripe.stg_stripe__charge
+            """,
+            {"row_count": 25 if second else 24, "excluded_test_charges": 0},
+        )
+        check_values(
+            db,
             "stripe__balance_transactions",
             """
             select count(*) as row_count, count(distinct balance_transaction_id) as transactions,

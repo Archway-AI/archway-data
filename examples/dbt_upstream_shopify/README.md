@@ -44,12 +44,12 @@ Each cycle must pass every upstream model and test.
 Cycle 1 uses reporting copies. `prepare_shopify.py` adds $1.20 tax to order
 1006 in the Shopify copy. The original demo files stay unchanged.
 
-The demo uses test data, so [the Stripe project](stripe/dbt_project.yml)
-sets `stripe__using_livemode: false` to select test rows. The native `stripe`
-pack does not yet extract `livemode`, and the demo omits it. Stripe staging
-excludes rows with a `NULL` value in either mode. To keep the demo rows,
-two views add `false as livemode` to charges and subscription history in
-the reporting copy only.
+The native `stripe` pack extracts Boolean `livemode` for charges and
+subscriptions. Unmodified `fivetran/dbt_stripe` reads `stripe_fivetran.charge`
+and `stripe_fivetran.subscription_history` directly with its default
+`stripe__using_livemode: true`. Cycle 2 verifies that `stg_stripe__charge`
+keeps all 25 live charges and excludes `ch_test_excluded`, which has
+`livemode = false`.
 
 Cycle 2 simulates a second sync by changing raw rows in the same copies.
 `evolve.py` adds a $39.50 shirt to order 1003 and refunds $87 for one

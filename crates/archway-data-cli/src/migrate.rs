@@ -603,7 +603,8 @@ mod assess {
     use std::collections::{BTreeMap, BTreeSet};
 
     use archway_data_rest::{
-        HttpMethod, ProjectPack, RestSourceSpec, RestStreamSpec, SOURCE_SCHEMA_V2, project_pack,
+        HttpMethod, PackCompatibility, ProjectPack, RestSourceSpec, RestStreamSpec,
+        SOURCE_SCHEMA_V2, pack_table_mapping, project_pack,
     };
     use serde_json::{Value, json};
 
@@ -620,6 +621,19 @@ mod assess {
         .then_some(text)
     }
 
+    /// Which upstream table inventories an entry carried and whether each parsed cleanly.
+    /// Presence and parse completeness are tracked apart from enabled-table counts, so a
+    /// missing or unreadable inventory can never pass as a verified empty selection.
+    #[derive(Default)]
+    struct Inventory {
+        /// Recognized inventory locations present on the entry, well-formed or not.
+        sources: usize,
+        /// Table or stream entries read from those locations.
+        entries: usize,
+        /// Locations or entries of the wrong shape. Any makes the inventory incomplete.
+        malformed: usize,
+    }
+
     #[derive(Default)]
     struct Tables {
         /// `schema.table` (or `table` without a schema), so equal names never collapse.
@@ -628,15 +642,60 @@ mod assess {
         /// `(schema, table)` pairs; the same table name in two schemas is two tables.
         enabled_pairs: BTreeSet<(String, String)>,
         excluded_pairs: BTreeSet<(String, String)>,
+        /// Sync-mode bucket of each enabled, named table.
+        enabled_modes: BTreeMap<(String, String), &'static str>,
+        /// Airbyte `syncMode[_destinationSyncMode]` of each enabled, named stream.
+        source_modes: BTreeMap<(String, String), &'static str>,
         unnamed_enabled: usize,
         unnamed_excluded: usize,
+        /// Safe positional labels (`schema.<unnamed:N>`) for enabled non-identifier names.
+        unnamed_enabled_refs: Vec<String>,
         schemas_enabled: Vec<String>,
         schemas_excluded: Vec<String>,
         modes: BTreeMap<&'static str, usize>,
+        inventory: Inventory,
+    }
+
+    /// Fivetran `sync_mode` to its bucket.
+    fn fivetran_mode(mode: Option<&str>) -> &'static str {
+        match mode.map(str::to_ascii_uppercase).as_deref() {
+            Some("HISTORY") => "history",
+            Some("LIVE") => "live",
+            _ => "soft_delete",
+        }
+    }
+
+    /// Airbyte sync modes to a bucket and a fixed label. Airbyte has no history mode:
+    /// overwrite drops rows the source stops returning (`live`); dedup and append keep them
+    /// (`soft_delete`). Unknown text is never echoed.
+    fn airbyte_mode(sync: Option<&str>, destination: Option<&str>) -> (&'static str, &'static str) {
+        let norm = |s: Option<&str>| s.map(|s| s.trim().to_ascii_lowercase().replace('-', "_"));
+        match (norm(sync).as_deref(), norm(destination).as_deref()) {
+            (Some("full_refresh"), Some("overwrite")) | (Some("full_refresh_overwrite"), _) => {
+                ("live", "full_refresh_overwrite")
+            }
+            (Some("full_refresh"), Some("overwrite_dedup")) => {
+                ("live", "full_refresh_overwrite_dedup")
+            }
+            (Some("full_refresh"), Some("append")) | (Some("full_refresh_append"), _) => {
+                ("soft_delete", "full_refresh_append")
+            }
+            (Some("incremental"), Some("append_dedup"))
+            | (Some("incremental_deduped_history" | "incremental_append_dedup"), _) => {
+                ("soft_delete", "incremental_append_dedup")
+            }
+            (Some("incremental"), Some("append")) | (Some("incremental_append"), _) => {
+                ("soft_delete", "incremental_append")
+            }
+            (Some("full_refresh"), None) => ("live", "full_refresh"),
+            (Some("incremental"), None) => ("soft_delete", "incremental"),
+            _ => ("soft_delete", "unknown"),
+        }
     }
 
     impl Tables {
-        fn add(&mut self, schema: &str, name: &str, enabled: bool, mode: Option<&str>) {
+        fn add(&mut self, schema: &str, name: &str, enabled: bool, mode: &'static str) {
+            self.inventory.entries += 1;
             let qualified = match (schema, identifier(name)) {
                 (_, None) => None,
                 ("", Some(n)) => Some(n.to_owned()),
@@ -651,6 +710,8 @@ mod assess {
                         return;
                     }
                     self.enabled.push(q);
+                    self.enabled_modes
+                        .insert((schema.to_owned(), name.to_owned()), mode);
                 }
                 (Some(q), false) => {
                     if !self
@@ -661,61 +722,88 @@ mod assess {
                     }
                     self.excluded.push(q);
                 }
-                (None, true) => self.unnamed_enabled += 1,
+                (None, true) => {
+                    self.unnamed_enabled += 1;
+                    let label = format!("<unnamed:{}>", self.unnamed_enabled);
+                    self.unnamed_enabled_refs.push(match identifier(schema) {
+                        Some(s) => format!("{s}.{label}"),
+                        None => label,
+                    });
+                }
                 (None, false) => self.unnamed_excluded += 1,
             }
             if !enabled {
                 return;
             }
-            let mode = match mode.map(str::to_ascii_uppercase).as_deref() {
-                Some("HISTORY") => "history",
-                Some("LIVE") => "live",
-                _ => "soft_delete",
-            };
             *self.modes.entry(mode).or_default() += 1;
         }
 
-        fn enabled_of(value: &Value) -> bool {
-            value
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(true)
-        }
-
-        // Fivetran schema config: {"schemas": {schema: {"enabled", "tables": {table: {...}}}}}
-        // and dbt sources.yml: {"tables": [{"name": table}]}.
-        fn collect(item: &Value) -> Self {
-            let mut out = Self::default();
-            let schemas = ["/schemas", "/schema_config/schemas", "/config/schemas"]
-                .iter()
-                .find_map(|path| item.pointer(path).and_then(Value::as_object));
-            for (schema, config) in schemas.into_iter().flatten() {
-                let enabled = Self::enabled_of(config);
-                if let Some(name) = identifier(schema) {
-                    if enabled {
-                        out.schemas_enabled.push(name.to_owned());
-                    } else {
-                        out.schemas_excluded.push(name.to_owned());
-                    }
-                }
-                for (table, spec) in config
-                    .get("tables")
-                    .and_then(Value::as_object)
-                    .into_iter()
-                    .flatten()
-                {
-                    let mode = spec.get("sync_mode").and_then(Value::as_str);
-                    out.add(schema, table, enabled && Self::enabled_of(spec), mode);
+        /// An absent `enabled` defaults to true; anything but a boolean, including an
+        /// explicit null, is malformed.
+        fn flag(&mut self, value: &Value, key: &str) -> Option<bool> {
+            match value.get(key) {
+                None => Some(true),
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => {
+                    self.inventory.malformed += 1;
+                    None
                 }
             }
-            for table in item
-                .get("tables")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(name) = table.get("name").and_then(Value::as_str) {
-                    out.add("", name, Self::enabled_of(table), None);
+        }
+
+        // Fivetran schema config: {"schemas": {schema: {"enabled", "tables": {table: {...}}}}},
+        // dbt sources.yml: {"tables": [{"name": table}]}, and Airbyte configured streams.
+        // Every recognized location is read, so an empty map never hides a populated one.
+        fn collect(item: &Value) -> Self {
+            let mut out = Self::default();
+            for path in ["/schemas", "/schema_config/schemas", "/config/schemas"] {
+                let Some(found) = item.pointer(path) else {
+                    continue;
+                };
+                out.inventory.sources += 1;
+                let Some(schemas) = found.as_object() else {
+                    out.inventory.malformed += 1;
+                    continue;
+                };
+                for (schema, config) in schemas {
+                    out.fivetran_schema(schema, config);
+                }
+            }
+            if let Some(found) = item.get("tables") {
+                out.inventory.sources += 1;
+                match found.as_array() {
+                    Some(tables) => {
+                        for table in tables {
+                            match table.get("name").and_then(Value::as_str) {
+                                Some(name) => {
+                                    if let Some(enabled) = out.flag(table, "enabled") {
+                                        out.add("", name, enabled, "soft_delete");
+                                    }
+                                }
+                                None => out.inventory.malformed += 1,
+                            }
+                        }
+                    }
+                    None => out.inventory.malformed += 1,
+                }
+            }
+            for path in [
+                "/configurations/streams",
+                "/syncCatalog/streams",
+                "/sync_catalog/streams",
+                "/configured_catalog/streams",
+                "/configuredCatalog/streams",
+            ] {
+                let Some(found) = item.pointer(path) else {
+                    continue;
+                };
+                out.inventory.sources += 1;
+                let Some(streams) = found.as_array() else {
+                    out.inventory.malformed += 1;
+                    continue;
+                };
+                for stream in streams {
+                    out.airbyte_stream(stream);
                 }
             }
             for list in [
@@ -728,6 +816,127 @@ mod assess {
                 list.dedup();
             }
             out
+        }
+
+        fn fivetran_schema(&mut self, schema: &str, config: &Value) {
+            if !config.is_object() {
+                self.inventory.malformed += 1;
+                return;
+            }
+            let Some(enabled) = self.flag(config, "enabled") else {
+                return;
+            };
+            if let Some(name) = identifier(schema) {
+                if enabled {
+                    self.schemas_enabled.push(name.to_owned());
+                } else {
+                    self.schemas_excluded.push(name.to_owned());
+                }
+            }
+            let tables = match config.get("tables") {
+                None | Some(Value::Null) => return,
+                Some(Value::Object(tables)) => tables,
+                Some(_) => {
+                    self.inventory.malformed += 1;
+                    return;
+                }
+            };
+            for (table, spec) in tables {
+                if !spec.is_object() {
+                    self.inventory.malformed += 1;
+                    continue;
+                }
+                let Some(table_enabled) = self.flag(spec, "enabled") else {
+                    continue;
+                };
+                let mode = match spec.get("sync_mode") {
+                    None => fivetran_mode(None),
+                    Some(Value::String(mode)) => fivetran_mode(Some(mode)),
+                    Some(_) => {
+                        self.inventory.malformed += 1;
+                        continue;
+                    }
+                };
+                self.add(schema, table, enabled && table_enabled, mode);
+            }
+        }
+
+        // {"stream": {"name", "namespace"}, "config": {"selected", "syncMode", ...}} or the
+        // flat public-API and protocol shapes.
+        fn airbyte_stream(&mut self, entry: &Value) {
+            fn text(value: Option<&Value>) -> Option<&str> {
+                value.and_then(Value::as_str)
+            }
+            let pick = |keys: &[&str]| {
+                keys.iter()
+                    .find_map(|k| entry.pointer(k).filter(|v| !v.is_null()))
+            };
+            let name = text(pick(&["/stream/name", "/name"]));
+            let namespace = pick(&["/stream/namespace", "/namespace"]);
+            let (Some(name), true) = (name, namespace.is_none_or(Value::is_string)) else {
+                self.inventory.malformed += 1;
+                return;
+            };
+            // Every present spelling must have the expected type. An explicit null is
+            // malformed, never a default.
+            let typed = |keys: &[&str], ok: fn(&Value) -> bool| {
+                let mut found = None;
+                for value in keys.iter().filter_map(|k| entry.pointer(k)) {
+                    if !ok(value) {
+                        return Err(());
+                    }
+                    found.get_or_insert(value);
+                }
+                Ok(found)
+            };
+            let (Ok(selected), Ok(sync), Ok(destination)) = (
+                typed(&["/config/selected", "/selected"], Value::is_boolean),
+                typed(
+                    &["/config/syncMode", "/syncMode", "/sync_mode"],
+                    Value::is_string,
+                ),
+                typed(
+                    &[
+                        "/config/destinationSyncMode",
+                        "/destinationSyncMode",
+                        "/destination_sync_mode",
+                    ],
+                    Value::is_string,
+                ),
+            ) else {
+                self.inventory.malformed += 1;
+                return;
+            };
+            let selected = selected.and_then(Value::as_bool).unwrap_or(true);
+            let (sync, destination) = (text(sync), text(destination));
+            let (bucket, label) = airbyte_mode(sync, destination);
+            let schema = text(namespace).unwrap_or_default();
+            self.add(schema, name, selected, bucket);
+            if selected {
+                self.source_modes
+                    .insert((schema.to_owned(), name.to_owned()), label);
+            }
+        }
+
+        /// `missing`, `empty` and `malformed` are incomplete. A well-formed inventory that
+        /// disables every table is `verified_no_enabled_tables`.
+        fn inventory_status(&self) -> &'static str {
+            let inv = &self.inventory;
+            if inv.sources == 0 {
+                "missing"
+            } else if inv.malformed > 0 {
+                "malformed"
+            } else if inv.entries == 0 {
+                "empty"
+            } else if self.enabled_count() == 0 {
+                "verified_no_enabled_tables"
+            } else {
+                "verified"
+            }
+        }
+
+        fn inventory_complete(&self) -> bool {
+            self.inventory_status().starts_with("verified")
         }
 
         fn enabled_count(&self) -> usize {
@@ -775,20 +984,30 @@ mod assess {
 
     const SCD2_INITIALIZATION: &str = "Switching an already-populated merge table to scd2 leaves its existing rows with NULL history metadata, so unchanged rows drop out of active-row views: backfill that metadata, or load scd2 streams into a fresh table (or re-sync) instead.";
 
-    fn history(source: Source, tables: &Tables) -> String {
+    /// Only the streams in `history_mode_gaps` that accept scd2 may take it. Report-window
+    /// and replace-by-parent streams require merge, and embedded child tables follow their
+    /// parent stream.
+    const CAPABILITY: &str = "Follow each table's history_mode_gaps remedy: report-window and replace-by-parent streams require merge, and embedded child tables follow their parent stream.";
+
+    fn history(source: Source, tables: &Tables, map: &TableMap) -> String {
         let n = tables.modes.get("history").copied().unwrap_or(0);
         let pack = native_pack(source);
         let v2 = pack.is_some_and(|p| p.spec.schema == SOURCE_SCHEMA_V2);
+        // Every mapped history table lives on a stream that cannot take scd2.
+        let blocked = !map.history_gaps.is_empty() && map.scd2_streams.is_empty();
         match (n, source) {
             (0, _) => "No Fivetran history-mode tables. Merge disposition matches.".to_owned(),
+            (_, Source::Rest(_)) if v2 && blocked => format!(
+                "{n} history-mode table(s): none of the matching Archway streams accepts write_disposition \"scd2\". {CAPABILITY} Snapshot those tables or keep Fivetran for their history."
+            ),
             (_, Source::Rest(_)) if v2 && !backfill(source).is_null() => {
                 format!(
-                    "{n} history-mode table(s): chunked backfill supports only merge and insert_only, so backfill first and set write_disposition \"scd2\" on the matching streams only after the backfill completes. Row versions start from that point. {SCD2_INITIALIZATION}"
+                    "{n} history-mode table(s): chunked backfill supports only merge and insert_only, so backfill first and set write_disposition \"scd2\" on the matching streams only after the backfill completes. {CAPABILITY} Row versions start from that point. {SCD2_INITIALIZATION}"
                 )
             }
             (_, Source::Rest(_)) if v2 => {
                 format!(
-                    "{n} history-mode table(s): set write_disposition \"scd2\" on the matching streams. This pack has no incremental root stream and so no chunked backfill, so row versions start from the first sync with scd2 enabled. {SCD2_INITIALIZATION}"
+                    "{n} history-mode table(s): set write_disposition \"scd2\" on the matching streams. {CAPABILITY} This pack has no incremental root stream and so no chunked backfill, so row versions start from the first sync with scd2 enabled. {SCD2_INITIALIZATION}"
                 )
             }
             (_, Source::Rest(_)) => format!(
@@ -855,7 +1074,171 @@ mod assess {
         })
     }
 
-    const BACKFILL_NOTE: &str = "Windows that hit page or record caps bisect automatically down to one day. Use merge or insert_only dispositions while backfill is enabled.";
+    const BACKFILL_NOTE: &str = "Windows that hit a page, record or parent cap bisect automatically down to one day, and each half starts with a fresh budget. A child stream's page and record caps are one budget shared by every parent in the window, so a one-day window that still truncates needs higher caps. Use merge or insert_only dispositions while backfill is enabled.";
+
+    /// Per-table status of every enabled upstream table against the native pack.
+    #[derive(Default)]
+    struct TableMap {
+        supported: Vec<String>,
+        unsupported: Vec<String>,
+        history_gaps: Vec<Value>,
+        /// Streams a history gap's remedy puts on scd2 (directly or through the profile).
+        scd2_streams: BTreeSet<String>,
+        deletion_gaps: Vec<Value>,
+        statuses: BTreeMap<String, Value>,
+    }
+
+    /// The history remedy for a stream, from what the stream can actually do, and the
+    /// stream the remedy switches to scd2, if any.
+    fn stream_remedy(
+        stream: &RestStreamSpec,
+        pack: Option<&PackCompatibility>,
+    ) -> (String, Option<String>) {
+        let name = &stream.name;
+        if stream.replace_window.is_some() {
+            return (
+                format!(
+                    "{name} replaces a trailing report window and requires write_disposition \"merge\", so it cannot keep row versions. Keep merge (restated days are replaced, older days stay), snapshot the table, or keep Fivetran for its history."
+                ),
+                None,
+            );
+        }
+        if stream.replace_by_parent {
+            return (
+                format!(
+                    "{name} replaces the rows of each refreshed parent and requires write_disposition \"merge\", so it cannot keep row versions. Snapshot the table or keep Fivetran for its history."
+                ),
+                None,
+            );
+        }
+        let profile = pack
+            .and_then(|p| p.table(name))
+            .is_some_and(|t| t.history_mode == "scd2_available");
+        let remedy = if profile {
+            format!(
+                "Generate the pack with the scd2_history profile, which sets write_disposition \"scd2\" on {name}."
+            )
+        } else {
+            format!(
+                "No history profile covers {name}. Set write_disposition \"scd2\" on that stream before cutover, or keep Fivetran for this table."
+            )
+        };
+        (remedy, Some(name.clone()))
+    }
+
+    /// The history remedy for an Archway table. Raw v1 packs reject scd2, and an embedded
+    /// child table has no disposition of its own.
+    fn history_remedy(
+        spec: Option<&RestSourceSpec>,
+        pack: Option<&PackCompatibility>,
+        table: &str,
+    ) -> (String, Option<String>) {
+        let Some(spec) = spec else {
+            return (
+                format!(
+                    "No native pack defines {table}. Snapshot the raw table or keep Fivetran for its history."
+                ),
+                None,
+            );
+        };
+        if spec.schema != SOURCE_SCHEMA_V2 {
+            return (
+                format!(
+                    "{table} comes from a raw {} pack, which rejects write_disposition \"scd2\". Port the source to archway.rest-source/2, snapshot the raw table, or keep Fivetran for this table.",
+                    spec.schema
+                ),
+                None,
+            );
+        }
+        let same = |name: &str| name.eq_ignore_ascii_case(table);
+        if let Some(parent) = spec
+            .streams
+            .iter()
+            .find(|s| s.child_tables.iter().any(|c| same(&c.name)))
+        {
+            let (remedy, stream) = stream_remedy(parent, pack);
+            return (
+                format!(
+                    "{table} is embedded in {} rows and inherits their lifecycle, so it takes no write_disposition of its own. {remedy}",
+                    parent.name
+                ),
+                stream,
+            );
+        }
+        match spec.streams.iter().find(|s| same(&s.name)) {
+            Some(stream) => stream_remedy(stream, pack),
+            None => (
+                format!(
+                    "No stream defines {table}. Snapshot the raw table or keep Fivetran for its history."
+                ),
+                None,
+            ),
+        }
+    }
+
+    fn map_tables(source: Source, connector: &str, tables: &Tables) -> TableMap {
+        let pack: Option<PackCompatibility> = match source {
+            Source::Rest(provider) => pack_table_mapping(provider).ok(),
+            _ => None,
+        };
+        let spec = native_pack(source).map(|p| p.spec);
+        let mut out = TableMap::default();
+        for ((schema, name), &mode) in &tables.enabled_modes {
+            // An unqualified table takes the connector name as its schema unless an
+            // explicitly namespaced table already has that label.
+            let qualified = if schema.is_empty() {
+                if tables
+                    .enabled_modes
+                    .contains_key(&(connector.to_owned(), name.clone()))
+                {
+                    format!("{connector}.<default>.{name}")
+                } else {
+                    format!("{connector}.{name}")
+                }
+            } else {
+                format!("{schema}.{name}")
+            };
+            let mapped = pack.as_ref().and_then(|p| p.table(name));
+            let status = match (source, mapped) {
+                (Source::Rest(_), Some(_)) | (Source::Sql(_), _) => "supported",
+                (Source::Package(_), _) => "adapter_defined",
+                _ => "unsupported",
+            };
+            match status {
+                "supported" => out.supported.push(qualified.clone()),
+                "unsupported" => out.unsupported.push(qualified.clone()),
+                _ => {}
+            }
+            let mut entry = json!({"status": status, "fivetran_sync_mode": mode});
+            if let Some(&label) = tables.source_modes.get(&(schema.clone(), name.clone())) {
+                entry["source_sync_mode"] = json!(label);
+            }
+            if let Some(t) = mapped {
+                let stream = t.derived_from.as_deref().map_or(t.table.as_str(), |view| {
+                    pack.as_ref()
+                        .and_then(|p| p.table(view))
+                        .map_or(view, |parent| parent.table.as_str())
+                });
+                entry["archway_table"] = json!(stream);
+                entry["compat_view"] = json!(t.compat_view);
+                entry["history_mode"] = json!(t.history_mode);
+                if mode == "history" && t.history_mode != "scd2" {
+                    let (remedy, scd2) = history_remedy(spec.as_ref(), pack.as_ref(), stream);
+                    out.scd2_streams.extend(scd2);
+                    out.history_gaps.push(json!({
+                        "table": qualified, "archway_table": stream, "remedy": remedy,
+                    }));
+                }
+                out.deletion_gaps.push(json!({
+                    "table": qualified,
+                    "fivetran_sync_mode": mode,
+                    "archway_delete_semantics": t.delete_semantics,
+                }));
+            }
+            out.statuses.insert(qualified, entry);
+        }
+        out
+    }
 
     pub(super) fn report(args: &Args) -> Result<Value> {
         let (doc, scrubbed) = document(args)?;
@@ -863,6 +1246,8 @@ mod assess {
         let mut counts = BTreeMap::new();
         let mut connectors = Vec::new();
         let mut totals: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut blocking = Vec::new();
+        let mut inventory_gaps = Vec::new();
         for (i, item) in items.iter().enumerate() {
             let source = classify(&doc, item)?;
             let provider = source.provider();
@@ -886,6 +1271,37 @@ mod assess {
                 _ => Vec::new(),
             };
             let tables = Tables::collect(item);
+            let mut map = map_tables(source, &name, &tables);
+            // A name that is not an identifier cannot be matched to any Archway table. It
+            // stays a blocker under a positional label, so free text is never echoed.
+            let unnamed_gap = if !matches!(source, Source::Package(_)) {
+                map.unsupported
+                    .extend(tables.unnamed_enabled_refs.iter().map(|label| {
+                        if label.starts_with('<') {
+                            format!("{name}.{label}")
+                        } else {
+                            label.clone()
+                        }
+                    }));
+                tables.unnamed_enabled
+            } else {
+                0
+            };
+            // `connector:schema.table`, so equal tables in two connections stay distinct.
+            blocking.extend(map.unsupported.iter().map(|t| format!("{name}:{t}")));
+            let inventory = tables.inventory_status();
+            if !tables.inventory_complete() {
+                inventory_gaps.push(format!("{name}:inventory_{inventory}"));
+                *totals.entry("incomplete_inventories").or_default() += 1;
+            } else if tables.enabled_count() == 0 {
+                *totals
+                    .entry("connectors_without_enabled_tables")
+                    .or_default() += 1;
+            }
+            *totals.entry("tables_supported").or_default() += map.supported.len();
+            *totals.entry("tables_unsupported").or_default() += map.unsupported.len();
+            *totals.entry("unnamed_unmapped_tables").or_default() += unnamed_gap;
+            *totals.entry("history_mode_gaps").or_default() += map.history_gaps.len();
             let paused = item.get("paused").and_then(Value::as_bool).unwrap_or(false);
             *totals.entry(classification).or_default() += 1;
             *totals.entry("paused").or_default() += usize::from(paused);
@@ -903,9 +1319,21 @@ mod assess {
                     "unnamed_enabled": tables.unnamed_enabled,
                     "unnamed_excluded": tables.unnamed_excluded,
                 },
+                "inventory": {
+                    "status": inventory,
+                    "sources": tables.inventory.sources,
+                    "table_entries": tables.inventory.entries,
+                    "malformed_entries": tables.inventory.malformed,
+                },
                 "fivetran_sync_modes": tables.modes,
+                "supported_tables": map.supported,
+                "unsupported_tables": map.unsupported,
+                "unnamed_unmapped_tables": unnamed_gap,
+                "history_mode_gaps": map.history_gaps,
+                "deletion_semantics_gaps": map.deletion_gaps,
+                "table_status": map.statuses,
                 "deletion_semantics": deletion_semantics(source),
-                "history_mode_recommendation": history(source, &tables),
+                "history_mode_recommendation": history(source, &tables, &map),
                 "live_probe_recommendation": live_probe(source),
                 "recommended_backfill": backfill(source),
                 "recommended_backfill_note": if backfill(source).is_null() {
@@ -916,8 +1344,23 @@ mod assess {
             }));
         }
         let count = |key: &str| totals.get(key).copied().unwrap_or(0);
+        // Never "ready" while any enabled upstream table has no Archway table or view, or
+        // while any table inventory is missing, empty or malformed. Precedence: custom
+        // sources, then named missing tables (both actionable from the report), then
+        // unverifiable inventories, then Python adapters. A well-formed inventory that
+        // disables every table is explicit and does not block its connector, but the report
+        // needs at least one verified enabled table before it can be ready.
+        blocking.sort();
+        blocking.dedup();
+        if inventory_gaps.is_empty() && count("tables_enabled") == 0 {
+            inventory_gaps.push("report:no_enabled_tables".to_owned());
+        }
         let readiness = if count("unsupported") > 0 {
             "needs_custom_sources"
+        } else if count("tables_unsupported") > 0 {
+            "blocked_missing_tables"
+        } else if !inventory_gaps.is_empty() {
+            "blocked_incomplete_inventory"
         } else if count("dlt_adapter") > 0 {
             "needs_python_adapters"
         } else {
@@ -937,6 +1380,8 @@ mod assess {
             "read_only": true,
             "files_written": 0,
             "readiness": readiness,
+            "blocking_gaps": blocking,
+            "inventory_gaps": inventory_gaps,
             "summary": {
                 "connectors": connectors.len(),
                 "native_rust": count("native_rust"),
@@ -946,6 +1391,12 @@ mod assess {
                 "tables_enabled": count("tables_enabled"),
                 "tables_excluded": count("tables_excluded"),
                 "history_mode_tables": count("history_mode_tables"),
+                "tables_supported": count("tables_supported"),
+                "tables_unsupported": count("tables_unsupported"),
+                "unnamed_unmapped_tables": count("unnamed_unmapped_tables"),
+                "history_mode_gaps": count("history_mode_gaps"),
+                "incomplete_inventories": count("incomplete_inventories"),
+                "connectors_without_enabled_tables": count("connectors_without_enabled_tables"),
             },
             "connectors": connectors,
             "cutover_checklist": checklist,
@@ -991,6 +1442,13 @@ mod assess {
                 n(&sum["tables_excluded"]),
                 n(&sum["history_mode_tables"])
             ),
+            format!(
+                "Table mapping: {} supported, {} unsupported; blocking: {}",
+                n(&sum["tables_supported"]),
+                n(&sum["tables_unsupported"]),
+                list(&report["blocking_gaps"])
+            ),
+            format!("Inventory gaps: {}", list(&report["inventory_gaps"])),
             String::new(),
         ];
         for c in report["connectors"].as_array().into_iter().flatten() {
@@ -1009,6 +1467,11 @@ mod assess {
                 "  excluded tables: {}",
                 list(&c["tables"]["excluded"])
             ));
+            out.push(format!(
+                "  unsupported tables: {}",
+                list(&c["unsupported_tables"])
+            ));
+            out.push(format!("  inventory: {}", s(&c["inventory"]["status"])));
             out.push(format!("  deletes: {}", s(&c["deletion_semantics"])));
             out.push(format!(
                 "  history: {}",
@@ -1058,6 +1521,158 @@ mod assess {
             "{advice}"
         );
         assert!(!advice.contains("--require-readonly"), "{advice}");
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn status(item: Value) -> &'static str {
+            Tables::collect(&item).inventory_status()
+        }
+
+        #[test]
+        fn inventory_status_separates_missing_empty_and_malformed_from_verified() {
+            assert_eq!(status(json!({"service": "shopify"})), "missing");
+            assert_eq!(status(json!({"schemas": {}})), "empty");
+            assert_eq!(status(json!({"tables": []})), "empty");
+            assert_eq!(status(json!({"syncCatalog": {"streams": []}})), "empty");
+            assert_eq!(
+                status(json!({"schemas": {"s": {"enabled": true}}})),
+                "empty"
+            );
+            for malformed in [
+                json!({"schemas": "shopify"}),
+                json!({"schemas": {"s": "enabled"}}),
+                json!({"schemas": {"s": {"tables": "order"}}}),
+                json!({"schemas": {"s": {"tables": 3}}}),
+                json!({"schemas": {"s": {"tables": {"order": 1}}}}),
+                json!({"schemas": {"s": {"tables": {"order": {"enabled": "yes"}}}}}),
+                json!({"schemas": {"s": {"tables": {"order": {"sync_mode": 1}}}}}),
+                json!({"tables": [{"name": 5}]}),
+                json!({"tables": {"name": "order"}}),
+                json!({"syncCatalog": {"streams": [{"stream": {}}]}}),
+                json!({"syncCatalog": {"streams": [{"stream": {"name": "orders", "namespace": 1}}]}}),
+                json!({"syncCatalog": {"streams": [{"stream": {"name": "orders"}, "config": {"selected": "no"}}]}}),
+                json!({"configured_catalog": {"streams": {"name": "orders"}}}),
+            ] {
+                assert_eq!(status(malformed.clone()), "malformed", "{malformed}");
+            }
+            // One malformed entry makes the whole inventory incomplete.
+            let partial = Tables::collect(&json!({"schemas": {"s": {"tables": {
+                "order": {}, "customer": "yes"}}}}));
+            assert_eq!(partial.enabled, ["s.order"]);
+            assert!(!partial.inventory_complete());
+            assert_eq!(
+                status(json!({"schemas": {"s": {"tables": {"order": {"enabled": false}}}}})),
+                "verified_no_enabled_tables"
+            );
+            assert_eq!(
+                status(json!({"schemas": {"s": {"tables": {"order": {}}}}})),
+                "verified"
+            );
+        }
+
+        #[test]
+        fn an_empty_schema_map_never_hides_a_populated_alternative() {
+            for item in [
+                json!({"schemas": {}, "config": {"schemas": {"shopify": {"tables": {"order": {}}}}}}),
+                json!({"schemas": {}, "schema_config": {"schemas": {"shopify": {"tables": {"order": {}}}}}}),
+                json!({"configurations": {"streams": []},
+                       "syncCatalog": {"streams": [{"stream": {"name": "order", "namespace": "shopify"}}]}}),
+            ] {
+                let tables = Tables::collect(&item);
+                assert_eq!(tables.enabled, ["shopify.order"], "{item}");
+                assert_eq!(tables.inventory_status(), "verified", "{item}");
+            }
+        }
+
+        fn history_gap(provider: &'static str, schema: &str, table: &str) -> (String, TableMap) {
+            let item = json!({"schemas": {schema: {"tables": {table: {"sync_mode": "HISTORY"}}}}});
+            let tables = Tables::collect(&item);
+            let map = map_tables(Source::Rest(provider), provider, &tables);
+            assert_eq!(map.history_gaps.len(), 1, "{provider}.{table}");
+            let remedy = map.history_gaps[0]["remedy"].as_str().unwrap().to_owned();
+            let text = history(Source::Rest(provider), &tables, &map);
+            // The connector summary never contradicts the table remedy.
+            if map.scd2_streams.is_empty() {
+                assert!(!text.contains("set write_disposition"), "{text}");
+            }
+            (remedy, map)
+        }
+
+        #[test]
+        fn v1_raw_packs_never_get_scd2_advice() {
+            for (provider, table) in [("github", "issues"), ("tiktok_ads", "campaigns")] {
+                let Some(stream) = pack_table_mapping(provider)
+                    .unwrap()
+                    .tables
+                    .iter()
+                    .map(|t| t.table.clone())
+                    .find(|t| t == table)
+                else {
+                    panic!("{provider} has no {table}");
+                };
+                let (remedy, map) = history_gap(provider, "main", &stream);
+                assert!(
+                    remedy.contains("rejects write_disposition \"scd2\""),
+                    "{remedy}"
+                );
+                assert!(remedy.contains("archway.rest-source/2"), "{remedy}");
+                assert!(!remedy.contains("Set write_disposition"), "{remedy}");
+                assert!(!remedy.contains("scd2_history profile"), "{remedy}");
+                assert!(map.scd2_streams.is_empty());
+            }
+        }
+
+        #[test]
+        fn report_window_streams_keep_merge_and_never_get_scd2() {
+            for (provider, table) in [
+                ("google_ads", "campaign_stats"),
+                ("ga4", "property_daily_metrics"),
+            ] {
+                let (remedy, map) = history_gap(provider, provider, table);
+                assert!(
+                    remedy.contains("requires write_disposition \"merge\""),
+                    "{remedy}"
+                );
+                assert!(!remedy.contains("Set write_disposition"), "{remedy}");
+                assert!(!remedy.contains("scd2_history profile"), "{remedy}");
+                assert!(map.scd2_streams.is_empty());
+            }
+        }
+
+        #[test]
+        fn embedded_child_tables_follow_their_parent_stream() {
+            for table in ["balance_transaction_fees", "fee"] {
+                let (remedy, map) = history_gap("stripe", "stripe", table);
+                assert!(
+                    remedy.starts_with(
+                        "balance_transaction_fees is embedded in balance_transactions rows"
+                    ),
+                    "{remedy}"
+                );
+                assert!(
+                    remedy.contains("takes no write_disposition of its own"),
+                    "{remedy}"
+                );
+                assert!(!remedy.contains("on balance_transaction_fees"), "{remedy}");
+                assert!(
+                    remedy.contains("No history profile covers balance_transactions"),
+                    "{remedy}"
+                );
+                assert_eq!(
+                    map.scd2_streams.iter().collect::<Vec<_>>(),
+                    ["balance_transactions"]
+                );
+            }
+            // A profile-covered stream points at the profile.
+            let spec = native_pack(Source::Rest("stripe")).unwrap().spec;
+            let pack = pack_table_mapping("stripe").unwrap();
+            let (remedy, stream) = history_remedy(Some(&spec), Some(&pack), "subscriptions");
+            assert!(remedy.contains("scd2_history profile"), "{remedy}");
+            assert_eq!(stream.as_deref(), Some("subscriptions"));
+        }
     }
 }
 

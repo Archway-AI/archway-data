@@ -181,10 +181,25 @@ impl RestStreamSpec {
     }
 }
 
-fn report_window(partition_columns: Vec<String>) -> ReplaceWindowSpec {
+// The loader deletes by UTC date while Google reports by the account or property's local
+// date, which runs from one day behind UTC (UTC-12) to one day ahead (UTC+14).
+//
+// Lower bound (guaranteed): GAQL `LAST_30_DAYS` and GA4 `30daysAgo`..`yesterday` cover local
+// days -30..-1. Ahead of UTC that starts at UTC day -29, so a 29-day cutoff never deletes an
+// older historical day that was not requested, in any time zone. At or west of UTC the local
+// day -30 is merged, not replaced.
+//
+// Upper bound (not bounded yet): the delete is `date >= cutoff` with no end date, so rows
+// dated on the local today or later, which the request excludes, are deleted too. They come
+// back once a later request covers them. An account-time-zone upper limit is not wired.
+const LOOKBACK_DAYS: u32 = 29;
+const ADS_DATE_RANGE: &str = "LAST_30_DAYS";
+const GA4_START_DATE: &str = "30daysAgo";
+
+fn report_window(lookback_days: u32, partition_columns: Vec<String>) -> ReplaceWindowSpec {
     ReplaceWindowSpec {
         date_column: "date".into(),
-        lookback_days: 28,
+        lookback_days,
         partition_columns,
     }
 }
@@ -209,7 +224,9 @@ fn ad_stats() -> Vec<StreamBlueprint> {
         let mut contract = entity(table, grain, &pk, &[])
             .cursor("date")
             .alias("_archway_pk", "_fivetran_id")
-            .deletes("Replace customer rows dated on or after the UTC date 28 days ago.");
+            .deletes(
+                "Replace the customer's rows dated on or after the UTC date 29 days ago with the GAQL LAST_30_DAYS result. Older rows merge.",
+            );
         for (key, target) in [
             ("customer_id", "accounts.id"),
             ("campaign_id", "campaigns.id"),
@@ -237,12 +254,12 @@ fn ad_stats() -> Vec<StreamBlueprint> {
         fields.extend_from_slice(extra);
         let mut report = gaql(
             table,
-            &format!("{from} WHERE segments.date DURING LAST_30_DAYS"),
+            &format!("{from} WHERE segments.date DURING {ADS_DATE_RANGE}"),
             &fields,
             contract,
             row,
         );
-        report.spec.replace_window = Some(report_window(vec!["customer_id".into()]));
+        report.spec.replace_window = Some(report_window(LOOKBACK_DAYS, vec!["customer_id".into()]));
         report
     };
 
@@ -408,7 +425,9 @@ fn ga4_report(
             .pii(pii)
             .cursor("date")
             .alias("_archway_pk", "_fivetran_id")
-            .deletes("Replace rows dated on or after the UTC date 28 days ago."),
+            .deletes(
+                "Replace rows dated on or after the UTC date 29 days ago with the 30daysAgo..yesterday report. An empty report clears that window. Older rows merge.",
+            ),
         json!({
             "dimensionHeaders": headers(dimensions), "metricHeaders": headers(metrics),
             "rows": [{"dimensionValues": values(dimensions), "metricValues": values(metrics)}],
@@ -416,7 +435,7 @@ fn ga4_report(
         }),
     )
     .post(json!({
-        "dateRanges": [{"startDate": "30daysAgo", "endDate": "yesterday"}],
+        "dateRanges": [{"startDate": GA4_START_DATE, "endDate": "yesterday"}],
         "dimensions": headers(dimensions), "metrics": headers(metrics), "orderBys": order,
         "offset": "{{offset}}", "limit": "{{limit}}"
     }))
@@ -426,7 +445,7 @@ fn ga4_report(
         page_size: 10_000,
         start_offset: 0,
     });
-    report.spec.replace_window = Some(report_window(vec![]));
+    report.spec.replace_window = Some(report_window(LOOKBACK_DAYS, vec![]));
     for (array, fields) in [("dimensionValues", dimensions), ("metricValues", metrics)] {
         for (index, &(_, column, ty, _)) in fields.iter().enumerate() {
             report
@@ -529,7 +548,7 @@ pub(super) fn ga4() -> ErdBlueprint {
             improvement(
                 "Silent gaps after inactivity",
                 "Fivetran temporarily skips a report after 30 days without data for a property.",
-                "Run all four reports on every sync and revisit the previous 30 days for late events.",
+                "Run all four reports on every sync and replace the previous 29 UTC days to pick up late events.",
             ),
         ],
     )

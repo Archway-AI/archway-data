@@ -44,6 +44,10 @@ fn stripe_created(name: &str, table: EntityBlueprint, rows: Value) -> StreamBlue
     stripe_list(name, table.cursor("created_at"), rows)
 }
 
+// Stripe settles most balance transactions within days, but account reserves and some
+// countries hold funds for weeks. Every other Stripe object is read in full each sync.
+const BALANCE_LOOKBACK_SECONDS: u64 = 90 * 86_400;
+
 pub(super) fn stripe() -> ErdBlueprint {
     let customers = stripe_created(
         "customers",
@@ -139,7 +143,10 @@ pub(super) fn stripe() -> ErdBlueprint {
                 col("available_on", Timestamptz),
             ],
         )
-        .alias("txn_type", "type"),
+        .alias("txn_type", "type")
+        .deletes(
+            "Revisit transactions created in the last 90 days so pending funds converge to available. A status change more than 90 days after creation needs a full resync.",
+        ),
         json!([{"id":"txn_demo","source":"ch_demo","type":"charge","status":"available","currency":"usd",
                "amount":900,"fee":56,"net":844,"reporting_category":"charge","description":"Subscription",
                "created":1735776000,"available_on":1735948800,"fee_details":[
@@ -152,7 +159,7 @@ pub(super) fn stripe() -> ErdBlueprint {
                 "created":1736121600,"available_on":1736121600,"fee_details":[]}]),
     )
     .incremental(IncrementalSpec {
-        lookback_seconds: 2_592_000,
+        lookback_seconds: BALANCE_LOOKBACK_SECONDS,
         ..since("created", "created[gte]", CursorFormat::EpochSeconds)
     })
     .child(
@@ -222,6 +229,8 @@ pub(super) fn stripe() -> ErdBlueprint {
                 col("failure_code", Varchar),
                 col("failure_message", Varchar),
                 col("description", Varchar),
+                // fivetran/stripe filters on the boolean `livemode` of charges.
+                col("livemode", Boolean),
                 ("created", "created_at", Timestamptz),
                 col("metadata", Json),
             ],
@@ -234,7 +243,7 @@ pub(super) fn stripe() -> ErdBlueprint {
         json!([{"id":"ch_demo","customer":"cus_demo","payment_intent":"pi_demo","balance_transaction":"txn_demo",
                "invoice":"in_demo","amount":900,"amount_refunded":100,"currency":"usd","status":"succeeded",
                "paid":true,"captured":true,"refunded":false,"failure_code":null,"failure_message":null,
-               "description":"Subscription","created":1735776000,"metadata":{}}]),
+               "description":"Subscription","livemode":true,"created":1735776000,"metadata":{}}]),
     );
     let refunds = stripe_created(
         "refunds",
@@ -257,7 +266,8 @@ pub(super) fn stripe() -> ErdBlueprint {
         )
         .fk("charge_id", "charges.id")
         .fk("payment_intent_id", "payment_intents.id")
-        .fk("balance_transaction_id", "balance_transactions.id"),
+        .fk("balance_transaction_id", "balance_transactions.id")
+        .deletes("Read in full every sync, so pending refunds converge to succeeded or failed."),
         json!([{"id":"re_demo","charge":"ch_demo","payment_intent":"pi_demo","balance_transaction":"txn_refund",
                "amount":100,"currency":"usd","status":"succeeded","reason":"requested_by_customer",
                "created":1735862400,"metadata":{}}]),
@@ -283,7 +293,8 @@ pub(super) fn stripe() -> ErdBlueprint {
             ],
         )
         .fk("balance_transaction_id", "balance_transactions.id")
-        .alias("payout_type", "type"),
+        .alias("payout_type", "type")
+        .deletes("Read in full every sync, so in-transit payouts converge to paid or failed."),
         json!([{"id":"po_demo","balance_transaction":"txn_payout","amount":744,"currency":"usd",
                "status":"paid","type":"bank_account","method":"standard","automatic":true,
                "arrival_date":1736294400,"created":1736121600,"metadata":{}}]),
@@ -308,7 +319,10 @@ pub(super) fn stripe() -> ErdBlueprint {
             ],
         )
         .fk("charge_id", "charges.id")
-        .fk("payment_intent_id", "payment_intents.id"),
+        .fk("payment_intent_id", "payment_intents.id")
+        .deletes(
+            "Read in full every sync, so a dispute won or lost months after creation converges by id.",
+        ),
         json!([{"id":"dp_demo","charge":"ch_demo","payment_intent":"pi_demo","amount":800,"currency":"usd",
                "status":"won","reason":"duplicate","is_charge_refundable":true,"created":1736380800,"metadata":{}}]),
     );
@@ -418,6 +432,7 @@ pub(super) fn stripe() -> ErdBlueprint {
                 col("canceled_at", Timestamptz),
                 col("trial_start", Timestamptz),
                 col("trial_end", Timestamptz),
+                col("livemode", Boolean),
                 ("created", "created_at", Timestamptz),
                 col("metadata", Json),
             ],
@@ -428,7 +443,7 @@ pub(super) fn stripe() -> ErdBlueprint {
                "collection_method":"charge_automatically","cancel_at_period_end":false,
                "current_period_start":1735776000,"current_period_end":1738454400,
                "start_date":1735776000,"ended_at":null,"canceled_at":null,"trial_start":null,
-               "trial_end":null,"created":1735776000,"metadata":{}}]),
+               "trial_end":null,"livemode":true,"created":1735776000,"metadata":{}}]),
     )
     .query(&[("status", "all"), ("limit", "100")]);
     let mut subscription_items = stripe_list(
@@ -480,7 +495,8 @@ pub(super) fn stripe() -> ErdBlueprint {
         .fk("customer_id", "customers.id")
         .fk("invoice_id", "invoices.id")
         .fk("refund_id", "refunds.id")
-        .alias("credit_note_type", "type"),
+        .alias("credit_note_type", "type")
+        .deletes("Read in full every sync, so voided credit notes converge by status."),
         json!([{"id":"cn_demo","customer":"cus_demo","invoice":"in_demo","refund":"re_demo",
                "number":"CN-001","status":"issued","type":"post_payment","reason":"order_change",
                "currency":"usd","amount":100,"subtotal":100,"created":1735862400,"metadata":{}}]),
@@ -498,7 +514,7 @@ pub(super) fn stripe() -> ErdBlueprint {
             improvement(
                 "Filtering mutable Stripe objects by creation time",
                 "Invoice and subscription records include status and line items that can change after creation.",
-                "Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions uses created[gte], with a 30-day lookback.",
+                "Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions uses created[gte], with a 90-day lookback for late settlement.",
             ),
             improvement(
                 "Wide billing records",

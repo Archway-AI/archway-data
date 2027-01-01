@@ -72,9 +72,11 @@ apply_batch(
 
     insert into src_stripe.charges
         (id, customer_id, payment_intent_id, balance_transaction_id, amount, amount_refunded,
-         currency, status, paid, captured, refunded, created_at, _archway_extracted_at)
+         currency, status, paid, captured, refunded, livemode, created_at, _archway_extracted_at)
     values ('ch_edit', 'cus_203', 'pi_edit', 'txn_edit', 3950, 0, 'usd', 'succeeded',
-            true, true, false, '2026-01-31 12:00:00+00', now());
+            true, true, false, true, '2026-01-31 12:00:00+00', now()),
+           ('ch_test_excluded', 'cus_203', null, null, 1000, 0, 'usd', 'succeeded',
+            true, true, false, false, '2026-01-31 12:00:00+00', now());
 
     update src_stripe.charges
     set amount_refunded = 8700, _archway_extracted_at = now()

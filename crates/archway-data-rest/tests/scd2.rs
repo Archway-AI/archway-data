@@ -1,10 +1,11 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
 use archway_data_rest::{
-    CompatViewOptions, ExecutionOptions, RestSourceExecutor, RestSourceSpec, SOURCE_SCHEMA,
-    SOURCE_SCHEMA_V2, SqlDialect, WriteDisposition, erd_blueprint,
-    generate_erd_pack_from_blueprint, render_source_compat_view_statements,
-    render_source_compat_views, test_rest_source_offline, verify_erd_pack_offline,
+    AuthSpec, CompatViewOptions, ExecutionOptions, HistoryProfile, RestSourceExecutor,
+    RestSourceSpec, SOURCE_SCHEMA, SOURCE_SCHEMA_V2, SqlDialect, WriteDisposition, erd_blueprint,
+    generate_erd_pack, generate_erd_pack_from_blueprint, generate_erd_pack_with_profile,
+    render_source_compat_view_statements, render_source_compat_views, scd2_history_tables,
+    test_rest_source_offline, verify_erd_pack_offline,
 };
 use axum::{Json, Router, routing::get};
 use duckdb::Connection;
@@ -282,4 +283,197 @@ async fn enabling_history_seeds_existing_parent_and_child_hashes_before_merging(
             .unwrap();
         assert_eq!(state, (4, 3, 3, 4), "{table}");
     }
+}
+
+#[test]
+fn history_profiles_enable_scd2_only_on_mutable_history_tables() {
+    for (provider, tables) in [
+        ("stripe", &["customers", "subscriptions"][..]),
+        ("recharge", &["customers", "subscriptions"]),
+        ("google_ads", &["campaigns", "ad_groups", "ads"]),
+        ("meta_ads", &["campaigns", "ad_sets", "ads"]),
+    ] {
+        assert_eq!(scd2_history_tables(provider), tables);
+        let current =
+            generate_erd_pack_with_profile(provider, HistoryProfile::CurrentState).unwrap();
+        assert_eq!(
+            current.compat_views_sql,
+            generate_erd_pack(provider).unwrap().compat_views_sql
+        );
+        let pack = generate_erd_pack_with_profile(provider, HistoryProfile::Scd2History).unwrap();
+        for stream in &pack.spec.streams {
+            let expected = if tables.contains(&stream.name.as_str()) {
+                WriteDisposition::Scd2
+            } else {
+                WriteDisposition::Merge
+            };
+            assert_eq!(
+                stream.write_disposition, expected,
+                "{provider}.{}",
+                stream.name
+            );
+        }
+        for table in tables {
+            let view = &pack
+                .erd_audit
+                .entities
+                .iter()
+                .find(|e| e.table_name == *table)
+                .unwrap()
+                .compat_view;
+            for column in ["_fivetran_start", "_fivetran_end", "_fivetran_active"] {
+                assert!(
+                    pack.compat_views_sql
+                        .split(";\n")
+                        .any(|stmt| stmt.contains(&format!("\"{view}\" AS"))
+                            && stmt.contains(column)),
+                    "{provider}.{view} {column}"
+                );
+            }
+        }
+        // The verifier requires each scd2 stream to add no version on an unchanged replay.
+        verify_erd_pack_offline(&pack).unwrap();
+    }
+    assert!(generate_erd_pack_with_profile("klaviyo", HistoryProfile::Scd2History).is_err());
+    assert!(generate_erd_pack_with_profile("klaviyo", HistoryProfile::CurrentState).is_ok());
+}
+
+// Serve one page per sync and record a reporting instant between syncs.
+async fn history_syncs(
+    spec: &RestSourceSpec,
+    env: &BTreeMap<String, String>,
+    path: &Path,
+    route: &str,
+    pages: Vec<Value>,
+) -> Vec<String> {
+    let mut instants = Vec::new();
+    for page in pages {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut spec = spec.clone();
+        spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(route, get(move || async move { Json(page) }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        RestSourceExecutor::sync(
+            &spec,
+            env,
+            path,
+            &format!("src_{}", spec.name),
+            ExecutionOptions {
+                allow_loopback_http: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        server.abort();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        instants.push(chrono::Utc::now().to_rfc3339());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    instants
+}
+
+fn as_of<T: duckdb::types::FromSql>(path: &Path, sql: &str, instant: &str) -> T {
+    Connection::open(path)
+        .unwrap()
+        .query_row(sql, [instant], |r| r.get(0))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn subscription_price_history_answers_each_earlier_reporting_instant() {
+    let mut spec = generate_erd_pack_with_profile("recharge", HistoryProfile::Scd2History)
+        .unwrap()
+        .spec;
+    spec.auth = AuthSpec::None;
+    spec.streams.retain(|s| s.name == "subscriptions");
+    let sub = |price: &str, updated: &str| {
+        json!({"subscriptions":[{"id":402,"customer_id":401,"address_id":404,"status":"active",
+            "price":price,"quantity":1,"order_interval_frequency":1,"order_interval_unit":"month",
+            "created_at":"2026-01-01T00:00:00Z","updated_at":updated}],"next_cursor":null})
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("subscriptions.duckdb");
+    let at = history_syncs(
+        &spec,
+        &BTreeMap::new(),
+        &path,
+        "/subscriptions",
+        vec![
+            sub("9.00", "2026-01-02T00:00:00Z"),
+            sub("9.00", "2026-01-02T00:00:00Z"),
+            sub("12.00", "2026-02-01T00:00:00Z"),
+            sub("10.50", "2026-03-01T00:00:00Z"),
+        ],
+    )
+    .await;
+    let price = "SELECT price::VARCHAR FROM recharge_fivetran.subscription
+        WHERE id = 402 AND _fivetran_start <= ?::TIMESTAMPTZ
+          AND coalesce(_fivetran_end > $1::TIMESTAMPTZ, true)";
+    let history: Vec<String> = at.iter().map(|t| as_of(&path, price, t)).collect();
+    assert_eq!(history, ["9.0000", "9.0000", "12.0000", "10.5000"]);
+    // The source's own update time is kept apart from the version bounds.
+    let (versions, distinct, separate): (i64, i64, bool) = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*), count(DISTINCT updated_at),
+                    bool_and(updated_at < _fivetran_start AND _fivetran_start = _fivetran_synced::TIMESTAMPTZ)
+             FROM recharge_fivetran.subscription",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((versions, distinct, separate), (3, 3, true));
+}
+
+#[tokio::test]
+async fn campaign_history_joins_return_the_name_and_status_active_at_each_instant() {
+    let mut spec = generate_erd_pack_with_profile("meta_ads", HistoryProfile::Scd2History)
+        .unwrap()
+        .spec;
+    spec.auth = AuthSpec::None;
+    spec.streams.retain(|s| s.name == "campaigns");
+    let env = BTreeMap::from([("META_ADS_ACCOUNT_ID".to_owned(), "42".to_owned())]);
+    let campaign = |name: &str, status: &str, updated: &str| {
+        json!({"data":[{"id":"21","account_id":"42","name":name,"status":status,
+            "effective_status":status,"objective":"OUTCOME_SALES","daily_budget":"5000",
+            "updated_time":updated}],"paging":{}})
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("campaigns.duckdb");
+    let at = history_syncs(
+        &spec,
+        &env,
+        &path,
+        "/v27.0/act_42/campaigns",
+        vec![
+            campaign("Spring", "ACTIVE", "2026-01-02T08:00:00-0800"),
+            campaign("Spring sale", "ACTIVE", "2026-01-05T08:00:00-0800"),
+            campaign("Spring sale", "PAUSED", "2026-01-09T08:00:00-0800"),
+        ],
+    )
+    .await;
+    let state = "SELECT name || '/' || status FROM meta_ads_fivetran.campaign_history
+        WHERE id = '21' AND _fivetran_start <= ?::TIMESTAMPTZ
+          AND coalesce(_fivetran_end > $1::TIMESTAMPTZ, true)";
+    let history: Vec<String> = at.iter().map(|t| as_of(&path, state, t)).collect();
+    assert_eq!(
+        history,
+        ["Spring/ACTIVE", "Spring sale/ACTIVE", "Spring sale/PAUSED"]
+    );
+    let current: (i64, String) = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FILTER (WHERE _fivetran_active),
+                    max(name || '/' || status) FILTER (WHERE _fivetran_active)
+             FROM meta_ads_fivetran.campaign_history",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(current, (1, "Spring sale/PAUSED".into()));
 }
