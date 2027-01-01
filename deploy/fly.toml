@@ -1,0 +1,34 @@
+# Choose a unique app name and prepare the volume for UID 65532 before launch.
+# Set SHOPIFY_WEBHOOK_SECRET in Fly Secrets.
+app = "replace-with-your-archway-app"
+primary_region = "iad"
+kill_signal = "SIGTERM"
+kill_timeout = 30
+
+[build]
+  dockerfile = "Dockerfile"
+
+[mounts]
+  source = "archway_data"
+  destination = "/var/lib/archway-data"
+  initial_size = "10GB"
+
+[experimental]
+  exec = ["/bin/sh", "-ec", """
+    umask 077
+    test -f /var/lib/archway-data/shop/store-manifest.json || archway-data init --dir /var/lib/archway-data/shop --pack shopify
+    exec archway-data webhook-serve --manifest /var/lib/archway-data/shop/store-manifest.json --addr 0.0.0.0:4122 --allow-non-loopback
+  """]
+
+[http_service]
+  internal_port = 4122
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/healthz"
+    interval = "15s"
+    timeout = "5s"
+    grace_period = "15s"

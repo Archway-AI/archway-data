@@ -27,18 +27,20 @@ archway-data-transports = { path = "../archway-data-transports" }
 archway-data-ui = { path = "../archway-data-ui" }
 archway-data-worker = { path = "../archway-data-worker" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 clap = { version = "4", features = ["derive"] }
+duckdb = { version = "1", features = ["bundled"] }
 fs2 = "0.4"
 libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+subtle = "2.6"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "signal", "sync", "time"] }
 
 [dev-dependencies]
 archway-data-ledger = { path = "../archway-data-ledger" }
-duckdb = { version = "1", features = ["bundled"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"

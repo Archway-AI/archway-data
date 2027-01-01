@@ -1,0 +1,15 @@
+# Reference only. Apply these settings in the Railway dashboard.
+# Attach /var/lib/archway-data and set PORT=4122 and SHOPIFY_WEBHOOK_SECRET.
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+numReplicas = 1
+requiredMountPath = "/var/lib/archway-data"
+drainingSeconds = 30
+startCommand = '/bin/sh -ec "umask 077; test -f /var/lib/archway-data/shop/store-manifest.json || archway-data init --dir /var/lib/archway-data/shop --pack shopify; exec archway-data webhook-serve --manifest /var/lib/archway-data/shop/store-manifest.json --addr 0.0.0.0:4122 --allow-non-loopback"'
+healthcheckPath = "/healthz"
+healthcheckTimeout = 120
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 10

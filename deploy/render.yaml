@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: archway-webhooks
+    runtime: docker
+    plan: standard
+    numInstances: 1
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: >-
+      /bin/sh -ec 'umask 077;
+      test -f /var/lib/archway-data/shop/store-manifest.json || archway-data init --dir /var/lib/archway-data/shop --pack shopify;
+      exec archway-data webhook-serve --manifest /var/lib/archway-data/shop/store-manifest.json --addr 0.0.0.0:4122 --allow-non-loopback'
+    healthCheckPath: /healthz
+    disk:
+      name: archway-data
+      mountPath: /var/lib/archway-data
+      sizeGB: 10
+    envVars:
+      - key: PORT
+        value: "4122"
+      - key: SHOPIFY_WEBHOOK_SECRET
+        sync: false

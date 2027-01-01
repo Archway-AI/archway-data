@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="534" viewBox="0 0 920 534"
+     role="img" aria-labelledby="title description">
+  <title id="title">archway-data demo | Northwind Goods</title>
+  <desc id="description">
+    Formatted results of the offline demo using 30 days of synthetic data.
+    Five connectors synced 503 rows into DuckDB and published 55 Parquet files.
+    Net sales were $1,639.00. The store spent $350.31 on ads across Meta and
+    Google. Return on ad spend was 3.86 based on $1,350.75 of attributed revenue.
+    The marketing efficiency ratio was 4.68 based on net sales.
+    Doctor reported 14 ok and 0 warnings. All four exact parity checks passed
+    for order count, gross sales, net sales and Meta ad spend.
+  </desc>
+
+  <g aria-hidden="true">
+    <rect x="1" y="1" width="918" height="532" rx="16" fill="#0d1521"/>
+    <path d="M1 48V17Q1 1 17 1H903Q919 1 919 17V48Z" fill="#192535"/>
+    <rect x="1" y="1" width="918" height="532" rx="16" fill="none" stroke="#405269" stroke-width="2"/>
+    <circle cx="28" cy="25" r="6.5" fill="#ff847d"/>
+    <circle cx="50" cy="25" r="6.5" fill="#f5c66b"/>
+    <circle cx="72" cy="25" r="6.5" fill="#5edca1"/>
+  </g>
+
+  <g font-family="ui-monospace, SFMono-Regular, Consolas, Liberation Mono, monospace"
+     font-size="20" fill="#e9f0fa">
+    <text x="460" y="31" font-size="17" text-anchor="middle" fill="#c1cfe2">archway-data · offline demo</text>
+    <g font-size="27" font-weight="bold">
+      <text x="36" y="98" fill="#63e6b6">$</text>
+      <text x="70" y="98">archway-data demo</text>
+    </g>
+    <text x="36" y="137" fill="#bdcde1">Northwind Goods  ·  30 days  ·  24 orders</text>
+
+    <path d="M36 199H424M496 199H884M460 166V433M36 452H884"
+          stroke="#34465d" fill="none" stroke-width="1.5"/>
+    <g font-size="18" font-weight="bold">
+      <text x="36" y="185" fill="#8cc9ff">SYNC</text>
+      <text x="424" y="185" fill="#63e6b6" text-anchor="end">5 connectors synced</text>
+      <text x="496" y="185" fill="#8cc9ff">STORE KPIs</text>
+      <text x="884" y="185" fill="#b8c9de" text-anchor="end">USD</text>
+    </g>
+
+    <g aria-hidden="true" fill="none" stroke="#63e6b6" stroke-width="3" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M38 224l5 5 10-11"/>
+      <path d="M38 256l5 5 10-11"/>
+      <path d="M38 288l5 5 10-11"/>
+      <path d="M38 320l5 5 10-11"/>
+      <path d="M38 352l5 5 10-11"/>
+    </g>
+    <g role="group" aria-label="Five successful connector syncs with order, profile, advertising, and charge totals">
+      <g role="group" aria-label="Shopify, 24 orders">
+        <text x="70" y="231">shopify</text>
+        <text x="424" y="231" text-anchor="end" fill="#bdcde1">24 orders</text>
+      </g>
+      <g role="group" aria-label="Klaviyo, 12 profiles">
+        <text x="70" y="263">klaviyo</text>
+        <text x="424" y="263" text-anchor="end" fill="#bdcde1">12 profiles</text>
+      </g>
+      <g role="group" aria-label="Meta Ads, $191.25 spend">
+        <text x="70" y="295">meta_ads</text>
+        <text x="424" y="295" text-anchor="end" fill="#bdcde1">$191.25 spend</text>
+      </g>
+      <g role="group" aria-label="Google Ads, $159.06 spend">
+        <text x="70" y="327">google_ads</text>
+        <text x="424" y="327" text-anchor="end" fill="#bdcde1">$159.06 spend</text>
+      </g>
+      <g role="group" aria-label="Stripe, 24 charges">
+        <text x="70" y="359">stripe</text>
+        <text x="424" y="359" text-anchor="end" fill="#bdcde1">24 charges</text>
+      </g>
+    </g>
+
+    <path d="M36 373H424" stroke="#34465d" stroke-width="1.5"/>
+    <g role="group" aria-label="Total rows loaded to DuckDB and files published to local Parquet storage">
+      <text x="36" y="399" fill="#8cc9ff">DuckDB</text>
+      <text x="424" y="399" text-anchor="end">503 rows</text>
+      <text x="36" y="431" fill="#8cc9ff">Parquet</text>
+      <text x="424" y="431" text-anchor="end">55 files</text>
+    </g>
+
+    <g role="group" aria-label="Store results in US dollars and blended ad ratios">
+      <rect x="484" y="304" width="412" height="32" rx="4" fill="#123339"/>
+      <path d="M484 304V336" stroke="#63e6b6" stroke-width="3"/>
+      <path d="M496 373H884" stroke="#34465d" stroke-width="1.5"/>
+      <g role="group" aria-label="Gross sales, $1,844.00">
+        <text x="496" y="231">Gross sales</text>
+        <text x="884" y="231" text-anchor="end">$1,844.00</text>
+      </g>
+      <g role="group" aria-label="Discounts, $43.00">
+        <text x="496" y="263">Discounts</text>
+        <text x="884" y="263" text-anchor="end">$43.00</text>
+      </g>
+      <g role="group" aria-label="Refunds, $162.00">
+        <text x="496" y="295">Refunds</text>
+        <text x="884" y="295" text-anchor="end">$162.00</text>
+      </g>
+      <g role="group" aria-label="Net sales, $1,639.00" font-weight="bold" fill="#72f3c1">
+        <text x="496" y="327">Net sales</text>
+        <text x="884" y="327" text-anchor="end">$1,639.00</text>
+      </g>
+      <g role="group" aria-label="Ad spend, $350.31">
+        <text x="496" y="359">Ad spend</text>
+        <text x="884" y="359" text-anchor="end">$350.31</text>
+      </g>
+      <g role="group" aria-label="Return on ad spend, 3.86">
+        <text x="496" y="399">ROAS</text>
+        <text x="884" y="399" text-anchor="end" font-weight="bold" fill="#72f3c1">3.86</text>
+      </g>
+      <g role="group" aria-label="Marketing efficiency ratio, 4.68">
+        <text x="496" y="431">MER</text>
+        <text x="884" y="431" text-anchor="end" font-weight="bold" fill="#72f3c1">4.68</text>
+      </g>
+    </g>
+
+    <g role="group" aria-label="Verification results" font-size="19">
+      <text x="36" y="484" font-weight="bold" fill="#8cc9ff">doctor</text>
+      <text x="186" y="484" fill="#63e6b6">14 ok / 0 warn</text>
+      <text x="36" y="514" font-weight="bold" fill="#8cc9ff">reconcile</text>
+      <text x="186" y="514" fill="#63e6b6">4/4 exact parity checks passed</text>
+    </g>
+    <g aria-hidden="true" fill="#63e6b6">
+      <text x="840" y="514" font-size="22" font-weight="bold">$</text>
+      <rect x="868" y="497" width="12" height="19"/>
+    </g>
+  </g>
+</svg>
