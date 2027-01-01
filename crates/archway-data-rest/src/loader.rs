@@ -18,6 +18,9 @@ use crate::{
 pub(crate) enum Batch {
     Page(Vec<Value>),
     Checkpoint,
+    /// Every parent key whose child pages were fetched to completion, sent before
+    /// `Commit` only when a `replace_by_parent` stream finished untruncated.
+    Refreshed(Vec<Value>),
     Commit(Option<String>),
 }
 
@@ -416,6 +419,7 @@ fn stage(
     stream: &RestStreamSpec,
     pages: &mut Receiver<Batch>,
     tables: &mut [Table<'_>],
+    refreshed: &mut Option<Vec<Value>>,
     v2: bool,
 ) -> Result<ControlFlow<Option<String>>> {
     conn.execute_batch(
@@ -436,8 +440,15 @@ fn stage(
                 page_count += 1;
                 records
             }
-            // A report must retain all pages until its replacement commits.
-            Batch::Checkpoint if stream.replace_window.is_some() => continue,
+            // A report or a per-parent child set must retain all pages until its
+            // replacement commits.
+            Batch::Checkpoint if stream.replace_window.is_some() || stream.replace_by_parent => {
+                continue;
+            }
+            Batch::Refreshed(keys) => {
+                *refreshed = Some(keys);
+                continue;
+            }
             Batch::Checkpoint => {
                 appender.flush()?;
                 return Ok(ControlFlow::Continue(()));
@@ -767,12 +778,50 @@ fn replace_window(
     Ok(())
 }
 
+/// Delete the current child rows of every refreshed parent. The typed keys go through a
+/// temporary table, never into SQL text, so any number of parents binds safely.
+fn replace_parents(
+    tx: &Connection,
+    target: &str,
+    stream: &RestStreamSpec,
+    keys: &[Value],
+) -> Result<()> {
+    let invalid = || RestError::Invalid("replace_by_parent needs a typed parent key column");
+    let fk = stream
+        .parent_stream
+        .as_ref()
+        .and_then(|p| p.inject_field.as_deref())
+        .ok_or_else(invalid)?;
+    let ty = *stream.column_types.get(fk).ok_or_else(invalid)?;
+    tx.execute_batch("CREATE TEMP TABLE _archway_refreshed_parents (parent_key VARCHAR)")?;
+    {
+        let mut appender =
+            tx.appender_to_catalog_and_db("_archway_refreshed_parents", "temp", "main")?;
+        for key in keys {
+            let key = ty
+                .encode(key)?
+                .ok_or(RestError::Response("missing or invalid parent key"))?;
+            appender.append_row([key])?;
+        }
+        appender.flush()?;
+    }
+    tx.execute_batch(&format!(
+        "DELETE FROM {target} WHERE {} IN
+           (SELECT CAST(parent_key AS {}) FROM _archway_refreshed_parents);
+         DROP TABLE _archway_refreshed_parents",
+        quote(fk),
+        ty.duckdb_ddl()
+    ))?;
+    Ok(())
+}
+
 fn write_table(
     tx: &Connection,
     target: &str,
     table_id: usize,
     table: &mut Table<'_>,
     stream: &RestStreamSpec,
+    refreshed: Option<&[Value]>,
     v2: bool,
 ) -> Result<()> {
     let child = table_id != 0;
@@ -795,6 +844,9 @@ fn write_table(
         WriteDisposition::Merge => {
             if let Some(window) = &stream.replace_window {
                 replace_window(tx, target, stream, window)?;
+            }
+            if let (false, Some(keys)) = (child, refreshed) {
+                replace_parents(tx, target, stream, keys)?;
             }
             if child {
                 tx.execute_batch(&format!(
@@ -867,8 +919,9 @@ pub(crate) fn load(
         .chain(stream.child_tables.iter().map(Some))
         .map(|child| Table::new(&tx, dataset, stream, child))
         .collect::<Result<Vec<_>>>()?;
+    let mut refreshed = None;
     loop {
-        let end = stage(&tx, stream, &mut pages, &mut tables, v2)?;
+        let end = stage(&tx, stream, &mut pages, &mut tables, &mut refreshed, v2)?;
         for (id, table) in tables.iter_mut().enumerate() {
             // Project every mapped column, including columns missing from the first batch.
             if table.projected {
@@ -890,6 +943,7 @@ pub(crate) fn load(
                 id,
                 table,
                 stream,
+                refreshed.as_deref(),
                 v2,
             )?;
         }

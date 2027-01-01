@@ -1,8 +1,7 @@
 # Deploy the Shopify webhook receiver
 
-Use a revision where `archway-data webhook-serve --help` works. Wave 5.5
-registers the command in the CLI. This checkout tests the receiver separately.
-Build from the repository root with the supplied Dockerfile.
+Run the receiver with `archway-data webhook-serve`. Build from the repository
+root with the supplied Dockerfile.
 
 ## Prepare one receiver per shop
 

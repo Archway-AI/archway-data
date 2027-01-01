@@ -465,8 +465,14 @@ fn child_connection(
     source
 }
 
+// Shopify removes variants, stock locations and edited order lines without a tombstone.
+fn replace_by_parent(mut source: StreamBlueprint) -> StreamBlueprint {
+    source.spec.replace_by_parent = true;
+    source
+}
+
 fn order_line_items() -> StreamBlueprint {
-    child_connection(
+    replace_by_parent(child_connection(
         "order_line_items",
         Parent::Order,
         "lineItems",
@@ -474,13 +480,14 @@ fn order_line_items() -> StreamBlueprint {
         LINE_FIELDS,
         order_line()
             .fk("product_id", "products.id")
-            .fk("variant_id", "product_variants.id"),
+            .fk("variant_id", "product_variants.id")
+            .deletes(REPLACE_CHILDREN),
         line_fixture(),
-    )
+    ))
 }
 
 fn order_shipping_lines() -> StreamBlueprint {
-    child_connection(
+    replace_by_parent(child_connection(
         "order_shipping_lines",
         Parent::Order,
         "shippingLines",
@@ -506,12 +513,13 @@ fn order_shipping_lines() -> StreamBlueprint {
                 ),
             ],
         )
-        .types(&[("order_id", Bigint)]),
+        .types(&[("order_id", Bigint)])
+        .deletes(REPLACE_CHILDREN),
         json!({
             "id":"gid://shopify/ShippingLine/103","title":"Standard","code":"STD","source":"shopify",
             "taxLines":[],"originalPriceSet":money("5.00"),"discountedPriceSet":money("5.00")
         }),
-    )
+    ))
 }
 
 fn refunds() -> StreamBlueprint {
@@ -722,7 +730,7 @@ fn products() -> StreamBlueprint {
 }
 
 fn product_variants() -> StreamBlueprint {
-    child_connection(
+    replace_by_parent(child_connection(
         "product_variants",
         Parent::Product,
         "variants",
@@ -753,14 +761,15 @@ fn product_variants() -> StreamBlueprint {
             ],
         )
         .types(&[("product_id", Bigint)])
-        .fk("inventory_item_id", "inventory_items.id"),
+        .fk("inventory_item_id", "inventory_items.id")
+        .deletes(REPLACE_CHILDREN),
         json!({
             "legacyResourceId":"302","inventoryItem":{"legacyResourceId":"303"},
             "title":"Small","sku":"A","barcode":"00000001","price":"22.075",
             "compareAtPrice":"25.00","inventoryQuantity":10,"position":1,
             "taxable":true,"createdAt":CREATED,"updatedAt":UPDATED
         }),
-    )
+    ))
 }
 
 fn locations() -> StreamBlueprint {
@@ -820,7 +829,7 @@ fn inventory_items() -> StreamBlueprint {
 }
 
 fn inventory_levels() -> StreamBlueprint {
-    child_connection(
+    replace_by_parent(child_connection(
         "inventory_levels",
         Parent::InventoryItem,
         "inventoryLevels",
@@ -840,7 +849,8 @@ fn inventory_levels() -> StreamBlueprint {
             ],
         )
         .types(&[("inventory_item_id", Bigint)])
-        .fk("location_id", "locations.id"),
+        .fk("location_id", "locations.id")
+        .deletes(REPLACE_CHILDREN),
         json!({
             "id":"gid://shopify/InventoryLevel/402?inventory_item_id=303",
             "location":{"legacyResourceId":"401"},"updatedAt":UPDATED,
@@ -850,7 +860,7 @@ fn inventory_levels() -> StreamBlueprint {
                 {"id":"gid://shopify/InventoryQuantity/413","name":"committed","quantity":2,"updatedAt":UPDATED}
             ]
         }),
-    )
+    ))
 }
 
 fn collections() -> StreamBlueprint {

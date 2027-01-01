@@ -505,6 +505,12 @@ impl<'a> Session<'a> {
             output.truncated |= truncated;
             self.parents.insert(child, output);
         }
+        // A truncated fan-out cannot tell a removed child from an unfetched one.
+        if stream.replace_by_parent && !truncated {
+            tx.send(Batch::Refreshed(inputs.keys))
+                .await
+                .map_err(|_| RestError::Database)?;
+        }
         // The live cursor is held until every stream in the run finishes untruncated.
         let candidate = if truncated { None } else { window.high };
         tx.send(Batch::Commit(saved))
