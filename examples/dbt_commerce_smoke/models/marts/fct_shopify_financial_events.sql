@@ -24,7 +24,7 @@ edited as (
         l.*,
         case when edited_quantity_delta < 0
              then least(edited_quantity_delta + coalesce(r.units, 0), 0)
-             else edited_quantity_delta end as edit_units
+             else edited_quantity_delta + coalesce(r.units, 0) end as edit_units
     from {{ ref('stg_shopify_order_lines') }} l
     left join refunded r on r.order_line_id = l.id
     where edited_quantity_delta <> 0

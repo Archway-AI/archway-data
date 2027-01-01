@@ -330,7 +330,10 @@ async fn bulk_source(url: Option<String>, failure: Option<&'static str>) -> Rest
             bulkOperation { id } userErrors { message }
         }
     }"#;
-    let poll = if failure == Some("missing_count") {
+    let poll = if matches!(
+        failure,
+        Some("missing_count" | "missing_root" | "null_root")
+    ) {
         "query Status($id: ID!) { node(id: $id) { ... on BulkOperation { status objectCount rootObjectCount url } } }"
     } else {
         "query Status($id: ID!) { node(id: $id) { ... on BulkOperation { status url } } }"
@@ -381,6 +384,11 @@ async fn bulk_source(url: Option<String>, failure: Option<&'static str>) -> Rest
                 node["objectCount"] = json!("0");
             } else if failure == Some("missing_count") {
                 node["rootObjectCount"] = json!("1");
+            } else if matches!(failure, Some("missing_root" | "null_root")) {
+                node["objectCount"] = json!("1");
+                if failure == Some("null_root") {
+                    node["rootObjectCount"] = Value::Null;
+                }
             }
             Ok(Json(json!({"data":{"node":node}})))
         }
@@ -430,6 +438,21 @@ async fn bulk_rejects_missing_requested_object_count_even_with_matching_root_cou
         result,
         Err(RestError::Response("bulk object count mismatch"))
     ));
+}
+
+#[tokio::test]
+async fn bulk_rejects_missing_or_null_requested_root_count() {
+    for failure in ["missing_root", "null_root"] {
+        let spec = bulk_source(Some("/download".into()), Some(failure)).await;
+        let result = RestSourceExecutor::probe(&spec, &bulk_env(), options()).await;
+        assert!(
+            matches!(
+                result,
+                Err(RestError::Response("bulk root object count mismatch"))
+            ),
+            "{failure} {result:?}"
+        );
+    }
 }
 
 #[tokio::test]

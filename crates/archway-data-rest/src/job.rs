@@ -47,14 +47,21 @@ impl Counts {
             .as_ref()
             .and_then(|body| body["query"].as_str())
             .unwrap_or_default();
-        if objects.is_none()
-            && (job.job_id_path == "data.bulkOperationRunQuery.bulkOperation.id"
-                || query.contains("BulkOperation"))
-            && query
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .any(|name| matches!(name, "objectCount" | "rootObjectCount"))
+        if job.job_id_path == "data.bulkOperationRunQuery.bulkOperation.id"
+            || query.contains("BulkOperation")
         {
-            return Err(MISMATCH);
+            let requests = |field: &str| {
+                query
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|name| name == field)
+            };
+            let requires_roots = requests("rootObjectCount");
+            if objects.is_none() && (requires_roots || requests("objectCount")) {
+                return Err(MISMATCH);
+            }
+            if requires_roots && node["rootObjectCount"].is_null() {
+                return Err(Response("bulk root object count mismatch"));
+            }
         }
         Ok(Self {
             objects,

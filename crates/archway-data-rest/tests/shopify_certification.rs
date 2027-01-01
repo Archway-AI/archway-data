@@ -1012,6 +1012,52 @@ fn signed_refund_adjustments_reconcile_without_changing_merchandise_sales() {
 }
 
 #[test]
+fn added_line_books_once_on_the_original_sale_date() {
+    let db = financial_ledger();
+    // Shopify includes the May addition in both quantity and currentQuantity.
+    db.execute_batch(
+        "INSERT INTO src_shopify.orders VALUES
+            (7, '2026-04-29', '2026-04-30', false, 'USD', false, 0, 4, 2, 53, 53, '2026-05-02');
+         INSERT INTO src_shopify.order_line_items VALUES
+            ('original', 7, 30, 1, 1, false, 0, '[]', '[]'),
+            ('added', 7, 12.50, 2, 2, false, 2, '[]', '[]')",
+    )
+    .unwrap();
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT concat_ws('|', event_type, event_date, line_count)
+             FROM fct_shopify_financial_events WHERE order_id = 7"
+        ),
+        ["sale|2026-04-30|2"]
+    );
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT concat_ws('|', gross_sales, net_sales, total_sales)
+             FROM mart_shopify_orders WHERE order_id = 7"
+        ),
+        ["55.0000|53.0000|57.0000"]
+    );
+}
+
+#[test]
+fn positive_quantity_delta_adds_back_refunded_units() {
+    let db = financial_ledger();
+    // Simulate adding two units to the original two and refunding one.
+    db.execute_batch("UPDATE src_shopify.order_line_items SET current_quantity = 3 WHERE id = 'e'")
+        .unwrap();
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT concat_ws('|', order_edit_adjustment, taxes, total_sales)
+             FROM fct_shopify_financial_events WHERE order_id = 5 AND event_type = 'order_edit'"
+        ),
+        ["100.0000|12.0000|112.0000"]
+    );
+}
+
+#[test]
 fn only_non_refunded_quantity_changes_create_edit_events() {
     let db = financial_ledger();
     assert_eq!(
