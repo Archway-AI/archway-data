@@ -603,7 +603,7 @@ mod assess {
     use std::collections::{BTreeMap, BTreeSet};
 
     use archway_data_rest::{
-        HttpMethod, ProjectPack, RestStreamSpec, SOURCE_SCHEMA_V2, project_pack,
+        HttpMethod, ProjectPack, RestSourceSpec, RestStreamSpec, SOURCE_SCHEMA_V2, project_pack,
     };
     use serde_json::{Value, json};
 
@@ -800,37 +800,31 @@ mod assess {
         }
     }
 
-    /// How to run the live connectivity probe, derived from the built-in pack the way
-    /// `connect --live-probe` decides. An async-job pack without an explicit probe is refused
-    /// (`async_job_probe_unsafe`) because probing would start a real export job.
-    /// `--require-readonly` refuses any non-GET request (GraphQL, bulk-export POSTs), so
-    /// only GET-only REST sources and SQL sources get it; the others must verify read-only
-    /// scopes with the provider.
+    const STRICT: &str = "connect --live-probe --require-readonly";
+    const SCOPES: &str = "connect --live-probe (without --require-readonly because the source uses POST), then confirm the credential has only read-only scopes in the provider's admin console";
+
+    fn rest_probe(spec: &RestSourceSpec) -> &'static str {
+        if spec.probe.is_none() && spec.streams.iter().any(|s| s.async_job.is_some()) {
+            return "connect --live-probe refuses this source with async_job_probe_unsafe. Add an explicit probe to the spec to avoid starting an export job. Confirm read-only scopes in the provider's admin console.";
+        }
+        let effective = |s: &RestStreamSpec| {
+            s.async_job
+                .as_ref()
+                .map_or(s.method, |job| job.submit_method)
+        };
+        let get_only = spec
+            .probe
+            .as_ref()
+            .is_none_or(|probe| probe.method == HttpMethod::Get)
+            && spec.streams.iter().all(|s| effective(s) == HttpMethod::Get);
+        if get_only { STRICT } else { SCOPES }
+    }
+
     fn live_probe(source: Source) -> Value {
-        const STRICT: &str = "connect --live-probe --require-readonly";
-        const SCOPES: &str = "connect --live-probe (without --require-readonly, which refuses this source's POST/GraphQL requests before sending them), then confirm the credential has only read-only scopes in the provider's admin console";
-        const ASYNC: &str = "connect --live-probe refuses this source with async_job_probe_unsafe: its async export job has no explicit probe, and probing would start a real export. Add an explicit probe to the spec before probing, and meanwhile confirm the credential has only read-only scopes in the provider's admin console";
         match source {
             Source::Sql(_) => json!(STRICT),
             Source::Rest(_) => {
-                let Some(pack) = native_pack(source) else {
-                    return json!(SCOPES);
-                };
-                let spec = &pack.spec;
-                if spec.probe.is_none() && spec.streams.iter().any(|s| s.async_job.is_some()) {
-                    return json!(ASYNC);
-                }
-                let effective = |s: &RestStreamSpec| {
-                    s.async_job
-                        .as_ref()
-                        .map_or(s.method, |job| job.submit_method)
-                };
-                let get_only = spec
-                    .probe
-                    .as_ref()
-                    .is_none_or(|probe| probe.method == HttpMethod::Get)
-                    && spec.streams.iter().all(|s| effective(s) == HttpMethod::Get);
-                json!(if get_only { STRICT } else { SCOPES })
+                json!(native_pack(source).map_or(SCOPES, |pack| rest_probe(&pack.spec)))
             }
             Source::Package(_) => json!(
                 "connect --live-probe, then confirm the credential has only read-only scopes in the provider's admin console"
@@ -931,7 +925,7 @@ mod assess {
         };
         let checklist = [
             "Generate the project: archway-data migrate --from <platform> --input <export> --output-dir <dir>. Connectors start disabled.",
-            "Set credentials and enable each connector (generated connectors start disabled, and connect --live-probe skips disabled ones), then run doctor and each connector's live_probe_recommendation: --require-readonly for GET-only REST and SQL sources, for GraphQL or POST sources (shopify, shopify_bulk, google_ads, ga4) a plain --live-probe plus a read-only scope check in the provider's admin console, and for async-job sources without an explicit probe (meta_ads) no live probe until one is configured, since connect --live-probe refuses them with async_job_probe_unsafe.",
+            "Set credentials and enable each connector. The connect --live-probe command skips disabled connectors. Run doctor and follow each connector's live_probe_recommendation.",
             "Add the recommended backfill block where one is given and rerun backfill until it exits 0 with status \"ok\" (no backfill_coverage_gap or other error) and progress.completed equals progress.total. Equal counts alone are not enough: a run can report every retained chunk completed and still fail on a coverage gap. Providers without an incremental root stream get no chunked backfill.",
             "Dual-run for at least 7 days: keep the Fivetran connector active and schedule archway-data sync into a separate schema.",
             "Gate cutover on reconcile: exact decimal parity for revenue tables on 3 consecutive days, excluding _fivetran_deleted rows.",
@@ -1038,6 +1032,32 @@ mod assess {
             out.push(format!("{}. {}", i + 1, s(step)));
         }
         out.join("\n")
+    }
+
+    #[test]
+    fn custom_async_source_without_a_probe_requires_one_before_connecting() {
+        let spec = serde_json::from_value(json!({
+            "schema": SOURCE_SCHEMA_V2,
+            "name": "custom_export",
+            "base_url": "https://api.example.com",
+            "streams": [{
+                "name": "sales",
+                "async_job": {
+                    "submit_path": "/reports", "submit_method": "POST",
+                    "job_id_path": "id", "poll_path": "/reports/{job_id}",
+                    "status_path": "status", "done_values": ["ready"], "failed_values": ["failed"],
+                    "download_url_path": "result.url", "format": "csv"
+                }
+            }]
+        }))
+        .unwrap();
+        let advice = rest_probe(&spec);
+        assert!(advice.contains("async_job_probe_unsafe"), "{advice}");
+        assert!(
+            !advice.starts_with("connect --live-probe (without"),
+            "{advice}"
+        );
+        assert!(!advice.contains("--require-readonly"), "{advice}");
     }
 }
 

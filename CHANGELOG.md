@@ -5,6 +5,55 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+### Added
+
+- The loopback `setup` wizard creates a project, checks credentials, and
+  runs the first sync. `demo --force` checks the demo marker before it
+  resets a directory. (#23)
+- `mcp install` configures Claude Code, Claude Desktop, Cursor, and Codex.
+  MCP tools and resources expose schemas, freshness, reconciliation, and
+  read-only SQL queries. (#24)
+- The [Shopify benchmark](docs/benchmarks.md#shopify-scale-load-benchmark)
+  loads 100,000 synthetic orders and checks exact totals in DuckDB and
+  Parquet. The savings estimator compares costs using monthly active rows. (#25)
+- `publish --live --apply-compat-views` installs enabled compatibility views
+  for raw REST packs in PostgreSQL, BigQuery, and Snowflake. (#27)
+- The Shopify webhook receiver verifies signatures, queues deliveries on
+  disk, and handles local customer erasure. The [deployment guide](deploy/README.md)
+  covers persistent storage and separate compliance handlers. (#28)
+- `generate-source --from-openapi` drafts packs from local JSON or YAML.
+  Shopify bulk imports can read child rows before their parents. (#29)
+- `migrate --assess` reports connector coverage and cutover steps without
+  writing a project. Native REST backfills split truncated date windows
+  and resume from completed chunks. (#31)
+- The `shopify-plus` bundle includes 11 connectors. Five preview packs
+  bring the native catalog to 26. The CLI and MCP list each pack's
+  [verification tier](docs/connectors.md#connector-certification-matrix). (#32)
+
+### Changed
+
+- Shopify, Klaviyo, and Meta Ads use updated API requests. REST streams
+  advance related cursors together. Keyed v2 streams can opt into `scd2`
+  history. (#21)
+- Hosted CI builds the unmodified Shopify and Stripe dbt packages and
+  checks DuckDB 1.4.5 compatibility. (#22)
+- The demo separates merchandise returns from tax and shipping refunds.
+  The `ducklake` destination identifies Archway's Parquet snapshot catalog.
+  It does not support upstream DuckLake attachment. (#26)
+- Shopify paginates child records. Report streams can replace a complete
+  window in one transaction. Hosted CI also builds the Klaviyo dbt package
+  and checks 18 models and 20 tests. (#30)
+- Truncated REST syncs now fail by default. They preserve the last successful
+  sync time and skip transforms and publishing. (#31)
+- The release requires the CLI registrations for `estimate-savings` and
+  `webhook-serve` and atomic child reconciliation with `replace_by_parent`
+  from the companion change. (#33)
+- Meta Ads checks account access with GET. Strict read-only checks still
+  reject the POST insights job. The wizard labels all three Shopify bundles.
+  Linux and macOS archives and Homebrew include the Archway Data skill. (#34)
+
 ## [0.3.0] - 2027-01-01
 
 ### Added

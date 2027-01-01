@@ -1,18 +1,18 @@
 ---
 name: archway-data
-description: Use when working with the archway-data CLI or its MCP server. Covers loading REST, GraphQL or SQL sources into DuckDB, writing zero-Python connectors, running read-only live probes, doctor and reconcile, setting up the MCP server for Claude Code, Cursor or Codex, and querying raw src_* tables or *_fivetran views.
+description: Use the archway-data CLI or MCP server to load REST, GraphQL or SQL sources into DuckDB, assess migrations, verify connectors and query raw tables or Fivetran views. Covers MCP setup for Claude Code, Claude Desktop, Cursor and Codex.
 ---
 
 # archway-data
 
-`archway-data` is a single Rust binary. It loads sources into local DuckDB files, tracks runs in a SQLite ledger and reconciles money to the cent. Every command prints JSON. Exit code 0 means ok. Nonzero codes are listed in `archway-data <cmd> --help`.
+`archway-data` is a single Rust binary. It loads sources into local DuckDB files, tracks runs in a SQLite ledger and reconciles money to the cent.
 
 ## Ground rules
 
 - Use read-only provider credentials. Export them in the shell. Never put them in JSON, argv or git.
-- Run `doctor` and `connect --live-probe --require-readonly` before the first `sync`.
+- Run `doctor` before the first `sync`. Choose a live probe based on the source's HTTP methods.
 - Agents should query through MCP or `data_query_analytics`. Do not open the DuckDB files with write access.
-- Treat `sync`, `backfill` and `publish --live` as operator actions. Run them only when the user asks.
+- Run `sync`, `backfill`, `webhook-serve` and `publish` only when the user asks.
 
 ## Quickstart
 
@@ -22,40 +22,65 @@ archway-data init --dir shop --bundle shopify-growth     # manifest plus 5 nativ
 archway-data init --dir crm --pack hubspot --pack linear # or pick packs one by one
 ```
 
-Bundles: `shopify-growth` and `shopify-subs` (adds `recharge`). `archway-data setup --dir shop` opens a loopback setup wizard (default `127.0.0.1:4120`) that walks through the same steps in the browser.
+Choose from 26 native packs that run without Python. For browser setup, run `archway-data setup --dir shop` instead of `init`. The wizard listens on `127.0.0.1:4120` by default.
+
+| Bundle | Connectors | Packs |
+| --- | ---: | --- |
+| `shopify-growth` | 5 | Shopify, Klaviyo, Meta Ads, Google Ads and Stripe |
+| `shopify-subs` | 6 | Growth plus Recharge |
+| `shopify-plus` | 11 | Subscriptions plus five previews (Gorgias, ShipBob, Loop Returns, Google Search Console and Postscript) |
+
+## Assess a migration
+
+Both commands are read-only. `migrate --assess` reports pack matches and cutover steps. Use `--from airbyte` for an Airbyte export. `estimate-savings` estimates costs from monthly active rows. Replace `--mar 5000000` with `--manifest store-manifest.json` to measure local data.
+
+```sh
+archway-data migrate --assess --from fivetran --input connectors.json --format text
+archway-data estimate-savings --mar 5000000 --format table
+```
 
 ## Author a connector without Python
 
 ```sh
 archway-data generate-source --list                                       # built-in packs
 archway-data generate-source --provider stripe --output-dir sources/stripe --verify
+archway-data generate-source --from-openapi inventory.yaml --output-dir sources/inventory --verify
 archway-data new-source acme --template rest --output-dir sources         # generic REST skeleton
 archway-data test-connector --spec sources/acme/source.rest.json --fixtures sources/acme/fixtures
 ```
 
 - Edit `source.rest.json` (`archway.rest-source/1` or `/2`) for the base URL, auth env name, streams, pagination and incremental cursor.
 - `test-connector` replays the fixtures twice against a temporary DuckDB. The second run must load nothing new.
-- Merge `manifest-snippet.json` into the manifest `connectors` array.
-- If `generate-source --help` lists `--from-openapi`, use it to draft streams from an OpenAPI document. Review the result, then run `test-connector`.
+- For `new-source`, merge `manifest-snippet.json` into the manifest `connectors` array.
+- `--from-openapi` reads a local OpenAPI 3.0 or 3.1 file in JSON or YAML. Review skipped endpoints, keys and pagination before using the generated streams.
+- In a v2 spec, set `write_disposition` to `scd2` to keep row history. Give each table a primary key. Filter on `_archway_is_current` to read current rows.
+- Use `replace_by_parent` for complete child collections. Each refresh atomically replaces the children of the returned parents. An empty list clears that parent's children.
 - `--template dlt` writes the legacy Python `dlt_source` kit. Use it only when the source has no REST or SQL path.
 
-## Verify live, read-only
+## Verify credentials and data
+
+Check read-only scopes in the provider's admin console before probing. Run these commands from the project directory. Select each connector separately in a mixed bundle.
 
 ```sh
 archway-data validate  --manifest store-manifest.json
 archway-data doctor    --manifest store-manifest.json
-archway-data connect   --manifest store-manifest.json --live-probe --require-readonly
+archway-data connect   --manifest store-manifest.json --connector stripe --live-probe --require-readonly
+archway-data connect   --manifest store-manifest.json --connector meta_ads --live-probe
 archway-data reconcile --manifest store-manifest.json
 archway-data status    --manifest store-manifest.json
 ```
 
 - `doctor` checks roots, disk, ledger, locks and whether credentials are present. It never prints their values.
-- `--require-readonly` exits 2 unless every audited probe proves read-only access. How it proves that depends on the connector:
-  - Native REST and GraphQL sources (`rest_source`): the check is GET-only. A POST probe, the GraphQL default, is refused before anything is sent, so give a GraphQL source a dedicated GET `probe`. Read-only counts as proven only when the probe and every stream use GET, so a source whose streams are all POST still exits 2.
+- `--require-readonly` exits 2 when a connector fails its read-only audit.
+  - For `rest_source`, the probe and every stream must use GET. Meta Ads has a GET account probe but submits insights jobs by POST. Use `connect --live-probe` without `--require-readonly` for that pack after verifying read-only scopes.
   - Native SQL sources (`sql_source`) run their own database-side read-only check instead of the HTTP-method rule.
   - Some legacy provider adapters do not support a read-only audit. For those, `--require-readonly` proves nothing, so check their credentials by hand.
-- A passing probe proves the HTTP method, not the token's permissions. Also check the token's scopes on the provider side (read-only scopes or roles in the provider's admin console) before the first `sync`.
 - `reconcile` reports `ok`, `skipped`, `mismatch` or `error` and records parity in the ledger. The MCP `data_reconcile` tool runs the same checks and writes nothing.
+
+## Receive Shopify events and publish views
+
+- `archway-data webhook-serve --manifest store-manifest.json` listens on `127.0.0.1:4122`. Set `SHOPIFY_WEBHOOK_SECRET` in the environment. The receiver verifies Shopify signatures and processes `customers/redact` in the raw database. Handle downstream copies separately.
+- `archway-data publish --live --apply-compat-views --manifest store-manifest.json --connector shopify` publishes raw data and enabled Fivetran views to PostgreSQL, BigQuery or Snowflake. Confirm the manifest destination before running it.
 
 ## Connect an agent over MCP
 

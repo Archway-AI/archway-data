@@ -1,7 +1,7 @@
 # Download archway-data.rb from the release and run `brew install --formula ./archway-data.rb`.
 # Linux binaries require glibc 2.36 or later (Debian 12+, Ubuntu 24.04+).
 class ArchwayData < Formula
-  desc "Run ELT pipelines with warm Python workers and embedded DuckDB"
+  desc "Single-binary Rust ELT for Shopify and commerce into DuckDB and warehouses"
   homepage "https://github.com/Archway-AI/archway-data"
   license "Apache-2.0"
 
@@ -31,6 +31,7 @@ class ArchwayData < Formula
   def install
     bin.install "archway-data"
     libexec.install "python"
+    pkgshare.install "skills/archway-data/SKILL.md"
     doc.install "LICENSE", "NOTICE", "README.md"
   end
 

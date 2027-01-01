@@ -14,6 +14,7 @@ use crate::auth::AuthResolver;
 use crate::{ExecutionOptions, HttpMethod, RestError, Result};
 
 pub(crate) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const META_ACCOUNT_FIELDS: &str = "id,name,account_status,currency";
 
 fn is_public(ip: IpAddr) -> bool {
     match ip {
@@ -149,6 +150,15 @@ impl Transport {
                 && let Some(wait) = wait
             {
                 self.pace_until = Instant::now().checked_add(wait);
+            }
+            // Meta returns one object for an ad account lookup.
+            if method == HttpMethod::Get
+                && let Some(account) = meta_account_request(&url)
+            {
+                if has_errors(&json) || json.get("error").is_some() || json["id"] != account {
+                    return Err(RestError::Response("invalid Meta ad account response"));
+                }
+                return Ok((response_headers, Value::Array(vec![json])));
             }
             return Ok((response_headers, json));
         }
@@ -386,6 +396,23 @@ impl Download {
 pub(crate) fn has_errors(json: &Value) -> bool {
     json.get("errors")
         .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+}
+
+fn meta_account_request(url: &Url) -> Option<&str> {
+    if !matches!(
+        url.host_str(),
+        Some("graph.facebook.com" | "localhost" | "127.0.0.1" | "[::1]")
+    ) {
+        return None;
+    }
+    let account = url.path().rsplit('/').next()?;
+    let id = account.strip_prefix("act_")?;
+    (!id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && url
+            .query_pairs()
+            .any(|(k, v)| k == "fields" && v == META_ACCOUNT_FIELDS))
+    .then_some(account)
 }
 
 fn meta_usage_delay(bytes: &[u8]) -> Option<Duration> {

@@ -4,7 +4,9 @@ Use `archway_data_destinations` for the router, requests, and receipts. Supply l
 
 ## Destination interoperability matrix
 
-Sync creates the local DuckDB tables and views. Publishers export base tables. For PostgreSQL, BigQuery, and Snowflake, generate `compat_views.sql` with `generate-source --dialect` and apply it separately in the destination. Set `--source-schema` to the published schema. The Shopify projections for upstream dbt tests are specific to DuckDB.
+Sync creates the local DuckDB tables and views. Publishers export base tables by default. For PostgreSQL, BigQuery, and Snowflake, add `--apply-compat-views` to `publish --live` or set `apply_compat_views` to `true` on a live publish target. The connector must use a raw REST pack with compatibility views enabled and no transform.
+
+To review and apply the SQL yourself, generate `compat_views.sql` with `generate-source --dialect`. Set `--source-schema` to the published schema. The Shopify projections for upstream dbt tests are specific to DuckDB.
 
 | Destination | Data and reader coverage | Configuration and transport |
 | --- | --- | --- |

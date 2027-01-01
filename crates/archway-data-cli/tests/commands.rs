@@ -372,6 +372,52 @@ fn named_bundles_write_complete_native_projects_and_distinguish_optional_credent
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn meta_ads_get_probe_succeeds_but_insights_requires_post() {
+    use axum::{Json, Router, routing::get};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    cli(
+        &root,
+        &["init", "--dir", "shop", "--pack", "meta_ads"],
+        &[],
+        0,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = root.join("shop/sources/meta_ads/source.rest.json");
+    let mut spec: Value = serde_json::from_slice(&fs::read(&source).unwrap()).unwrap();
+    spec["base_url"] = json!(format!("http://{}", listener.local_addr().unwrap()));
+    fs::write(&source, spec.to_string()).unwrap();
+    let app = Router::new().route(
+        "/v27.0/act_42",
+        get(|| async { Json(json!({"id":"act_42"})) }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let env = [
+        ("ARCHWAY_ALLOW_LOOPBACK_HTTP", "1"),
+        ("META_ADS_ACCOUNT_ID", "42"),
+        ("META_ADS_ACCESS_TOKEN", "offline-placeholder"),
+    ];
+    for (strict, status, code) in [(false, "ok", 0), (true, "readonly_scope_violation", 2)] {
+        let mut args = vec![
+            "connect",
+            "--manifest",
+            "shop/store-manifest.json",
+            "--live-probe",
+        ];
+        if strict {
+            args.push("--require-readonly");
+        }
+        let result = cli(&root, &args, &env, code);
+        assert_eq!(result["status"], status);
+        let probe = &result["connectors"][0]["probe"];
+        assert_eq!(probe["ok"], true);
+        assert_eq!(probe["requests_made"], 1);
+        assert_eq!(probe["readonly_verified"], false);
+    }
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn search_console_get_probe_does_not_certify_the_post_stream_as_readonly() {
     use axum::{
         Json, Router,

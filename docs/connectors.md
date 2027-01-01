@@ -107,6 +107,8 @@ archway-data connect --manifest store-manifest.json --connector shopify --live-p
 
 `doctor` runs locally. `connect --live-probe` contacts the provider, or runs a probe for a custom Python source. For native REST, `--require-readonly` accepts read-only evidence at the HTTP method level when the probe and all streams use GET. It refuses a POST probe before transmission, including an Admin GraphQL read. Check read scopes in your provider account for those queries. For native SQL, the probe checks database permissions.
 
+For `meta_ads`, the probe reads the configured ad account with GET. It requests only `id`, `name`, `account_status`, and `currency`. Run `connect --live-probe` and check read-only scopes in Meta. The `insights` stream submits a job with POST, so `--require-readonly` exits with code 2 even when the account probe succeeds.
+
 For `google_search_console`, the probe lists sites with `GET /webmasters/v3/sites` after OAuth refresh. It never runs the Search Analytics report. A successful probe with `--require-readonly` still returns `readonly_scope_violation` and exit code 2 because the sync uses POST. Use a credential with the [read-only Search Console scope](https://developers.google.com/webmaster-tools/v1/searchanalytics/query#authorization) and run `connect --live-probe` without the strict flag to test access.
 
 ## Backfill a native REST source

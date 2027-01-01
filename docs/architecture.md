@@ -6,12 +6,12 @@ The `archway-data` Rust binary schedules connectors, loads local DuckDB files, b
 
 | Input | Execution path | Durable progress |
 | --- | --- | --- |
-| REST and GraphQL | Rust executes the request and pagination rules in a `rest_source` spec. All 21 built-in packs use this path. | Incremental streams track their cursors in the raw DuckDB dataset. |
+| REST and GraphQL | Rust executes the request and pagination rules in a `rest_source` spec. All 26 built-in packs use this path. | Incremental streams track their cursors in the raw DuckDB dataset. |
 | PostgreSQL, MySQL, MariaDB | `sql_source` checks database permissions and snapshots selected tables. PostgreSQL uses `COPY`. MySQL and MariaDB use the MySQL wire protocol. | A spec can select cursor columns for incremental extraction. |
 | PostgreSQL logical replication | `archway-data cdc` connects to a publication and slot, applies `pgoutput` transactions, and returns a receipt after one cycle. | DuckDB commits source changes and their log sequence number in one transaction. The consumer acknowledges that position after commit. |
 | Custom Python | `dlt_source` uses a Python interpreter and connector dependencies that the operator installs. | The scheduler records sync results and resumable backfill chunks in the ledger. |
 
-`init --bundle shopify-growth` and `init --bundle shopify-subs` select packs from the same registry as `init --pack`. `migrate` generates disabled connectors from a Fivetran or Airbyte inventory. `demo` uses local fixture responses to exercise the native sync, Parquet publisher, reconciliation, and doctor checks. None of the native sources requires a Python worker. See the [connector catalog](connectors.md) and [CDC snapshot and resume protocol](sql-sources.md#snapshot-and-resume).
+The `shopify-growth`, `shopify-subs`, and `shopify-plus` bundles select packs from the same registry as `init --pack`. `migrate` generates disabled connectors from a Fivetran or Airbyte inventory. `demo` uses local fixture responses to exercise the native sync, Parquet publisher, reconciliation, and doctor checks. None of the native sources requires a Python worker. See the [connector catalog](connectors.md) and [CDC snapshot and resume protocol](sql-sources.md#snapshot-and-resume).
 
 ## Manifest and ledger
 
@@ -50,7 +50,7 @@ DuckDB holds the local working copy. Seven warehouse and lakehouse targets can p
 | ClickHouse (`clickhouse`) | Streams Parquet over HTTP. Replace mode loads a staging table and exchanges it with the target. |
 | Snowflake (`snowflake`) | Submits SQL API statements. Replace mode swaps a staged table into place. |
 | Iceberg (`iceberg`) | Writes Parquet data and manifests. A local catalog uses `file://`. Remote REST catalog commits use object storage and a durable publish journal. |
-| DuckLake (`ducklake`) | Writes Parquet files with a local SQLite catalog or a PostgreSQL catalog and a shared local data path. |
+| Archway Parquet snapshot catalog (`ducklake`) | Writes Parquet files with a local SQLite catalog or a PostgreSQL catalog and a shared local data path. |
 | Parquet Lake (`parquet_lake`) | Writes Parquet parts locally or to S3, R2, or GCS. The committed manifest identifies the parts that readers should consume. |
 
 Manual network publishes require `--live`. Each automatic network target needs `live` set to `true`. Local files can publish offline. Targets commit independently. An uncertain result requires the original publish ID and source data to identify a replay. Remote Iceberg journals live under `state_root/publish-journals/`. Keep them with the ledger when backing up. See [destination settings and recovery](destinations.md).

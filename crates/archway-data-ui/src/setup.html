@@ -189,8 +189,16 @@ function node(tag, text, style = '') {
   return element;
 }
 function nameOf(id) {
-  const brands = {github:'GitHub',hubspot:'HubSpot',posthog:'PostHog',tiktok_ads:'TikTok Ads',ga4:'Google Analytics 4'};
-  return brands[id] ?? id.split('_').map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
+  const brands = {
+    ga4: 'Google Analytics 4',
+    github: 'GitHub',
+    google_search_console: 'Google Search Console',
+    hubspot: 'HubSpot',
+    posthog: 'PostHog',
+    shipbob: 'ShipBob',
+    tiktok_ads: 'TikTok Ads'
+  };
+  return brands[id] ?? id.split(/[-_]/).map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
 }
 function show(step) {
   byId('error').textContent = '';
@@ -242,8 +250,13 @@ function updateSelection() {
   });
 }
 function choose() {
+  const titles = {
+    'shopify-growth': 'Shopify Growth',
+    'shopify-subs': 'Shopify Subscriptions',
+    'shopify-plus': 'Shopify Plus'
+  };
   for (const {name,packs} of catalog.bundles) {
-    const button = node('button', name === 'shopify-subs' ? 'Shopify Subscriptions' : 'Shopify Growth', 'title');
+    const button = node('button', titles[name] ?? nameOf(name), 'title');
     button.append(node('small',packs.map(nameOf).join(', ')));
     button.onclick = () => {
       for (const input of byId('packs').querySelectorAll('input')) input.checked = packs.includes(input.value);

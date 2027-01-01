@@ -87,13 +87,15 @@ jobs:
       - name: Package the Linux binary
         run: |
           set -euo pipefail
-          mkdir -p stage/python/archway_data_worker
+          mkdir -p stage/python/archway_data_worker stage/skills/archway-data
           install -m 755 target/release/archway-data stage/archway-data
           stage/archway-data --help
           cp LICENSE NOTICE README.md stage/
           cp python/archway_data_worker/server.py stage/python/archway_data_worker/
+          cp skills/archway-data/SKILL.md stage/skills/archway-data/
           tar -czf "archway-data-$TAG-$TARGET.tar.gz" -C stage \
-            archway-data LICENSE NOTICE README.md python/archway_data_worker/server.py
+            archway-data LICENSE NOTICE README.md python/archway_data_worker/server.py \
+            skills/archway-data/SKILL.md
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: archive-${{ matrix.target }}
@@ -119,13 +121,15 @@ jobs:
           set -euo pipefail
           rustup toolchain install stable --profile minimal --target "$TARGET"
           cargo +stable build --locked --release --target "$TARGET" -p archway-data-cli --bin archway-data
-          mkdir -p stage/python/archway_data_worker
+          mkdir -p stage/python/archway_data_worker stage/skills/archway-data
           install -m 755 "target/$TARGET/release/archway-data" stage/archway-data
           stage/archway-data --help
           cp LICENSE NOTICE README.md stage/
           cp python/archway_data_worker/server.py stage/python/archway_data_worker/
+          cp skills/archway-data/SKILL.md stage/skills/archway-data/
           COPYFILE_DISABLE=1 tar --no-xattrs -czf "archway-data-$TAG-$TARGET.tar.gz" -C stage \
-            archway-data LICENSE NOTICE README.md python/archway_data_worker/server.py
+            archway-data LICENSE NOTICE README.md python/archway_data_worker/server.py \
+            skills/archway-data/SKILL.md
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: archive-${{ env.TARGET }}

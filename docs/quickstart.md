@@ -6,7 +6,7 @@ Run an offline commerce sync, then connect a Shopify store and query its orders 
 
 Choose one installation method. The native binary runs the demo and the built-in REST packs without Python.
 
-**Homebrew.** If the Archway tap carries the release, run `brew install archway-ai/tap/archway-data`. You can also download `archway-data.rb` from the [GitHub release](https://github.com/Archway-AI/archway-data/releases/tag/v0.3.0) and run `brew install --formula ./archway-data.rb`.
+**Homebrew.** If the Archway tap carries the release, run `brew install archway-ai/tap/archway-data`. You can also download `archway-data.rb` from the [GitHub release](https://github.com/Archway-AI/archway-data/releases/tag/v0.4.0) and run `brew install --formula ./archway-data.rb`.
 
 **Release archive.** Pick `x86_64-unknown-linux-gnu` for Intel or AMD Linux, `aarch64-unknown-linux-gnu` for Arm Linux, or `aarch64-apple-darwin` for Apple silicon. Linux binaries require glibc 2.36 or later. This example checks the selected archive against the release checksum before extracting the binary.
 
@@ -15,8 +15,8 @@ Choose one installation method. The native binary runs the demo and the built-in
   set -eu
   cd "$(mktemp -d)"
   target=x86_64-unknown-linux-gnu
-  archive="archway-data-v0.3.0-${target}.tar.gz"
-  release=https://github.com/Archway-AI/archway-data/releases/download/v0.3.0
+  archive="archway-data-v0.4.0-${target}.tar.gz"
+  release=https://github.com/Archway-AI/archway-data/releases/download/v0.4.0
   curl -fLO "$release/$archive"
   curl -fLO "$release/SHA256SUMS.txt"
   awk -v f="$archive" '$2 == f {print; found=1} END {exit !found}' SHA256SUMS.txt > selected.sha256
@@ -28,13 +28,13 @@ Choose one installation method. The native binary runs the demo and the built-in
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-**Source.** From the v0.3.0 repository root, use stable Rust with edition 2024 support, a C++ compiler, CMake and pkg-config.
+**Source.** From the v0.4.0 repository root, use stable Rust with edition 2024 support, a C++ compiler, CMake and pkg-config.
 
 ```sh
 cargo install --locked --path crates/archway-data-cli
 ```
 
-Check the installed binary with `archway-data --version`. It should print `archway-data 0.3.0`.
+Check the installed binary with `archway-data --version`. It should print `archway-data 0.4.0`.
 
 **Docker.** With Docker Compose and a source checkout, use the Compose command in step 2. The first image build downloads dependencies and compiles DuckDB.
 
@@ -77,6 +77,12 @@ The subscription bundle adds Recharge to those five sources.
 
 ```sh
 archway-data init --dir shop --bundle shopify-subs
+```
+
+The Plus bundle adds [five preview packs](connectors.md#connector-certification-matrix) to the subscription bundle for 11 connectors.
+
+```sh
+archway-data init --dir shop --bundle shopify-plus
 ```
 
 For a smaller stack, pass `--pack` once per source.
