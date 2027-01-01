@@ -2,6 +2,20 @@
 
 Archway Data ships 21 REST and GraphQL packs. Each runs in Rust and writes to DuckDB without Python. A pack defines the requests, pagination, and keys for one provider. Choose a pack for a supported API, `sql_source` for a database snapshot, or `dlt_source` for a Python connector you maintain.
 
+## Connector certification matrix
+
+A live probe checks access to a provider API. The upstream dbt checks run separately in hosted CI against DuckDB compatibility views. Passing those checks does not establish that every optional entity has data.
+
+| Verification | Packs | What passed |
+| --- | --- | --- |
+| Live-probed and upstream dbt-tested | `shopify` | Live API probe. Unmodified `fivetran/shopify` 1.12.0 built 103/103 models and passed 104/104 tests. |
+| Live-probed and upstream dbt-tested | `stripe` | Live API probe. Unmodified `fivetran/stripe` 1.12.0 built 63/63 models and passed 48/48 tests. |
+| Live-probed native REST | `klaviyo`, `meta_ads`, `google_ads`, `recharge` | Live API probes, typed DuckDB tables, and compatibility views. |
+| Offline-replayed preview | `ga4`, `shopify_bulk`, `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `jira`, `asana`, `notion` | Two fixture replays with typed tables and compatibility views. |
+| Offline-replayed preview | `hubspot`, `github`, `linear`, `tiktok_ads`, `posthog` | Two fixture replays with raw tables under `archway.rest-source/1`. |
+
+Live merchant verification is in progress for the 15 preview packs. A replay loads the same fixtures twice to check repeat loads without provider credentials. See the [typed pack tests](../crates/archway-data-rest/tests/erd_packs.rs), [raw pack tests](../crates/archway-data-rest/tests/packs.rs), and [Shopify dbt setup](shopify-guide.md#run-the-upstream-shopify-dbt-package).
+
 ## Native REST and GraphQL packs
 
 | Sources | Pack names | What they load |
@@ -175,4 +189,4 @@ archway-data publish --manifest publish-manifest.json --connector sales \
 
 To develop another destination, run `archway-data new-destination warehouse --output-dir plugins`. The command creates a configuration example, a manifest snippet, and a checklist in `plugins/warehouse/`. Register the backend before using its snippet.
 
-A successful publish prints an `archway.destination-publish/1` receipt. If the remote commit outcome is uncertain, inspect the destination journal and reuse the same ID and input when retrying. Recovery depends on the destination and write mode. See [destination settings and recovery](destinations.md) for PostgreSQL, BigQuery, ClickHouse, Snowflake, Iceberg, DuckLake, and Parquet Lake.
+A successful publish prints an `archway.destination-publish/1` receipt. If the remote commit outcome is uncertain, inspect the destination journal and reuse the same ID and input when retrying. Recovery depends on the destination and write mode. See [destination settings and recovery](destinations.md) for PostgreSQL, BigQuery, ClickHouse, Snowflake, Iceberg, the Archway Parquet snapshot catalog (`ducklake`), and Parquet Lake.

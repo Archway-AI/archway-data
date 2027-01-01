@@ -53,7 +53,21 @@ Subtotal - Merchandise returns = Net sales
 
 Separate shipping and tax refunds from returned merchandise. For a store with tax-inclusive prices, put both sides of the comparison on the same tax basis. [Shopify order subtotal](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/Order#field-Order.fields.subtotalPriceSet)
 
-The offline store has $1,844.00 in gross sales and $43.00 in discounts. Its subtotal is $1,801.00. Its $162.00 in refunds all apply to merchandise after adjustments, leaving $1,639.00 in net sales. The demo compares that amount with the sum of `current_subtotal_price`. For a live store, use `order_line_refunds.subtotal` and the relevant `order_adjustments` to identify merchandise returns. Match currencies, dates, and treatment of test orders on both sides.
+Northwind Goods has $1,844.00 in gross sales and $43.00 in discounts. The demo subtracts $162.00 in merchandise returns from the $1,801.00 subtotal. It checks the resulting $1,639.00 against the sum of `current_subtotal_price` for USD orders.
+
+The demo writes its query to `archway-demo/sources/shopify/sales.sql`. Run it against `archway-demo/work/duckdb/shopify_raw.duckdb` to inspect the amounts as decimals. The query selects USD orders and follows their IDs to lines and refunds. It sums refund lines and adjustments separately so multiple adjustments cannot duplicate a returned line.
+
+| Demo KPI | Calculation |
+| --- | --- |
+| `refunds`, `total_refunded` | Sum of `refunds.total_refunded` across all refund types. |
+| `merchandise_returns` | Sum of `order_line_refunds.subtotal` plus signed adjustments for merchandise. A restocking fee reduces the return. |
+| `shipping_refunds` | Adjustment amounts with a shipping reason, excluding tax. |
+| `tax_refunds` | Refunded line tax, adjustment tax, and adjustment amounts with a tax reason. |
+| `net_sales` | Gross line sales minus discounts minus merchandise returns. A discounted return uses the refunded line subtotal as recorded. |
+
+The demo classifies `order_adjustments.reason` by looking for `tax` first, then `shipping`, ignoring case. It treats other adjustments as merchandise. A credit recorded only in the refund total has no line or adjustment to classify. It increases both `refunds` and `total_refunded` but leaves the three components unchanged.
+
+Check the reasons and signs in your store before reusing this rule. Compare one shop currency at a time and match dates and test order filters on both sides.
 
 A new bundle has no parity checks. For an order population on the same currency and tax basis as the demo, add this `reconcile` value to the manifest. The check compares gross line sales with the sum of the order subtotals and discounts.
 
@@ -65,8 +79,8 @@ A new bundle has no parity checks. For an order population on the same currency 
     "name": "shopify_gross_sales",
     "connector": "shopify",
     "kind": "money_parity",
-    "duckdb_sql": "SELECT sum(price * quantity) FROM src_shopify.order_line_items",
-    "reference_sql": "SELECT sum(subtotal_price + total_discounts) FROM src_shopify.orders",
+    "duckdb_sql": "SELECT sum(l.price * l.quantity) FROM src_shopify.order_line_items l JOIN src_shopify.orders o ON o.id = l.order_id WHERE o.currency = 'USD'",
+    "reference_sql": "SELECT sum(subtotal_price + total_discounts) FROM src_shopify.orders WHERE currency = 'USD'",
     "tolerance": 0
   }]
 }
@@ -74,11 +88,17 @@ A new bundle has no parity checks. For an order population on the same currency 
 
 Run `archway-data reconcile --manifest shop/store-manifest.json`. The engine compares the two decimal results using exact arithmetic. A tolerance of `0` requires equality. The [demo checks](../crates/archway-data-cli/src/demo.rs) use `0.01` for money and check order counts separately.
 
+## Choose the transform engine
+
+`archway-data transform` runs compiled dbt `table` and `view` models directly in DuckDB. The [commerce comparison](../examples/dbt_commerce_smoke/check_parity.py) covers `stg_shopify_orders`, `stg_shopify_order_lines`, `stg_shopify_refunds`, and `mart_shopify_orders`. For each model, `EXCEPT ALL` returned zero rows in both directions between dbt and Rust.
+
+The native engine does not run incremental materializations. The upstream `dbt_shopify` package includes two incremental models, `shopify__orders` and `shopify__order_lines`. Run the full package with `dbt-duckdb` directly against `shopify_fivetran`.
+
 ## Run the upstream Shopify dbt package
 
 A successful `shopify` sync installs the `shopify_fivetran` views over `src_shopify`. For example, `shopify_fivetran.order_line` exposes the numeric portion of the GraphQL line ID. `shopify_fivetran.discount_allocation` expands the allocations on each line. The raw table retains the original GraphQL ID.
 
-The following setup reproduced the upstream build with dbt Core 1.12.8, dbt-duckdb 1.12.0, and DuckDB 1.4.5. Pin the tested version in your dbt project's `packages.yml`.
+The [CI requirements](../examples/dbt_commerce_smoke/requirements.txt) pin `dbt-core` 1.11.17, `dbt-duckdb` 1.11.1, and DuckDB 2.0.1. Archway's [REST loader](../crates/archway-data-rest/src/loader.rs) writes DuckDB storage format `v1.4.0`. DuckDB 1.4.5 also read the resulting files. Pin the tested package in your project's `packages.yml`.
 
 ```yaml
 packages:
@@ -101,7 +121,7 @@ dbt deps --profiles-dir .
 dbt build --profiles-dir .
 ```
 
-On the offline store, dbt built **103/103 models** (80 views, 21 tables, and two incremental models) and passed **104/104 data tests**. [Upstream package setup](https://github.com/fivetran/dbt_shopify) and [Shopify pack verification](https://github.com/Archway-AI/archway-data/pull/17)
+Hosted CI built **103/103 models** (80 views, 21 tables, and two incremental models) and passed **104/104 data tests** with the unmodified package. [Upstream package setup](https://github.com/fivetran/dbt_shopify) and [Shopify pack verification](https://github.com/Archway-AI/archway-data/pull/17)
 
 Some staging models can be empty when the source omits an optional table. For restock counts, check the casing of `restock_type`. The view passes through Shopify values such as `RETURN`, while the upstream model checks for `return`. [Upstream refund calculation](https://github.com/fivetran/dbt_shopify/blob/e67c95872197fac89d26efbacdd58e593059cf1a/models/rest/shopify__refunds.sql#L37-L38)
 
@@ -123,7 +143,7 @@ archway-data init --dir commerce --pack shopify --pack klaviyo --pack meta_ads \
 | `stripe` | Trace charges, refunds, payouts, and fees to payment activity. |
 | `recharge` | Use API version `2021-11` for subscriptions, recurring charges, and orders. |
 
-To reproduce the two blended metrics, run `archway-data demo` and start a fresh DuckDB session from the `archway-demo` directory. The three demo databases cover the same 30 days in USD. Sum Meta spend before expanding purchase actions so multiple actions never multiply an ad's spend.
+To reproduce the two blended metrics, run `archway-data demo` and start a fresh DuckDB session from the `archway-demo` directory. The three demo databases cover the same 30 days in USD. This query uses the independent net sales reference from reconciliation. It sums Meta spend before expanding purchase actions so multiple actions never multiply an ad's spend.
 
 ```sql
 ATTACH 'work/duckdb/shopify_raw.duckdb' AS shop (READ_ONLY);
@@ -131,10 +151,9 @@ ATTACH 'work/duckdb/meta_ads_raw.duckdb' AS meta (READ_ONLY);
 ATTACH 'work/duckdb/google_ads_raw.duckdb' AS google (READ_ONLY);
 
 WITH sales AS (
-    SELECT sum(subtotal_price) - (
-        SELECT coalesce(sum(total_refunded), 0) FROM shop.src_shopify.refunds
-    ) AS net_sales
+    SELECT sum(current_subtotal_price) AS net_sales
     FROM shop.src_shopify.orders
+    WHERE currency = 'USD'
 ), meta_totals AS (
     SELECT sum(spend) AS spend, (
         SELECT coalesce(sum(CAST(a.value->>'value' AS DECIMAL(18,2))), 0)
