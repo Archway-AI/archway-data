@@ -746,6 +746,18 @@ fn insert_missing(
             .collect()
     };
     match entry {
+        // `mcp_servers = { archway-data.command = "..." }`: the entry has no braces of its
+        // own, so qualify the new keys and insert them into the enclosing inline table.
+        Item::Value(TomlValue::InlineTable(t)) if t.is_dotted() => {
+            let Some(Item::Value(TomlValue::InlineTable(parent))) = servers else {
+                return Err(merge_err(format!("cannot locate mcp_servers.{name}")));
+            };
+            let pairs: Vec<String> = missing
+                .iter()
+                .map(|(k, v)| format!("{name}.{k} = {v}"))
+                .collect();
+            inline_insert(old_text, parent, &pairs.join(", "))
+        }
         Item::Value(TomlValue::InlineTable(t)) => {
             let pairs: Vec<String> = missing.iter().map(|(k, v)| format!("{k} = {v}")).collect();
             inline_insert(old_text, t, &pairs.join(", "))
@@ -953,6 +965,24 @@ mod tests {
             ],
         );
         merge_ok("[mcp_servers]\narchway-data = {}\n", &[]);
+    }
+
+    #[test]
+    fn toml_dotted_entry_inside_inline_mcp_servers_gets_qualified_keys() {
+        let plan = merge_ok("mcp_servers = { archway-data.command = \"/old\" }\n", &[]);
+        assert_eq!(
+            plan.new_text,
+            "mcp_servers = { archway-data.command = \"/new/archway-data\", archway-data.args = [\"mcp\", \"--manifest\", \"/srv/store/manifest.json\"] }\n"
+        );
+        assert!(plan.previous.as_deref().unwrap().contains("/old"));
+        // Alongside another server and a nested dotted key of the same entry.
+        merge_ok(
+            "mcp_servers = { other = { command = \"o\" }, archway-data.env.A = \"1\", archway-data.command = \"/old\" }\n",
+            &[
+                ("/mcp_servers/other/command", json!("o")),
+                ("/mcp_servers/archway-data/env/A", json!("1")),
+            ],
+        );
     }
 
     #[test]

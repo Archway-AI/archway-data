@@ -791,6 +791,53 @@ fn erd_audit_resources_are_listed_only_when_readable() {
 }
 
 #[test]
+fn erd_audit_list_and_read_agree_when_a_blueprint_connector_has_a_bad_audit_path() {
+    let fx = fixture();
+    let s = fx.server();
+    let listed = |s: &McpServer| -> bool {
+        let list = s
+            .handle_value(request(1, "resources/list", json!({})))
+            .unwrap();
+        list["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["uri"] == "archway://erd-audit/billing")
+    };
+    let readable = |s: &McpServer| -> bool {
+        let reply = s
+            .handle_value(request(
+                2,
+                "resources/read",
+                json!({"uri": "archway://erd-audit/billing"}),
+            ))
+            .unwrap();
+        reply.get("result").is_some()
+    };
+    // `billing` (provider stripe) has a built-in blueprint: listed and readable.
+    assert!(listed(&s) && readable(&s));
+    // A directory named erd-audit.json beside its spec is refused by read, so list must
+    // drop it too rather than advertise a resource that fails.
+    let audit = fx.root.join("sources/billing/erd-audit.json");
+    fs::create_dir(&audit).unwrap();
+    assert!(!readable(&s));
+    assert!(!listed(&s));
+    let e = resource_error(&s, json!({"uri": "archway://erd-audit/billing"}));
+    assert!(
+        e["message"].as_str().unwrap().contains("regular file"),
+        "{e}"
+    );
+    // Same for a symlink.
+    fs::remove_dir(&audit).unwrap();
+    symlink(fx.root.join("sources/sales/erd-audit.json"), &audit).unwrap();
+    assert_eq!(listed(&s), readable(&s));
+    assert!(!listed(&s));
+    // Removing it restores the blueprint in both.
+    fs::remove_file(&audit).unwrap();
+    assert!(listed(&s) && readable(&s));
+}
+
+#[test]
 fn resources_refuse_unknown_uris_traversal_and_symlinks() {
     let fx = fixture();
     let s = fx.server();

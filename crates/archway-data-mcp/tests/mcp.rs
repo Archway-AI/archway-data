@@ -1574,3 +1574,34 @@ fn mutating_tools_never_run_when_their_reply_could_be_undeliverable() {
     assert!(receipt["files_created"].as_u64().unwrap() >= 1, "{receipt}");
     assert!(root.join("single_feed/source.rest.json").is_file());
 }
+
+#[test]
+fn scaffold_with_a_long_id_either_succeeds_or_writes_nothing() {
+    let fx = fixture();
+    let root = fx.root.join("drafts");
+    fs::create_dir(&root).unwrap();
+    let mut config = fx.config();
+    config.allow_scaffold_root = Some(root.clone());
+    config.max_response_bytes = 1024;
+    let s = McpServer::new(config).unwrap();
+    for template in ["rest", "dlt"] {
+        let name = format!("long_id_{template}_feed");
+        let id = json!("a".repeat(900));
+        let reply = s
+            .handle_value(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "data_scaffold_source",
+                    "arguments": {"name": name, "template": template}}}))
+            .unwrap();
+        assert!(reply.to_string().len() <= 1024, "{reply}");
+        let succeeded = reply.get("error").is_none() && reply["result"]["isError"] == false;
+        if succeeded {
+            assert!(root.join(&name).is_dir(), "{reply}");
+        } else {
+            assert!(
+                !root.join(&name).exists(),
+                "refused but wrote files: {reply}"
+            );
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "{reply}");
+        }
+    }
+}

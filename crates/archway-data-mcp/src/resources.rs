@@ -10,7 +10,7 @@
 //! Every payload is scrubbed and sized so the whole JSON-RPC frame fits the caller's budget.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use archway_data_core::{
     read_regular_file_bounded, refuse_symlink_components, scrub_json, scrub_str,
@@ -43,16 +43,52 @@ fn resource(uri: String, name: String, description: String) -> Value {
     json!({"uri": uri, "name": name, "description": description, "mimeType": JSON_MIME})
 }
 
-/// Whether `resources/read` can serve an ERD audit for `connector`: a regular
-/// `erd-audit.json` beside its spec file, or a built-in ERD blueprint for its provider.
-fn has_erd_audit(connector: &archway_data_manifest::ConnectorSpec) -> bool {
-    let audit_file = connector
+/// Where `resources/read` takes a connector's ERD audit from. `resources/list` and
+/// `resources/read` both decide through [`erd_audit_source`], so they always agree.
+enum ErdSource {
+    /// A regular `erd-audit.json` (at most 256 KiB, no symlinks) beside the spec file.
+    File(PathBuf),
+    /// No `erd-audit.json` on disk; the provider's built-in ERD blueprint.
+    Blueprint,
+    /// An `erd-audit.json` exists but is not a safe regular file (a directory, a symlink,
+    /// oversized): refused, never masked by the blueprint.
+    Refused(ToolError),
+    /// Neither a file nor a built-in blueprint.
+    Missing,
+}
+
+fn erd_audit_source(connector: &archway_data_manifest::ConnectorSpec) -> ErdSource {
+    let path = connector
         .spec_path
         .as_deref()
         .and_then(Path::parent)
-        .map(|dir| dir.join("erd-audit.json"))
-        .is_some_and(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()));
-    audit_file || list_erd_packs().contains(&connector.provider.as_str())
+        .map(|dir| dir.join("erd-audit.json"));
+    if let Some(path) = path
+        && let Ok(meta) = std::fs::symlink_metadata(&path)
+    {
+        if meta.file_type().is_symlink() || refuse_symlink_components(&path).is_err() {
+            return ErdSource::Refused(ToolError::new(
+                "symlink_refused",
+                "erd-audit.json must not be or traverse a symlink",
+            ));
+        }
+        if !meta.is_file() || meta.len() > MAX_ERD_AUDIT_BYTES as u64 {
+            return ErdSource::Refused(erd_unreadable());
+        }
+        return ErdSource::File(path);
+    }
+    if list_erd_packs().contains(&connector.provider.as_str()) {
+        ErdSource::Blueprint
+    } else {
+        ErdSource::Missing
+    }
+}
+
+fn erd_unreadable() -> ToolError {
+    ToolError::new(
+        "erd_audit_unreadable",
+        "erd-audit.json must be a regular file of at most 256 KiB",
+    )
 }
 
 /// `resources/list`: every resource of the pinned manifest. An invalid manifest still
@@ -77,7 +113,12 @@ pub(crate) fn list(config: &McpServerConfig) -> RpcResult {
                 ),
             ));
         }
-        for c in m.connectors.iter().filter(|c| has_erd_audit(c)) {
+        for c in m.connectors.iter().filter(|c| {
+            matches!(
+                erd_audit_source(c),
+                ErdSource::File(_) | ErdSource::Blueprint
+            )
+        }) {
             out.push(resource(
                 format!("{ERD_PREFIX}{}", c.name),
                 format!("erd-audit: {}", c.name),
@@ -211,21 +252,10 @@ fn erd_audit(
             "connector is not declared in the pinned manifest",
         )
     })?;
-    if let Some(dir) = connector.spec_path.as_deref().and_then(Path::parent) {
-        let path = dir.join("erd-audit.json");
-        if std::fs::symlink_metadata(&path).is_ok() {
-            refuse_symlink_components(&path).map_err(|_| {
-                ToolError::new(
-                    "symlink_refused",
-                    "erd-audit.json must not be or traverse a symlink",
-                )
-            })?;
-            let bytes = read_regular_file_bounded(&path, MAX_ERD_AUDIT_BYTES).map_err(|_| {
-                ToolError::new(
-                    "erd_audit_unreadable",
-                    "erd-audit.json must be a regular file of at most 256 KiB",
-                )
-            })?;
+    match erd_audit_source(connector) {
+        ErdSource::File(path) => {
+            let bytes = read_regular_file_bounded(&path, MAX_ERD_AUDIT_BYTES)
+                .map_err(|_| erd_unreadable())?;
             let audit: Value = serde_json::from_slice(&bytes).map_err(|_| {
                 ToolError::new("erd_audit_unreadable", "erd-audit.json is not valid JSON")
             })?;
@@ -236,14 +266,16 @@ fn erd_audit(
                 "audit": audit,
             }));
         }
+        ErdSource::Refused(e) => return Err(e),
+        ErdSource::Missing => {
+            return Err(ToolError::new(
+                "erd_audit_missing",
+                "no erd-audit.json beside the connector spec and no built-in ERD blueprint for its provider",
+            ));
+        }
+        ErdSource::Blueprint => {}
     }
     let provider = connector.provider.as_str();
-    if !list_erd_packs().contains(&provider) {
-        return Err(ToolError::new(
-            "erd_audit_missing",
-            "no erd-audit.json beside the connector spec and no built-in ERD blueprint for its provider",
-        ));
-    }
     let pack = generate_erd_pack(provider).map_err(|_| {
         ToolError::new(
             "erd_audit_missing",

@@ -964,11 +964,17 @@ fn scaffold_receipt(budget: &FrameBudget<'_>, full: Value) -> Value {
     if budget.fits(&receipt) {
         return receipt;
     }
+    minimal_scaffold_receipt(&full["name"], &full["template"], files.len())
+}
+
+/// The smallest success receipt `data_scaffold_source` can return; the last resort of
+/// [`scaffold_receipt`] and the shape preflighted before any file is written.
+fn minimal_scaffold_receipt(name: &Value, template: &Value, files_created: usize) -> Value {
     json!({
         "status": "drafted",
-        "connector": full["name"],
-        "template": full["template"],
-        "files_created": files.len(),
+        "connector": name,
+        "template": template,
+        "files_created": files_created,
     })
 }
 
@@ -1002,6 +1008,23 @@ fn data_scaffold_source(
         return Err(ToolError::new(
             "invalid_arguments",
             "template must be \"rest\", \"dlt\" or a built-in pack name (see data_list_packs)",
+        ));
+    }
+    // Preflight the smallest success receipt (with the widest possible file count) before
+    // writing anything: if even that cannot be delivered for this request id, no reply
+    // could report the drafted files, so refuse while the disk is still untouched.
+    if !budget.fits(&minimal_scaffold_receipt(
+        &json!(name),
+        &json!(template),
+        usize::MAX,
+    )) {
+        return Err(ToolError::new(
+            "response_too_large",
+            format!(
+                "a scaffold receipt would exceed max_response_bytes ({}) for this request id; \
+                 nothing was written",
+                budget.max
+            ),
         ));
     }
     let unsafe_root = || {
