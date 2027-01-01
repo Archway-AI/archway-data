@@ -3,66 +3,144 @@ use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+// Parse the subset emitted by the pack. Quoted filters can contain braces
+// ({{since}}), so scanning for opening braces alone overcounts selections.
+struct Selection<'a>(&'a str);
+
+impl<'a> Selection<'a> {
+    fn take(&mut self, token: &str) -> bool {
+        self.0 = self
+            .0
+            .trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        let Some(rest) = self.0.strip_prefix(token) else {
+            return false;
+        };
+        self.0 = rest;
+        true
+    }
+
+    fn word(&mut self) -> &'a str {
+        self.0 = self.0.trim_start();
+        let end = self
+            .0
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(self.0.len());
+        assert!(end > 0, "expected a name or literal at {}", self.0);
+        let (word, rest) = self.0.split_at(end);
+        self.0 = rest;
+        word
+    }
+
+    fn arguments(&mut self) -> (Option<u64>, Option<u64>) {
+        let (mut first, mut names) = (None, None);
+        if self.take("(") {
+            while !self.take(")") {
+                let arg = self.word();
+                assert!(self.take(":"));
+                self.0 = self.0.trim_start();
+                match arg {
+                    "first" => {
+                        let limit = self.word().parse().unwrap();
+                        assert!(limit > 0 && first.replace(limit).is_none());
+                    }
+                    "query" | "names" => {
+                        let mut values =
+                            serde_json::Deserializer::from_str(self.0).into_iter::<Value>();
+                        let value = values.next().unwrap().unwrap();
+                        self.0 = &self.0[values.byte_offset()..];
+                        if arg == "names" {
+                            let count = value.as_array().unwrap().len() as u64;
+                            assert!(count > 0 && names.replace(count).is_none());
+                        } else {
+                            assert!(value.is_string());
+                        }
+                    }
+                    "after" | "id" | "includeInactive" => {
+                        self.take("$");
+                        self.word();
+                    }
+                    _ => panic!("unpriced argument {arg}"),
+                }
+            }
+        }
+        (first, names)
+    }
+
+    fn cost(&mut self, first: Option<u64>) -> u64 {
+        let mut total = 0;
+        let mut nodes = false;
+        while !self.take("}") {
+            if self.take("...") {
+                assert!(self.take("on"));
+                self.word(); // An inline fragment adds no object of its own.
+                assert!(self.take("{"));
+                total += self.cost(None);
+                continue;
+            }
+            let mut field = self.word();
+            if self.take(":") {
+                field = self.word();
+            }
+            let (limit, names) = self.arguments();
+            if !self.take("{") {
+                assert!(limit.is_none() && names.is_none());
+                continue;
+            }
+            let nested = self.cost(limit);
+            total += match field {
+                "nodes" => {
+                    nodes = true;
+                    first.expect("nodes require a literal first") * (1 + nested)
+                }
+                "quantities" => names.unwrap() + nested,
+                _ if limit.is_some() => 2 + nested,
+                _ => 1 + nested, // Includes pageInfo once per connection.
+            };
+        }
+        assert_eq!(first.is_some(), nodes, "expected a nodes connection");
+        total
+    }
+}
+
+fn query_cost(query: &str) -> u64 {
+    let mut fields = Selection(query.split_once('{').unwrap().1);
+    let cost = fields.cost(None);
+    assert!(fields.0.trim().is_empty());
+    cost + 10 * u64::from(query.starts_with("mutation"))
+}
+
+#[test]
+fn shopify_cost_multiplies_nested_selections_but_not_page_info() {
+    let query = r#"{ items(first: 2) {
+        nodes { price { amount } levels(first: 3) {
+            nodes { quantities(names: ["available", "on_hand"]) { quantity } }
+            pageInfo { hasNextPage }
+        } }
+        pageInfo { endCursor }
+    } }"#;
+    // Each level costs 3. Each item costs 1 + 1 + (2 + 3 × 3 + 1).
+    assert_eq!(query_cost(query), 31);
+}
+
 #[test]
 fn shopify_graphql_queries_stay_within_900_points() {
     let pack = generate_erd_pack("shopify").unwrap();
+    let mut over_budget = Vec::new();
     for stream in &pack.spec.streams {
         let query = stream.body.as_ref().unwrap()["query"].as_str().unwrap();
-        // Parse the generated literal limits. A new connection needs its own cost estimate.
-        let mut limits = BTreeMap::new();
-        for call in query.split(')') {
-            let Some((prefix, args)) = call.split_once('(') else {
-                continue;
-            };
-            if let Some((_, limit)) = args.split_once("first:") {
-                let field = prefix.split_whitespace().last().unwrap();
-                let first: u64 = limit.split(',').next().unwrap().trim().parse().unwrap();
-                assert!(first > 0 && limits.insert(field, first).is_none());
-            }
+        let cost = query_cost(query);
+        println!("{}: {cost} points", stream.name);
+        if cost > 900 {
+            over_budget.push((&stream.name, cost));
         }
-        let mut connection = |field: &str, object_cost: u64| {
-            2 + limits
-                .remove(field)
-                .unwrap_or_else(|| panic!("missing first on {field}"))
-                * object_cost
-        };
-        // Offline budgets for these selections, not Shopify's live field overrides.
-        // Charge child connections per parent. Reserve 24 points per order for the
-        // customer, money sets, transactions and fulfillments, plus two per line.
-        let cost = match stream.name.as_str() {
-            "orders" => {
-                let lines = connection("lineItems", 2) + connection("shippingLines", 2);
-                connection("orders", 24 + lines)
-            }
-            "refunds" => 4 + connection("refundLineItems", 6) + connection("orderAdjustments", 5),
-            "customers" => connection("customers", 5),
-            "products" => {
-                let variants = connection("variants", 2);
-                connection("products", 1 + variants)
-            }
-            "locations" => connection("locations", 2),
-            "inventory_items" => {
-                let levels = connection("inventoryLevels", 3);
-                connection("inventoryItems", 2 + levels)
-            }
-            "collections" => connection("collections", 1),
-            "abandoned_checkouts" => connection("abandonedCheckouts", 10),
-            name => panic!("missing cost estimate for {name}"),
-        };
-        assert!(limits.is_empty(), "unpriced connections: {limits:?}");
-        println!("{}: {cost} estimated points", stream.name);
-        assert!(
-            cost <= 900,
-            "{} requests an estimated {cost} points",
-            stream.name
-        );
         if matches!(
             stream.name.as_str(),
-            "orders" | "products" | "inventory_items"
+            "orders" | "order_line_items" | "products" | "inventory_items"
         ) {
             assert_eq!(stream.max_pages, 10_000);
         }
     }
+    assert!(over_budget.is_empty(), "over 900 points: {over_budget:?}");
 
     // The bulk export runs asynchronously. Budget the submission and poll themselves.
     let bulk = generate_erd_pack("shopify_bulk").unwrap();
@@ -71,7 +149,7 @@ fn shopify_graphql_queries_stay_within_900_points() {
         for body in [&job.submit_body, &job.poll_body] {
             let query = body.as_ref().unwrap()["query"].as_str().unwrap();
             assert!(!query.contains("first:"));
-            let cost = 10 * usize::from(query.starts_with("mutation")) + query.matches('{').count();
+            let cost = query_cost(query);
             println!(
                 "{}: {cost} estimated points",
                 query.split_whitespace().next().unwrap()
