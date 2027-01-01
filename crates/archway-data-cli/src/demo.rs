@@ -55,7 +55,8 @@ fn private_dir(path: &Path) -> Result<(), CliError> {
 fn prepare(dir: &Path, force: bool) -> Result<PathBuf, CliError> {
     private_dir(dir)?;
     let root = dir.canonicalize().map_err(cli_error)?;
-    if !force && fs::read_dir(&root).map_err(cli_error)?.next().is_some() {
+    let non_empty = fs::read_dir(&root).map_err(cli_error)?.next().is_some();
+    if non_empty && !force {
         return Err(CliError::failure(
             "demo directory is not empty. Use --force to reset a previous demo",
         ));
@@ -64,8 +65,20 @@ fn prepare(dir: &Path, force: bool) -> Result<PathBuf, CliError> {
     // Never remove a user's existing project, even when --force targets the wrong directory.
     let marker = root.join(".archway-demo");
     refuse_symlink_components(&marker).map_err(cli_error)?;
-    let owned = marker.try_exists().map_err(cli_error)?
-        && read_regular_file_bounded(&marker, MARKER.len()).map_err(cli_error)? == MARKER;
+    let owned = match fs::symlink_metadata(&marker) {
+        Ok(meta) => {
+            meta.is_file()
+                && meta.len() == MARKER.len() as u64
+                && read_regular_file_bounded(&marker, MARKER.len()).map_err(cli_error)? == MARKER
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(cli_error(e)),
+    };
+    if non_empty && !owned {
+        return Err(CliError::failure(
+            "refusing to use --force on a non-empty directory without a valid .archway-demo marker",
+        ));
+    }
     for name in DIRS.into_iter().chain([MANIFEST]) {
         let path = root.join(name);
         refuse_symlink_components(&path).map_err(cli_error)?;
