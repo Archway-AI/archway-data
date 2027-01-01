@@ -41,6 +41,7 @@
 //!    included); otherwise the publish reports [`DestinationError::CommitUncertain`].
 //! 6. Delete this run's staging tables, conditional on their generation. Cleanup failures
 //!    after the commit are receipt warnings, never publish failures.
+//! 7. If requested, create the view dataset in the source location and run the view DDL.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -249,6 +250,8 @@ pub struct BigQueryCopyJob {
 pub trait BigQueryTransport: Send {
     /// Create the dataset if it does not exist.
     fn ensure_dataset(&mut self, project: &str, location: &str, dataset: &str) -> TResult<()>;
+    /// Run a standard SQL DDL job and wait for successful completion.
+    fn run_ddl_query(&mut self, project: &str, location: &str, sql: &str) -> TResult<()>;
     /// The job recorded under `job_id`, or `None` when no such job exists.
     fn job(
         &mut self,
@@ -1283,6 +1286,17 @@ impl BigQueryDestination {
         // Post-commit, best-effort cleanup: failures are warnings, not publish failures.
         let mut warnings = cleanup(transport, &project, &dataset, &owned);
         receipt.warnings.append(&mut warnings);
+        if let Some(views) = &req.compat_views {
+            transport
+                .ensure_dataset(&project, &location, &views.view_schema)
+                .map_err(tx_err("ensure_view_dataset"))?;
+            for sql in &views.statements {
+                transport
+                    .run_ddl_query(&project, &location, sql)
+                    .map_err(tx_err("apply_compat_views"))?;
+            }
+            receipt.compat_views_applied = views.view_count;
+        }
         finish_receipt(&mut receipt, &runs, &dataset, started);
         Ok(receipt)
     }
@@ -1401,6 +1415,7 @@ struct SimTable {
 #[derive(Debug, Default)]
 struct BqState {
     datasets: BTreeMap<String, String>,
+    ddl_queries: Vec<(String, String, String)>,
     tables: BTreeMap<(String, String), SimTable>,
     next_generation: u64,
     jobs: BTreeMap<String, BigQueryJobRecord>,
@@ -1560,6 +1575,11 @@ impl InMemoryBigQueryTransport {
         self.lock().datasets.clone()
     }
 
+    /// DDL jobs in submission order, as (project, location, SQL).
+    pub fn ddl_queries(&self) -> Vec<(String, String, String)> {
+        self.lock().ddl_queries.clone()
+    }
+
     /// Successful load jobs so far.
     pub fn jobs(&self) -> Vec<BigQueryLoadJob> {
         self.lock().load_jobs.clone()
@@ -1572,6 +1592,13 @@ impl InMemoryBigQueryTransport {
 }
 
 impl BigQueryTransport for InMemoryBigQueryTransport {
+    fn run_ddl_query(&mut self, project: &str, location: &str, sql: &str) -> TResult<()> {
+        self.lock()
+            .ddl_queries
+            .push((project.into(), location.into(), sql.into()));
+        Ok(())
+    }
+
     fn ensure_dataset(&mut self, _project: &str, location: &str, dataset: &str) -> TResult<()> {
         let mut s = self.lock();
         match s.datasets.get(dataset) {

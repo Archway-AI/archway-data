@@ -52,6 +52,7 @@ enum Scenario {
     LostCopy,
     RetryJobs,
     ReplaceStage,
+    DdlFailure,
 }
 
 #[derive(Default)]
@@ -63,6 +64,7 @@ struct Warehouse {
     tables: BTreeMap<String, Value>,
     uploads: Vec<Vec<u8>>,
     load_polls: usize,
+    ddl_polls: usize,
     deletes: usize,
     submissions: usize,
     change_before_delete: bool,
@@ -138,8 +140,15 @@ fn submit(mock: &mut Warehouse, mut job: Value, upload: Option<&[u8]>) -> Respon
     if mock.jobs.contains_key(&id) {
         return StatusCode::CONFLICT.into_response();
     }
-    assert_eq!(job["jobReference"]["location"], "US");
     assert_eq!(job["jobReference"]["projectId"], PROJECT);
+    if id.starts_with("archway_ddl_") {
+        assert_eq!(job["jobReference"]["location"], "europe-west1");
+        assert!(upload.is_none());
+        job["status"] = json!({"state":"PENDING"});
+        mock.jobs.insert(id, job.clone());
+        return Json(job).into_response();
+    }
+    assert_eq!(job["jobReference"]["location"], "US");
     let config = &job["configuration"];
     let labels = &config["labels"];
     for (k, v) in labels.as_object().unwrap() {
@@ -251,6 +260,21 @@ async fn route(
     };
     match (method, tail) {
         (Method::GET, ["jobs", id]) => {
+            if id.starts_with("archway_ddl_") {
+                assert_eq!(uri.query(), Some("location=europe-west1"));
+                mock.ddl_polls += 1;
+                let fail = mock.scenario == Scenario::DdlFailure;
+                let job = mock.jobs.get_mut(*id).unwrap();
+                job["status"] = match job["status"]["state"].as_str().unwrap() {
+                    "PENDING" => json!({"state":"RUNNING"}),
+                    "RUNNING" if fail => json!({"state":"DONE","errorResult":{
+                        "reason":"accessDenied","message":ROW
+                    }}),
+                    "RUNNING" => json!({"state":"DONE"}),
+                    _ => panic!("polled a completed DDL job"),
+                };
+                return Json(job.clone()).into_response();
+            }
             assert!(uri.query().unwrap().contains("location=US"));
             if id.starts_with("archway_load_") && mock.jobs.contains_key(*id) {
                 mock.load_polls += 1;
@@ -327,6 +351,30 @@ async fn server() -> (Shared, LiveBigQueryTransport) {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let transport = builder(&origin).build().unwrap();
     (state, transport)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ddl_uses_standard_sql_and_polls_regional_jobs_until_success_or_error() {
+    let (state, mut client) = server().await;
+    let sql = "CREATE OR REPLACE VIEW `synthetic-proj.shop_fivetran.orders` AS SELECT ';' AS id";
+    client.run_ddl_query(PROJECT, "europe-west1", sql).unwrap();
+    state.lock().unwrap().scenario = Scenario::DdlFailure;
+    let error = client
+        .run_ddl_query(PROJECT, "europe-west1", sql)
+        .unwrap_err();
+    assert_eq!(error.code, TransportErrorCode::PermissionDenied);
+    assert!(!error.to_string().contains(ROW));
+
+    let mock = state.lock().unwrap();
+    assert_eq!(mock.submissions, 2);
+    assert_eq!(mock.ddl_polls, 4);
+    assert_eq!(mock.jobs.len(), 2);
+    for job in mock.jobs.values() {
+        assert_eq!(
+            job["configuration"],
+            json!({"query":{"query":sql,"useLegacySql":false}})
+        );
+    }
 }
 
 async fn publish(scenario: Scenario) {

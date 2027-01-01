@@ -12,10 +12,11 @@ use archway_data_destinations::postgres::{
     plan_columns, plan_staging_ddl, plan_swap, validate_postgres_dsn,
 };
 use archway_data_destinations::{
-    BigQueryDestination, DestinationBackend, DestinationCapability, DestinationError,
-    DestinationPublishRequest, DestinationRouter, InMemoryBigQueryTransport,
-    InMemoryPostgresTransport, PostgresDestination, PostgresTableNames, TransportErrorCode,
-    TransportFailure, WriteDisposition, WriteMode, inspect_source,
+    BigQueryDestination, CompatViewsPlan, DestinationBackend, DestinationCapability,
+    DestinationError, DestinationPublishReceipt, DestinationPublishRequest, DestinationRouter,
+    InMemoryBigQueryTransport, InMemoryPostgresTransport, InMemorySnowflakeTransport,
+    PostgresDestination, PostgresOp, PostgresTableNames, TransportErrorCode, TransportFailure,
+    WriteDisposition, WriteMode, inspect_source,
 };
 use archway_data_manifest::DestinationSpec;
 use common::{scratch, shop_db};
@@ -1655,4 +1656,146 @@ fn bigquery_lost_ack_with_mismatched_journal_fingerprint_fails_closed() {
         "{err}"
     );
     assert_eq!(bq.copy_jobs().len(), copies);
+}
+
+fn publish_with_views(
+    dest: &mut impl DestinationBackend,
+    source: &std::path::Path,
+    plan: CompatViewsPlan,
+) {
+    let req = DestinationPublishRequest::new("shop", source);
+    assert!(req.compat_views.is_none());
+    let published = dest
+        .publish(&req.clone().with_compat_views(Some(plan.clone())))
+        .unwrap();
+    assert_eq!(published.compat_views_applied, plan.view_count);
+    assert_eq!(published.tables_published, ["line_items", "orders"]);
+    assert_eq!(published.rows_exported, 10);
+    assert_eq!(published.checksums.len(), 2);
+    let json = serde_json::to_value(&published).unwrap();
+    assert_eq!(json["compat_views_applied"], plan.view_count);
+    assert_eq!(json["schema"], "archway.destination-publish/1");
+    assert_eq!(
+        serde_json::from_value::<DestinationPublishReceipt>(json).unwrap(),
+        published
+    );
+
+    // A changed plan must not invalidate the table journal or rerun DDL.
+    for replay in [req.clone(), req.with_compat_views(Some(plan))] {
+        let receipt = dest.publish(&replay).unwrap();
+        assert!(receipt.replayed);
+        assert_eq!(receipt.tables_published, published.tables_published);
+        assert_eq!(receipt.rows_exported, published.rows_exported);
+        // Snowflake reports bytes uploaded this time. The other journals
+        // retain the byte count of the original publish.
+        let expected_bytes = if dest.kind() == "snowflake" {
+            0
+        } else {
+            published.bytes_written
+        };
+        assert_eq!(receipt.bytes_written, expected_bytes);
+        assert_eq!(receipt.checksums, published.checksums);
+        assert_eq!(receipt.compat_views_applied, 0);
+        let old = serde_json::to_value(&receipt).unwrap();
+        assert!(old.get("compat_views_applied").is_none());
+        assert_eq!(
+            serde_json::from_value::<DestinationPublishReceipt>(old).unwrap(),
+            receipt
+        );
+    }
+}
+
+#[test]
+fn postgres_commits_schema_and_view_ddl_separately_from_tables() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let pg = InMemoryPostgresTransport::new();
+    let mut dest = DestinationRouter::new(env1(PG_ENV, &pg_dsn()))
+        .with_postgres_transport(Box::new(pg.clone()))
+        .route(&pg_spec("Analytics"))
+        .unwrap();
+    let plan = CompatViewsPlan {
+        view_schema: "shop_fivetran".into(),
+        schema_ddl: "CREATE SCHEMA IF NOT EXISTS shop_fivetran".into(),
+        statements: vec![
+            "DROP VIEW IF EXISTS shop_fivetran.orders".into(),
+            "CREATE VIEW shop_fivetran.orders AS SELECT order_id FROM analytics_shop.orders".into(),
+        ],
+        view_count: 1,
+    };
+    publish_with_views(&mut dest, &source, plan.clone());
+    let ddl = pg.committed_compat_views();
+    assert_eq!(
+        ddl.iter().map(|s| &s.sql).collect::<Vec<_>>(),
+        [&plan.schema_ddl, &plan.statements[0], &plan.statements[1]]
+    );
+    for stmt in ddl {
+        assert_eq!(
+            stmt.op,
+            PostgresOp::ApplyCompatViews {
+                schema: "shop_fivetran".into(),
+                count: 1
+            }
+        );
+    }
+    assert!(!pg.in_transaction());
+}
+
+#[test]
+fn bigquery_creates_regional_dataset_and_runs_only_view_queries() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let bq = InMemoryBigQueryTransport::new();
+    let mut dest = bq_dest(&s, &bq);
+    let statements: Vec<_> = ["orders", "line_items"].into_iter().map(|t| format!(
+        "CREATE OR REPLACE VIEW `synthetic-proj.shop_fivetran.{t}` AS SELECT order_id FROM `synthetic-proj.shop.{t}`"
+    )).collect();
+    let plan = CompatViewsPlan {
+        view_schema: "shop_fivetran".into(),
+        schema_ddl: "CREATE SCHEMA IF NOT EXISTS `synthetic-proj.shop_fivetran`".into(),
+        statements: statements.clone(),
+        view_count: 2,
+    };
+    publish_with_views(&mut dest, &source, plan);
+    assert_eq!(bq.datasets()["shop_fivetran"], "us-central1");
+    assert_eq!(
+        bq.ddl_queries(),
+        statements
+            .into_iter()
+            .map(|sql| ("synthetic-proj".into(), "us-central1".into(), sql))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn snowflake_applies_schema_then_view_after_commit() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let snow = InMemorySnowflakeTransport::new();
+    let config = serde_json::from_value(serde_json::json!({
+        "account":"org-account","warehouse":"WH","database":"DATA","schema":"STAGE",
+        "user_env":"SF_USER","oauth_token_env":"SF_BEARER"
+    }))
+    .unwrap();
+    let mut dest = DestinationRouter::new(BTreeMap::from([
+        ("SF_USER".into(), "publisher".into()),
+        ("SF_BEARER".into(), "synthetic".into()),
+    ]))
+    .with_snowflake_transport(Box::new(snow.clone()))
+    .route(&DestinationSpec::Snowflake(config))
+    .unwrap();
+    let plan = CompatViewsPlan {
+        view_schema: "shop_fivetran".into(),
+        schema_ddl: r#"CREATE SCHEMA IF NOT EXISTS "DATA"."shop_fivetran""#.into(),
+        statements: vec![r#"CREATE OR REPLACE VIEW "DATA"."shop_fivetran"."orders" AS SELECT "order_id" FROM "DATA"."STAGE"."orders""#.into()],
+        view_count: 1,
+    };
+    publish_with_views(&mut dest, &source, plan.clone());
+    assert_eq!(
+        snow.compat_view_statements(),
+        [plan.schema_ddl, plan.statements[0].clone()]
+    );
 }

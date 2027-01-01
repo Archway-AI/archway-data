@@ -44,6 +44,7 @@ enum Operation<'a> {
         stages: &'a [Stage<'a>],
         mode: WriteMode,
     },
+    CompatView,
     Cleanup(&'a str),
 }
 
@@ -421,6 +422,14 @@ impl SnowflakeDestination {
                 }
             }
             load?;
+            if let Some(plan) = &req.compat_views {
+                for sql in std::iter::once(&plan.schema_ddl).chain(&plan.statements) {
+                    client
+                        .execute(SnowflakeStatement::new(sql, Operation::CompatView))
+                        .map_err(transport("apply_compat_views"))?;
+                }
+                receipt.compat_views_applied = plan.view_count;
+            }
         }
         for stage in stages {
             let table = stage.table;
@@ -472,6 +481,7 @@ struct Memory {
     journal: BTreeMap<String, String>,
     stages: BTreeMap<String, u64>,
     tables: BTreeMap<String, u64>,
+    compat_view_statements: Vec<String>,
     batches: usize,
     fail_next: Option<TransportError>,
 }
@@ -484,6 +494,10 @@ impl InMemorySnowflakeTransport {
     }
     pub fn tables(&self) -> BTreeMap<String, u64> {
         self.0.lock().unwrap().tables.clone()
+    }
+    /// Schema and view DDL in execution order.
+    pub fn compat_view_statements(&self) -> Vec<String> {
+        self.0.lock().unwrap().compat_view_statements.clone()
     }
     pub fn batches(&self) -> usize {
         self.0.lock().unwrap().batches
@@ -530,6 +544,7 @@ impl SnowflakeTransport for InMemorySnowflakeTransport {
                     state.journal.insert(journal_key.into(), fingerprint.into());
                 }
             }
+            Operation::CompatView => state.compat_view_statements.push(statement.sql.into()),
             Operation::Cleanup(name) => {
                 state.stages.remove(name);
             }

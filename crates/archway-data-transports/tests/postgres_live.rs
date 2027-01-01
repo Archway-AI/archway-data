@@ -1,8 +1,8 @@
-//! A loopback PostgreSQL v3 peer. Exercise the driver's actual startup,
-//! simple-query, prepared COPY, transaction, and error-response paths.
+//! A loopback PostgreSQL v3 peer exercises the driver. The ignored compatibility
+//! test uses a real local server to check view dependencies across table swaps.
 use archway_data_destinations::{
-    DestinationBackend, DestinationPublishRequest, PostgresDestination, PostgresTransport,
-    RowBatch, TransportErrorCode as Code,
+    CompatViewsPlan, DestinationBackend, DestinationPublishRequest, PostgresDestination,
+    PostgresTransport, RowBatch, TransportErrorCode as Code,
 };
 use archway_data_manifest::DestinationSpec;
 use archway_data_transports::{LivePostgresTransport, PostgresLiveConfig};
@@ -317,6 +317,67 @@ fn publish_replay_and_rollback() {
     assert_eq!(peer.commits, 1);
     assert_eq!(peer.rollbacks, 2);
     assert_eq!(peer.copies, vec![format!("\"{ROW}\"\n").into_bytes(); 2]);
+}
+
+#[tokio::test]
+#[ignore = "requires ARCHWAY_COMPAT_TEST_PORT for an isolated local PostgreSQL server"]
+async fn postgres_compat_views_survive_replacement() {
+    let port: u16 = std::env::var("ARCHWAY_COMPAT_TEST_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let dsn = format!("postgresql://lease_test@127.0.0.1:{port}/postgres?sslmode=disable");
+    let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let transport = LivePostgresTransport::connect(&dsn, Default::default()).unwrap();
+    let spec = DestinationSpec::Postgres {
+        dsn_env: "PG_DSN".into(),
+        schema_prefix: "raw".into(),
+    };
+    let mut dest = PostgresDestination::from_spec(
+        &spec,
+        &BTreeMap::from([("PG_DSN".into(), dsn)]),
+        Some(Box::new(transport)),
+    )
+    .unwrap();
+    let provider = format!("shop_{}", rand::random::<u64>());
+    let source = dest.target_schema(&provider).unwrap();
+    let schema = format!("{provider}_fivetran");
+    let view = format!(r#""{schema}"."order""#);
+    let plan = CompatViewsPlan {
+        view_schema: schema.clone(),
+        schema_ddl: format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#),
+        statements: vec![
+            format!("DROP VIEW IF EXISTS {view}"),
+            format!(
+                r#"CREATE VIEW {view} AS SELECT "_archway_extracted_at" AS "_fivetran_synced", "id" FROM "{source}"."orders""#
+            ),
+        ],
+        view_count: 1,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("source.duckdb");
+    for id in [1_i64, 2] {
+        duckdb::Connection::open(&path).unwrap().execute_batch(&format!(
+            "CREATE OR REPLACE TABLE orders AS SELECT {id}::BIGINT AS id, 'batch' AS _archway_extracted_at"
+        )).unwrap();
+        let req =
+            DestinationPublishRequest::new(&provider, &path).with_compat_views(Some(plan.clone()));
+        let receipt = dest.publish(&req).unwrap();
+        assert_eq!(receipt.compat_views_applied, 1);
+        assert_eq!(receipt.tables_published, ["orders"]);
+        let row = client
+            .query_one(&format!("SELECT id, _fivetran_synced FROM {view}"), &[])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i64>(0), id);
+        assert_eq!(row.get::<_, &str>(1), "batch");
+    }
+    client.batch_execute(&format!(
+        "DROP VIEW {view}; DROP SCHEMA {schema}; DROP TABLE {source}.orders, {source}._archway_publish_journal; DROP SCHEMA {source}"
+    )).await.unwrap();
 }
 
 #[test]

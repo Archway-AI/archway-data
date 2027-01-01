@@ -108,6 +108,16 @@ pub enum DestinationCapability {
 
 pub use archway_data_manifest::PublishWriteMode as WriteMode;
 
+/// Trusted, dialect-specific DDL compiled by the caller. The table journal and
+/// the request fingerprint cover table data only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompatViewsPlan {
+    pub view_schema: String,
+    pub schema_ddl: String,
+    pub statements: Vec<String>,
+    pub view_count: usize,
+}
+
 /// What to publish: tables from one connector's verified source DuckDB file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DestinationPublishRequest {
@@ -121,6 +131,8 @@ pub struct DestinationPublishRequest {
     pub tables: Option<Vec<String>>,
     /// Replace or append.
     pub write_mode: WriteMode,
+    /// Optional compatibility views to create after a fresh table commit.
+    pub compat_views: Option<CompatViewsPlan>,
     /// Durable publish / idempotency id (`[A-Za-z0-9_-]{1,64}`). [`Self::new`] generates a
     /// UUIDv4; retrying the *same* request (or one built with the same
     /// [`Self::with_publish_id`]) lets Postgres / BigQuery skip work already committed.
@@ -171,6 +183,7 @@ impl DestinationPublishRequest {
             source_schema: "main".into(),
             tables: None,
             write_mode: WriteMode::Replace,
+            compat_views: None,
             after_snapshot_hook: SnapshotHook::default(),
         }
     }
@@ -179,6 +192,12 @@ impl DestinationPublishRequest {
     #[must_use]
     pub fn with_publish_id(mut self, publish_id: impl Into<String>) -> Self {
         self.publish_id = publish_id.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_compat_views(mut self, plan: Option<CompatViewsPlan>) -> Self {
+        self.compat_views = plan;
         self
     }
 
@@ -227,12 +246,49 @@ impl DestinationPublishRequest {
     }
 }
 
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+/// Flatten optional receipt fields so external backends can still construct a
+/// receipt with `schema: DESTINATION_PUBLISH_SCHEMA.into()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishReceiptHeader {
+    schema: String,
+    /// Views created by this invocation, excluding schema and DROP statements.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub compat_views_applied: usize,
+}
+
+impl From<&str> for PublishReceiptHeader {
+    fn from(schema: &str) -> Self {
+        Self {
+            schema: schema.into(),
+            compat_views_applied: 0,
+        }
+    }
+}
+
+impl PartialEq<&str> for PublishReceiptHeader {
+    fn eq(&self, other: &&str) -> bool {
+        self.schema == *other
+    }
+}
+
+impl std::ops::Deref for PublishReceiptHeader {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.schema
+    }
+}
+
 /// `archway.destination-publish/1` receipt. Contains names, counts, paths and checksums
 /// only: never secrets or row data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DestinationPublishReceipt {
     /// Always [`DESTINATION_PUBLISH_SCHEMA`].
-    pub schema: String,
+    #[serde(flatten)]
+    pub schema: PublishReceiptHeader,
     /// Backend identifier from [`DestinationBackend::kind`].
     pub destination_kind: String,
     /// Connector name.
@@ -267,6 +323,19 @@ pub struct DestinationPublishReceipt {
     /// Non-fatal issues after the commit point (e.g. best-effort staging cleanup failures).
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+impl std::ops::Deref for DestinationPublishReceipt {
+    type Target = PublishReceiptHeader;
+    fn deref(&self) -> &Self::Target {
+        &self.schema
+    }
+}
+
+impl std::ops::DerefMut for DestinationPublishReceipt {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.schema
+    }
 }
 
 impl DestinationPublishReceipt {
