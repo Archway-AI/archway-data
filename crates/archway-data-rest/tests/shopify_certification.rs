@@ -1002,14 +1002,13 @@ fn signed_refund_adjustments_reconcile_without_changing_merchandise_sales() {
         ),
         ["r6|0.0000|-5.0000|-5.0000", "r7|0.0000|-1.2500|-1.2500"]
     );
-    assert_eq!(
-        strings(
-            &db,
-            "SELECT count(*) FROM fct_shopify_financial_events
-             WHERE event_type = 'refund' AND total_sales = -refunds"
-        ),
-        ["7"]
+    let differences = strings(
+        &db,
+        "SELECT r.id FROM src_shopify.refunds r
+         LEFT JOIN fct_shopify_financial_events e ON e.refund_id = r.id
+         WHERE e.total_sales IS DISTINCT FROM -r.total_refunded",
     );
+    assert!(differences.is_empty(), "{differences:?}");
 }
 
 #[test]
@@ -1031,5 +1030,23 @@ fn only_non_refunded_quantity_changes_create_edit_events() {
              FROM fct_shopify_financial_events WHERE event_type = 'order_edit'"
         ),
         ["4|-80.0000|-80.0000|-80.0000|true"]
+    );
+
+    db.execute_batch(
+        "UPDATE src_shopify.order_line_items SET current_quantity = 0 WHERE id IN ('c', 'e', 'f')",
+    )
+    .unwrap();
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT concat_ws('|', order_id, order_edit_adjustment, gift_card_sales, taxes, total_sales)
+             FROM fct_shopify_financial_events
+             WHERE event_type = 'order_edit' AND order_id IN (3, 5, 6) ORDER BY order_id"
+        ),
+        [
+            "3|0.0000|-50.0000|0.0000|0.0000",
+            "5|-50.0000|0.0000|-6.0000|-56.0000",
+            "6|-22.5000|0.0000|0.0000|-22.5000"
+        ]
     );
 }

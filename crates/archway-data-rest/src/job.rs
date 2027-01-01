@@ -25,8 +25,11 @@ struct Counts {
 const MISMATCH: crate::RestError = Response("bulk object count mismatch");
 
 impl Counts {
-    fn parse(status: &Value, status_path: &str) -> Result<Self> {
-        let parent = status_path.rsplit_once('.').map_or("", |(path, _)| path);
+    fn parse(status: &Value, job: &AsyncJobSpec) -> Result<Self> {
+        let parent = job
+            .status_path
+            .rsplit_once('.')
+            .map_or("", |(path, _)| path);
         let node = field(status, parent, true).ok_or(MISMATCH)?;
         let count = |name: &str| {
             node.get(name)
@@ -38,8 +41,23 @@ impl Counts {
                 })
                 .transpose()
         };
+        let objects = count("objectCount")?;
+        let query = job
+            .poll_body
+            .as_ref()
+            .and_then(|body| body["query"].as_str())
+            .unwrap_or_default();
+        if objects.is_none()
+            && (job.job_id_path == "data.bulkOperationRunQuery.bulkOperation.id"
+                || query.contains("BulkOperation"))
+            && query
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|name| matches!(name, "objectCount" | "rootObjectCount"))
+        {
+            return Err(MISMATCH);
+        }
         Ok(Self {
-            objects: count("objectCount")?,
+            objects,
             roots: count("rootObjectCount")?,
         })
     }
@@ -205,7 +223,7 @@ impl Job<'_> {
             }
             if job.done_values.contains(&state) {
                 let counts = if job.format == AsyncDownloadFormat::Ndjson {
-                    Counts::parse(&status, &job.status_path)?
+                    Counts::parse(&status, job)?
                 } else {
                     Counts::default()
                 };

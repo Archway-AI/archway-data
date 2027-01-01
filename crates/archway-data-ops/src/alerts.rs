@@ -228,12 +228,13 @@ pub fn write_sync_receipt(
     })
 }
 
-/// The five incident kinds.
+/// Supported incident kinds.
 pub const INCIDENT_KINDS: &[&str] = &[
     "sync_failure",
     "backfill_failure",
     "post_transform_failure",
     "parity_mismatch",
+    "parity_unverified",
     "reconcile_error",
 ];
 
@@ -419,15 +420,16 @@ impl AlertManager {
                     None => grouped.push((name.to_string(), vec![check])),
                 }
             }
+            fn status_of(check: &Value) -> &str {
+                match check.get("status").and_then(Value::as_str) {
+                    Some("unverified_empty") => "unverified",
+                    other => other.unwrap_or_default(),
+                }
+            }
             for (name, checks) in grouped {
-                let status_of = |c: &Value| {
-                    c.get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string()
-                };
                 for (status, kind) in [
                     ("mismatch", "parity_mismatch"),
+                    ("unverified", "parity_unverified"),
                     ("error", "reconcile_error"),
                 ] {
                     let reasons: std::collections::BTreeSet<String> = checks

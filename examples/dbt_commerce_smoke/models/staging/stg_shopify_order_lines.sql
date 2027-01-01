@@ -5,6 +5,8 @@ select
     l.order_id,
     l.price,
     l.quantity,
+    l.current_quantity,
+    l.current_quantity - l.quantity as edited_quantity_delta,
     coalesce(l.gift_card, false) as is_gift_card,
     coalesce((
         select sum(cast(json_extract_string(d.value, '$.allocatedAmountSet.shopMoney.amount') as decimal(18,4)))

@@ -7,6 +7,7 @@ select
     e.currency,
     sum(e.gross_sales) as gross_sales,
     sum(e.discounts) as discounts,
+    sum(e.order_edit_adjustment) as order_edit_adjustment,
     cast(sum(e.gross_sales - e.discounts) as decimal(18,4)) as subtotal_price,
     sum(e.gift_card_sales) as gift_card_sales,
     sum(e.gift_card_returns) as gift_card_returns,

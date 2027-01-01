@@ -3,6 +3,7 @@
 select
     id,
     created_at,
+    updated_at,
     coalesce(processed_at, created_at) as processed_at,
     coalesce(test, false) as test,
     currency,

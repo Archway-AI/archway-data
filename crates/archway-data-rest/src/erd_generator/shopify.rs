@@ -167,7 +167,8 @@ const ORDER_FIELDS: &str = "
 
 const LINE_FIELDS: &str = "
     id product { legacyResourceId } variant { legacyResourceId } sku title variantTitle vendor name
-    quantity originalUnitPriceSet { shopMoney { amount } } totalDiscountSet { shopMoney { amount } }
+    quantity currentQuantity
+    originalUnitPriceSet { shopMoney { amount } } totalDiscountSet { shopMoney { amount } }
     taxable requiresShipping isGiftCard unfulfilledQuantity fulfillmentStatus
     discountAllocations { allocatedAmountSet { shopMoney { amount currencyCode } } discountApplication { index } }
     taxLines { title rate priceSet { shopMoney { amount } } }";
@@ -263,6 +264,7 @@ fn order_line() -> EntityBlueprint {
             ("vendor", "vendor", Varchar),
             ("name", "name", Varchar),
             ("quantity", "quantity", Bigint),
+            ("currentQuantity", "current_quantity", Bigint),
             ("originalUnitPriceSet.shopMoney.amount", "price", Decimal),
             (
                 "totalDiscountSet.shopMoney.amount",
@@ -305,7 +307,8 @@ fn line_fixture() -> Value {
     json!({
         "id":"gid://shopify/LineItem/102","product":{"legacyResourceId":"301"},
         "variant":{"legacyResourceId":"302"},"sku":"A","title":"Sample","variantTitle":"Small",
-        "vendor":"Demo","name":"Sample - Small","quantity":5,"originalUnitPriceSet":money("22.075"),
+        "vendor":"Demo","name":"Sample - Small","quantity":5,"currentQuantity":4,
+        "originalUnitPriceSet":money("22.075"),
         "totalDiscountSet":money("10.125"),"taxable":true,"requiresShipping":true,
         "discountAllocations":[{"discountApplication":{"index":0},
             "allocatedAmountSet":{"shopMoney":{"amount":"10.125","currencyCode":"USD"}}}],

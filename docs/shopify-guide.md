@@ -62,7 +62,7 @@ Each child stream can visit 10,000 distinct parents and fetch 10,000 pages per s
 
 The [NDJSON reader](../crates/archway-data-rest/src/job/ndjson.rs) spools the bounded download to a temporary file. It resolves `__parentId` after reading all records. Children may arrive first or interleave across orders. Ambiguous parents, missing parents, and cycles fail the job.
 
-Before applying a root limit, the reader checks all nonblank records against `objectCount` and all roots against `rootObjectCount` when present. A mismatch fails with `bulk object count mismatch`. A null download URL requires an explicit zero `objectCount` and no conflicting root count. These counts verify delivery of the export. They cannot detect orders the app lacks permission to read.
+The Shopify Bulk poll must return `objectCount`. Before applying a root limit, the reader checks all nonblank records against `objectCount` and all roots against `rootObjectCount` when present. A mismatch fails with `bulk object count mismatch`. A null download URL requires an explicit zero `objectCount` and no conflicting root count. These counts verify delivery of the export. They cannot detect orders the app lacks permission to read.
 
 The bulk database contains typed `orders`, `order_line_items`, `order_shipping_lines`, `transactions`, `refunds`, `order_line_refunds`, `order_adjustments`, and `refund_shipping_lines` tables under `src_shopify_bulk`. Inline transactions and refunds belong to the order record. Shopify [restricts connections inside lists](https://community.shopify.dev/t/can-i-perform-bulk-operation-query-to-refund-line-items/27907). The job therefore pages through the three refund collections with the authenticated [refund query](https://shopify.dev/docs/api/admin-graphql/2026-10/queries/refund). Allow at least one extra request per refund. Those requests are separate from the download counts. The bulk sync installs the order and order line compatibility views. Use the generated `compat_views.sql` for all bulk views.
 
@@ -74,8 +74,12 @@ Use the same variable when compiling the native DAG. The [commerce example](../e
 uses shop money and excludes test orders and their refunds.
 
 * `fct_shopify_financial_events` records a sale on the order's processing date and a return on the refund's processing date. Each uses its own creation timestamp if the processing timestamp is missing.
-* `mart_shopify_orders` shows the lifetime balance per order. It reflects the latest order lines after an edit. The source does not preserve a separate history of edit timestamps.
+* `mart_shopify_orders` shows the lifetime balance per order, including edits and returns.
 * `fct_daily_commerce` groups events by date and currency. The example's ad spend and other marketing metrics are USD only.
+
+The sale uses the original ordered `quantity`. The staging model keeps Shopify's [currentQuantity](https://shopify.dev/docs/api/admin-graphql/latest/objects/LineItem#field-LineItem.fields.currentQuantity) as `current_quantity` and calculates `edited_quantity_delta` as `current_quantity - quantity`. Shopify excludes both refunded and removed units from the current quantity. The model accounts for units already recorded in refund lines before it prices a merchandise edit. This prevents a second deduction for the same return.
+
+The `order_edit` event reports the remaining quantity change at the original unit price. It prorates line discounts and taxes by quantity. The signed `order_edit_adjustment` changes net sales. Total sales also include the tax change. Gift card edits change `gift_card_sales` separately. The event uses the order's latest `updated_at` as an estimate. Later updates can move that date. To split multiple edits by their exact timestamps, use Shopify [SalesAgreement](https://shopify.dev/docs/api/admin-graphql/latest/interfaces/SalesAgreement) records and their `happenedAt` values.
 
 A USD 100 sale on January 31 and a USD 40 return on February 2 produce January net sales of USD 100 and February net sales of USD -40. The order's lifetime balance is USD 60. Group monthly results by currency.
 
@@ -88,13 +92,17 @@ ORDER BY event_month, currency;
 
 Gross merchandise sales exclude gift cards. The model subtracts allocated discounts and merchandise returns. For tax-inclusive prices it removes embedded tax once. Shipping refunds and tax refunds affect total sales separately. A refund without a breakdown affects the refund total only.
 
-Shopify exposes [OrderAdjustment.reason](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/OrderAdjustment). The raw table preserves this nullable value. The compatibility view derives `kind` from exact codes. The model keeps discrepancies and unknown adjustments separate from merchandise. It uses the dedicated shipping refund lines and accepts explicit `shipping_refund`, `tax_refund`, `restocking_fee`, and `return_fee` codes in imported data. A retained fee has a negative signed refund amount. Check the signs on imports before combining them with Shopify data.
+Shopify exposes [OrderAdjustment.reason](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/OrderAdjustment). The raw table preserves this nullable value. The compatibility view derives `kind` from exact codes. The model adds signed `refund_discrepancy` and `other_adjustments` to total sales. They leave merchandise net sales unchanged. For example, a standalone discrepancy of -5.00 reduces total sales by 5.00.
+
+The model uses the dedicated shipping refund lines and accepts explicit `shipping_refund`, `tax_refund`, `restocking_fee`, and `return_fee` codes in imported data. A retained fee has a negative signed refund amount. Check the signs on imports before combining them with Shopify data.
 
 ## Check extraction and reconcile sales
 
 A new Shopify project includes three checks. Each receipt lists the category and the source of the reference. The two `internal_consistency` checks compare line totals and the remaining order subtotal on Shopify's original subtotal basis. The net check includes signed fee adjustments from the refund snapshot. A snapshot with more than 100 adjustments triggers an error. Use the paginated adjustment table to investigate it.
 
-The `extraction_completeness` check requires every order to have lines. Matching local counts cannot detect an order missing from both tables. To supply an independent reference, run this read-only [ordersCount query](https://shopify.dev/docs/api/admin-graphql/2026-10/queries/ordersCount) against the same store and snapshot. For a partial sync, apply the same time window and filters as the extract.
+The `extraction_completeness` check requires every order to have lines. Matching local counts cannot detect an order missing from both tables. To supply an independent reference, run this read-only [ordersCount query](https://shopify.dev/docs/api/admin-graphql/2026-10/queries/ordersCount) against the same store and snapshot.
+
+The generated check counts the entire local orders table. If that table contains one window, use the same window and filters for `SHOPIFY_ORDERS_COUNT`. If several syncs have merged into the table, count distinct orders across the full coverage of the table. A count for the latest window alone can give a false mismatch. To check only one window, restrict both the local query and the Shopify query to that window.
 
 ```graphql
 query OrderCoverage {
