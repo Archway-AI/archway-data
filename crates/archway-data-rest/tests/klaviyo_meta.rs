@@ -112,6 +112,7 @@ async fn klaviyo_reads_all_campaigns_and_resumes_each_cursor_with_lookback() {
     let matches: i64 = db
         .query_row(
             "SELECT count(*) FROM klaviyo_fivetran.event e
+         JOIN src_klaviyo.events raw ON raw.id = e.id
          JOIN klaviyo_fivetran.person p ON e.person_id = p.id
          JOIN klaviyo_fivetran.metric m ON e.metric_id = m.id
          JOIN klaviyo_fivetran.campaign c ON e.campaign_id = c.id
@@ -125,7 +126,9 @@ async fn klaviyo_reads_all_campaigns_and_resumes_each_cursor_with_lookback() {
            AND c.updated = TIMESTAMPTZ '2025-01-02 08:00:00+00' AND c.created < c.updated
            AND typeof(c.send_settings) = 'JSON' AND (c.send_settings->>'is_smart_sending') = 'true'
            AND typeof(c.archived) = 'BOOLEAN' AND typeof(e.datetime) = 'TIMESTAMP WITH TIME ZONE'
-           AND typeof(e.timestamp) = 'BIGINT' AND typeof(e.event_properties) = 'JSON'
+           AND typeof(raw.timestamp) = 'BIGINT' AND raw.timestamp = 1735862400
+           AND typeof(e.timestamp) = 'TIMESTAMP WITH TIME ZONE' AND epoch(e.timestamp) = raw.timestamp
+           AND typeof(e.event_properties) = 'JSON'
            AND typeof(e.property_value) = 'DECIMAL(18,4)' AND e.property_value = 42.75",
             [],
             |r| r.get(0),
