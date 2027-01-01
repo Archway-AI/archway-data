@@ -429,13 +429,27 @@ fn list_packs_reports_builtin_packs_bundles_and_compat_views() {
     let s = fx.server();
     let v = call_ok(&s, "data_list_packs", json!({}));
     let packs = v["packs"].as_array().unwrap();
-    assert!(packs.len() >= 21, "{}", packs.len());
+    assert_eq!(packs.len(), 26);
     assert_eq!(v["pack_count"].as_u64().unwrap() as usize, packs.len());
     let mut names: Vec<&str> = packs.iter().map(|p| p["name"].as_str().unwrap()).collect();
     names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), packs.len());
-    let pack = |name: &str| packs.iter().find(|p| p["name"] == name).unwrap().clone();
+    let pack = |name: &str| packs.iter().find(|p| p["name"] == name).unwrap();
+    for (name, certification) in [
+        ("shopify", "upstream_dbt_ci"),
+        ("stripe", "upstream_dbt_ci"),
+        ("klaviyo", "upstream_dbt_ci"),
+        ("meta_ads", "offline_typed"),
+        ("hubspot", "offline_raw"),
+        ("gorgias", "preview"),
+        ("shipbob", "preview"),
+        ("loop_returns", "preview"),
+        ("google_search_console", "preview"),
+        ("postscript", "preview"),
+    ] {
+        assert_eq!(pack(name)["certification"], certification, "{name}");
+    }
     let stripe = pack("stripe");
     assert_eq!(stripe["erd_generated"], true);
     assert_eq!(stripe["compat_views"], true);

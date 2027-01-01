@@ -1,6 +1,6 @@
 # Fivetran-informed REST packs
 
-Each pack compiles a published Fivetran entity relationship diagram (ERD) into a bounded set of Archway tables. The generator builds sources for `archway.rest-source/2`. The existing `hubspot`, `github`, `linear`, `tiktok_ads`, and `posthog` packs use `archway.rest-source/1` and share the same registry. `list_erd_packs()` returns only the 16 ERD packs.
+Archway Data has 26 native packs. `list_erd_packs()` returns the 21 v2 ERD packs. Each compiles a Fivetran schema or a provider API contract into typed tables under `archway.rest-source/2`. The 5 v1 raw packs use `archway.rest-source/1` and share the same registry. They are `hubspot`, `github`, `linear`, `tiktok_ads`, and `posthog`. See the [certification matrix](connectors.md#connector-certification-matrix) for the evidence behind each tier.
 
 Fivetran is a trademark of Fivetran Inc. Archway Data is an independent open-source project. Its canonical tables use normalized Archway schemas and `_archway_*` metadata. Each generated pack installs compatibility views after all streams sync successfully. Set `compat_views.enabled` to `false` in the source to disable installation.
 
@@ -51,7 +51,7 @@ After the last page, DuckDB replaces rows from the cutoff onward and merges all 
 
 ## Read the audit before connecting
 
-Start with the linked provider diagram. Compare its grain, keys, and update fields with the API response. Record each tradeoff in `improvements` using `anti_pattern`, `fivetran_behavior`, `archway_improvement`, and `compat_view_provided`. For example, a new Klaviyo event property can change a flattened schema. Archway keeps the full event payload and projects a fixed set of relationship keys. The compatibility view restores the familiar `person_id` alias. It does not flatten arbitrary properties.
+Start with the schema or API documentation in `fivetran_erd_baseline`. Compare its grain, keys, and update fields with the API response. Record each tradeoff in `improvements` using `anti_pattern`, `fivetran_behavior`, `archway_improvement`, and `compat_view_provided`. For example, a new Klaviyo event property can change a flattened schema. Archway keeps the full event payload and projects a fixed set of relationship keys. The compatibility view restores the familiar `person_id` alias. It does not flatten arbitrary properties.
 
 Each entity records its grain, ordered primary key, local foreign keys mapped to `table.column`, cursor, promoted PII, child tables, delete semantics, view name, and aliases. These are merge and join contracts. The loader does not install database foreign key constraints. Permissions and partial provider histories can hide related records.
 
@@ -123,9 +123,27 @@ The links point to the Fivetran schema for each pack. Before a live sync, set th
 | [braze](https://fivetran.com/docs/connectors/applications/braze/connector-schema.md) | campaigns, canvases, segments, campaign_analytics | Select the workspace region. Refresh canvases incrementally. Each listed campaign supplies the ID for a seven-day analytics request. |
 | [gong](https://fivetran.com/docs/connectors/applications/gong/connector-schema.md) | calls, call_parties, users, workspaces | Use the tenant's API host. Request parties in the extensive calls response and revisit a day of calls. |
 
-Both Google packs exchange a refresh token for access tokens. Bind `GOOGLE_ADS_CLIENT_ID`, `GOOGLE_ADS_CLIENT_SECRET`, and `GOOGLE_ADS_REFRESH_TOKEN` for Ads. Use `GA4_CLIENT_ID`, `GA4_CLIENT_SECRET`, and `GA4_REFRESH_TOKEN` for Analytics. Ads accepts dashed customer IDs. GA4 accepts a numeric property ID or `properties/<id>`.
+Google Ads and GA4 exchange a refresh token for access tokens. Bind `GOOGLE_ADS_CLIENT_ID`, `GOOGLE_ADS_CLIENT_SECRET`, and `GOOGLE_ADS_REFRESH_TOKEN` for Ads. Use `GA4_CLIENT_ID`, `GA4_CLIENT_SECRET`, and `GA4_REFRESH_TOKEN` for Analytics. Ads accepts dashed customer IDs. GA4 accepts a numeric property ID or `properties/<id>`.
 
 When replacing an older GA4 pack, sync into a fresh dataset before switching consumers. The traffic acquisition report now groups by channel and campaign as well as source and medium. Rows saved at the old grain cannot be split into those dimensions. The ecommerce items report keys each row by date, item ID, name, brand, and category. The same item can contribute revenue in several categories on one day.
+
+## Preview offline typed packs (5)
+
+`archway-data init --dir plus --bundle shopify-plus` creates the six `shopify-subs` connectors and these five previews. Each preview has a GET probe, synthetic fixtures and a `<provider>_fivetran` view schema. The tests execute DuckDB views and render PostgreSQL, BigQuery, and Snowflake SQL. These packs still need live merchant probes. Confirm the endpoints, response fields and pagination before using the data.
+
+All five `preview` packs use full-refresh `merge`. Each sync reads the entire configured range without incremental cursor filtering and merges rows by primary key. `migrate --assess` skips chunked backfill recommendations for these packs until live API verification confirms incremental cursor support and the packs are promoted.
+
+| Pack and baseline | Canonical tables | Connection settings and limits |
+| --- | --- | --- |
+| [gorgias](https://fivetran.com/docs/connectors/applications/gorgias/connector-schema) | tickets, ticket_tags, customers, messages | Set `GORGIAS_SUBDOMAIN` to the tenant name. Basic auth uses `GORGIAS_EMAIL` and `GORGIAS_API_KEY`. The probe requests one ticket. Each list follows `meta.next_cursor`. |
+| [shipbob](https://developer.shipbob.com/v1.0/api/orders/get-orders) | orders, order_products, shipments, inventory, products | Set `SHIPBOB_ACCESS_TOKEN`. Check channel access and support for deprecated API v1.0. Orders, inventory and products use page numbers. Shipments load per order, up to 10,000 orders per sync. Confirm that the account returns `shipping_cost`. |
+| [loop_returns](https://docs.loopreturns.com/api-reference/latest/return-data/detailed-returns-list) | returns, return_line_items, return_exchanges | Set `LOOP_RETURNS_API_KEY` for `X-Authorization`. The pack uses `next_link` by default. It requests `paginate=true&pageSize=100` and follows [Loop's `nextPageUrl`](https://docs.loopreturns.com/api-reference/pagination) even after a short page. The probe requests `paginate=true&pageSize=1`. |
+| [google_search_console](https://fivetran.com/docs/connectors/applications/google-search-console/connector-schema.md) | search_analytics | Set `GSC_CLIENT_ID`, `GSC_CLIENT_SECRET` and `GSC_REFRESH_TOKEN`. The [GET probe](connectors.md#verify-access) lists sites. A separate POST requests web results with numeric `startRow` and `rowLimit` in the body. |
+| [postscript](https://developers.postscript.io/reference/get-subscribers) | subscribers, campaigns, automations, events | Set `POSTSCRIPT_API_KEY`. The pack requests consecutive pages starting at `page=1` until it receives an empty list. Postscript sets the page size. Verify access to the shops probe and the campaign, automation and event list endpoints with your provider. |
+
+Use one Search Console property per dataset. Set `GSC_SITE_URL` to the property encoded as one URL segment, such as `https%3A%2F%2Fshop.example%2F` or `sc-domain%3Ashop.example`. Set `GSC_START_DATE` and `GSC_END_DATE` to inclusive Pacific dates in `YYYY-MM-DD` format. Advance these dates for later runs. The [Search Analytics API](https://developers.google.com/webmaster-tools/v1/searchanalytics/query) can omit lower-ranked rows. The loader expects a `rows` array and integer values for clicks and impressions. Google declares both counts as doubles. Check that the API returns whole numbers without a decimal point. An omitted array or a count such as `3.0` fails the sync.
+
+The `keyword_page_report` view includes the report date, query, page, device and country. It exposes the date as both `report_date` and `date`.
 
 ## Use the views
 
@@ -146,6 +164,7 @@ Compatibility covers the listed fields and grains. A history-named view over a c
 ```sh
 cargo test --locked -p archway-data-rest --test erd_packs -- --nocapture
 cargo test --locked -p archway-data-rest --test shopify_certification
+cargo test --locked -p archway-data-rest --test shopify_plus_packs
 ```
 
 The verifier validates the contracts and regenerates the expected SQL before running it. Studio probes a loopback HTTP server and replays the exported responses twice into one temporary DuckDB file. It checks stable counts and merge keys for streams and children. The verifier then checks natural keys and fixture joins, executes the exported SQL for the default DuckDB dialect, and counts rows with a non-null sync time in every view. The report contains counts and scrubbed receipts. No live account, downstream dbt model, or publishing destination participates in this test.

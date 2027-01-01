@@ -817,6 +817,7 @@ pub(crate) fn pack_summary(name: &str) -> Option<Value> {
     let streams: Vec<&str> = spec.streams.iter().map(|s| s.name.as_str()).collect();
     Some(json!({
         "name": name,
+        "certification": archway_data_rest::builtin_pack_certification(name),
         "base_url": spec.base_url,
         "erd_generated": list_erd_packs().contains(&name),
         "compat_views": compat_views,
