@@ -1988,6 +1988,92 @@ fn postgres_refuses_hidden_statements_before_any_sql() {
 }
 
 #[test]
+fn postgres_refuses_blank_entries_nbsp_names_and_non_query_bodies_before_any_sql() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let pg = InMemoryPostgresTransport::new();
+    let mut dest = DestinationRouter::new(env1(PG_ENV, &pg_dsn()))
+        .with_postgres_transport(Box::new(pg.clone()))
+        .route(&pg_spec("Analytics"))
+        .unwrap();
+    let valid = CompatViewsPlan {
+        view_schema: "compat".into(),
+        schema_statement: r#"CREATE SCHEMA IF NOT EXISTS "compat""#.into(),
+        drop_statements: vec![r#"DROP VIEW IF EXISTS "compat"."v""#.into()],
+        create_statements: vec![r#"CREATE VIEW "compat"."v" AS SELECT 1"#.into()],
+        view_count: 1,
+    };
+    // PostgreSQL lexes U+00A0 as two identifier bytes, so this is one 64-byte name that
+    // the server would truncate, not whitespace before a 62-byte one.
+    let nbsp = format!("\u{a0}{}", "v".repeat(62));
+    let mut plans = Vec::new();
+    for blank in ["", "   ", "-- comment"] {
+        plans.push(CompatViewsPlan {
+            create_statements: vec![blank.into()],
+            ..valid.clone()
+        });
+        plans.push(CompatViewsPlan {
+            drop_statements: vec![blank.into()],
+            ..valid.clone()
+        });
+    }
+    plans.extend([
+        CompatViewsPlan {
+            create_statements: vec![r#"CREATE VIEW "compat"."v" AS 42"#.into()],
+            ..valid.clone()
+        },
+        CompatViewsPlan {
+            schema_statement: String::new(),
+            ..valid.clone()
+        },
+        CompatViewsPlan {
+            view_count: 2,
+            ..valid.clone()
+        },
+        CompatViewsPlan {
+            drop_statements: vec![format!(r#"DROP VIEW "compat".{nbsp}"#)],
+            ..valid.clone()
+        },
+        CompatViewsPlan {
+            create_statements: vec![format!(r#"CREATE VIEW "compat".{nbsp} AS SELECT 1"#)],
+            ..valid.clone()
+        },
+        CompatViewsPlan {
+            view_schema: "v".repeat(62),
+            schema_statement: format!("CREATE SCHEMA {nbsp}"),
+            drop_statements: vec![],
+            create_statements: vec![],
+            view_count: 0,
+        },
+    ]);
+    for plan in plans {
+        let req =
+            DestinationPublishRequest::new("shop", &source).with_compat_views(Some(plan.clone()));
+        let err = dest.publish(&req).unwrap_err();
+        assert!(
+            matches!(&err, DestinationError::InvalidConfig(m) if m.contains("compat view")),
+            "{plan:?}: {err:?}"
+        );
+    }
+    assert!(pg.executed_verbs().is_empty());
+    assert!(pg.committed_compat_views().is_empty());
+    for (id, body) in [
+        ("paren", "(SELECT 1)"),
+        ("cte", "WITH cte AS (SELECT 1) SELECT * FROM cte"),
+    ] {
+        let plan = CompatViewsPlan {
+            create_statements: vec![format!(r#"CREATE VIEW "compat"."v" AS {body}"#)],
+            ..valid.clone()
+        };
+        let req = DestinationPublishRequest::new("shop", &source)
+            .with_publish_id(id)
+            .with_compat_views(Some(plan));
+        assert_eq!(dest.publish(&req).unwrap().compat_views_applied, 1);
+    }
+}
+
+#[test]
 fn postgres_skips_a_plain_drop_of_a_view_the_stale_sweep_dropped() {
     let s = scratch();
     let source = s.root.join("shop.duckdb");
