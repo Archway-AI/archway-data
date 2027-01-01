@@ -116,11 +116,13 @@ WITH usd_orders AS (
 ), adjusted AS (
     SELECT coalesce(sum(CASE WHEN category = 'merchandise' THEN amount END), 0) AS merchandise,
            coalesce(sum(CASE WHEN category = 'shipping' THEN amount END), 0) AS shipping,
-           coalesce(sum(CASE WHEN category = 'tax' THEN amount END), 0) + coalesce(sum(tax_amount), 0) AS tax
+           coalesce(sum(CASE WHEN category = 'tax' THEN coalesce(nullif(tax_amount, 0), amount)
+                             ELSE tax_amount END), 0) AS tax
     FROM adjustments
 ), totals AS (
-    SELECT count(*) AS orders, sum(total_discounts) AS discounts, sum(subtotal_price) AS subtotal,
-           (SELECT sum(price * quantity) FROM src_shopify.order_line_items
+    SELECT count(*) AS orders, coalesce(sum(total_discounts), 0) AS discounts,
+           coalesce(sum(subtotal_price), 0) AS subtotal,
+           (SELECT coalesce(sum(price * quantity), 0) FROM src_shopify.order_line_items
             WHERE order_id IN (SELECT id FROM usd_orders)) AS gross_sales,
            (SELECT coalesce(sum(total_refunded), 0) FROM usd_refunds) AS total_refunded
     FROM usd_orders
@@ -145,12 +147,12 @@ fn parity_checks() -> Value {
             {
                 "name": "shopify_gross_sales_parity", "connector": "shopify", "kind": "money_parity", "tolerance": 0.01,
                 "duckdb_sql": format!("SELECT gross_sales FROM ({sales}) AS sales"),
-                "reference_sql": "SELECT sum(subtotal_price + total_discounts) FROM src_shopify.orders WHERE currency = 'USD'"
+                "reference_sql": "SELECT coalesce(sum(subtotal_price + total_discounts), 0) FROM src_shopify.orders WHERE currency = 'USD'"
             },
             {
                 "name": "shopify_net_sales_parity", "connector": "shopify", "kind": "money_parity", "tolerance": 0.01,
                 "duckdb_sql": format!("SELECT net_sales FROM ({sales}) AS sales"),
-                "reference_sql": "SELECT sum(current_subtotal_price) FROM src_shopify.orders WHERE currency = 'USD'"
+                "reference_sql": "SELECT coalesce(sum(current_subtotal_price), 0) FROM src_shopify.orders WHERE currency = 'USD'"
             },
             {
                 "name": "meta_ads_spend_parity", "connector": "meta_ads", "kind": "money_parity", "tolerance": 0.01,
