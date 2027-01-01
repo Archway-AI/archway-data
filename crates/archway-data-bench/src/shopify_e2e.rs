@@ -4,7 +4,7 @@ use crate::shopify_100k::{Cents, MoneyTotals, RowCounts, linux_vmhwm, order, ps_
 use crate::stats::{ms_since, round3};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const PAGE_SIZE: usize = 100;
+const CLI_TIMEOUT: Duration = Duration::from_secs(120);
 const QUERY: &str = "query Orders($first: Int!, $after: String) {
   orders(first: $first, after: $after) {
     pageInfo { hasNextPage endCursor }
@@ -170,50 +171,45 @@ fn cli(root: &Path, args: &[&str], peak: &mut u64) -> Result<Value, String> {
     let binary = std::env::current_exe()
         .map_err(err)?
         .with_file_name("archway-data");
-    let child = Command::new(binary)
+    let mut stdout = tempfile::tempfile_in(root).map_err(err)?;
+    let mut child = Command::new(binary)
         .env_clear()
         .env("ARCHWAY_ALLOW_LOOPBACK_HTTP", "1")
         .current_dir(root)
         .args(args)
         .args(["--manifest", "store-manifest.json"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(stdout.try_clone().map_err(err)?)
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("build archway-data-cli beside archway-data-bench: {e}"))?;
     let pid = child.id();
-    let output = thread::scope(|scope| {
-        let (done, stop) = std::sync::mpsc::channel::<()>();
-        scope.spawn(move || {
-            loop {
-                let sample = if cfg!(target_os = "linux") {
-                    linux_vmhwm(pid)
-                } else {
-                    ps_rss(pid)
-                };
-                *peak = (*peak).max(sample.unwrap_or_default());
-                if stop.recv_timeout(Duration::from_millis(5))
-                    != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                {
-                    break;
-                }
-            }
-        });
-        let output = child.wait_with_output();
-        drop(done);
-        output
-    })
-    .map_err(err)?;
-    let receipt: Value = serde_json::from_slice(&output.stdout).map_err(|e| {
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(err)? {
+            break status;
+        }
+        if start.elapsed() >= CLI_TIMEOUT {
+            child.kill().map_err(err)?;
+            child.wait().map_err(err)?;
+            return Err(format!("{} timed out after {CLI_TIMEOUT:?}", args[0]));
+        }
+        let sample = if cfg!(target_os = "linux") {
+            linux_vmhwm(pid)
+        } else {
+            ps_rss(pid)
+        };
+        *peak = (*peak).max(sample.unwrap_or_default());
+        thread::sleep(Duration::from_millis(5));
+    };
+    stdout.rewind().map_err(err)?;
+    let receipt: Value = serde_json::from_reader(BufReader::new(stdout)).map_err(|e| {
         format!(
-            "{} exited with {} without a valid receipt: {e}",
-            args[0], output.status
+            "{} exited with {status} without a valid receipt: {e}",
+            args[0]
         )
     })?;
-    if !output.status.success() && receipt["status"] != "mismatch" {
-        return Err(format!(
-            "{} exited with {}: {receipt}",
-            args[0], output.status
-        ));
+    if !status.success() && receipt["status"] != "mismatch" {
+        return Err(format!("{} exited with {status}: {receipt}", args[0]));
     }
     Ok(receipt)
 }

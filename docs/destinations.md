@@ -8,6 +8,8 @@ Sync creates the local DuckDB tables and views. Publishers export base tables by
 
 To review and apply the SQL yourself, generate `compat_views.sql` with `generate-source --dialect`. Set `--source-schema` to the published schema. The Shopify projections for upstream dbt tests are specific to DuckDB.
 
+[Parquet Lake](#partitioned-parquet-lake) writes to local files, S3, R2, or GCS. Use `publish --live` for object storage and remote Iceberg REST catalogs. A Glue-backed catalog needs a compatible Iceberg REST endpoint. The CLI does not sign catalog requests with SigV4.
+
 ### Destination atomicity and independent reader matrix
 
 A failed publish can leave visible changes. For a retry, keep the same publish ID and input. The [warehouse tests](../crates/archway-data-destinations/tests/warehouse_transports.rs) use in-memory BigQuery and Snowflake transports. They verify the statements the transport accepts and the state of the mock tables. Live SQL execution and independent readers for those two services remain unverified.

@@ -42,10 +42,14 @@ Each cycle must pass every upstream model and test.
 | `fivetran/klaviyo` 1.6.0 | 18 | 20 | 24 events worth $1,801 | 25 events worth $1,840.50 |
 
 Cycle 1 uses reporting copies. `prepare_shopify.py` adds $1.20 tax to order
-1006 in the Shopify copy. The Stripe demo omits `livemode`. Two views in
-the Stripe copy set it to `false` for charges and subscription history so
-the package includes those rows in test mode. The original demo files stay
-unchanged.
+1006 in the Shopify copy. The original demo files stay unchanged.
+
+The demo uses test data, so [the Stripe project](stripe/dbt_project.yml)
+sets `stripe__using_livemode: false` to select test rows. The native `stripe`
+pack does not yet extract `livemode`, and the demo omits it. Stripe staging
+excludes rows with a `NULL` value in either mode. To keep the demo rows,
+two views add `false as livemode` to charges and subscription history in
+the reporting copy only.
 
 Cycle 2 simulates a second sync by changing raw rows in the same copies.
 `evolve.py` adds a $39.50 shirt to order 1003 and refunds $87 for one

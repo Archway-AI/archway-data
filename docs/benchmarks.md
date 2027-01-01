@@ -148,10 +148,10 @@ final spike. It excludes the server and its prebuilt responses. Loopback
 omits Internet latency, TLS and real Shopify quotas. This workload has no
 Parquet export.
 
-### Quick results on commerce-01
+### Quick results on a shared Linux x86-64 host
 
-Five runs on the shared Linux x86-64 host used the unoptimized Rust 1.95.0
-build above. All five retried the same page once and passed all eight
+Five runs used the unoptimized Rust 1.95.0 build above.
+All five retried the same page once and passed all eight
 checks, including $363,555.62 in net sales and $13,922.51 in refunds.
 
 | Metric | Median | Minimum | Maximum |

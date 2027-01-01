@@ -219,7 +219,8 @@ jobs:
           env -i ./archway-data demo --dir "$TMP/demo" | jq -e '.status == "ok" and .kpis.reconcile_status == "ok"'
           env -i ./archway-data doctor --manifest "$TMP/demo/store-manifest.json" | jq -e '.summary.fail == 0'
           env -i ./archway-data reconcile --manifest "$TMP/demo/store-manifest.json" | jq -e '.status == "ok"'
-          env -i ./archway-data estimate-savings --mar 5000000 --format json | jq -e 'type == "object"'
+          env -i ./archway-data estimate-savings --mar 5000000 --format json |
+            jq -e '.schema == "archway.savings/1" and .total_mar == 5000000'
           test -f skills/archway-data/SKILL.md
           python3 -c "import py_compile; py_compile.compile('python/archway_data_worker/server.py', doraise=True)"
 
@@ -235,6 +236,7 @@ jobs:
         with:
           name: release-assets
           path: dist
+      # Wait for main CI to pass before pushing the release tag, or rerun this workflow after CI passes.
       - name: Require all main CI jobs on the exact release commit
         env:
           GH_TOKEN: ${{ github.token }}
