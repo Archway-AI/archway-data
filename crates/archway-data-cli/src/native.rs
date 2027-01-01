@@ -32,7 +32,8 @@
 //! removed. A run (sync, backfill) or standalone `publish` that finds an intent whose
 //! digest is production's records that generation first; an intent production does not
 //! match (a crash before the rename) is dropped. An intent that cannot be read or is not
-//! a well-formed intent is kept on disk untouched and fails the run.
+//! a complete, exactly typed intent (every key present, no unknown key, 64-digit
+//! lowercase hex digests, a non-empty run id) is kept on disk untouched and fails the run.
 //!
 //! A backfill run accumulates every completed chunk (and sub-day interval) in one durable
 //! `<stem>.backfill.duckdb`, bound by `<stem>.backfill.json` to the production state it
@@ -42,9 +43,10 @@
 //! and promoted cursors. A bounded, yielded, gapped or failed run leaves production
 //! byte-for-byte untouched and the next run resumes from the staging database. If the
 //! staging database goes stale, the chunks it alone held are returned to `pending`. An
-//! unreadable staging token fails the run with staging kept; a malformed one (or a
-//! missing one beside a staging database) returns every chunk to `pending` before the
-//! untrusted staging database is discarded.
+//! unreadable staging token fails the run with staging kept; a malformed or incomplete
+//! one (any key missing, unknown or mistyped, or a malformed digest), or a missing one
+//! beside a staging database, returns every chunk to `pending` before the untrusted
+//! staging database is discarded.
 //!
 //! When production was written for another account (by its own `meta:account_id` stamp,
 //! or the ledger's record for an unstamped file), syncs and backfills share one rebind
@@ -484,8 +486,8 @@ fn promote(staged: &Path, prod: &Path, intent: &Intent<'_>) -> Result<String, St
 /// generation with the intent's provenance, then drop the run's now-promoted token and
 /// the intent. An intent production does not match (a crash before the rename) is
 /// dropped without recording anything. An intent that exists but cannot be read, is not
-/// a well-formed intent, or names another connector is kept untouched on disk and fails
-/// the caller: it is the only provenance of a possibly installed generation. Callers hold
+/// a complete, exactly typed intent ([`IntentDoc`]), or names another connector is kept
+/// untouched on disk and fails the caller: it is the only provenance of a possibly installed generation. Callers hold
 /// the production write lock.
 fn reconcile_promotion(ledger: &SyncLedger, connector: &str, prod: &Path) -> Result<(), String> {
     let path = intent_path(prod)?;
@@ -500,45 +502,116 @@ fn reconcile_promotion(ledger: &SyncLedger, connector: &str, prod: &Path) -> Res
         TokenRead::Malformed(why) => return Err(format!("{MALFORMED_INTENT} ({why})")),
         TokenRead::Valid(doc) => doc,
     };
-    let text = |key: &str| doc.get(key).and_then(|v| v.as_str()).map(str::to_owned);
-    let token = match text("source").as_deref() {
-        Some("sync") => resume_paths(prod)?.1,
-        Some("backfill") => backfill_paths(prod)?.1,
+    // Validated completely before anything is compared, recorded or deleted.
+    let Some(doc) = IntentDoc::parse(&doc) else {
+        return Err(format!(
+            "{MALFORMED_INTENT} (not a complete promotion intent)"
+        ));
+    };
+    let token = match doc.source.as_str() {
+        "sync" => resume_paths(prod)?.1,
+        "backfill" => backfill_paths(prod)?.1,
         _ => return Err(MALFORMED_INTENT.into()),
     };
-    let (Some(sha), Some(named)) = (text("sha256"), text("connector")) else {
-        return Err(MALFORMED_INTENT.into());
-    };
-    let verified = match doc.get("complete_sync_verified") {
-        Some(serde_json::Value::Bool(verified)) => *verified,
-        _ => return Err(MALFORMED_INTENT.into()),
-    };
-    if named != connector {
+    if doc.connector != connector {
         return Err(
             "the promotion intent names another connector; it was kept for recovery".into(),
         );
     }
-    if fingerprint(prod)?.is_some() && !has_wal(prod) && file_sha256(prod)? == sha {
+    if fingerprint(prod)?.is_some() && !has_wal(prod) && file_sha256(prod)? == doc.sha256 {
         let provenance = Provenance {
-            verified,
-            account_id: text("account_id"),
-            spec_sha256: text("spec_sha256"),
+            verified: doc.complete_sync_verified,
+            account_id: doc.account_id,
+            spec_sha256: doc.spec_sha256,
         };
-        let source = text("source").unwrap_or_default();
-        let run_id = text("run_id").unwrap_or_else(|| "reconciled".into());
         let intent = Intent {
             connector,
-            source: &source,
-            run_id: &run_id,
+            source: &doc.source,
+            run_id: &doc.run_id,
             provenance: &provenance,
         };
-        return record_promotion(ledger, prod, &intent, sha, &token);
+        return record_promotion(ledger, prod, &intent, doc.sha256, &token);
     }
     // Production is not the generation the intent names: its rename never happened.
     fs::remove_file(&path).map_err(|_| "cannot clear the promotion intent".into())
 }
 
 const MALFORMED_INTENT: &str = "the promotion intent is malformed; it was kept for recovery";
+
+/// Whether `s` is a SHA-256 digest exactly as `{:x}` formats one: 64 lowercase hex digits.
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `doc` has exactly the keys `keys`: none missing, none unknown.
+fn has_exact_keys(doc: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> bool {
+    doc.len() == keys.len() && keys.iter().all(|key| doc.contains_key(*key))
+}
+
+/// A required non-empty string.
+fn non_empty(value: &serde_json::Value) -> Option<String> {
+    value.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// A required key holding `null` or a value `parse` accepts (`None` when neither).
+fn nullable<T>(
+    value: &serde_json::Value,
+    parse: impl FnOnce(&serde_json::Value) -> Option<T>,
+) -> Option<Option<T>> {
+    if value.is_null() {
+        Some(None)
+    } else {
+        parse(value).map(Some)
+    }
+}
+
+/// A required lowercase hex SHA-256 digest.
+fn digest(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|s| is_sha256_hex(s))
+        .map(str::to_owned)
+}
+
+/// `<stem>.promote-intent.json`, parsed strictly: every key [`install`] writes, no other,
+/// each with its exact type, and well-formed digests. Anything else is malformed.
+#[derive(Debug)]
+struct IntentDoc {
+    connector: String,
+    source: String,
+    run_id: String,
+    sha256: String,
+    account_id: Option<String>,
+    spec_sha256: Option<String>,
+    complete_sync_verified: bool,
+}
+
+impl IntentDoc {
+    const KEYS: [&str; 7] = [
+        "connector",
+        "source",
+        "run_id",
+        "sha256",
+        "account_id",
+        "spec_sha256",
+        "complete_sync_verified",
+    ];
+
+    fn parse(doc: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+        if !has_exact_keys(doc, &Self::KEYS) {
+            return None;
+        }
+        Some(Self {
+            connector: non_empty(&doc["connector"])?,
+            source: non_empty(&doc["source"])?,
+            run_id: non_empty(&doc["run_id"])?,
+            sha256: digest(&doc["sha256"])?,
+            account_id: nullable(&doc["account_id"], non_empty)?,
+            spec_sha256: nullable(&doc["spec_sha256"], digest)?,
+            complete_sync_verified: doc["complete_sync_verified"].as_bool()?,
+        })
+    }
+}
 
 /// Reconcile an interrupted promotion of `connector`'s raw database `prod` before a
 /// standalone `publish` verifies its generation. Touches nothing (no ledger write, no
@@ -1210,13 +1283,46 @@ fn sync_parent_dir(path: &Path) -> Result<(), String> {
         .map_err(|_| "cannot flush the promotion intent's directory".into())
 }
 
-/// The chunk ids a staging token lists, or `None` when it has no well-formed list.
-fn staged_chunks(doc: &serde_json::Map<String, serde_json::Value>) -> Option<Vec<i64>> {
-    doc.get("chunks")?
-        .as_array()?
-        .iter()
-        .map(serde_json::Value::as_i64)
-        .collect()
+/// `<stem>.backfill.json`, parsed strictly: every key [`BackfillStage::write_token`]
+/// writes, no other, each with its exact type. Only a complete token's chunk list is
+/// trusted; anything else is malformed.
+#[derive(Debug, PartialEq, Eq)]
+struct StagingToken {
+    base_fingerprint: Option<String>,
+    spec_sha256: String,
+    account_id: String,
+    fresh: bool,
+    chunks: Vec<i64>,
+    dirty: bool,
+}
+
+impl StagingToken {
+    const KEYS: [&str; 6] = [
+        "base_fingerprint",
+        "spec_sha256",
+        "account_id",
+        "fresh",
+        "chunks",
+        "dirty",
+    ];
+
+    fn parse(doc: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+        if !has_exact_keys(doc, &Self::KEYS) {
+            return None;
+        }
+        Some(Self {
+            base_fingerprint: nullable(&doc["base_fingerprint"], non_empty)?,
+            spec_sha256: digest(&doc["spec_sha256"])?,
+            account_id: non_empty(&doc["account_id"])?,
+            fresh: doc["fresh"].as_bool()?,
+            chunks: doc["chunks"]
+                .as_array()?
+                .iter()
+                .map(serde_json::Value::as_i64)
+                .collect::<Option<_>>()?,
+            dirty: doc["dirty"].as_bool()?,
+        })
+    }
 }
 
 impl BackfillStage {
@@ -1257,8 +1363,8 @@ impl BackfillStage {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound
         );
         // Which chunks only the staging database holds. `None`: unknown (the token is
-        // malformed, or missing beside an existing staging database), so none of the
-        // ledger's completions can be trusted once the staging database is discarded.
+        // malformed or incomplete, or missing beside an existing staging database), so
+        // none of the ledger's completions can be trusted once staging is discarded.
         let (doc, listed) = match read_token(&token) {
             // Fail closed: the token may list chunks whose rows exist only in staging.
             TokenRead::Unreadable(e) => {
@@ -1270,8 +1376,11 @@ impl BackfillStage {
             TokenRead::Absent if staged_exists => (None, None),
             TokenRead::Absent => (None, Some(Vec::new())),
             TokenRead::Malformed(_) => (None, None),
-            TokenRead::Valid(doc) => match staged_chunks(&doc) {
-                Some(ids) => (Some(doc), Some(ids)),
+            TokenRead::Valid(doc) => match StagingToken::parse(&doc) {
+                Some(doc) => {
+                    let ids = doc.chunks.clone();
+                    (Some(doc), Some(ids))
+                }
                 None => (None, None),
             },
         };
@@ -1279,10 +1388,10 @@ impl BackfillStage {
         let provenance =
             inherited_provenance_bound(ledger, &connector.name, &prod, &account, &spec)?;
         let valid = doc.as_ref().is_some_and(|d| {
-            d.get("base_fingerprint") == Some(&json!(base))
-                && d.get("spec_sha256") == Some(&json!(spec))
-                && d.get("account_id") == Some(&json!(account))
-                && d.get("fresh").and_then(|v| v.as_bool()).unwrap_or(false) == fresh
+            d.base_fingerprint == base
+                && d.spec_sha256 == spec
+                && d.account_id == account
+                && d.fresh == fresh
         }) && fs::symlink_metadata(&staged).is_ok_and(|m| m.file_type().is_file());
         let mut stage = Self {
             prod,
@@ -1302,12 +1411,7 @@ impl BackfillStage {
             _lock: lock,
         };
         if valid && let Some(listed) = listed {
-            stage.dirty = !listed.is_empty()
-                || doc
-                    .as_ref()
-                    .and_then(|d| d.get("dirty"))
-                    .and_then(|v| v.as_bool())
-                    == Some(true);
+            stage.dirty = !listed.is_empty() || doc.as_ref().is_some_and(|d| d.dirty);
             stage.chunks = listed;
             return Ok(stage);
         }
@@ -1846,17 +1950,43 @@ mod tests {
         assert!(matches!(read_token(&token), TokenRead::Malformed(_)));
         fs::write(&token, b"[1]").unwrap();
         assert!(matches!(read_token(&token), TokenRead::Malformed(_)));
-        fs::write(&token, br#"{"chunks": [1, 2]}"#).unwrap();
-        let TokenRead::Valid(doc) = read_token(&token) else {
-            panic!("a valid token");
+        let parsed = |doc: &serde_json::Value| {
+            fs::write(&token, doc.to_string()).unwrap();
+            let TokenRead::Valid(doc) = read_token(&token) else {
+                panic!("a JSON object token");
+            };
+            StagingToken::parse(&doc)
         };
-        assert_eq!(staged_chunks(&doc), Some(vec![1, 2]));
-        // A list that is not all chunk ids is not a trustworthy list.
-        fs::write(&token, br#"{"chunks": [1, "x"]}"#).unwrap();
-        let TokenRead::Valid(doc) = read_token(&token) else {
-            panic!("a valid token");
-        };
-        assert_eq!(staged_chunks(&doc), None);
+        let complete = json!({"base_fingerprint": null, "spec_sha256": "a".repeat(64),
+                              "account_id": "shop", "fresh": false, "chunks": [1, 2],
+                              "dirty": true});
+        assert_eq!(parsed(&complete).map(|t| t.chunks), Some(vec![1, 2]));
+        // A chunk list alone, a list that is not all chunk ids, a missing, mistyped or
+        // unknown field, or a malformed digest: never a trustworthy list.
+        assert_eq!(parsed(&json!({"chunks": [1, 2]})), None);
+        assert_eq!(parsed(&json!({"chunks": []})), None);
+        let variants = [
+            ("chunks", json!([1, "x"])),
+            ("chunks", json!([1.5])),
+            ("spec_sha256", json!("spec")),
+            ("spec_sha256", json!(null)),
+            ("account_id", json!("")),
+            ("account_id", json!(null)),
+            ("base_fingerprint", json!(7)),
+            ("fresh", json!("false")),
+            ("dirty", json!(null)),
+            ("extra", json!(1)),
+        ];
+        for (key, value) in variants {
+            let mut doc = complete.clone();
+            doc[key] = value;
+            assert_eq!(parsed(&doc), None, "{doc}");
+        }
+        for key in StagingToken::KEYS {
+            let mut doc = complete.clone();
+            doc.as_object_mut().unwrap().remove(key);
+            assert_eq!(parsed(&doc), None, "missing {key}");
+        }
         // A symlinked token is refused, never followed and never "absent".
         let link = dir.join("link.json");
         std::os::unix::fs::symlink(&token, &link).unwrap();

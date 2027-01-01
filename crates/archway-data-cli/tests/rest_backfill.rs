@@ -1531,12 +1531,27 @@ fn stage_one_chunk(root: &Path) {
 #[test]
 fn an_untrusted_staging_token_never_lets_a_staged_only_chunk_survive_its_discard() {
     type Corrupt = fn(&Path);
-    let corruptions: [(&str, Corrupt); 3] = [
+    let corruptions: [(&str, Corrupt); 6] = [
         ("malformed", |token| fs::write(token, b"{not json").unwrap()),
         ("not a token", |token| {
             fs::write(token, b"[1, 2, 3]").unwrap()
         }),
         ("absent", |token| fs::remove_file(token).unwrap()),
+        // Well-formed JSON with a chunk list but none of the binding fields: the empty
+        // list must not be trusted as "staging held no chunks".
+        ("structurally incomplete", |token| {
+            fs::write(token, br#"{"chunks":[]}"#).unwrap()
+        }),
+        ("partial binding", |token| {
+            fs::write(token, br#"{"chunks":[],"fresh":false,"dirty":false}"#).unwrap()
+        }),
+        ("mistyped binding", |token| {
+            let mut doc: serde_json::Value =
+                serde_json::from_slice(&fs::read(token).unwrap()).unwrap();
+            doc["chunks"] = json!([]);
+            doc["spec_sha256"] = json!(42);
+            fs::write(token, doc.to_string()).unwrap();
+        }),
     ];
     for (label, corrupt) in corruptions {
         let (_shop, _tmp, root) = three_days();
@@ -1628,4 +1643,70 @@ fn a_backfill_keeps_an_unreadable_or_malformed_promotion_intent_and_fails() {
     // The staged chunk was never discarded meanwhile.
     let statuses: Vec<String> = chunks(&root).into_iter().map(|c| c.2).collect();
     assert_eq!(statuses, ["pending", "pending", "completed"]);
+}
+
+// ---------------------------------------------------------------------------------------
+// Wave 6A round 6.
+
+/// Every way a promotion intent can be well-formed JSON yet not a complete, exactly
+/// typed intent: each is kept untouched on disk and fails the run. `base` is a valid
+/// intent.
+fn incomplete_intents(base: &Value) -> Vec<(String, Value)> {
+    let mut cases = Vec::new();
+    for key in ["account_id", "spec_sha256", "run_id", "sha256", "source"] {
+        let mut doc = base.clone();
+        doc.as_object_mut().unwrap().remove(key);
+        cases.push((format!("missing {key}"), doc));
+    }
+    let edits = [
+        ("sha256", json!("")),
+        ("sha256", json!("not-a-digest")),
+        ("sha256", json!("A".repeat(64))),
+        ("spec_sha256", json!("")),
+        ("spec_sha256", json!("not-a-digest")),
+        ("run_id", json!("")),
+        ("run_id", json!(7)),
+        ("account_id", json!(7)),
+        ("account_id", json!(true)),
+        ("account_id", json!({"id": "x"})),
+        ("account_id", json!("")),
+        ("complete_sync_verified", json!("yes")),
+        ("unexpected", json!(1)),
+    ];
+    for (key, value) in edits {
+        let mut doc = base.clone();
+        doc[key] = value.clone();
+        cases.push((format!("{key} = {value}"), doc));
+    }
+    cases
+}
+
+#[test]
+fn a_backfill_keeps_an_incomplete_or_invalid_digest_promotion_intent_and_fails() {
+    let (_shop, _tmp, root) = three_days();
+    stage_one_chunk(&root);
+    let intent = root.join("work/duckdb/shop.promote-intent.json");
+    let base = json!({
+        "connector": "shop", "source": "backfill", "run_id": "crashed-run",
+        "sha256": "a".repeat(64), "account_id": "shop",
+        "spec_sha256": sha256(&root.join("source.json")),
+        "complete_sync_verified": false,
+    });
+    for (label, doc) in incomplete_intents(&base) {
+        let bytes = doc.to_string();
+        fs::write(&intent, &bytes).unwrap();
+        let refused = cli(&root, &["backfill", "--manifest", MANIFEST], 1);
+        assert_eq!(
+            refused["connectors"][0]["status"], "failed",
+            "{label}: {refused}"
+        );
+        assert_eq!(
+            fs::read_to_string(&intent).unwrap(),
+            bytes,
+            "{label}: the intent was dropped"
+        );
+        let statuses: Vec<String> = chunks(&root).into_iter().map(|c| c.2).collect();
+        assert_eq!(statuses, ["pending", "pending", "completed"], "{label}");
+        assert!(!root.join("work/duckdb/shop.duckdb").exists(), "{label}");
+    }
 }

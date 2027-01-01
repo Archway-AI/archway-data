@@ -700,14 +700,53 @@ fn a_mid_run_spec_edit_never_changes_the_recorded_spec_digest() {
     let url = api.serve();
     let (_tmp, root) = project(&url, "duckdb");
     let spec_path = root.join("source.json");
+    // The executed spec enables warehouse compatibility views, and the connector
+    // automatically publishes to an opted-in (offline) PostgreSQL target.
+    let mut spec: Value = serde_json::from_slice(&fs::read(&spec_path).unwrap()).unwrap();
+    spec["compat_views"] = json!({"enabled": true});
+    fs::write(&spec_path, spec.to_string()).unwrap();
+    let mut doc: Value = serde_json::from_slice(&fs::read(root.join(MANIFEST)).unwrap()).unwrap();
+    doc["connectors"][0]["publish_targets"] = json!([{
+        "name": "views", "write_mode": "replace", "required": false, "live": false,
+        "apply_compat_views": true,
+        "destination": {"kind": "postgres", "dsn_env": "W6A_PG_DSN", "schema_prefix": "raw"}
+    }]);
+    fs::write(root.join(MANIFEST), doc.to_string()).unwrap();
     let executed = fs::read(&spec_path).unwrap();
-    let mut child = hung_sync(&root, &api, 20);
-    // The spec file changes while the sync runs with the bytes it loaded.
-    let mut edited = executed.clone();
-    edited.extend_from_slice(b"\n\n");
-    fs::write(&spec_path, &edited).unwrap();
+    api.take_children();
+    api.hang_from.store(20, Ordering::SeqCst);
+    let child = command(&root, &["sync", "--manifest", MANIFEST, "--force"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !api.children_seen.lock().unwrap().contains(&20) {
+        assert!(
+            Instant::now() < deadline,
+            "the fan-out never reached parent 20"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    // The spec file changes while the sync runs with the bytes it loaded: the edited
+    // file no longer even parses as a source spec, so compatibility views compiled from
+    // it (rather than from the executed snapshot) would fail the publish target.
+    let mut edited = spec.clone();
+    edited["compat_views"] = json!({"enabled": true, "edited_mid_run": true});
+    fs::write(&spec_path, edited.to_string()).unwrap();
     api.hang_from.store(u64::MAX, Ordering::SeqCst);
-    assert!(child.wait().unwrap().success());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let row = &result["connectors"][0];
+    assert_eq!(row["status"], "ok", "{result}");
+    let target = &row["auto_publish"]["results"][0];
+    assert_eq!(target["name"], "views", "{row}");
+    let error = target["error"].as_str().unwrap_or_default();
+    assert!(
+        !error.contains("compatibility views"),
+        "automatic publishing compiled views from the edited spec on disk: {row}"
+    );
     let recorded = raw_generation(&root);
     assert!(recorded.complete_sync_verified);
     assert_eq!(
@@ -725,6 +764,92 @@ fn a_mid_run_spec_edit_never_changes_the_recorded_spec_digest() {
     );
     fs::write(&spec_path, &executed).unwrap();
     publish(&root, &[], 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// Wave 6A round 6.
+
+/// Every way a promotion intent can be well-formed JSON yet not a complete, exactly
+/// typed intent. `base` is a valid intent.
+fn incomplete_intents(base: &Value) -> Vec<(String, Value)> {
+    let mut cases = Vec::new();
+    for key in ["account_id", "spec_sha256", "run_id", "sha256", "source"] {
+        let mut doc = base.clone();
+        doc.as_object_mut().unwrap().remove(key);
+        cases.push((format!("missing {key}"), doc));
+    }
+    let edits = [
+        ("sha256", json!("")),
+        ("sha256", json!("not-a-digest")),
+        ("sha256", json!("A".repeat(64))),
+        ("spec_sha256", json!("")),
+        ("spec_sha256", json!("not-a-digest")),
+        ("run_id", json!("")),
+        ("run_id", json!(7)),
+        ("account_id", json!(7)),
+        ("account_id", json!(true)),
+        ("account_id", json!({"id": "x"})),
+        ("account_id", json!("")),
+        ("complete_sync_verified", json!("yes")),
+        ("unexpected", json!(1)),
+    ];
+    for (key, value) in edits {
+        let mut doc = base.clone();
+        doc[key] = value.clone();
+        cases.push((format!("{key} = {value}"), doc));
+    }
+    cases
+}
+
+#[test]
+fn sync_and_publish_keep_an_incomplete_or_invalid_digest_promotion_intent_and_fail() {
+    let api = Api::new(30);
+    let url = api.serve();
+    let (_tmp, root) = project(&url, "duckdb");
+    cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    let before = raw_generation(&root);
+    let prod = root.join("work/duckdb/sales.duckdb");
+    let generation = sha256(&prod);
+    let intent = root.join("work/duckdb/sales.promote-intent.json");
+    // A valid intent naming production's exact digest: without strict validation an
+    // incomplete one would be "reconciled" into the ledger, an invalid digest dropped.
+    let base = json!({
+        "connector": "sales", "source": "sync", "run_id": "crashed-run",
+        "sha256": generation, "account_id": before.account_id,
+        "spec_sha256": before.spec_sha256, "complete_sync_verified": true,
+    });
+    let sync = ["sync", "--manifest", MANIFEST, "--force"];
+    for (label, doc) in incomplete_intents(&base) {
+        let bytes = doc.to_string();
+        fs::write(&intent, &bytes).unwrap();
+        let failed = cli(&root, &sync, 1);
+        assert_eq!(
+            failed["connectors"][0]["status"], "failed",
+            "{label}: {failed}"
+        );
+        assert_eq!(fs::read_to_string(&intent).unwrap(), bytes, "{label}: sync");
+        set_destination(&root, lake(&root));
+        let refused = publish(&root, &[], 2);
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("kept for recovery"),
+            "{label}: {refused}"
+        );
+        set_destination(&root, json!({"kind": "duckdb", "raw_subdir": "duckdb"}));
+        assert_eq!(
+            fs::read_to_string(&intent).unwrap(),
+            bytes,
+            "{label}: publish"
+        );
+        assert_eq!(sha256(&prod), generation, "{label}");
+        assert_eq!(raw_generation(&root), before, "{label}");
+    }
+    // The valid intent itself reconciles (production is its generation) and clears.
+    fs::write(&intent, base.to_string()).unwrap();
+    cli(&root, &sync, 0);
+    assert!(!intent.exists());
 }
 
 #[test]
@@ -832,7 +957,7 @@ fn a_crash_after_the_promotion_rename_is_reconciled_by_publish_and_sync() {
     let before = raw_generation(&root);
     fs::write(
         &intent,
-        json!({"connector": "sales", "source": "sync", "run_id": "x", "sha256": "00",
+        json!({"connector": "sales", "source": "sync", "run_id": "x", "sha256": "0".repeat(64),
                "account_id": "sales", "spec_sha256": before.spec_sha256,
                "complete_sync_verified": true})
         .to_string(),

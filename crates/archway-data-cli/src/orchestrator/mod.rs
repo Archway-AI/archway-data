@@ -916,8 +916,14 @@ impl<'a> Orchestrator<'a> {
         ) {
             PublishGate::Skip => {}
             PublishGate::Publish => {
-                let report =
-                    crate::publish::auto_publish(self.manifest, connector, self.env, run_id);
+                // Views compile from the snapshot this run executed and recorded.
+                let report = crate::publish::auto_publish(
+                    self.manifest,
+                    connector,
+                    self.env,
+                    run_id,
+                    self.specs.source(connector),
+                );
                 if !report.all_required_ok {
                     ok = false;
                     last_error = "required_publish_failed".into();

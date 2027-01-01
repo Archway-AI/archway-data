@@ -353,9 +353,21 @@ pub fn publish(
     Ok(outcome.code)
 }
 
+/// Where compatibility-view planning reads a connector's REST source spec from.
+#[derive(Clone, Copy)]
+pub(crate) enum ViewSpec<'a> {
+    /// A standalone `publish`: read the spec file.
+    Load,
+    /// Automatic publishing: the invocation's snapshot, the spec that executed and was
+    /// recorded (`None` when the run has no valid snapshot). The file is never re-read,
+    /// so a spec edited mid-run never changes the views published for that run.
+    Snapshot(Option<&'a NativeSpec>),
+}
+
 fn build_compat_views_plan(
     connector: &ConnectorSpec,
     destination: &DestinationSpec,
+    views: ViewSpec<'_>,
 ) -> Result<Option<CompatViewsPlan>, CliError> {
     if connector.kind != ConnectorKind::RestSource || connector.transform.is_some() {
         return Ok(None);
@@ -378,9 +390,16 @@ fn build_compat_views_plan(
         }
         _ => return Ok(None),
     };
-    let Some(NativeSpec::Rest(spec)) = NativeSpec::load(connector)
-        .map_err(|_| CliError::failure("invalid REST source for compatibility views"))?
-    else {
+    let invalid = || CliError::failure("invalid REST source for compatibility views");
+    let loaded;
+    let source = match views {
+        ViewSpec::Load => {
+            loaded = NativeSpec::load(connector).map_err(|_| invalid())?;
+            loaded.as_ref()
+        }
+        ViewSpec::Snapshot(snapshot) => Some(snapshot.ok_or_else(invalid)?),
+    };
+    let Some(NativeSpec::Rest(spec)) = source else {
         return Ok(None);
     };
     let Some(views) = spec.compat_views.as_ref().filter(|v| v.enabled) else {
@@ -400,7 +419,7 @@ fn build_compat_views_plan(
     if !archway_data_rest::list_erd_packs().contains(&connector.provider.as_str()) {
         return Ok(None);
     }
-    let rendered = archway_data_rest::render_source_compat_view_statements(&spec, &options)
+    let rendered = archway_data_rest::render_source_compat_view_statements(spec, &options)
         .map_err(|_| CliError::failure("cannot compile warehouse compatibility views"))?;
     let (drop_statements, create_statements) = rendered
         .view_statements
@@ -438,7 +457,13 @@ fn run_publish(
         ));
     }
     let spec = &connector.destination;
-    let destination = ScopedDestination::new(spec, env, args.live, args.apply_compat_views);
+    let destination = ScopedDestination::new(
+        spec,
+        env,
+        args.live,
+        args.apply_compat_views,
+        ViewSpec::Load,
+    );
     let mut secrets = collect_secrets(manifest, env);
     secrets.extend(destination.secrets());
     secrets.sort_by_key(|s| std::cmp::Reverse(s.chars().count()));
@@ -521,6 +546,7 @@ struct ScopedDestination<'a> {
     env: BTreeMap<String, String>,
     live: bool,
     apply_compat_views: bool,
+    views: ViewSpec<'a>,
 }
 
 impl<'a> ScopedDestination<'a> {
@@ -529,6 +555,7 @@ impl<'a> ScopedDestination<'a> {
         env: &HashMap<String, String>,
         live: bool,
         apply_compat_views: bool,
+        views: ViewSpec<'a>,
     ) -> Self {
         let env = spec
             .env_names()
@@ -540,6 +567,7 @@ impl<'a> ScopedDestination<'a> {
             env,
             live,
             apply_compat_views,
+            views,
         }
     }
 
@@ -557,7 +585,7 @@ impl<'a> ScopedDestination<'a> {
         seams: Seams<'_>,
     ) -> Result<DestinationPublishReceipt, DestinationError> {
         if self.apply_compat_views {
-            let plan = build_compat_views_plan(connector, self.spec)
+            let plan = build_compat_views_plan(connector, self.spec, self.views)
                 .map_err(|e| DestinationError::InvalidConfig(e.message))?;
             request = request.with_compat_views(plan);
         }
@@ -600,11 +628,15 @@ impl<'a> TargetPublisher for AutoPublisher<'a> {
     }
 }
 
+/// Publish a run's output to every target of `connector`. `spec` is the invocation's
+/// snapshot of the connector's source spec (the one that executed): compatibility views
+/// are compiled from it, never from the spec file as it is now.
 pub(crate) fn auto_publish(
     manifest: &StoreManifest,
     connector: &ConnectorSpec,
     env: &HashMap<String, String>,
     run_id: &str,
+    spec: Option<&NativeSpec>,
 ) -> AutoPublishReport {
     // A successful transform requires its own output. Never fall back to raw
     // data when the configured analytics file is missing.
@@ -619,6 +651,7 @@ pub(crate) fn auto_publish(
                 env,
                 target.live,
                 target.apply_compat_views,
+                ViewSpec::Snapshot(spec),
             ),
             write_mode: target.write_mode,
             tables: target.tables.clone(),
@@ -1003,14 +1036,18 @@ mod tests {
 
     #[test]
     fn compatibility_views_use_published_names_for_each_warehouse() {
-        use super::build_compat_views_plan;
+        use super::{ViewSpec, build_compat_views_plan};
         let mut t = Tenant::new();
         let connector = &mut t.manifest.connectors[0];
         let pg = DestinationSpec::Postgres {
             schema_prefix: "Raw".into(),
             dsn_env: "PG_DSN".into(),
         };
-        assert!(build_compat_views_plan(connector, &pg).unwrap().is_none());
+        assert!(
+            build_compat_views_plan(connector, &pg, ViewSpec::Load)
+                .unwrap()
+                .is_none()
+        );
         connector.kind = archway_data_manifest::ConnectorKind::RestSource;
         connector.provider = "notion".into();
         let path = t.root.join("sources/notion.json");
@@ -1018,7 +1055,9 @@ mod tests {
         let mut spec = archway_data_rest::generate_erd_pack("notion").unwrap().spec;
         fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
 
-        let plan = build_compat_views_plan(connector, &pg).unwrap().unwrap();
+        let plan = build_compat_views_plan(connector, &pg, ViewSpec::Load)
+            .unwrap()
+            .unwrap();
         assert_eq!(plan.view_schema, "notion_fivetran");
         assert_eq!(plan.view_count, 3);
         assert_eq!(plan.drop_statements.len(), 3);
@@ -1033,7 +1072,7 @@ mod tests {
             schema_prefix: "x".repeat(63 - connector.name.len()),
             dsn_env: "PG_DSN".into(),
         };
-        let err = build_compat_views_plan(connector, &oversized).unwrap_err();
+        let err = build_compat_views_plan(connector, &oversized, ViewSpec::Load).unwrap_err();
         assert!(err.message.contains("63-byte"));
 
         let snow = DestinationSpec::Snowflake(
@@ -1045,7 +1084,9 @@ mod tests {
         );
         spec.compat_views.as_mut().unwrap().view_schema = Some("custom_views".into());
         fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
-        let plan = build_compat_views_plan(connector, &snow).unwrap().unwrap();
+        let plan = build_compat_views_plan(connector, &snow, ViewSpec::Load)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             plan.schema_statement,
             r#"CREATE SCHEMA IF NOT EXISTS "SHOP"."custom_views""#
@@ -1054,14 +1095,22 @@ mod tests {
         assert!(plan.create_statements[0].contains(r#"FROM "SHOP"."RAW"."databases""#));
 
         connector.provider = "custom_source".into();
-        assert!(build_compat_views_plan(connector, &pg).unwrap().is_none());
+        assert!(
+            build_compat_views_plan(connector, &pg, ViewSpec::Load)
+                .unwrap()
+                .is_none()
+        );
         connector.provider = "notion".into();
         spec.compat_views.as_mut().unwrap().enabled = false;
         fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
-        assert!(build_compat_views_plan(connector, &pg).unwrap().is_none());
+        assert!(
+            build_compat_views_plan(connector, &pg, ViewSpec::Load)
+                .unwrap()
+                .is_none()
+        );
         connector.spec_path = None;
         assert!(
-            build_compat_views_plan(connector, &t.manifest.destination)
+            build_compat_views_plan(connector, &t.manifest.destination, ViewSpec::Load)
                 .unwrap()
                 .is_none()
         );
@@ -1073,7 +1122,11 @@ mod tests {
             use_compiled_dag: false,
             raw_attach_alias: "raw_db".into(),
         });
-        assert!(build_compat_views_plan(connector, &pg).unwrap().is_none());
+        assert!(
+            build_compat_views_plan(connector, &pg, ViewSpec::Load)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1099,6 +1152,7 @@ mod tests {
             &t.manifest.connectors[0],
             &HashMap::new(),
             "run",
+            None,
         );
         let spec_error = "invalid REST source for compatibility views";
         assert!(
@@ -1167,7 +1221,7 @@ mod tests {
             ("CH_USER".into(), "orders".into()),
             ("CH_PASS".into(), marker.into()),
         ]);
-        let report = super::auto_publish(&t.manifest, connector, &env, marker);
+        let report = super::auto_publish(&t.manifest, connector, &env, marker, None);
         assert!(report.all_required_ok);
         assert_eq!((report.targets_ok, report.targets_failed), (1, 1));
         assert_eq!(uploads.load(Ordering::Relaxed), 1);
