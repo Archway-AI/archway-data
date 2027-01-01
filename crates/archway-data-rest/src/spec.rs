@@ -794,7 +794,7 @@ pub(crate) fn validate_submit_body(value: &Value) -> Result<()> {
     read_only_query(value)
 }
 
-fn validate_path(path: &str) -> Result<()> {
+pub(crate) fn validate_path(path: &str) -> Result<()> {
     nonempty(path)?;
     let decoded = percent_encoding::percent_decode_str(path)
         .decode_utf8()
@@ -1355,7 +1355,7 @@ impl RestStreamSpec {
             .ok_or(Invalid("missing cursor placeholder"))
     }
 
-    fn validate(&self, allow_local: bool) -> Result<()> {
+    pub(crate) fn validate(&self, allow_local: bool) -> Result<()> {
         if self.projection.is_none()
             && (self.compat_view.is_some()
                 || !self.compat_column_aliases.is_empty()

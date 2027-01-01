@@ -1,6 +1,5 @@
-//! Strict JSON reader: rejects duplicate object keys at every nesting depth and any
-//! non-finite number, preserving key order (Python `object_pairs_hook=_reject_duplicate_keys`,
-//! `parse_constant=_reject_json_constant`).
+//! Duplicate-key rejection for JSON documents, with the manifest's finite-number policy
+//! available to callers that require parity with its Python parser.
 
 use std::fmt;
 
@@ -18,20 +17,15 @@ pub enum StrictJsonError {
     Syntax(String),
 }
 
-struct StrictValue(Value);
-
-impl<'de> Deserialize<'de> for StrictValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(StrictVisitor).map(StrictValue)
-    }
+#[derive(Clone, Copy)]
+struct StrictVisitor {
+    preserve_numbers: bool,
 }
 
-struct StrictSeed;
-
-impl<'de> DeserializeSeed<'de> for StrictSeed {
+impl<'de> DeserializeSeed<'de> for StrictVisitor {
     type Value = Value;
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
-        deserializer.deserialize_any(StrictVisitor)
+        deserializer.deserialize_any(self)
     }
 }
 
@@ -64,8 +58,6 @@ impl<'de> Deserialize<'de> for ObjectKey {
         de.deserialize_option(KeyVisitor)
     }
 }
-
-struct StrictVisitor;
 
 impl<'de> Visitor<'de> for StrictVisitor {
     type Value = Value;
@@ -101,7 +93,7 @@ impl<'de> Visitor<'de> for StrictVisitor {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
         let mut out = Vec::new();
-        while let Some(v) = seq.next_element_seed(StrictSeed)? {
+        while let Some(v) = seq.next_element_seed(self)? {
             out.push(v);
         }
         Ok(Value::Array(out))
@@ -110,28 +102,46 @@ impl<'de> Visitor<'de> for StrictVisitor {
         let mut out = Map::new();
         while let Some(key) = access.next_key::<ObjectKey>()? {
             let ObjectKey::Field(key) = key else {
-                // Keep the manifest's original finite-number contract.
                 let raw: String = access.next_value()?;
+                if self.preserve_numbers {
+                    return raw
+                        .parse::<Number>()
+                        .map(Value::Number)
+                        .map_err(de::Error::custom);
+                }
+                // Keep the manifest's original finite-number contract.
                 let value: f64 = serde_json::from_str(&raw).map_err(de::Error::custom)?;
                 return self.visit_f64(value);
             };
             if out.contains_key(&key) {
                 return Err(de::Error::custom(format!(
                     "{DUPLICATE_MARKER}{}",
-                    crate::util::py_repr(&key)
+                    crate::pyfmt::py_repr(&key)
                 )));
             }
-            let value = access.next_value_seed(StrictSeed)?;
+            let value = access.next_value_seed(self)?;
             out.insert(key, value);
         }
         Ok(Value::Object(out))
     }
 }
 
-/// Parse strict JSON text (already UTF-8 decoded, BOM refused by the caller).
+/// Parse UTF-8 JSON with the manifest's finite-number policy and unique keys.
 pub fn parse_strict_json(text: &str) -> Result<Value, StrictJsonError> {
+    parse(text, false)
+}
+
+/// Reject duplicate keys while preserving serde_json's configured number precision.
+pub fn parse_unique_json(text: &str) -> Result<Value, StrictJsonError> {
+    parse(text, true)
+}
+
+fn parse(text: &str, preserve_numbers: bool) -> Result<Value, StrictJsonError> {
+    let visitor = StrictVisitor { preserve_numbers };
     let mut de = serde_json::Deserializer::from_str(text);
-    let parsed = StrictValue::deserialize(&mut de).and_then(|v| de.end().map(|()| v.0));
+    let parsed = visitor
+        .deserialize(&mut de)
+        .and_then(|value| de.end().map(|()| value));
     parsed.map_err(|e| {
         let msg = e.to_string();
         match msg.find(DUPLICATE_MARKER) {

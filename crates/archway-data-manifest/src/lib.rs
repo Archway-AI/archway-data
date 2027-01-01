@@ -15,7 +15,6 @@
 #![forbid(unsafe_code)]
 
 mod destinations;
-mod json_strict;
 mod model;
 mod providers;
 mod shards;
@@ -27,8 +26,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+pub use archway_data_core::json_strict::{StrictJsonError, parse_strict_json};
 pub use destinations::*;
-pub use json_strict::{StrictJsonError, parse_strict_json};
 pub use model::*;
 pub use providers::{
     ALL_PROVIDERS, CORE_PROVIDERS, DLT_SOURCE_LATE_PLACEHOLDERS, InvocationMode, InvocationParams,
