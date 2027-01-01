@@ -219,3 +219,58 @@ fn webhook_serve_once_drains_empty_and_seeded_queues() {
     assert_eq!(pending(&spool), 0);
     assert_eq!(orders(&project.join("work/duckdb/shopify_raw.duckdb")), 1);
 }
+
+#[test]
+fn erasure_verify_legacy_key_reads_the_secret_only_from_the_environment() {
+    let (_dir, root) = tempdir();
+    let out = cli(&root).args(["erasure", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("verify-legacy-key"));
+    let out = cli(&root)
+        .args(["erasure", "verify-legacy-key", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout).unwrap();
+    for flag in ["--manifest", "--connector", "--customer-id", "--secret-env"] {
+        assert!(help.contains(flag), "{flag} missing: {help}");
+    }
+    assert!(help.contains("SHOPIFY_WEBHOOK_SECRET"), "{help}");
+    // No flag takes the secret itself.
+    assert!(!help.contains("--secret "), "{help}");
+    let out = cli(&root)
+        .args([
+            "erasure",
+            "verify-legacy-key",
+            "--manifest",
+            "missing.json",
+            "--connector",
+            "shopify",
+            "--customer-id",
+            "301",
+            "--secret",
+            SECRET,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(SECRET));
+    // Without the variable it refuses before reading anything.
+    let out = cli(&root)
+        .args([
+            "erasure",
+            "verify-legacy-key",
+            "--manifest",
+            "missing.json",
+            "--connector",
+            "shopify",
+            "--customer-id",
+            "301",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("missing webhook secret"), "{stderr}");
+    assert!(!stderr.contains("301"), "{stderr}");
+}

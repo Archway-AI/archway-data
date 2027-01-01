@@ -97,6 +97,9 @@ enum Command {
     EstimateSavings(savings::EstimateSavingsArgs),
     /// Receive HMAC-verified Shopify webhooks and merge them into the raw database.
     WebhookServe(webhooks::WebhookServeArgs),
+    /// Maintain the customer erasure registry.
+    #[command(subcommand)]
+    Erasure(webhooks::ErasureCommand),
     /// Open the local setup wizard for a native REST project.
     Setup {
         #[arg(long)]
@@ -461,6 +464,19 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
                 .block_on(webhooks::run_webhook_serve(args))
                 .map_err(CliError::failure)?;
             print(&json!({"command": "webhook-serve", "once": once, "status": "ok"}));
+            Ok(0)
+        }
+        Command::Erasure(webhooks::ErasureCommand::VerifyLegacyKey(args)) => {
+            let secret = env.get(&args.secret_env).cloned();
+            let receipt = webhooks::run_verify_legacy_key(&args, secret).map_err(|e| {
+                let code = if e == webhooks::LEGACY_KEY_MISMATCH {
+                    1
+                } else {
+                    2
+                };
+                CliError { code, message: e }
+            })?;
+            print(&receipt);
             Ok(0)
         }
         Command::Migrate(args) => {
@@ -998,8 +1014,11 @@ fn tick_summary(tick: u64, mode: &str, res: &Value) -> Value {
 }
 
 /// Scheduler loop: each tick runs due live syncs first, then (unless a stop was requested)
-/// at most one bounded backfill pass for connectors that are not due. Backfills also yield
-/// to any concurrent sync through the per-connector live marker.
+/// at most one bounded backfill pass for connectors that are not due. A connector with a
+/// staged backfill defers its live sync and drains one chunk per tick instead, so its
+/// schedule never invalidates the staging database; the live sync resumes on the tick
+/// after the backfill promotes. Backfills also yield to any concurrent sync through the
+/// per-connector live marker.
 fn daemon(
     manifest: &StoreManifest,
     env: &HashMap<String, String>,

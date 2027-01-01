@@ -102,7 +102,7 @@ The incremental cursor starts at optional `initial_value`. The engine compares R
 
 ### Stream limits and recovery
 
-`max_pages` defaults to 1,000 and accepts 1 through 10,000. `max_records` is optional. Each stream receipt includes `truncated`, which defaults to `false`. It is `true` if a limit cuts a page short or stops a stream whose pagination indicates another page. For offset and page-number pagination, a full page indicates another page. Reaching a limit exactly at a known end leaves `truncated` false.
+`max_pages` defaults to 1,000 and accepts 1 through 1,000,000. `max_records` is optional. Each stream receipt includes `truncated`, which defaults to `false`. It is `true` if a limit cuts a page short or stops a stream whose pagination indicates another page. For offset and page-number pagination, a full page indicates another page. Reaching a limit exactly at a known end leaves `truncated` false.
 
 A truncated sync commits the selected rows and updates `rows_total` and `updated_at_utc`. It preserves the incremental cursor in `_archway_rest_state.cursor_value`. On the first run the cursor stays `NULL`, even if the stream has an `initial_value`.
 
@@ -161,15 +161,23 @@ For a report that omits zero values, use `merge` with `replace_window`. This exa
   "column_types": {"day": "date", "account_id": "bigint", "spend": "decimal"},
   "replace_window": {
     "date_column": "day",
-    "lookback_days": 28,
+    "lookback_days": 29,
+    "timezone": "America/New_York",
     "partition_columns": ["account_id"]
   }
 }
 ```
 
-The loader stages all pages. On completion it deletes rows dated on or after the UTC date minus `lookback_days`, then merges the staged rows in the same transaction. A failed fetch or insert preserves the previous report.
+The loader stages all pages. On completion it deletes the rows dated in the half-open range `[start, end)` and merges the staged rows in the same transaction. A failed fetch or insert preserves the previous report.
 
-Choose a cutoff inside the provider's query window. Google Ads and GA4 request 30 days in the account or property time zone. East of UTC, the first requested date can be only 29 days before today in UTC. A 28-day lookback preserves the unrequested date 30 days ago. Older rows still merge by primary key when the provider returns them.
+- `end` is the day after the window's local today, so the local today is replaced.
+- `start` is the local today minus `lookback_days`. The window covers `lookback_days + 1` days. Set `exact_window_days` to replace exactly that many days ending on the local today. In that case `start` is the local today minus `exact_window_days - 1`. `lookback_days` must still be positive.
+- The local today comes from `timezone`, an IANA name such as `America/New_York`. Without `timezone`, dates are UTC. An unknown name fails validation.
+- Rows dated before `start` or after the local today are not deleted. They survive until a later sync returns them.
+
+For example, at 03:00 UTC on 10 March 2026, `America/New_York` is still 9 March. With `exact_window_days: 3`, the loader deletes `[2026-03-07, 2026-03-10)` and keeps earlier and later dates.
+
+Choose a window inside the provider's query range and set `timezone` to the zone that the provider uses for report dates. Google Ads and GA4 request 30 days in the account or property time zone, and the built-in packs use 29 lookback days with UTC dates. East of UTC, the first requested date can be only 29 days before today in UTC, so that cutoff preserves the unrequested date 30 days ago. Older rows still merge by primary key when the provider returns them. The [compatibility matrix](compatibility-matrix.md) lists the window behavior of the built-in reporting packs.
 
 Declare a `date` column, a positive lookback, and types for all partition columns. Each returned row needs a date and every partition value. Only partition tuples present in the report are replaced. Google Ads supplies its customer ID in the request path even when the report is empty. Omit `partition_columns` to replace the whole window, including on an empty response.
 
@@ -219,7 +227,7 @@ This spec requests orders for each shop. It maps two source fields to SQL column
 
 Use `{shop_id}` in a path, a query value, or a POST body string. Double braces also work. The executor encodes path segments and query values. A whole JSON placeholder retains the key's type. Optional `inject_field` adds the key to every returned record before cursor and key lookup. A conflicting value fails the stream.
 
-Pagination starts over for each parent. The stream shares one incremental cursor, `max_pages`, and `max_records` across all parents. `max_parents` defaults to 1,000 and accepts 1 through 10,000. An incomplete parent list or an exceeded limit marks the child stream as truncated and preserves its cursor. Use a full parent listing when you need to revisit every parent. Each earlier stream commits independently. Validation rejects a `replace` stream with any incremental ancestor. A partial listing would erase rows for unvisited parents. Use `merge` with stable child keys, or refresh every ancestor in full.
+Pagination starts over for each parent. The stream shares one incremental cursor, `max_pages`, and `max_records` across all parents. `max_parents` is optional. When unset, the child visits every parent. When set, it accepts 1 through 1,000,000. An incomplete parent list or an exceeded limit marks the child stream as truncated and preserves its cursor. A `merge` or `insert_only` child keeps a durable worklist of parents and commits every 250 completed parents, so an interrupted run resumes with the unfinished parents (see [resume a fan-out](connectors.md#resume-a-fan-out)). Use a full parent listing when you need to revisit every parent. Each earlier stream commits independently. Validation rejects a `replace` stream with any incremental ancestor. A partial listing would erase rows for unvisited parents. Use `merge` with stable child keys, or refresh every ancestor in full.
 
 ### Replace children by parent
 
@@ -237,7 +245,7 @@ Pagination starts over for each parent. The stream shares one incremental cursor
 }
 ```
 
-The loader keeps every child page of the stream until the fan-out finishes, and skips checkpoints. It then deletes the existing rows of every parent visited in this run and inserts the current children, in the same transaction. A refreshed parent with no children loses all its child rows. Parents missing from an incremental parent listing keep their rows. A failed request rolls back the stream, so no row is deleted. A truncated fan-out merges the fetched rows without deleting anything. Validation rejects this setting in v1, on a root stream, with another write disposition, with `incremental`, `async_job`, `child_tables`, or `max_records`, or without a typed parent key column. The `shopify` pack sets it on `product_variants`, `inventory_levels`, `order_line_items`, and `order_shipping_lines`.
+The loader keeps each parent's child pages until that parent's fan-out finishes. It then deletes the existing rows of that parent and inserts its current children, in the same transaction that marks the parent done in the durable worklist. An interrupted run resumes with the parents that are not done. A refreshed parent with no children loses all its child rows. Parents missing from an incremental parent listing keep their rows. A failed request stops the run and keeps the parents that are not done. A truncated fan-out merges the fetched rows without deleting anything. Validation rejects this setting in v1, on a root stream, with another write disposition, with `incremental`, `async_job`, `child_tables`, or `max_records`, or without a typed parent key column. The `shopify` pack sets it on `product_variants`, `inventory_levels`, `order_line_items`, and `order_shipping_lines`.
 
 ### Normalization and replay
 

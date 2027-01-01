@@ -20,7 +20,10 @@ use duckdb::Connection;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
-use webhooks::{Receiver, WebhookServeArgs, run_webhook_serve};
+use webhooks::{
+    ErasureCommand, LEGACY_KEY_MISMATCH, Receiver, WebhookServeArgs, run_verify_legacy_key,
+    run_webhook_serve,
+};
 
 #[derive(Parser)]
 struct Cli {
@@ -1086,4 +1089,318 @@ fn redacted_customers_stay_erased_when_the_original_snapshot_and_a_backfill_repl
     let backfill = archway(&shop.args.manifest, &["backfill"]);
     assert_eq!(backfill["connectors"][0]["status"], "ok", "{backfill}");
     check("a historical backfill");
+}
+
+// ---------------------------------------------------------------------------------------
+// `erasure verify-legacy-key`.
+
+#[derive(Parser)]
+struct ErasureCli {
+    #[command(subcommand)]
+    command: ErasureCommand,
+}
+
+const LEGACY_SECRET: &str = "synthetic-legacy-webhook-secret";
+
+/// `archway-data <args> --manifest <manifest>` with only `env` set: exit code, stdout,
+/// stderr.
+fn run_archway(
+    manifest: &std::path::Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> (i32, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_archway-data"))
+        .env_clear()
+        .env("PATH", "")
+        .env("ARCHWAY_ALLOW_LOOPBACK_HTTP", "1")
+        .envs(env.iter().copied())
+        .args(args)
+        .args(["--manifest", manifest.to_str().unwrap()])
+        .output()
+        .unwrap();
+    (
+        output.status.code().unwrap(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+/// A Shopify project over the snapshot API whose raw database predates the salted
+/// registry: it holds only the keyed legacy receipt of customer 301, under
+/// [`LEGACY_SECRET`].
+fn legacy_shop() -> Shop {
+    let shop = Shop::new();
+    let root = shop.state.parent().unwrap().to_path_buf();
+    let url = serve_snapshot();
+    let stream = |name: &str, path: &str, records: &str| {
+        json!({"name": name, "path": path, "records_path": records, "primary_key": ["id"],
+               "write_disposition": "merge"})
+    };
+    let mut customers = stream("customers", "/customers.json", "customers");
+    customers["column_map"] = json!({"legacyResourceId": "id"});
+    customers["column_types"] = json!({"id": "bigint"});
+    let spec = json!({
+        "schema": "archway.rest-source/2", "name": "shopify", "base_url": url,
+        "streams": [customers, stream("orders", "/orders.json", "orders")]
+    });
+    fs::write(root.join("shopify.rest.json"), spec.to_string()).unwrap();
+    let dir = shop.db.parent().unwrap();
+    fs::create_dir_all(dir).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = Connection::open(&shop.db).unwrap();
+    db.execute_batch(
+        "CREATE SCHEMA src_shopify;
+         CREATE TABLE src_shopify._archway_erasure_log(
+            customer_id_hash VARCHAR PRIMARY KEY, erased_at TIMESTAMPTZ NOT NULL);",
+    )
+    .unwrap();
+    let key = archway_data_rest::LegacyErasureKey::new(LEGACY_SECRET.as_bytes()).unwrap();
+    db.execute(
+        "INSERT INTO src_shopify._archway_erasure_log VALUES (?, current_timestamp)",
+        [key.receipt("301")],
+    )
+    .unwrap();
+    db.execute_batch("CHECKPOINT;").unwrap();
+    drop(db);
+    fs::set_permissions(&shop.db, fs::Permissions::from_mode(0o600)).unwrap();
+    shop
+}
+
+fn file_sha256(path: &std::path::Path) -> String {
+    format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
+}
+
+fn read_only_db(path: &std::path::Path) -> Connection {
+    let config = duckdb::Config::default()
+        .access_mode(duckdb::AccessMode::ReadOnly)
+        .unwrap();
+    Connection::open_with_flags(path, config).unwrap()
+}
+
+fn key_verifiers(path: &std::path::Path) -> i64 {
+    let db = read_only_db(path);
+    if count(
+        &db,
+        "SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'src_shopify' \
+         AND table_name = '_archway_erasure_meta'",
+    ) == 0
+    {
+        return 0;
+    }
+    count(
+        &db,
+        "SELECT count(*) FROM src_shopify._archway_erasure_meta WHERE key = 'legacy_key_check'",
+    )
+}
+
+fn customer_301_present(path: &std::path::Path) -> bool {
+    let db = read_only_db(path);
+    count(
+        &db,
+        "SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'src_shopify' \
+         AND table_name = 'customers'",
+    ) > 0
+        && count(
+            &db,
+            "SELECT count(*) FROM src_shopify.customers WHERE id = 301",
+        ) > 0
+}
+
+/// Neither the secret nor the customer ID ever reaches the output.
+fn assert_private(stdout: &str, stderr: &str) {
+    for leak in [LEGACY_SECRET, "301"] {
+        assert!(!stdout.contains(leak), "{leak} leaked: {stdout}");
+        assert!(!stderr.contains(leak), "{leak} leaked: {stderr}");
+    }
+}
+
+fn sync_fails_closed(shop: &Shop, secret: &str) {
+    let (code, stdout, stderr) = run_archway(
+        &shop.args.manifest,
+        &["sync", "--force"],
+        &[("SHOPIFY_WEBHOOK_SECRET", secret)],
+    );
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    let result: Value = serde_json::from_str(&stdout).unwrap();
+    let row = &result["connectors"][0];
+    assert_eq!(row["status"], "failed", "{result}");
+    assert!(
+        row["error"]
+            .as_str()
+            .unwrap()
+            .contains("unmigrated legacy customer erasure receipts"),
+        "{row}"
+    );
+    assert!(!customer_301_present(&shop.db));
+    assert_eq!(key_verifiers(&shop.db), 0);
+}
+
+#[test]
+fn a_wrong_legacy_key_is_refused_without_writes_and_sync_stays_fail_closed() {
+    let shop = legacy_shop();
+    // An untouched legacy database refuses even the original secret until it is verified.
+    sync_fails_closed(&shop, LEGACY_SECRET);
+    let before = file_sha256(&shop.db);
+    let wal = shop.db.with_extension("duckdb.wal");
+    let verify = [
+        "erasure",
+        "verify-legacy-key",
+        "--connector",
+        "shopify",
+        "--customer-id",
+    ];
+
+    // A wrong secret, and the right secret for a customer the legacy webhook never
+    // erased, both fail with the mismatch (exit 1) and leave every byte unchanged.
+    for (secret, customer) in [("another-secret", "301"), (LEGACY_SECRET, "302")] {
+        let (code, stdout, stderr) = run_archway(
+            &shop.args.manifest,
+            &[&verify[..], &[customer]].concat(),
+            &[("SHOPIFY_WEBHOOK_SECRET", secret)],
+        );
+        assert_eq!(code, 1, "{stdout} {stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+        let error: Value = serde_json::from_str(&stderr).unwrap();
+        assert_eq!(error["status"], "error");
+        assert_eq!(error["error"], LEGACY_KEY_MISMATCH);
+        assert_private(&stdout, &stderr);
+        assert_eq!(
+            file_sha256(&shop.db),
+            before,
+            "a refusal wrote the database"
+        );
+        assert!(!wal.exists());
+    }
+    // A missing secret is an operational error (exit 2), and the secret is never
+    // accepted on the command line.
+    let (code, stdout, stderr) =
+        run_archway(&shop.args.manifest, &[&verify[..], &["301"]].concat(), &[]);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(stderr.contains("missing webhook secret"), "{stderr}");
+    let (code, stdout, stderr) = run_archway(
+        &shop.args.manifest,
+        &[&verify[..], &["301", "--secret", LEGACY_SECRET]].concat(),
+        &[],
+    );
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(stdout.is_empty());
+    assert_eq!(file_sha256(&shop.db), before);
+
+    // While another writer holds the connector, even the right key is refused untouched.
+    {
+        let _held = ConnectorLock::acquire(&shop.state, "shopify").unwrap();
+        let cli = ErasureCli::parse_from([
+            "erasure",
+            "verify-legacy-key",
+            "--manifest",
+            shop.args.manifest.to_str().unwrap(),
+            "--connector",
+            "shopify",
+            "--customer-id",
+            "gid://shopify/Customer/301",
+        ]);
+        let ErasureCommand::VerifyLegacyKey(args) = cli.command;
+        let error = run_verify_legacy_key(&args, Some(LEGACY_SECRET.into())).unwrap_err();
+        assert_eq!(error, "connector lock unavailable");
+    }
+    assert_eq!(file_sha256(&shop.db), before);
+    assert_eq!(key_verifiers(&shop.db), 0);
+
+    // Nothing was verified, so the sync still fails closed.
+    sync_fails_closed(&shop, LEGACY_SECRET);
+}
+
+#[test]
+fn a_verified_legacy_key_lets_sync_migrate_receipts_and_keep_the_customer_erased() {
+    let shop = legacy_shop();
+    sync_fails_closed(&shop, LEGACY_SECRET);
+    let env = [("SHOPIFY_WEBHOOK_SECRET", LEGACY_SECRET)];
+    let verify = [
+        "erasure",
+        "verify-legacy-key",
+        "--connector",
+        "shopify",
+        "--customer-id",
+        "301",
+    ];
+    let (code, stdout, stderr) = run_archway(&shop.args.manifest, &verify, &env);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let receipt: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        receipt,
+        json!({"command": "erasure verify-legacy-key", "status": "ok",
+               "connector": "shopify", "verified": true})
+    );
+    assert_private(&stdout, &stderr);
+    assert_eq!(key_verifiers(&shop.db), 1);
+    // Checkpointed: no WAL, and the file is the connector's recorded raw generation.
+    assert!(!shop.db.with_extension("duckdb.wal").exists());
+    let ledger = archway_data_ledger::SyncLedger::open_read_only(&shop.state).unwrap();
+    let generation = ledger.raw_generation("shopify").unwrap().unwrap();
+    assert_eq!(generation.source, "erasure");
+    assert_eq!(generation.generation_sha256, file_sha256(&shop.db));
+    assert!(!generation.complete_sync_verified);
+    drop(ledger);
+
+    // Verifying again is idempotent and writes nothing.
+    let verified = file_sha256(&shop.db);
+    let (code, stdout, stderr) = run_archway(&shop.args.manifest, &verify, &env);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap(), receipt);
+    assert_eq!(file_sha256(&shop.db), verified);
+    // A recorded verifier is never replaced by another key.
+    let (code, _, stderr) = run_archway(
+        &shop.args.manifest,
+        &verify,
+        &[("SHOPIFY_WEBHOOK_SECRET", "another-secret")],
+    );
+    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(file_sha256(&shop.db), verified);
+
+    // The verified secret now migrates the legacy receipt: the sync succeeds and keeps
+    // customer 301 and their PII out, while everyone else loads.
+    let check = |stage: &str| {
+        assert!(!customer_301_present(&shop.db), "{stage}");
+        let db = read_only_db(&shop.db);
+        let all: String = db
+            .query_row(
+                "SELECT string_agg(t, '|') FROM (
+                    SELECT CAST(c AS VARCHAR) AS t FROM src_shopify.customers c
+                    UNION ALL SELECT CAST(o AS VARCHAR) FROM src_shopify.orders o)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        for pii in ["private-fixture", "Jane", "Doe", "+15550100", "12 Elm St"] {
+            assert!(!all.contains(pii), "{pii} survived {stage}");
+        }
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM src_shopify.customers WHERE id = 302 \
+                 AND email = 'keep@example.invalid'"
+            ),
+            1,
+            "{stage}"
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM src_shopify._archway_redacted_customers"
+            ),
+            1,
+            "{stage}"
+        );
+    };
+    let (code, stdout, stderr) = run_archway(&shop.args.manifest, &["sync", "--force"], &env);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let result: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(result["connectors"][0]["status"], "ok", "{result}");
+    assert!(!stdout.contains(LEGACY_SECRET) && !stderr.contains(LEGACY_SECRET));
+    check("a sync with the verified key");
+    // Every receipt is resolved: later syncs need no key at all.
+    let (code, stdout, stderr) = run_archway(&shop.args.manifest, &["sync", "--force"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    check("a sync without the key after migration");
 }

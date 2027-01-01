@@ -1067,7 +1067,9 @@ impl<'a> Orchestrator<'a> {
         let mut due = Vec::new();
         let mut results = Vec::new();
         for c in &selected {
-            if force || self.ledger.is_due(&c.name, started).map_err(ledger_err)? {
+            if !force && self.backfill_active(c) {
+                results.push(backfill_in_progress(c));
+            } else if force || self.ledger.is_due(&c.name, started).map_err(ledger_err)? {
                 due.push(*c);
             } else {
                 results.push(json!({"name": c.name, "provider": c.provider, "status": "skipped", "reason": "not_due"}));
@@ -1084,6 +1086,10 @@ impl<'a> Orchestrator<'a> {
                 let row = self.run_connector(c, CONNECTOR_LOCK_TIMEOUT, |lease| {
                     if !force && !self.ledger.is_due(&c.name, started).map_err(ledger_err)? {
                         return Ok(json!({"name": c.name, "provider": c.provider, "status": "skipped", "reason": "not_due"}));
+                    }
+                    // A backfill staged a chunk while this sync waited for the lock.
+                    if !force && self.backfill_active(c) {
+                        return Ok(backfill_in_progress(c));
                     }
                     self.sync_one(c, started, &run_id, lease)
                 });
@@ -1440,10 +1446,23 @@ impl<'a> Orchestrator<'a> {
         }))
     }
 
+    /// Whether `connector` has a staged backfill (`<stem>.backfill.json`) that a scheduled
+    /// live sync would invalidate: a sync changes production, which breaks the staging
+    /// token's binding and returns every staged-only chunk to `pending`, so a frequent
+    /// schedule would livelock a multi-tick backfill. Scheduled syncs defer to it until
+    /// the backfill promotes production and its held cursors; `--force` does not.
+    fn backfill_active(&self, connector: &ConnectorSpec) -> bool {
+        connector.kind == ConnectorKind::RestSource
+            && connector.backfill.enabled
+            && connector.backfill.start_date.is_some()
+            && crate::native::has_pending_backfill(self.manifest, connector)
+    }
+
     /// Connectors the daemon should advance after live syncs: backfill enabled and not
     /// complete (never seeded, chunks outstanding, staged chunks awaiting promotion, a
     /// `rest_source` whose production belongs to another account, or whose held backfill
-    /// cursors were never promoted), and not currently due for a sync.
+    /// cursors were never promoted), and not currently due for a sync unless that sync is
+    /// deferred to a staged backfill.
     pub fn backfill_candidates(&self) -> Result<Vec<String>, CliError> {
         let now = Utc::now();
         let mut out = Vec::new();
@@ -1451,7 +1470,8 @@ impl<'a> Orchestrator<'a> {
             if !c.backfill.enabled || c.backfill.start_date.is_none() {
                 continue;
             }
-            if self.ledger.is_due(&c.name, now).map_err(ledger_err)? {
+            // A due connector syncs first, unless its staged backfill defers that sync.
+            if self.ledger.is_due(&c.name, now).map_err(ledger_err)? && !self.backfill_active(c) {
                 continue;
             }
             // A changed spec or account must re-run the backfill (which invalidates the
@@ -1511,6 +1531,11 @@ impl<'a> Orchestrator<'a> {
         }
         Ok(out)
     }
+}
+
+/// The row of a scheduled sync deferred to the connector's staged backfill.
+fn backfill_in_progress(c: &ConnectorSpec) -> Value {
+    json!({"name": c.name, "provider": c.provider, "status": "skipped", "reason": "backfill_in_progress"})
 }
 
 /// Refuse a preview root whose receipt directory (`<root>/receipts`, resolved through

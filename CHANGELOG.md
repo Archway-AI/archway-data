@@ -31,6 +31,76 @@ and [Semantic Versioning](https://semver.org/).
 - The `shopify-plus` bundle includes 11 connectors. Five preview packs
   bring the native catalog to 26. The CLI and MCP list each pack's
   [verification tier](docs/connectors.md#connector-certification-matrix). (#32)
+- Native REST syncs write the production raw DuckDB file only after a
+  complete, accepted load. Each sync extracts into a private `0600` copy,
+  `<stem>.resume.duckdb`, bound to the production generation, source spec
+  and account. The ledger records each promoted raw generation with its
+  digest, account and spec digest. `sync --allow-truncated` now loads an
+  isolated preview (`--preview-dir`, default `<work_root>/preview`) that
+  never touches production data, freshness, failure counts, the ledger's
+  run history or publish targets. (#38)
+- Child streams that fan out over parents keep a durable worklist and commit
+  every 250 parents. An interrupted or failed sync resumes with the
+  unfinished parents and matches an uninterrupted run. `replace_by_parent`
+  replaces each parent's children in the transaction that marks it done.
+  Shopify child streams set no `max_parents` limit. `max_parents` and
+  `max_pages` accept up to 1,000,000. (#38)
+- Backfills stage every chunk in a durable `<stem>.backfill.duckdb`, bound by
+  `<stem>.backfill.json` to the production state, spec and account. They
+  replace production once, when the whole range is complete, through a
+  durable `<stem>.promote-intent.json` that later syncs, backfills and
+  `publish` reconcile. A day that still hits a cap is bisected into sub-day
+  intervals (12 hours down to one minute) that persist across restarts.
+  Chunk completions bind to the spec digest and account. (#38)
+- Standalone `publish` of a `rest_source` raw database verifies it against the
+  last complete generation in the ledger, refuses a WAL sidecar, and
+  publishes a private snapshot with the verified digest. It fails closed
+  without a ledger record. `--allow-unverified-generation` overrides the
+  check. (#38)
+- The Shopify webhook records `customers/redact` erasures in a salted
+  registry inside the raw database. REST syncs and backfills drop erased
+  customers and scrub personal data on orders, refunds, fulfillments and
+  abandoned checkouts before insert. An account change starts a fresh
+  database that keeps only the registry. (#38)
+- `erasure verify-legacy-key --manifest <path> --connector <name>
+  --customer-id <id> [--secret-env SHOPIFY_WEBHOOK_SECRET]` verifies the
+  webhook secret behind legacy `_archway_erasure_log` receipts. REST syncs of
+  a database with such receipts fail closed until it succeeds. The command
+  reads the secret only from the environment, takes the connector lock and
+  the raw database's writer lock, checks that the secret reproduces the
+  named customer's receipt, records a key verifier that holds no personal
+  data, and records the new raw generation. It prints neither the secret
+  nor the customer ID. A wrong secret exits 1 and leaves the database
+  unchanged. Later syncs with the secret set migrate the legacy receipts
+  into the salted registry. (#39)
+- While a backfill-enabled `rest_source` has a staged backfill, scheduled
+  `sync` and daemon ticks skip its live sync with
+  `"status":"skipped","reason":"backfill_in_progress"`, and the daemon loads
+  one backfill chunk per tick. After the last chunk promotes, the next tick
+  resumes the live sync from the promoted cursor. `sync --force` still runs
+  at once. (#39)
+- Klaviyo adds `campaign_messages` and `campaign_audiences`. Stripe
+  `charges` and `subscriptions` project `livemode`, and balance
+  transactions are revisited for 90 days to converge late settlements.
+  `HistoryProfile` and `generate_erd_pack_with_profile()` add SCD2 profiles
+  for Stripe, ReCharge, Google Ads and Meta Ads. (#37)
+- `migrate --assess` maps each enabled table to a pack table or view, reports
+  `blocking_gaps`, and returns `blocked_missing_tables` or
+  `blocked_incomplete_inventory` instead of `ready` when the inventory is
+  incomplete or a table has no equivalent. (#37)
+- The [compatibility matrix](docs/compatibility-matrix.md)
+  ([JSON](docs/compatibility-matrix.json)) lists every table and view of the
+  26 packs with DuckDB column types from a replay of each pack's fixtures. A
+  test fails when the committed files drift. (#37)
+- Shopify reports sales and returns by event date and currency, checks
+  order-count coverage independently, probes access scopes, requires
+  `rootObjectCount` from bulk polls and checks both counts against the
+  download. (#36)
+- CI runs a PostgreSQL 17 compatibility suite, two evolving dbt builds
+  against exact totals, and the `--shopify-e2e` benchmark. The benchmark
+  extracts 1,000 or 10,000 orders over loopback HTTP with one HTTP 429 retry
+  and reconciles them through the CLI. Release archives are checked on a
+  clean runner. (#35)
 
 ### Changed
 
@@ -53,6 +123,12 @@ and [Semantic Versioning](https://semver.org/).
 - Meta Ads checks account access with GET. Strict read-only checks still
   reject the POST insights job. The wizard labels all three Shopify bundles.
   Linux and macOS archives and Homebrew include the Archway Data skill. (#34)
+- Report-window replacement deletes only `[start, local today + 1)` in the
+  window's IANA `timezone` (UTC by default), so later dates survive.
+  `exact_window_days` sets the window length. The Google Ads and GA4 packs
+  keep a 29-day lookback on UTC dates inside the 30 days they request. (#38)
+- A truncated sync keeps the previous complete raw database instead of
+  leaving partial rows in it. (#38)
 
 ## [0.3.0] - 2027-01-01
 

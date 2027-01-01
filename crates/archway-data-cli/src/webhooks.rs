@@ -25,7 +25,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use duckdb::{Config, Connection, params, params_from_iter};
+use duckdb::{Config, Connection, OptionalExt, params, params_from_iter};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -54,6 +54,193 @@ pub struct WebhookServeArgs {
     /// Drain pending deliveries and exit without opening a listener.
     #[arg(long)]
     pub once: bool,
+}
+
+/// Erasure registry maintenance.
+#[derive(clap::Subcommand)]
+pub enum ErasureCommand {
+    /// Verify the original Shopify webhook secret against a legacy erasure receipt and
+    /// record its non-PII verifier, so REST syncs can migrate legacy receipts.
+    VerifyLegacyKey(VerifyLegacyKeyArgs),
+}
+
+#[derive(clap::Args)]
+pub struct VerifyLegacyKeyArgs {
+    #[arg(long)]
+    pub manifest: PathBuf,
+    #[arg(long)]
+    pub connector: String,
+    /// A customer the legacy `customers/redact` webhook erased (numeric ID or GID).
+    #[arg(long)]
+    pub customer_id: String,
+    /// Name of the environment variable holding the original Shopify signing secret.
+    #[arg(long, default_value = "SHOPIFY_WEBHOOK_SECRET")]
+    pub secret_env: String,
+}
+
+/// Refusal of `erasure verify-legacy-key` when the secret is not the legacy key (exit 1).
+pub const LEGACY_KEY_MISMATCH: &str = "legacy key verification failed: the secret does not \
+    reproduce the customer's legacy erasure receipt, or another key is already recorded";
+
+/// `erasure verify-legacy-key`: under the connector lock and the raw database's exclusive
+/// writer lock, record the legacy key verifier only when `secret` reproduces the legacy
+/// receipt of the named customer, then checkpoint and record the new raw generation. A
+/// secret that is already the recorded one succeeds without writing. Any refusal leaves
+/// the database byte-for-byte unchanged. Errors are fixed texts: they never carry the
+/// secret or the customer ID.
+pub fn run_verify_legacy_key(
+    args: &VerifyLegacyKeyArgs,
+    secret: Option<String>,
+) -> Result<Value, String> {
+    if !is_valid_env_var_name(&args.secret_env) {
+        return Err("invalid webhook secret variable name".into());
+    }
+    let secret = webhook_secret(secret).ok_or("missing webhook secret")?;
+    let key = archway_data_rest::LegacyErasureKey::new(&secret).ok_or("missing webhook secret")?;
+    let customer = archway_data_rest::erasure_id(&Value::String(args.customer_id.clone()))
+        .and_then(|id| id.parse::<i64>().ok())
+        .filter(|id| *id > 0)
+        .ok_or("invalid customer id")?
+        .to_string();
+    let bytes =
+        read_regular_file_bounded(&args.manifest, archway_data_manifest::MAX_MANIFEST_BYTES)
+            .map_err(|_| "cannot read manifest")?;
+    let doc: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid manifest")?;
+    for field in ["state_root", "work_root"] {
+        let path = doc[field].as_str().ok_or("missing manifest path")?;
+        refuse_symlink_components(&archway_data_core::fs_safe::expand_user(path))
+            .map_err(|_| "unsafe manifest path")?;
+    }
+    let manifest = load_manifest(&args.manifest).map_err(|_| "invalid manifest")?;
+    validate_connector_lock_name(&args.connector).map_err(|_| "invalid connector name")?;
+    let connector = manifest
+        .connector(&args.connector)
+        .filter(|c| c.kind == archway_data_manifest::ConnectorKind::RestSource)
+        .ok_or("connector missing or not a rest_source")?;
+    let t = Destination {
+        dir: PathBuf::new(),
+        db: connector_db_path(&manifest, connector).map_err(|_| "invalid raw database")?,
+        connector: args.connector.clone(),
+        dataset: connector.dataset_name.clone(),
+        state_root: manifest.state_root.clone(),
+    };
+    refuse_symlink_components(&t.db).map_err(|_| "unsafe raw database path")?;
+    if !t.db.is_file() {
+        return Err("raw database missing".into());
+    }
+    let _connector = ConnectorLock::acquire(&t.state_root, &t.connector)
+        .map_err(|_| "connector lock unavailable")?;
+    let _writer = OperationLock::acquire_exclusive(&t.db, Duration::ZERO)
+        .map_err(|_| "raw database lock unavailable")?;
+    let proof = legacy_key_proof(&t.db, &t.dataset, &key, &customer)
+        .map_err(|_| "cannot read raw database")?;
+    match proof {
+        KeyProof::Recorded => {}
+        KeyProof::Mismatch => {
+            return Err(LEGACY_KEY_MISMATCH.into());
+        }
+        KeyProof::Proven => {
+            let base = base_provenance(&t).map_err(|_| "generation check failed")?;
+            let config = Config::default()
+                .threads(1)
+                .and_then(|c| c.enable_external_access(false))
+                .and_then(|c| c.with("allow_persistent_secrets", "false"))
+                .and_then(|c| c.with("autoinstall_known_extensions", "false"))
+                .and_then(|c| c.with("autoload_known_extensions", "false"))
+                .and_then(|c| c.with("storage_compatibility_version", "v1.4.0"))
+                .map_err(|_| "raw database unavailable")?;
+            let db = Connection::open_with_flags(&t.db, config)
+                .map_err(|_| "raw database unavailable")?;
+            protect_duckdb_files(&t.db).map_err(|_| "raw database unavailable")?;
+            let recorded =
+                archway_data_rest::record_legacy_key_check(&db, &t.dataset, &key, &customer)
+                    .map_err(|_| "cannot record legacy key check")?;
+            if !recorded {
+                return Err(LEGACY_KEY_MISMATCH.into());
+            }
+            // The recorded digest must cover the whole content: no WAL left behind.
+            db.execute_batch("CHECKPOINT;")
+                .map_err(|_| "cannot checkpoint raw database")?;
+            db.close().map_err(|_| "cannot close raw database")?;
+            record_generation(&t, &base, "erasure").map_err(|_| "generation record failed")?;
+        }
+    }
+    Ok(json!({
+        "command": "erasure verify-legacy-key",
+        "status": "ok",
+        "connector": args.connector,
+        "verified": true,
+    }))
+}
+
+enum KeyProof {
+    /// This key is already the recorded verifier: nothing to write.
+    Recorded,
+    /// No verifier yet and the key reproduces the customer's legacy receipt.
+    Proven,
+    /// Another verifier is recorded, or the key reproduces no legacy receipt.
+    Mismatch,
+}
+
+/// Decide the verification from a read-only open, so a refusal never writes a byte.
+fn legacy_key_proof(
+    db: &Path,
+    dataset: &str,
+    key: &archway_data_rest::LegacyErasureKey,
+    customer: &str,
+) -> Internal<KeyProof> {
+    let config = Config::default()
+        .access_mode(duckdb::AccessMode::ReadOnly)?
+        .threads(1)?
+        .enable_external_access(false)?
+        .with("allow_persistent_secrets", "false")?
+        .with("autoinstall_known_extensions", "false")?
+        .with("autoload_known_extensions", "false")?;
+    let conn = Connection::open_with_flags(db, config)?;
+    let exists = |table: &str| -> duckdb::Result<bool> {
+        conn.query_row(
+            "SELECT count(*) > 0 FROM duckdb_tables() \
+             WHERE database_name = current_database() AND schema_name = ? AND table_name = ?",
+            params![dataset, table],
+            |r| r.get(0),
+        )
+    };
+    let schema = format!(r#""{}""#, dataset.replace('"', "\"\""));
+    if exists(archway_data_rest::ERASURE_META)? {
+        let recorded: Option<String> = conn
+            .query_row(
+                &format!(
+                    "SELECT value FROM {schema}.{} WHERE key = ?",
+                    archway_data_rest::ERASURE_META
+                ),
+                [archway_data_rest::LEGACY_KEY_CHECK],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(recorded) = recorded {
+            return Ok(if recorded == key.key_check() {
+                KeyProof::Recorded
+            } else {
+                KeyProof::Mismatch
+            });
+        }
+    }
+    if !exists(archway_data_rest::LEGACY_ERASURE_LOG)? {
+        return Ok(KeyProof::Mismatch);
+    }
+    let proven: i64 = conn.query_row(
+        &format!(
+            "SELECT count(*) FROM {schema}.{} WHERE customer_id_hash = ?",
+            archway_data_rest::LEGACY_ERASURE_LOG
+        ),
+        [key.receipt(customer)],
+        |r| r.get(0),
+    )?;
+    Ok(if proven > 0 {
+        KeyProof::Proven
+    } else {
+        KeyProof::Mismatch
+    })
 }
 
 /// RFC 2104 HMAC-SHA256.
@@ -331,7 +518,7 @@ impl Receiver {
         db.execute_batch("CHECKPOINT;")
             .map_err(|_| "merge_failed")?;
         db.close().map_err(|_| "merge_failed")?;
-        record_generation(t, &base).map_err(|_| "generation_record_failed")
+        record_generation(t, &base, "webhook").map_err(|_| "generation_record_failed")
     }
 
     fn open_raw(&self) -> Internal<(OperationLock, Connection)> {
@@ -592,15 +779,19 @@ fn base_provenance(t: &Destination) -> Internal<crate::generation::Provenance> {
     )?)
 }
 
-/// Record the merged raw database as the connector's current generation, so a standalone
-/// `publish` still verifies it after webhook writes.
-fn record_generation(t: &Destination, base: &crate::generation::Provenance) -> Internal<()> {
+/// Record the raw database written in place by `source` (`webhook`, `erasure`) as the
+/// connector's current generation, so a standalone `publish` still verifies it.
+fn record_generation(
+    t: &Destination,
+    base: &crate::generation::Provenance,
+    source: &str,
+) -> Internal<()> {
     let ledger = archway_data_ledger::SyncLedger::open(&t.state_root)?;
     crate::generation::record_generation(
         &ledger,
         &t.connector,
-        &format!("webhook-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ")),
-        "webhook",
+        &format!("{source}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ")),
+        source,
         &t.db,
         None,
         base,
