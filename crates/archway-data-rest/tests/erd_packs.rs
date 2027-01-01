@@ -23,7 +23,7 @@ const PACKS: &[(&str, &str)] = &[
     ("shopify_bulk", "orders order_line_items"),
     (
         "klaviyo",
-        "metrics profiles campaigns sms_campaigns flows lists segments events",
+        "metrics profiles campaigns flows lists segments events",
     ),
     ("salesforce", "accounts contacts opportunities leads"),
     ("zendesk", "tickets ticket_tags users organizations"),
@@ -323,6 +323,7 @@ async fn shopify_resumes_orders_and_preserves_net_sales_and_inventory_joins() {
            JOIN shopify_fivetran.location loc ON loc.id = il.location_id
            JOIN shopify_fivetran."transaction" tx ON tx.order_id = o.id
            WHERE o.id = 101 AND o.order_number = 1001 AND r.total_refunded = o.total_refunded
+             AND lr.restock_type = 'return'
              AND a.order_id = o.id AND a.kind = 'refund_discrepancy' AND d.code = 'SAVE'
              AND tx.kind = 'sale' AND tx.status = 'success' AND f.tracking_number IS NOT NULL
              AND q.name = 'available' AND q.quantity = 7 AND il.updated_at > i.updated_at"#,

@@ -36,6 +36,8 @@ pub struct ErdBlueprint {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, SourceVarSpec>,
     pub auth: AuthSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<crate::ProbeSpec>,
     pub default_headers: BTreeMap<String, String>,
     pub fivetran_erd_baseline: String,
     pub improvements: Vec<ErdImprovement>,
@@ -205,7 +207,7 @@ pub fn generate_with_view_options(
             enabled: true,
             view_schema: Some(options.view_schema.clone()),
         }),
-        probe: None,
+        probe: blueprint.probe.clone(),
         streams: Vec::new(),
     };
     let mut fixtures = BTreeMap::new();
