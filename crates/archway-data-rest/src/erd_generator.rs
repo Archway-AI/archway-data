@@ -118,6 +118,17 @@ pub struct CompatViewOptions {
     pub catalog: Option<String>,
 }
 
+/// Executable DDL without statement terminators. Apply the schema first.
+#[derive(Clone, Debug)]
+pub struct CompatViewStatements {
+    pub view_schema: String,
+    pub schema_ddl: String,
+    /// In execution order, including PostgreSQL's separate DROP statements.
+    pub view_statements: Vec<String>,
+    /// Number of views created, excluding DROP statements.
+    pub view_count: usize,
+}
+
 impl CompatViewOptions {
     pub fn for_provider(provider: &str) -> Self {
         Self {
@@ -232,7 +243,9 @@ pub fn generate_with_view_options(
         stream.projection = Some(ProjectionSpec {
             cursor_field: entity.cursor_field.clone(),
         });
-        stream.write_disposition = WriteDisposition::Merge;
+        if stream.write_disposition != WriteDisposition::Scd2 {
+            stream.write_disposition = WriteDisposition::Merge;
+        }
         for (i, page) in input.pages.iter().enumerate() {
             fixtures.insert(format!("{}_page{}.json", stream.name, i + 1), page.clone());
         }
@@ -296,8 +309,8 @@ fn validate_contracts(
         }
         expected_files += pages;
         let minimum_pages = if s.async_job.is_some() { 3 } else { 1 };
-        if pages < minimum_pages || s.write_disposition != WriteDisposition::Merge {
-            return Err(Invalid("missing fixture or non-merge stream"));
+        if pages < minimum_pages || !s.write_disposition.requires_primary_key() {
+            return Err(Invalid("missing fixture or unkeyed disposition"));
         }
         let parent = entities.next().ok_or(Invalid("missing stream contract"))?;
         if s.compat_view.as_ref() != Some(&parent.compat_view)
@@ -383,8 +396,9 @@ fn validate_contracts(
 }
 
 mod compat_views;
-pub use compat_views::render_compat_views_sql;
-pub(crate) use compat_views::render_source_compat_views;
+pub use compat_views::{
+    render_compat_views_sql, render_source_compat_view_statements, render_source_compat_views,
+};
 
 impl GeneratedPack {
     pub(crate) fn review_files(&self) -> Result<Vec<(String, String)>> {
@@ -464,8 +478,19 @@ pub fn verify_erd_pack_offline(pack: &GeneratedPack) -> Result<ErdVerificationRe
             .first_sync
             .streams
             .iter()
-            .chain(&offline.second_sync.streams)
             .any(|s| s.truncated || s.rows_loaded == 0)
+        || offline
+            .second_sync
+            .streams
+            .iter()
+            .zip(&pack.spec.streams)
+            .any(|(receipt, stream)| {
+                receipt.truncated
+                    || match stream.write_disposition {
+                        WriteDisposition::Scd2 => receipt.rows_loaded != 0,
+                        _ => receipt.rows_loaded == 0,
+                    }
+            })
     {
         return Err(RestError::Response("ERD replay failed"));
     }

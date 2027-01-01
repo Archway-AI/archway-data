@@ -31,7 +31,15 @@ The writer rejects symlinks and non-empty directories. With `force = true`, it r
 | `erd-audit.json` | Baseline URL, design choices, and one contract per physical table |
 | `compat_views.sql` | View definitions for the selected dialect. Defaults to DuckDB views in `<provider>_fivetran` over tables in `src_<provider>`. |
 
-For in-memory use, call `generate_erd_pack("stripe")`. To adapt a source, start with `erd_blueprint("stripe")?`, edit the owned `ErdBlueprint`, and call `generate_erd_pack_from_blueprint(&blueprint)?`. A stream blueprint holds its REST request, ordered entity contracts (parent first), and fixture responses. The compiler sets merge mode and derives the projection watermark, fixture names, audit, and SQL. Keep the column map, keys, and contracts in sync when adding a field.
+For in-memory use, call `generate_erd_pack("stripe")`. To adapt a source, start with `erd_blueprint("stripe")?`, edit the owned `ErdBlueprint`, and call `generate_erd_pack_from_blueprint(&blueprint)?`. A stream blueprint holds its REST request, ordered entity contracts (parent first), and fixture responses. The compiler defaults to merge mode and derives the projection watermark, fixture names, audit, and SQL. Keep the column map, keys, and contracts in sync when adding a field.
+
+## Keep row history
+
+Set `"write_disposition": "scd2"` on a stream in an `archway.rest-source/2` spec. Give the stream and each inline child table a primary key. For a Rust blueprint, set `stream.spec.write_disposition` to `WriteDisposition::Scd2` before compiling.
+
+The loader keeps the last occurrence of each key in a sync. A change to projected fields closes the current version and starts a new one at extraction time. An identical replay adds no versions. A refreshed child array closes missing items, including all items when the array is empty. Parents absent from the response keep their current versions.
+
+Use `WHERE _archway_is_current` on the table or `WHERE _fivetran_active` on its compatibility view to read current rows. The view exposes each version's start and end as `_fivetran_start` and `_fivetran_end`. Current rows have a null end.
 
 ## Read the audit before connecting
 

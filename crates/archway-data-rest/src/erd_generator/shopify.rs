@@ -941,10 +941,19 @@ pub(super) fn dbt_query(view: &str, query: String, schema: &str) -> String {
 
 // The REST package reads these arrays as relations, including order-wide discounts
 // allocated to individual lines. Expanding them in views keeps one row per line.
-pub(super) fn dbt_arrays(view: &str, parent: &str) -> Vec<(&'static str, String)> {
+pub(super) fn dbt_arrays(
+    view: &str,
+    parent: &str,
+    disposition: WriteDisposition,
+) -> Vec<(&'static str, String)> {
+    let metadata = if disposition == WriteDisposition::Scd2 {
+        "p._fivetran_synced, p._fivetran_start, p._fivetran_end, p._fivetran_active"
+    } else {
+        "p._fivetran_synced"
+    };
     let expand = |column: &str, fields: &str| {
         format!(
-            r#"SELECT p._fivetran_synced, j.key::BIGINT AS "index", {fields}
+            r#"SELECT {metadata}, j.key::BIGINT AS "index", {fields}
            FROM {parent} p, LATERAL json_each(p.{column}) j"#
         )
     };

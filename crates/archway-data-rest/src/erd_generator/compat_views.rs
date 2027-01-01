@@ -75,7 +75,12 @@ struct ViewTable<'a> {
 }
 
 impl ViewTable<'_> {
-    fn select(&self, dialect: SqlDialect, aliases: &BTreeMap<String, String>) -> Result<String> {
+    fn select(
+        &self,
+        dialect: SqlDialect,
+        aliases: &BTreeMap<String, String>,
+        disposition: WriteDisposition,
+    ) -> Result<String> {
         let mut fields = BTreeMap::new();
         for name in self
             .columns
@@ -106,6 +111,21 @@ impl ViewTable<'_> {
                 None => quoted,
             }
         };
+        if disposition == WriteDisposition::Scd2 {
+            let timestamp = Some(ColumnType::Timestamptz);
+            for (column, alias, ty) in [
+                ("_archway_valid_from", "_fivetran_start", timestamp),
+                ("_archway_valid_to", "_fivetran_end", timestamp),
+                ("_archway_is_current", "_fivetran_active", None),
+            ] {
+                names.insert(alias.to_owned());
+                select.push(format!(
+                    "{} AS {}",
+                    expression(column, ty),
+                    dialect.quote(alias)
+                ));
+            }
+        }
         for (key, &(field, ty)) in &fields {
             if !names.insert(key.clone()) {
                 return Err(Invalid("duplicate compatibility column"));
@@ -148,13 +168,36 @@ pub fn render_compat_views_sql(
     if spec.name != audit.provider {
         return Err(Invalid("ERD source differs from audit"));
     }
-    render(spec, Some(audit), options).map(|(sql, _)| sql)
+    Ok(render(spec, Some(audit), options)?.sql())
 }
 
-pub(crate) fn render_source_compat_views(
+impl CompatViewStatements {
+    fn sql(&self) -> String {
+        let mut sql = String::from(
+            "-- Archway Data is independent. Fivetran is a trademark of Fivetran Inc.\n",
+        );
+        for statement in std::iter::once(&self.schema_ddl).chain(&self.view_statements) {
+            sql.push_str(statement);
+            sql.push_str(";\n");
+        }
+        sql
+    }
+}
+
+/// Render the source's compatibility views as a SQL script and a view count.
+pub fn render_source_compat_views(
     spec: &RestSourceSpec,
     options: &CompatViewOptions,
 ) -> Result<(String, usize)> {
+    let statements = render_source_compat_view_statements(spec, options)?;
+    Ok((statements.sql(), statements.view_count))
+}
+
+/// Compile the source's compatibility views for clients that execute one statement at a time.
+pub fn render_source_compat_view_statements(
+    spec: &RestSourceSpec,
+    options: &CompatViewOptions,
+) -> Result<CompatViewStatements> {
     render(spec, None, options)
 }
 
@@ -162,7 +205,7 @@ fn render(
     spec: &RestSourceSpec,
     audit: Option<&ErdPackAudit>,
     options: &CompatViewOptions,
-) -> Result<(String, usize)> {
+) -> Result<CompatViewStatements> {
     options.validate()?;
     let dialect = options.dialect;
     // PostgreSQL creates schemas in the connected database.
@@ -171,9 +214,7 @@ fn render(
     } else {
         options.qualified(&options.view_schema, None)
     };
-    let mut sql = format!(
-        "-- Archway Data is independent. Fivetran is a trademark of Fivetran Inc.\nCREATE SCHEMA IF NOT EXISTS {schema};\n"
-    );
+    let mut view_statements = Vec::new();
     // Connector names and tenant variables can change during scaffolding or offline replay.
     // Recognize the Shopify order projection shared by the incremental and bulk packs.
     let shopify_orders = spec.streams.iter().find(|stream| {
@@ -244,7 +285,7 @@ fn render(
                 source = format!("query_table('{}')", source.replace('\'', "''"));
             }
             let dest = options.qualified(&options.view_schema, Some(view));
-            let mut select = table.select(dialect, aliases)?;
+            let mut select = table.select(dialect, aliases, stream.write_disposition)?;
             if shopify && view == "order_line" && !table.child {
                 // Paginated lines lack the bulk export's array index. Rank numeric GIDs per order.
                 let id = dialect.quote("id");
@@ -254,23 +295,24 @@ fn render(
                     dialect.quote("index")
                 ));
             }
-            if dialect == SqlDialect::Postgres {
-                sql.push_str(&format!("DROP VIEW IF EXISTS {dest};\nCREATE VIEW"));
+            let create = if dialect == SqlDialect::Postgres {
+                view_statements.push(format!("DROP VIEW IF EXISTS {dest}"));
+                "CREATE VIEW"
             } else {
-                sql.push_str("CREATE OR REPLACE VIEW");
-            }
+                "CREATE OR REPLACE VIEW"
+            };
             let mut query = format!("SELECT {select}\n  FROM {source}");
             if shopify && dialect == SqlDialect::DuckDb {
                 query = shopify::dbt_query(view, query, &schema);
             }
-            sql.push_str(&format!(" {dest} AS\n  {query};\n"));
+            view_statements.push(format!("{create} {dest} AS\n  {query}"));
             if incremental_shopify && dialect == SqlDialect::DuckDb {
-                for (name, query) in shopify::dbt_arrays(view, &dest) {
+                for (name, query) in shopify::dbt_arrays(view, &dest, stream.write_disposition) {
                     if !names.insert(name.to_owned()) {
                         return Err(Invalid("duplicate compatibility view"));
                     }
                     let dest = options.qualified(&options.view_schema, Some(name));
-                    sql.push_str(&format!("CREATE OR REPLACE VIEW {dest} AS\n  {query};\n"));
+                    view_statements.push(format!("CREATE OR REPLACE VIEW {dest} AS\n  {query}"));
                 }
             }
         }
@@ -278,5 +320,10 @@ fn render(
     if entities.is_some_and(|mut e| e.next().is_some()) {
         return Err(Invalid("unexpected ERD entity"));
     }
-    Ok((sql, names.len()))
+    Ok(CompatViewStatements {
+        view_schema: options.view_schema.clone(),
+        schema_ddl: format!("CREATE SCHEMA IF NOT EXISTS {schema}"),
+        view_statements,
+        view_count: names.len(),
+    })
 }
