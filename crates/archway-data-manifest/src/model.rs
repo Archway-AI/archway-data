@@ -402,6 +402,8 @@ pub struct PublishTargetSpec {
     pub tables: Option<Vec<String>>,
     pub required: bool,
     pub live: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub apply_compat_views: bool,
 }
 
 fn no_interpreter(path: &std::path::Path) -> bool {

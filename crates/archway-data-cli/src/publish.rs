@@ -788,6 +788,7 @@ mod tests {
             name: name.into(),
             live,
             required: live,
+            apply_compat_views: false,
             destination: destination.clone(),
             write_mode: Default::default(),
             tables: Some(vec!["orders".into()]),

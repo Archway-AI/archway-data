@@ -358,6 +358,7 @@ fn parse_publish_targets(
                 "tables",
                 "required",
                 "live",
+                "apply_compat_views",
             ],
         )?;
         let name = req_str(item, "name", 64, false)?;
@@ -392,6 +393,7 @@ fn parse_publish_targets(
             tables,
             required: bool_field(item, "required", "publish target")?,
             live: bool_field(item, "live", "publish target")?,
+            apply_compat_views: bool_field(item, "apply_compat_views", "publish target")?,
         });
     }
     Ok(out)

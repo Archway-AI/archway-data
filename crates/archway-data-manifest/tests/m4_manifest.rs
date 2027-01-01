@@ -131,6 +131,43 @@ fn destination_credentials_exclude_plain_users_and_cover_publish_targets() {
 }
 
 #[test]
+fn publish_target_compat_views_are_opt_in_and_strictly_boolean() {
+    let (_dir, root) = temp_root();
+    let mut doc = native();
+    doc["connectors"][0]["publish_targets"] = json!([
+        {"name":"warehouse","destination":snowflake(),"write_mode":"replace"}
+    ]);
+    let path = stage_doc(&doc, &root);
+    let m = load_manifest(&path).unwrap();
+    let target = &m.connectors[0].publish_targets[0];
+    assert!(!target.apply_compat_views);
+    assert!(
+        serde_json::to_value(target)
+            .unwrap()
+            .get("apply_compat_views")
+            .is_none()
+    );
+
+    for value in [
+        json!(true),
+        json!(false),
+        json!("true"),
+        json!(1),
+        json!(null),
+    ] {
+        doc["connectors"][0]["publish_targets"][0]["apply_compat_views"] = value.clone();
+        let result = load_manifest(&stage_doc(&doc, &root));
+        match value.as_bool() {
+            Some(expected) => assert_eq!(
+                result.unwrap().connectors[0].publish_targets[0].apply_compat_views,
+                expected
+            ),
+            None => assert!(result.is_err()),
+        }
+    }
+}
+
+#[test]
 fn closed_publish_targets_reject_invalid_or_unsafe_fields() {
     let (_dir, root) = temp_root();
     let mut doc = native();
