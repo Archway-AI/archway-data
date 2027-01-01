@@ -173,6 +173,7 @@ fn project_includes_only_requested_packs_and_blank_environment_values() {
     let manifest: Value =
         serde_json::from_slice(&fs::read(&project.manifest_path).unwrap()).unwrap();
     assert_eq!(manifest["merchant_id"], "merchant-1");
+    assert!(manifest.get("reconcile").is_none());
     for (i, name) in packs.iter().enumerate() {
         let entry = &manifest["connectors"][i];
         let bytes = fs::read(dir.join(entry["spec_path"].as_str().unwrap())).unwrap();
@@ -299,4 +300,53 @@ async fn offline_replays_tenant_variables_with_examples_defaults_and_format_samp
     assert_eq!(report.probe.source_name, "offline");
     assert_eq!(report.first_sync.source_name, "offline");
     assert_eq!(report.second_sync.source_name, "offline");
+}
+
+#[test]
+fn shopify_projects_enable_three_working_reconcile_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = init_project(tmp.path(), "store", &["shopify", "stripe"], false).unwrap();
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(project.manifest_path).unwrap()).unwrap();
+    let reconcile = &manifest["reconcile"];
+    assert_eq!(reconcile["enabled"], true);
+    assert_eq!(reconcile["reference_kind"], "duckdb");
+    let checks = reconcile["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 3);
+    let db = duckdb::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE SCHEMA src_shopify;
+        CREATE TABLE src_shopify.orders AS SELECT 1 id, 'USD' currency, 95.00 subtotal_price,
+            5.00 total_discounts, 75.00 current_subtotal_price UNION ALL SELECT 2, 'EUR', 50.00, 0.00, 50.00;
+        CREATE TABLE src_shopify.order_line_items AS SELECT 1 order_id, 50.00 price, 2 quantity
+            UNION ALL SELECT 2, 50.00, 1;
+        CREATE TABLE src_shopify.refunds AS SELECT 3 id, 1 order_id;
+        CREATE TABLE src_shopify.order_line_refunds AS SELECT 3 refund_id, 20.00 subtotal"
+    ).unwrap();
+    let scalar = |sql: &Value| -> i64 {
+        let sql = sql.as_str().unwrap();
+        assert!(!sql.contains(char::is_control));
+        db.query_row(&format!("SELECT ({sql})::BIGINT"), [], |r| r.get(0))
+            .unwrap()
+    };
+    for (check, (name, expected)) in checks.iter().zip([
+        ("shopify_orders_line_parity", 2),
+        ("shopify_gross_sales_parity", 0),
+        ("shopify_net_sales_parity", 0),
+    ]) {
+        assert_eq!(check["name"], name);
+        assert_eq!(check["connector"], "shopify");
+        for key in ["duckdb_sql", "reference_sql"] {
+            assert_eq!(scalar(&check[key]), expected);
+        }
+    }
+    // Equal and opposite errors in different currencies must not cancel.
+    db.execute_batch(
+        "UPDATE src_shopify.orders SET subtotal_price = subtotal_price
+        + CASE WHEN currency = 'USD' THEN 1 ELSE -1 END",
+    )
+    .unwrap();
+    for check in &checks[1..] {
+        assert_eq!(scalar(&check["duckdb_sql"]), 1);
+    }
 }

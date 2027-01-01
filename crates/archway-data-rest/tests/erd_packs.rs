@@ -17,7 +17,7 @@ const PACKS: &[(&str, &str)] = &[
     (
         "shopify",
         "orders order_line_items order_shipping_lines order_discount_codes transactions fulfillments \
-         refunds order_line_refunds order_adjustments customers products product_variants locations \
+         refunds order_line_refunds order_adjustments refund_shipping_lines customers products product_variants locations \
          inventory_items inventory_levels collections abandoned_checkouts",
     ),
     ("shopify_bulk", "orders order_line_items"),
@@ -172,10 +172,9 @@ async fn shopify_resumes_orders_and_preserves_net_sales_and_inventory_joins() {
         if sync == 1 {
             // A stock movement changes the level without touching InventoryItem.updatedAt.
             let page = Arc::make_mut(&mut fixtures)
-                .get_mut("inventory_items_page1.json")
+                .get_mut("inventory_levels_page1.json")
                 .unwrap();
-            let level =
-                &mut page["data"]["inventoryItems"]["nodes"][0]["inventoryLevels"]["nodes"][0];
+            let level = &mut page["data"]["inventoryItem"]["inventoryLevels"]["nodes"][0];
             level["updatedAt"] = json!("2026-01-03T12:00:00Z");
             level["quantities"][0]["quantity"] = json!(7);
         }
@@ -213,7 +212,14 @@ async fn shopify_resumes_orders_and_preserves_net_sales_and_inventory_joins() {
                             "refunds" => {
                                 assert_eq!(body["variables"]["order_id"], "gid://shopify/Order/101")
                             }
-                            "locations" | "inventory_items" => {
+                            "locations"
+                            | "inventory_items"
+                            | "inventory_levels"
+                            | "product_variants"
+                            | "order_line_refunds"
+                            | "order_adjustments"
+                            | "refund_shipping_lines"
+                            | "order_shipping_lines" => {
                                 assert!(!query.contains("updated_at:"))
                             }
                             _ => assert!(query.contains(&format!("updated_at:>={since}"))),
@@ -266,15 +272,21 @@ async fn shopify_resumes_orders_and_preserves_net_sales_and_inventory_joins() {
             ]
         );
     }
-    let net_sales: String = db
+    let amounts: [String; 4] = db
         .query_row(
-            r#"SELECT (SUM(subtotal_price) - SUM(total_discounts) - SUM(total_refunded))::VARCHAR
-           FROM shopify_fivetran."order""#,
+            r#"SELECT
+                 ((SELECT SUM(price * quantity) FROM shopify_fivetran.order_line)
+                     - SUM(total_discounts))::VARCHAR,
+                 SUM(subtotal_price)::VARCHAR,
+                 (SUM(subtotal_price) - (SELECT SUM(subtotal)
+                     FROM shopify_fivetran.order_line_refund))::VARCHAR,
+                 SUM(current_subtotal_price)::VARCHAR
+               FROM shopify_fivetran."order""#,
             [],
-            |r| r.get(0),
+            |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
         )
         .unwrap();
-    assert_eq!(net_sales, "70.1250");
+    assert_eq!(amounts, ["100.2500", "100.2500", "80.2500", "80.2500"]);
 
     // The 51st line carries the refund, discount and tax. Replaying both pages must merge it once.
     let lines: (i64, i64, i64) = db
@@ -436,31 +448,29 @@ fn rejects_inconsistent_contracts_and_unsafe_artifacts() {
 }
 
 #[test]
-fn shopify_inline_limits_fail_closed_on_incomplete_children() {
+fn shopify_child_connections_bind_the_parent_and_cursor() {
+    let pack = generate_erd_pack("shopify").unwrap();
     for (stream, parent, collection, limit) in [
-        ("orders", "/data/orders/nodes/0", "shippingLines", 5),
-        ("products", "/data/products/nodes/0", "variants", 25),
+        ("order_shipping_lines", "orders", "shippingLines", 50),
+        ("product_variants", "products", "variants", 100),
+        ("inventory_levels", "inventory_items", "inventoryLevels", 50),
+        ("order_line_refunds", "refunds", "refundLineItems", 100),
+        ("order_adjustments", "refunds", "orderAdjustments", 100),
         (
-            "inventory_items",
-            "/data/inventoryItems/nodes/0",
-            "inventoryLevels",
-            8,
+            "refund_shipping_lines",
+            "refunds",
+            "refundShippingLines",
+            100,
         ),
-        ("refunds", "/data/order/refunds/0", "refundLineItems", 100),
-        ("refunds", "/data/order/refunds/0", "orderAdjustments", 50),
     ] {
-        let mut pack = generate_erd_pack("shopify").unwrap();
         let spec = pack.spec.streams.iter().find(|s| s.name == stream).unwrap();
         let query = spec.body.as_ref().unwrap()["query"].as_str().unwrap();
-        assert!(query.contains(&format!("{collection}(first: {limit})")));
-        let filename = format!("{stream}_page1.json");
-        let fixture = pack.fixtures.get_mut(&filename).unwrap();
-        let child = &mut fixture.pointer_mut(parent).unwrap()[collection];
-        child["pageInfo"]["hasNextPage"] = json!(true);
-        assert!(matches!(
-            verify_erd_pack_offline(&pack),
-            Err(RestError::Response("partial child collection"))
-        ));
+        assert!(query.contains(&format!("{collection}(first: {limit}, after: $after)")));
+        assert_eq!(spec.parent_stream.as_ref().unwrap().stream, parent);
+        assert!(
+            matches!(&spec.pagination,PaginationSpec::Cursor{next_path, ..}
+            if next_path.ends_with(&format!(".{collection}.pageInfo.endCursor")))
+        );
     }
 }
 
@@ -658,13 +668,13 @@ fn commerce_lists_use_provider_limits_and_incremental_fields() {
             assert_eq!(stream.query_params["status"], "all");
         }
         match stream.name.as_str() {
-            "balance_transactions" | "refunds" | "credit_notes" => {
+            "balance_transactions" => {
                 let inc = stream.incremental.as_ref().unwrap();
                 assert_eq!(inc.cursor_field, "created");
                 assert_eq!(inc.cursor_param, "created[gte]");
                 assert_eq!(inc.cursor_location, CursorLocation::QueryParam);
                 assert_eq!(inc.cursor_format, CursorFormat::EpochSeconds);
-                assert_eq!(inc.lookback_seconds, 300);
+                assert_eq!(inc.lookback_seconds, 2_592_000);
             }
             _ => assert!(stream.incremental.is_none(), "{}", stream.name),
         }
@@ -714,7 +724,7 @@ async fn commerce_replays_send_lookbacks_and_join_typed_child_views() {
             "balance_transactions",
             "/v1/balance_transactions",
             "created[gte]",
-            "1736121300",
+            "1733529600",
             r#"SELECT count(*) FROM raw.balance_transactions t
                JOIN stripe_fivetran.fee f ON t.id=f.balance_transaction_id
                JOIN stripe_fivetran.balance_transaction b ON t.id=b.id
@@ -1057,5 +1067,142 @@ fn compatibility_views_quote_and_cast_for_each_dialect() {
             CAST({q}created_at{q} AS {timestamp}) AS {q}created{q}\n  FROM {source};\n"
             )
         );
+    }
+}
+
+#[tokio::test]
+async fn reports_keep_both_item_categories_and_clear_an_empty_ads_account() {
+    use axum::{Json, Router, routing::post};
+    use std::collections::BTreeMap;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("reports.duckdb");
+    let date = (chrono::Utc::now().date_naive() - chrono::Days::new(1)).to_string();
+    for (provider, name, account, response_account) in [
+        ("ga4", "ecommerce_items", "456", Some("456")),
+        ("google_ads", "campaign_stats", "123", Some("123")),
+        ("google_ads", "campaign_stats", "789", Some("789")),
+        ("google_ads", "campaign_stats", "123", Some("789")),
+        ("google_ads", "campaign_stats", "123", None),
+    ] {
+        let empty = response_account.is_none();
+        let pack = generate_erd_pack(provider).unwrap();
+        let mut spec = pack.spec;
+        for stream in &spec.streams {
+            let daily = provider == "ga4" || stream.name.ends_with("_stats");
+            assert_eq!(
+                stream.replace_window.as_ref().map(|w| w.lookback_days),
+                daily.then_some(30)
+            );
+        }
+        spec.streams.retain(|s| s.name == name);
+        spec.auth = AuthSpec::None;
+        let mut page = pack.fixtures[&format!("{name}_page1.json")].clone();
+        let var = if provider == "ga4" {
+            let mut row = page["rows"][0].clone();
+            row["dimensionValues"][0]["value"] = json!(date.replace('-', ""));
+            row["metricValues"][3]["value"] = json!("40");
+            let mut other = row.clone();
+            other["dimensionValues"][4]["value"] = json!("Other");
+            other["metricValues"][3]["value"] = json!("60");
+            page["rows"] = json!([row, other]);
+            page["rowCount"] = json!(2);
+            "GA4_PROPERTY_ID"
+        } else {
+            let row = &mut page["results"][0];
+            row["customer"]["id"] = json!(response_account);
+            row["segments"]["date"] = json!(date);
+            row["metrics"]["costMicros"] = json!("100000000");
+            if empty {
+                page["results"] = json!([]);
+            }
+            "GOOGLE_ADS_CUSTOMER_ID"
+        };
+        let env = BTreeMap::from([(var.to_owned(), account.to_owned())]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().fallback(post(move || async move { Json(page) }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = RestSourceExecutor::sync(
+            &spec,
+            &env,
+            &path,
+            provider,
+            ExecutionOptions {
+                allow_loopback_http: true,
+                checkpoint_every_pages: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+        server.abort();
+        if response_account.is_some_and(|id| id != account) {
+            assert!(matches!(result, Err(RestError::Response(_))));
+        } else {
+            result.unwrap();
+        }
+        let db = duckdb::Connection::open(&path).unwrap();
+        if provider == "ga4" {
+            let totals:(i64,String) = db.query_row(
+                "SELECT count(DISTINCT item_category),sum(item_revenue)::VARCHAR FROM ga4.ecommerce_items",
+                [],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(totals, (2, "100.0000".into()));
+        } else {
+            let spend: (i64, i64) = db
+                .query_row(
+                    "SELECT coalesce(sum(cost_micros) FILTER (WHERE customer_id=123),0)::BIGINT,
+                    coalesce(sum(cost_micros) FILTER (WHERE customer_id=789),0)::BIGINT
+                 FROM google_ads.campaign_stats",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(spend.0, if empty { 0 } else { 100_000_000 });
+            if empty {
+                assert_eq!(spend.1, 100_000_000);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn stripe_replays_old_refunds_and_credit_notes_after_status_changes() {
+    use axum::{Json, Router, http::Uri, routing::get};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("mutable.duckdb");
+    let mut spec = generate_erd_pack("stripe").unwrap().spec;
+    spec.auth = AuthSpec::None;
+    spec.streams
+        .retain(|s| matches!(s.name.as_str(), "refunds" | "credit_notes"));
+    for (refund, credit) in [("pending", "issued"), ("succeeded", "void")] {
+        let app = Router::new().fallback(get(move |uri: Uri| async move {
+            assert_eq!(uri.query(), Some("limit=100"));
+            let status = match uri.path() {
+                "/v1/refunds" => refund,
+                "/v1/credit_notes" => credit,
+                _ => panic!("unexpected resource"),
+            };
+            Json(json!({"data":[{"id":"old","created":1,"status":status},{"id":"new","created":1735776000}],"has_more":false}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        RestSourceExecutor::sync(
+            &spec,
+            &Default::default(),
+            &path,
+            "raw",
+            ExecutionOptions {
+                allow_loopback_http: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let db = duckdb::Connection::open(&path).unwrap();
+        let statuses:(String,String)=db.query_row(
+            "SELECT r.status,c.status FROM raw.refunds r JOIN raw.credit_notes c USING (id) WHERE id='old'",
+            [],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(statuses, (refund.into(), credit.into()));
     }
 }

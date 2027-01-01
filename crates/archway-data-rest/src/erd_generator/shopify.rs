@@ -24,7 +24,7 @@ fn pack(provider: &str, auth: AuthSpec, streams: Vec<StreamBlueprint>) -> ErdBlu
             improvement(
                 "GraphQL line IDs in REST models",
                 "The dbt_shopify REST billing model casts the line ID to a number.",
-                "Preserve the GraphQL ID in source tables. Expose the numeric portion as text in DuckDB order_line and order_line_refund views.",
+                "Preserve the GraphQL ID in source tables. Expose the numeric portion as text in order_line and order_line_refund views.",
             ),
             improvement(
                 "Shop connection settings",
@@ -43,14 +43,12 @@ fn pack(provider: &str, auth: AuthSpec, streams: Vec<StreamBlueprint>) -> ErdBlu
         secret: false,
     });
     blueprint.probe = Some(crate::ProbeSpec {
-        path: PATH.into(),
-        method: HttpMethod::Post,
-        body: Some(json!({
-            "query": r#"query { orders(first: 1, query: "status:any") { nodes { id } } }"#
-        })),
-        records_path: "data.orders.nodes".into(),
+        path: "/admin/oauth/access_scopes.json".into(),
+        method: HttpMethod::Get,
+        records_path: "access_scopes".into(),
         ..Default::default()
     });
+    blueprint.probe_fixture = Some(json!({"access_scopes":[{"handle":"read_orders"}]}));
     blueprint
 }
 
@@ -65,11 +63,17 @@ pub(super) fn shopify() -> ErdBlueprint {
         vec![
             orders(),
             order_line_items(),
+            order_shipping_lines(),
             refunds(),
+            order_line_refunds(),
+            order_adjustments(),
+            refund_shipping_lines(),
             customers(),
             products(),
+            product_variants(),
             locations(),
             inventory_items(),
+            inventory_levels(),
             collections(),
             abandoned_checkouts(),
         ],
@@ -302,11 +306,6 @@ fn orders() -> StreamBlueprint {
     // The parent fan-out reads the raw id. Bulk exports instead need the original GID for __parentId.
     let fields = format!(
         "id: legacyResourceId {ORDER_FIELDS}
-         shippingLines(first: 5) {{ pageInfo {{ hasNextPage }} nodes {{
-           id title code source originalPriceSet {{ shopMoney {{ amount }} }}
-           discountedPriceSet {{ shopMoney {{ amount }} }}
-           taxLines {{ title rate priceSet {{ shopMoney {{ amount }} }} }}
-         }} }}
          discountCodes
          transactions {{ id parentTransaction {{ id }} kind status gateway
            amountSet {{ shopMoney {{ amount currencyCode }} }} createdAt processedAt test errorCode }}
@@ -315,10 +314,6 @@ fn orders() -> StreamBlueprint {
     );
     let mut node = order_fixture();
     node["id"] = node["legacyResourceId"].clone();
-    node["shippingLines"] = json!({"pageInfo":{"hasNextPage":false},"nodes":[{
-        "id":"gid://shopify/ShippingLine/103","title":"Standard","code":"STD","source":"shopify",
-        "taxLines":[],"originalPriceSet":money("5.00"),"discountedPriceSet":money("5.00")
-    }]});
     node["discountCodes"] = json!(["SAVE"]);
     node["transactions"] = json!([{
         "id":"gid://shopify/OrderTransaction/104","parentTransaction":null,
@@ -339,31 +334,6 @@ fn orders() -> StreamBlueprint {
         &fields,
         order().fk("customer_id", "customers.id"),
         node,
-    )
-    .child(
-        "shippingLines.nodes",
-        "order_id",
-        typed(
-            "order_shipping_line",
-            "One shipping line per order",
-            &["order_id", "id"],
-            &[
-                ("id", "id", Varchar),
-                ("title", "title", Varchar),
-                ("code", "code", Varchar),
-                ("source", "source", Varchar),
-                ("originalPriceSet.shopMoney.amount", "price", Decimal),
-                ("taxLines", "tax_lines", Json),
-                (
-                    "discountedPriceSet.shopMoney.amount",
-                    "discounted_price",
-                    Decimal,
-                ),
-            ],
-        )
-        .types(&[("order_id", Bigint)])
-        .table("order_shipping_lines")
-        .deletes(REPLACE_CHILDREN),
     )
     .child(
         "discountCodes",
@@ -431,64 +401,128 @@ fn orders() -> StreamBlueprint {
     )
 }
 
-fn order_line_items() -> StreamBlueprint {
+enum Parent {
+    Order,
+    Product,
+    InventoryItem,
+    Refund,
+}
+
+fn child_connection(
+    name: &str,
+    parent: Parent,
+    collection: &str,
+    first: u32,
+    fields: &str,
+    table: EntityBlueprint,
+    node: Value,
+) -> StreamBlueprint {
+    let (stream_name, root, fk, gid) = match parent {
+        Parent::Order => (
+            "orders",
+            "order",
+            "order_id",
+            "gid://shopify/Order/{{order_id}}",
+        ),
+        Parent::Product => (
+            "products",
+            "product",
+            "product_id",
+            "gid://shopify/Product/{{product_id}}",
+        ),
+        Parent::InventoryItem => (
+            "inventory_items",
+            "inventoryItem",
+            "inventory_item_id",
+            "gid://shopify/InventoryItem/{{inventory_item_id}}",
+        ),
+        Parent::Refund => ("refunds", "refund", "refund_id", "{{refund_id}}"),
+    };
     let query = format!(
-        "query OrderLineItems($order_id: ID!, $after: String) {{
-            order(id: $order_id) {{
-                lineItems(first: 50, after: $after) {{
-                    nodes {{ {LINE_FIELDS} }}
+        "query {collection}(${fk}: ID!, $after: String) {{
+            {root}(id: ${fk}) {{
+                {collection}(first: {first}, after: $after) {{
+                    nodes {{ {fields} }}
                     pageInfo {{ hasNextPage endCursor }}
                 }}
             }}
         }}"
     );
+    let path = format!("data.{root}.{collection}");
     let mut source = stream(
-        "order_line_items",
+        name,
         PATH,
-        "data.order.lineItems.nodes",
-        order_line()
-            .fk("order_id", "orders.id")
-            .fk("product_id", "products.id")
-            .fk("variant_id", "product_variants.id"),
-        json!({"data":{"order":{"lineItems":{
-            "nodes":[line_fixture()],"pageInfo":{"hasNextPage":false,"endCursor":"end"}
+        &format!("{path}.nodes"),
+        table.fk(fk, &format!("{stream_name}.id")),
+        json!({"data":{(root):{(collection):{
+            "nodes":[node],"pageInfo":{"hasNextPage":false,"endCursor":"end"}
         }}}}),
     )
-    .parent(parent_id("orders", "order_id"))
-    .post(json!({"query":query,"variables":{
-        "order_id":"gid://shopify/Order/{{order_id}}","after":"{{after}}"
-    }}))
-    .pagination(body_cursor(
-        "data.order.lineItems.pageInfo.endCursor",
-        "after",
-    ));
+    .parent(parent_id(stream_name, fk))
+    .post(json!({"query":query,"variables":{(fk):gid,"after":"{{after}}"}}))
+    .pagination(body_cursor(&format!("{path}.pageInfo.endCursor"), "after"));
     source.spec.max_pages = 10_000;
     source
+}
+
+fn order_line_items() -> StreamBlueprint {
+    child_connection(
+        "order_line_items",
+        Parent::Order,
+        "lineItems",
+        50,
+        LINE_FIELDS,
+        order_line()
+            .fk("product_id", "products.id")
+            .fk("variant_id", "product_variants.id"),
+        line_fixture(),
+    )
+}
+
+fn order_shipping_lines() -> StreamBlueprint {
+    child_connection(
+        "order_shipping_lines",
+        Parent::Order,
+        "shippingLines",
+        50,
+        "id title code source originalPriceSet { shopMoney { amount } }
+         discountedPriceSet { shopMoney { amount } }
+         taxLines { title rate priceSet { shopMoney { amount } } }",
+        typed(
+            "order_shipping_line",
+            "One shipping line per order",
+            &["order_id", "id"],
+            &[
+                ("id", "id", Varchar),
+                ("title", "title", Varchar),
+                ("code", "code", Varchar),
+                ("source", "source", Varchar),
+                ("originalPriceSet.shopMoney.amount", "price", Decimal),
+                ("taxLines", "tax_lines", Json),
+                (
+                    "discountedPriceSet.shopMoney.amount",
+                    "discounted_price",
+                    Decimal,
+                ),
+            ],
+        )
+        .types(&[("order_id", Bigint)]),
+        json!({
+            "id":"gid://shopify/ShippingLine/103","title":"Standard","code":"STD","source":"shopify",
+            "taxLines":[],"originalPriceSet":money("5.00"),"discountedPriceSet":money("5.00")
+        }),
+    )
 }
 
 fn refunds() -> StreamBlueprint {
     let query = "query OrderRefunds($order_id: ID!) {
         order(id: $order_id) { refunds {
           id createdAt processedAt note totalRefundedSet { shopMoney { amount } }
-          refundLineItems(first: 100) { pageInfo { hasNextPage } nodes {
-            id lineItem { id } quantity restockType
-            subtotalSet { shopMoney { amount } } totalTaxSet { shopMoney { amount } }
-          } }
-          orderAdjustments(first: 50) { pageInfo { hasNextPage } nodes {
-            id amountSet { shopMoney { amount } } taxAmountSet { shopMoney { amount } } reason
-          } }
         } }
     }";
     let fixture = json!({"data":{"order":{"refunds":[{
-        "id":"gid://shopify/Refund/501","createdAt":UPDATED,"processedAt":UPDATED,"note":null,"totalRefundedSet":money("20"),
-        "refundLineItems":{"pageInfo":{"hasNextPage":false},"nodes":[{
-            "id":"gid://shopify/RefundLineItem/502","lineItem":{"id":"gid://shopify/LineItem/102"},
-            "quantity":1,"restockType":"RETURN","subtotalSet":money("20.05"),"totalTaxSet":money("0")
-        }]},
-        "orderAdjustments":{"pageInfo":{"hasNextPage":false},"nodes":[{
-            "id":"gid://shopify/OrderAdjustment/503","reason":"REFUND_DISCREPANCY",
-            "amountSet":money("0.05"),"taxAmountSet":money("0")
-        }]}
+        "id":"gid://shopify/Refund/501","createdAt":UPDATED,"processedAt":UPDATED,
+        "note":null,"totalRefundedSet":money("20")
     }]}}});
     let mut source = stream(
         "refunds",
@@ -516,10 +550,19 @@ fn refunds() -> StreamBlueprint {
         fixture,
     )
     .parent(parent_id("orders", "order_id"))
-    .post(json!({"query":query,"variables":{"order_id":"gid://shopify/Order/{{order_id}}"}}))
-    .child(
-        "refundLineItems.nodes",
-        "refund_id",
+    .post(json!({"query":query,"variables":{"order_id":"gid://shopify/Order/{{order_id}}"}}));
+    source.spec.max_pages = 10_000;
+    source
+}
+
+fn order_line_refunds() -> StreamBlueprint {
+    child_connection(
+        "order_line_refunds",
+        Parent::Refund,
+        "refundLineItems",
+        100,
+        "id lineItem { id } quantity restockType
+         subtotalSet { shopMoney { amount } } totalTaxSet { shopMoney { amount } }",
         typed(
             "order_line_refund",
             "One refunded line per refund",
@@ -534,13 +577,21 @@ fn refunds() -> StreamBlueprint {
             ],
         )
         .types(&[("refund_id", Varchar)])
-        .table("order_line_refunds")
-        .deletes(REPLACE_CHILDREN)
         .fk("order_line_id", "order_line_items.id"),
+        json!({
+            "id":"gid://shopify/RefundLineItem/502","lineItem":{"id":"gid://shopify/LineItem/102"},
+            "quantity":1,"restockType":"RETURN","subtotalSet":money("20"),"totalTaxSet":money("0")
+        }),
     )
-    .child(
-        "orderAdjustments.nodes",
-        "refund_id",
+}
+
+fn order_adjustments() -> StreamBlueprint {
+    child_connection(
+        "order_adjustments",
+        Parent::Refund,
+        "orderAdjustments",
+        100,
+        "id amountSet { shopMoney { amount } } taxAmountSet { shopMoney { amount } } reason",
         typed(
             "order_adjustment",
             "One adjustment per refund",
@@ -552,12 +603,42 @@ fn refunds() -> StreamBlueprint {
                 ("reason", "reason", Varchar),
             ],
         )
+        .types(&[("refund_id", Varchar)]),
+        json!({
+            "id":"gid://shopify/OrderAdjustment/503","reason":"REFUND_DISCREPANCY",
+            "amountSet":money("0"),"taxAmountSet":money("0")
+        }),
+    )
+}
+
+fn refund_shipping_lines() -> StreamBlueprint {
+    child_connection(
+        "refund_shipping_lines",
+        Parent::Refund,
+        "refundShippingLines",
+        100,
+        "id createdAt shippingLine { id } subtotalAmountSet { shopMoney { amount } }
+         taxAmountSet { shopMoney { amount } }",
+        typed(
+            "refund_shipping_line",
+            "One refunded shipping line per refund",
+            &["refund_id", "id"],
+            &[
+                ("id", "id", Varchar),
+                ("shippingLine.id", "shipping_line_id", Varchar),
+                ("createdAt", "created_at", Timestamptz),
+                ("subtotalAmountSet.shopMoney.amount", "subtotal", Decimal),
+                ("taxAmountSet.shopMoney.amount", "total_tax", Decimal),
+            ],
+        )
         .types(&[("refund_id", Varchar)])
-        .table("order_adjustments")
-        .deletes(REPLACE_CHILDREN),
-    );
-    source.spec.max_pages = 10_000;
-    source
+        .fk("shipping_line_id", "order_shipping_lines.id"),
+        json!({
+            "id":"gid://shopify/RefundShippingLine/504","createdAt":UPDATED,
+            "shippingLine":{"id":"gid://shopify/ShippingLine/103"},
+            "subtotalAmountSet":money("0"),"taxAmountSet":money("0")
+        }),
+    )
 }
 
 fn customers() -> StreamBlueprint {
@@ -608,11 +689,7 @@ fn customers() -> StreamBlueprint {
 }
 
 fn products() -> StreamBlueprint {
-    let fields = "legacyResourceId title handle vendor productType status tags createdAt updatedAt publishedAt
-         variants(first: 25) { pageInfo { hasNextPage } nodes {
-           legacyResourceId inventoryItem { legacyResourceId } title sku barcode price compareAtPrice
-           inventoryQuantity position taxable createdAt updatedAt
-         } }";
+    let fields = "id: legacyResourceId legacyResourceId title handle vendor productType status tags createdAt updatedAt publishedAt";
     connection(
         "products",
         "products",
@@ -637,20 +714,21 @@ fn products() -> StreamBlueprint {
         )
         .deletes("Preserve archived products by status. Missing products remain stored."),
         json!({
-            "legacyResourceId":"301","title":"Sample","handle":"sample","vendor":"Demo",
+            "id":"301","legacyResourceId":"301","title":"Sample","handle":"sample","vendor":"Demo",
             "productType":"Example","status":"ACTIVE","tags":["sample"],
-            "createdAt":CREATED,"updatedAt":UPDATED,"publishedAt":CREATED,
-            "variants":{"pageInfo":{"hasNextPage":false},"nodes":[{
-                "legacyResourceId":"302","inventoryItem":{"legacyResourceId":"303"},
-                "title":"Small","sku":"A","barcode":"00000001","price":"22.075",
-                "compareAtPrice":"25.00","inventoryQuantity":10,"position":1,
-                "taxable":true,"createdAt":CREATED,"updatedAt":UPDATED
-            }]}
+            "createdAt":CREATED,"updatedAt":UPDATED,"publishedAt":CREATED
         }),
     )
-    .child(
-        "variants.nodes",
-        "product_id",
+}
+
+fn product_variants() -> StreamBlueprint {
+    child_connection(
+        "product_variants",
+        Parent::Product,
+        "variants",
+        100,
+        "legacyResourceId inventoryItem { legacyResourceId } title sku barcode price compareAtPrice
+         inventoryQuantity position taxable createdAt updatedAt",
         typed(
             "product_variant",
             "One variant per product",
@@ -675,9 +753,13 @@ fn products() -> StreamBlueprint {
             ],
         )
         .types(&[("product_id", Bigint)])
-        .table("product_variants")
-        .fk("inventory_item_id", "inventory_items.id")
-        .deletes("Replace variants only on a complete product refresh."),
+        .fk("inventory_item_id", "inventory_items.id"),
+        json!({
+            "legacyResourceId":"302","inventoryItem":{"legacyResourceId":"303"},
+            "title":"Small","sku":"A","barcode":"00000001","price":"22.075",
+            "compareAtPrice":"25.00","inventoryQuantity":10,"position":1,
+            "taxable":true,"createdAt":CREATED,"updatedAt":UPDATED
+        }),
     )
 }
 
@@ -707,12 +789,7 @@ fn locations() -> StreamBlueprint {
 }
 
 fn inventory_items() -> StreamBlueprint {
-    let fields = r#"legacyResourceId sku unitCost { amount currencyCode } tracked requiresShipping createdAt updatedAt
-           inventoryLevels(first: 8) { pageInfo { hasNextPage } nodes {
-             id location { legacyResourceId } updatedAt
-             quantities(names: ["available", "on_hand", "committed", "incoming", "reserved",
-                                "damaged", "safety_stock", "quality_control"]) { id name quantity updatedAt }
-           } }"#;
+    let fields = "id: legacyResourceId legacyResourceId sku unitCost { amount currencyCode } tracked requiresShipping createdAt updatedAt";
     connection(
         "inventory_items",
         "inventoryItems",
@@ -736,22 +813,21 @@ fn inventory_items() -> StreamBlueprint {
         .alias("cost", "unit_cost_amount")
         .alias("currency", "unit_cost_currency_code"),
         json!({
-            "legacyResourceId":"303","sku":"A","unitCost":{"amount":"12.34","currencyCode":"USD"},
-            "tracked":true,"requiresShipping":true,"createdAt":CREATED,"updatedAt":UPDATED,
-            "inventoryLevels":{"pageInfo":{"hasNextPage":false},"nodes":[{
-                "id":"gid://shopify/InventoryLevel/402?inventory_item_id=303",
-                "location":{"legacyResourceId":"401"},"updatedAt":UPDATED,
-                "quantities":[
-                    {"id":"gid://shopify/InventoryQuantity/411","name":"available","quantity":10,"updatedAt":UPDATED},
-                    {"id":"gid://shopify/InventoryQuantity/412","name":"on_hand","quantity":12,"updatedAt":UPDATED},
-                    {"id":"gid://shopify/InventoryQuantity/413","name":"committed","quantity":2,"updatedAt":UPDATED}
-                ]
-            }]}
+            "id":"303","legacyResourceId":"303","sku":"A","unitCost":{"amount":"12.34","currencyCode":"USD"},
+            "tracked":true,"requiresShipping":true,"createdAt":CREATED,"updatedAt":UPDATED
         }),
     )
-    .child(
-        "inventoryLevels.nodes",
-        "inventory_item_id",
+}
+
+fn inventory_levels() -> StreamBlueprint {
+    child_connection(
+        "inventory_levels",
+        Parent::InventoryItem,
+        "inventoryLevels",
+        50,
+        r#"id location { legacyResourceId } updatedAt
+           quantities(names: ["available", "on_hand", "committed", "incoming", "reserved",
+                              "damaged", "safety_stock", "quality_control"]) { id name quantity updatedAt }"#,
         typed(
             "inventory_level",
             "One inventory level per item and location",
@@ -764,9 +840,16 @@ fn inventory_items() -> StreamBlueprint {
             ],
         )
         .types(&[("inventory_item_id", Bigint)])
-        .table("inventory_levels")
-        .deletes(REPLACE_CHILDREN)
         .fk("location_id", "locations.id"),
+        json!({
+            "id":"gid://shopify/InventoryLevel/402?inventory_item_id=303",
+            "location":{"legacyResourceId":"401"},"updatedAt":UPDATED,
+            "quantities":[
+                {"id":"gid://shopify/InventoryQuantity/411","name":"available","quantity":10,"updatedAt":UPDATED},
+                {"id":"gid://shopify/InventoryQuantity/412","name":"on_hand","quantity":12,"updatedAt":UPDATED},
+                {"id":"gid://shopify/InventoryQuantity/413","name":"committed","quantity":2,"updatedAt":UPDATED}
+            ]
+        }),
     )
 }
 
@@ -851,7 +934,7 @@ pub(super) fn shopify_bulk() -> ErdBlueprint {
         }} }} }} }}"#
     );
     let mutation = format!(
-        "mutation {{ bulkOperationRunQuery(query: {}) {{
+        "mutation {{ bulkOperationRunQuery(query: {}, groupObjects: true) {{
             bulkOperation {{ id status }} userErrors {{ field message }}
         }} }}",
         json!(export)
@@ -890,9 +973,7 @@ pub(super) fn shopify_bulk() -> ErdBlueprint {
     let mut orders = stream("orders", PATH, "", order(), json!([root, line]))
         .job(
             job,
-            // Studio uses page one for both the read-only probe and the job submission.
             json!({"data":{
-                "orders":{"nodes":[{"id":"gid://shopify/Order/101"}]},
                 "bulkOperationRunQuery":{
                     "bulkOperation":{"id":job_id,"status":"CREATED"},"userErrors":[]
                 }
@@ -914,80 +995,4 @@ pub(super) fn shopify_bulk() -> ErdBlueprint {
         );
     orders.spec.child_tables[0].ndjson_id_prefix = Some("gid://shopify/LineItem/".into());
     pack("shopify_bulk", auth, vec![orders])
-}
-
-// dbt_shopify's REST models cast line IDs to numeric and compare lowercase enums.
-// Keep the original GraphQL values in the canonical tables.
-pub(super) fn dbt_query(view: &str, query: String, schema: &str) -> String {
-    let replace = match view {
-        "order_line" => "regexp_replace(id, '^gid://shopify/LineItem/', '') AS id",
-        "order_line_refund" => "regexp_replace(order_line_id, '^gid://shopify/LineItem/', '') AS order_line_id, lower(restock_type) AS restock_type",
-        "transaction" => "lower(kind) AS kind, lower(status) AS status",
-        "fulfillment" | "product" => "lower(status) AS status",
-        "order" => return format!(
-            "SELECT * REPLACE (lower(financial_status) AS financial_status,
-                lower(fulfillment_status) AS fulfillment_status),
-                json_object('shop_money', json_object('amount', total_shipping_price, 'currency_code', currency)) AS total_shipping_price_set
-             FROM ({query})"
-        ),
-        "order_adjustment" => return format!(
-            r#"SELECT a.*, r.order_id, 'refund_discrepancy' AS kind
-               FROM ({query}) a JOIN {schema}."refund" r ON r.id = a.refund_id"#
-        ),
-        _ => return query,
-    };
-    format!("SELECT * REPLACE ({replace}) FROM ({query})")
-}
-
-// The REST package reads these arrays as relations, including order-wide discounts
-// allocated to individual lines. Expanding them in views keeps one row per line.
-pub(super) fn dbt_arrays(
-    view: &str,
-    parent: &str,
-    disposition: WriteDisposition,
-) -> Vec<(&'static str, String)> {
-    let metadata = if disposition == WriteDisposition::Scd2 {
-        "p._fivetran_synced, p._fivetran_start, p._fivetran_end, p._fivetran_active"
-    } else {
-        "p._fivetran_synced"
-    };
-    let expand = |column: &str, fields: &str| {
-        format!(
-            r#"SELECT {metadata}, j.key::BIGINT AS "index", {fields}
-           FROM {parent} p, LATERAL json_each(p.{column}) j"#
-        )
-    };
-    let taxes = |fk: &str| {
-        expand(
-            "tax_lines",
-            &format!(
-                "p.id AS {fk}, j.value->>'title' AS title, (j.value->>'rate')::DOUBLE AS rate,
-         (j.value->>'$.priceSet.shopMoney.amount')::DECIMAL(18,4) AS price"
-            ),
-        )
-    };
-    match view {
-        "order_line" => vec![
-            ("discount_allocation", expand("discount_allocations",
-                "p.id AS order_line_id,
-                 (j.value->>'$.discountApplication.index')::BIGINT AS discount_application_index,
-                 (j.value->>'$.allocatedAmountSet.shopMoney.amount')::DECIMAL(18,4) AS amount,
-                 j.value->>'$.allocatedAmountSet.shopMoney.currencyCode' AS amount_set_shop_money_currency_code")),
-            ("tax_line", taxes("order_line_id")),
-        ],
-        "order_shipping_line" => vec![("order_shipping_tax_line", taxes("order_shipping_line_id"))],
-        "inventory_level" => vec![("inventory_quantity", expand("quantities",
-            "p.inventory_item_id, p.id AS inventory_level_id, j.value->>'id' AS id,
-             j.value->>'name' AS name, (j.value->>'quantity')::BIGINT AS quantity,
-             (j.value->>'updatedAt')::TIMESTAMPTZ AS updated_at"))],
-        "customer" | "order" | "product" => {
-            let tag = match view {
-                "customer" => "customer_tag",
-                "order" => "order_tag",
-                _ => "product_tag",
-            };
-            vec![(tag, expand("tags", &format!("p.id AS {view}_id, j.value->>'$' AS value")))]
-        }
-        _ => vec![],
-    }
 }

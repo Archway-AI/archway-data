@@ -38,6 +38,8 @@ pub struct ErdBlueprint {
     pub auth: AuthSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<crate::ProbeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_fixture: Option<Value>,
     pub default_headers: BTreeMap<String, String>,
     pub fivetran_erd_baseline: String,
     pub improvements: Vec<ErdImprovement>,
@@ -222,6 +224,9 @@ pub fn generate_with_view_options(
         streams: Vec::new(),
     };
     let mut fixtures = BTreeMap::new();
+    if let Some(page) = &blueprint.probe_fixture {
+        fixtures.insert("probe.json".into(), page.clone());
+    }
     let mut erd_audit = ErdPackAudit {
         provider: blueprint.provider.clone(),
         fivetran_erd_baseline: blueprint.fivetran_erd_baseline.clone(),
@@ -298,7 +303,8 @@ fn validate_contracts(
     audit: &ErdPackAudit,
     fixtures: &BTreeMap<String, Value>,
 ) -> Result<()> {
-    let mut expected_files = 0;
+    let mut expected_files =
+        usize::from(spec.probe.is_some() && fixtures.contains_key("probe.json"));
     let mut columns = BTreeMap::new();
     let mut entities = audit.entities.iter();
     for s in &spec.streams {

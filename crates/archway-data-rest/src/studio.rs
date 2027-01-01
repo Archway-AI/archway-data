@@ -304,9 +304,41 @@ pub fn init_project(
         required.extend(spec.required_env_names().into_iter().map(str::to_owned));
     }
     let root = std::path::absolute(dir)?;
-    let manifest = json!({"schema":"archway.sync-manifest/2","merchant_id":merchant_id,"store_timezone":"UTC",
+    let mut manifest = json!({"schema":"archway.sync-manifest/2","merchant_id":merchant_id,"store_timezone":"UTC",
         "work_root":root.join("work"),"state_root":root.join("state"),"receipt_dir":root.join("receipts"),
         "destination":{"kind":"duckdb","raw_subdir":"duckdb","analytics_subdir":"analytics"},"connectors":connectors});
+    if pack_names.contains(&"shopify") {
+        manifest["reconcile"] = json!({
+            "enabled": true, "reference_kind": "duckdb", "reference_env": [],
+            "checks": [
+                {
+                    "name": "shopify_orders_line_parity", "connector": "shopify", "kind": "row_count_parity",
+                    "duckdb_sql": "SELECT count(*) FROM src_shopify.orders",
+                    "reference_sql": "SELECT count(*) FROM src_shopify.orders o \
+                        JOIN (SELECT DISTINCT order_id FROM src_shopify.order_line_items) l ON l.order_id = o.id"
+                },
+                {
+                    "name": "shopify_gross_sales_parity", "connector": "shopify", "kind": "money_parity",
+                    "duckdb_sql": "SELECT coalesce(max(abs(l.gross - o.subtotal_price - o.total_discounts)), 0) \
+                        FROM src_shopify.orders o \
+                        JOIN (SELECT order_id, sum(price * quantity) AS gross \
+                              FROM src_shopify.order_line_items GROUP BY order_id) l ON l.order_id = o.id",
+                    "reference_sql": "SELECT 0"
+                },
+                {
+                    "name": "shopify_net_sales_parity", "connector": "shopify", "kind": "money_parity",
+                    "duckdb_sql": "SELECT coalesce(max(abs(o.subtotal_price - coalesce(r.merchandise, 0) \
+                                                         - o.current_subtotal_price)), 0) \
+                        FROM src_shopify.orders o \
+                        LEFT JOIN (SELECT f.order_id, sum(l.subtotal) AS merchandise \
+                                   FROM src_shopify.refunds f \
+                                   JOIN src_shopify.order_line_refunds l ON l.refund_id = f.id \
+                                   GROUP BY f.order_id) r ON r.order_id = o.id",
+                    "reference_sql": "SELECT 0"
+                }
+            ]
+        });
+    }
     files.push(("store-manifest.json".into(), pretty(&manifest)?));
     files.push((".env.example".into(), env_example(&all, &required)));
     files.push(("README.md".into(),format!("# {merchant_id}\n\n{SETUP}\nUse the keys in `.env.example` with the Rust executor. The paths in `store-manifest.json` are relative to this file unless absolute. Run `archway-data doctor --manifest store-manifest.json` before sync.\n")));
@@ -346,6 +378,7 @@ struct Fixtures {
     base: url::Url,
     streams: BTreeMap<String, FixtureStream>,
     first: String,
+    probe_fixture: bool,
     pages: Mutex<BTreeMap<String, u32>>,
 }
 
@@ -450,7 +483,11 @@ async fn serve_fixture(
     };
     let name = name.to_owned();
     tokio::task::spawn_blocking(move || {
-        let path = fixture_path(&fixtures.root, &name, page).map_err(|_| StatusCode::NOT_FOUND)?;
+        let path = if fixtures.probe_fixture && !request.contains_key(FIXTURE_HEADER) {
+            fixtures.root.join("probe.json")
+        } else {
+            fixture_path(&fixtures.root, &name, page).map_err(|_| StatusCode::NOT_FOUND)?
+        };
         let bytes =
             read_regular_file_bounded(&path, ExecutionOptions::default().max_response_bytes)
                 .map_err(|_| StatusCode::NOT_FOUND)?;
@@ -636,6 +673,7 @@ pub(crate) async fn test_rest_source_offline_at(
     let fixtures = Arc::new(Fixtures {
         root: fixtures_dir.to_owned(),
         first: spec.streams[0].name.clone(),
+        probe_fixture: spec.probe.is_some() && fixtures_dir.join("probe.json").try_exists()?,
         base: url::Url::parse(&spec.base_url).map_err(|_| RestError::Io)?,
         streams,
         pages: Mutex::default(),
