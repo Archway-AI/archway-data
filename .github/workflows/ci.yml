@@ -106,6 +106,60 @@ jobs:
       - run: rustup default stable
       - run: ARCHWAY_LEASE_TEST_PORT=5432 cargo test --locked -p archway-data-ledger --test leases -- --ignored
 
+  dbt-compat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      DBT_SEND_ANONYMOUS_USAGE_STATS: 'false'
+      DO_NOT_TRACK: '1'
+      DBT_PROJECT_DIR: ${{ github.workspace }}/examples/dbt_commerce_smoke
+      DBT_PROFILES_DIR: ${{ github.workspace }}/examples/dbt_commerce_smoke
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Free disk space on Ubuntu runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --locked -p archway-data-cli --bin archway-data
+      - name: Install dbt and DuckDB
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/dbt-venv"
+          "$RUNNER_TEMP/dbt-venv/bin/python" -m pip install -r "$DBT_PROJECT_DIR/requirements.txt"
+          echo "$RUNNER_TEMP/dbt-venv/bin" >> "$GITHUB_PATH"
+          echo "DEMO_WORK_DIR=$RUNNER_TEMP/demo/work" >> "$GITHUB_ENV"
+          echo "DBT_TARGET_DUCKDB=$RUNNER_TEMP/commerce.duckdb" >> "$GITHUB_ENV"
+      - name: Run the offline demo and probes with an empty environment
+        run: |
+          set -euo pipefail
+          cli=./target/debug/archway-data
+          manifest="$RUNNER_TEMP/demo/store-manifest.json"
+          env -i "$cli" demo --dir "$RUNNER_TEMP/demo" | jq -e '
+            .status == "ok" and .kpis.reconcile_status == "ok" and .kpis.connectors_ok == 5'
+          env -i "$cli" doctor --manifest "$manifest" | jq -e '.summary.fail == 0'
+          env -i "$cli" healthcheck --manifest "$manifest" | jq -e '.status == "healthy"'
+          env -i "$cli" reconcile --manifest "$manifest" | jq -e '.status == "ok"'
+      - name: Build marts and test daily and monthly net sales, ROAS and MER
+        run: dbt build
+      - name: Query every Fivetran compatibility view
+        run: python3 "$DBT_PROJECT_DIR/check_views.py"
+      - name: Compare dbt run with the native Shopify transform
+        run: |
+          set -euo pipefail
+          dbt run --select tag:shopify_only
+          dbt compile --select tag:shopify_only
+          python3 scripts/export_compiled_dag.py --project-dir "$DBT_PROJECT_DIR" \
+            --manifest "$DBT_PROJECT_DIR/target/manifest.json" \
+            --dbt-package dbt_commerce_smoke --select-tag shopify_only \
+            --duckdb-version "$(python3 -c 'import duckdb; print(duckdb.__version__)')" \
+            --output "$RUNNER_TEMP/demo/state/dbt-manifest-cache/shopify/smoke/compiled-dag.json"
+          python3 "$DBT_PROJECT_DIR/shopify_manifest.py"
+          ./target/debug/archway-data transform --no-skip-unchanged --connector shopify \
+            --manifest "$RUNNER_TEMP/demo/shopify-manifest.json" | tee "$RUNNER_TEMP/transform.json"
+          python3 "$DBT_PROJECT_DIR/check_parity.py" < "$RUNNER_TEMP/transform.json"
+
   docker-smoke:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -135,3 +189,11 @@ jobs:
               assert (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (65532, 65532, 0o700)
           '
           docker run "${flags[@]}" "$image" --help
+      - name: Run the offline demo in the read-only container
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true --tmpfs "/tmp:noexec,nosuid,nodev" \
+            --tmpfs "/var/lib/archway-data:uid=65532,gid=65532,mode=0700" \
+            "archway-data-ci:${GITHUB_SHA}" demo --dir /var/lib/archway-data/demo |
+            jq -e '.status == "ok" and .kpis.reconcile_status == "ok" and .kpis.connectors_ok == 5'
