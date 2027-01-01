@@ -1,7 +1,7 @@
 use archway_data_rest::*;
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 // Parse the subset emitted by the pack. Quoted filters can contain braces
 // ({{since}}), so scanning for opening braces alone overcounts selections.
@@ -160,9 +160,52 @@ fn shopify_graphql_queries_stay_within_900_points() {
 }
 
 #[tokio::test]
+async fn truncated_line_items_hold_the_orders_cursor() {
+    let mut pack = generate_erd_pack("shopify").unwrap();
+    let mut spec = pack.spec;
+    spec.compat_views = None;
+    spec.streams
+        .retain(|s| matches!(s.name.as_str(), "orders" | "order_line_items"));
+    spec.streams[1].parent_stream.as_mut().unwrap().max_parents = Some(1);
+
+    let mut orders = pack.fixtures.remove("orders_page1.json").unwrap();
+    let nodes = orders["data"]["orders"]["nodes"].as_array_mut().unwrap();
+    let mut second = nodes[0].clone();
+    second["id"] = json!("102");
+    second["legacyResourceId"] = json!("102");
+    nodes.push(second);
+    let lines = pack.fixtures.remove("order_line_items_page1.json").unwrap();
+    let app = Router::new().route(
+        "/admin/api/2026-10/graphql.json",
+        post(move |Json(body): Json<Value>| async move {
+            if body["variables"]["order_id"].is_null() {
+                Json(orders)
+            } else {
+                Json(lines)
+            }
+        }),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("shop.duckdb");
+    let receipt = sync_shopify(spec, app, &path, "src_shopify").await;
+    assert_eq!(receipt.streams[0].rows_loaded, 2);
+    assert_eq!(receipt.streams[1].requests_made, 1);
+    assert!(receipt.streams[1].truncated);
+    let cursor: Option<String> = duckdb::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT cursor_value FROM src_shopify._archway_rest_state WHERE stream_name='orders'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(cursor, None);
+}
+
+#[tokio::test]
 async fn shopify_bulk_polls_the_submitted_operation() {
     const ID: &str = "gid://shopify/BulkOperation/98765";
-    let mut spec = generate_erd_pack("shopify_bulk").unwrap().spec;
+    let spec = generate_erd_pack("shopify_bulk").unwrap().spec;
     let app = Router::new().route(
         "/admin/api/2026-10/graphql.json",
         post(|Json(body): Json<Value>| async move {
@@ -178,19 +221,30 @@ async fn shopify_bulk_polls_the_submitted_operation() {
             Json(json!({"data":{"node":{"id":ID,"status":"COMPLETED","url":null}}}))
         }),
     );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("bulk.duckdb");
+    let receipt = sync_shopify(spec, app, &path, "src_shopify_bulk").await;
+    assert_eq!(receipt.requests_made, 2);
+}
+
+async fn sync_shopify(
+    mut spec: RestSourceSpec,
+    app: Router,
+    path: &Path,
+    dataset: &str,
+) -> RestSyncReceipt {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     spec.base_url = format!("http://{}", listener.local_addr().unwrap());
     spec.auth = AuthSpec::None;
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let dir = tempfile::tempdir().unwrap();
     let receipt = RestSourceExecutor::sync(
         &spec,
         &BTreeMap::from([(
             "SHOPIFY_SHOP_DOMAIN".into(),
             "example-shop.myshopify.com".into(),
         )]),
-        &dir.path().canonicalize().unwrap().join("bulk.duckdb"),
-        "src_shopify_bulk",
+        path,
+        dataset,
         ExecutionOptions {
             allow_loopback_http: true,
             max_retries: 0,
@@ -200,5 +254,5 @@ async fn shopify_bulk_polls_the_submitted_operation() {
     .await
     .unwrap();
     server.abort();
-    assert_eq!(receipt.requests_made, 2);
+    receipt
 }
