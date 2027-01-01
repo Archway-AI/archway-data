@@ -528,6 +528,8 @@ enum Removal {
     EditedEmptyCursor,
     /// `Edited`, but product 10 is listed as `"010"`, which a BIGINT column reads as 10.
     EditedPaddedProductId,
+    /// `Edited`, but product 10's variants arrive as bare `nodes` with no `pageInfo`.
+    EditedWithoutPageInfo,
 }
 
 impl Removal {
@@ -632,6 +634,9 @@ impl Removal {
                 rows.insert(0, json!({"legacyResourceId":"10003","position":3}));
             }
             let mut variants = connection(rows);
+            if self == Removal::EditedWithoutPageInfo && id == 10 {
+                variants.as_object_mut().unwrap().remove("pageInfo");
+            }
             if let Some(cursor) = cursor {
                 assert_eq!(variants["pageInfo"]["hasNextPage"], true);
                 variants["pageInfo"]["endCursor"] = cursor;
@@ -814,5 +819,26 @@ async fn non_canonical_bigint_parent_key_fails_and_deletes_no_child() {
         matches!(failed, Err(RestError::Response("non-canonical parent key"))),
         "{failed:?}"
     );
+    assert_eq!(variants(&path), INITIAL_VARIANTS);
+}
+
+#[tokio::test]
+async fn child_reply_without_page_info_fails_and_deletes_no_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("shop.duckdb");
+    Removal::Initial.sync(&path).await.unwrap();
+
+    // One node and no `pageInfo` would otherwise read as product 10's complete variant list.
+    let failed = Removal::EditedWithoutPageInfo.sync(&path).await;
+    assert!(
+        matches!(
+            failed,
+            Err(RestError::Response(
+                "missing pagination pageInfo.hasNextPage"
+            ))
+        ),
+        "{failed:?}"
+    );
+    // Orders synced before products keep their refreshed children; every variant remains.
     assert_eq!(variants(&path), INITIAL_VARIANTS);
 }

@@ -23,8 +23,10 @@
 //! 4. Swap in (replace: rename old → backup, stage → table, drop backup) or append with
 //!    explicit quoted column lists on both sides after verifying the destination's column
 //!    types. Before replacing existing tables, release the requested views' dependencies
-//!    with the plan's explicit `DROP VIEW IF EXISTS` statements, then drop any view left in
-//!    the dedicated compatibility schema that still reads a replaced table.
+//!    with the plan's explicit `DROP VIEW IF EXISTS` statements, then drop, deepest first
+//!    and without `CASCADE`, any view left in the dedicated compatibility schema that still
+//!    reads a replaced table directly or through other views. This runs even when the plan
+//!    has no views left.
 //! 5. Create the requested views, record the table outcome in the journal and `COMMIT`.
 //!    A transport error on `COMMIT` is [`DestinationError::CommitUncertain`]: retry with
 //!    the same `publish_id`.
@@ -52,7 +54,7 @@ use crate::util::{
     hex, publish_token, quote_ident, quote_literal, require_env, require_identifier,
 };
 use crate::{
-    DestinationBackend, DestinationCapability, DestinationPublishReceipt,
+    CompatViewsPlan, DestinationBackend, DestinationCapability, DestinationPublishReceipt,
     DestinationPublishRequest, WriteMode,
 };
 
@@ -811,29 +813,64 @@ fn journal_ddl(schema: &str) -> PostgresStatement {
     )
 }
 
+/// Fail closed unless `value` is a safe identifier PostgreSQL keeps whole. Past
+/// `NAMEDATALEN - 1` bytes the server truncates silently, so a long compatibility schema
+/// could name, and drop views in, a different schema.
+fn require_pg_identifier(field: &str, value: &str) -> Result<()> {
+    require_identifier(field, value)?;
+    if value.len() > MAX_IDENTIFIER_BYTES {
+        return Err(DestinationError::InvalidConfig(format!(
+            "{field} exceeds Postgres' 63-byte identifier limit"
+        )));
+    }
+    Ok(())
+}
+
 /// A view left from an earlier compatibility plan would pin the renamed backup table and
-/// make its `DROP TABLE` fail. Only views inside a dedicated `view_schema` are dropped; a
-/// user view elsewhere still blocks the swap rather than disappear.
+/// make its `DROP TABLE` fail, directly or through another compatibility view (such as
+/// `inventory_quantity` reading `inventory_level`). Every plain view in the dedicated
+/// `view_schema` that reads a replaced table, at any depth, is dropped deepest first and
+/// never with `CASCADE`. A user view elsewhere still blocks the swap rather than disappear.
 pub fn plan_dependent_compat_view_drop(
     view_schema: &str,
     schema: &str,
     tables: &[String],
 ) -> Result<Option<PostgresStatement>> {
-    require_identifier("compat view schema", view_schema)?;
-    require_identifier("schema", schema)?;
+    require_pg_identifier("compat view schema", view_schema)?;
+    require_pg_identifier("schema", schema)?;
+    let mut names = Vec::with_capacity(tables.len());
+    for table in tables {
+        require_pg_identifier("table name", table)?;
+        names.push(quote_literal(table));
+    }
     if view_schema == schema || tables.is_empty() {
         return Ok(None);
     }
-    let mut names = Vec::with_capacity(tables.len());
-    for table in tables {
-        require_identifier("table name", table)?;
-        names.push(quote_literal(table));
-    }
+    let rule_dep = "d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_class'::regclass";
     let sql = format!(
-        "DO $archway$ DECLARE v record; BEGIN          FOR v IN SELECT DISTINCT vc.relname FROM pg_depend d          JOIN pg_rewrite r ON r.oid = d.objid          JOIN pg_class vc ON vc.oid = r.ev_class          JOIN pg_namespace vn ON vn.oid = vc.relnamespace          JOIN pg_class t ON t.oid = d.refobjid          JOIN pg_namespace tn ON tn.oid = t.relnamespace          WHERE d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_class'::regclass          AND vc.relkind = 'v' AND vc.oid <> t.oid          AND vn.nspname = {} AND tn.nspname = {} AND t.relname IN ({})          LOOP EXECUTE format('DROP VIEW IF EXISTS %I.%I', {}, v.relname); END LOOP;          END $archway$",
-        quote_literal(view_schema),
+        "DO $archway$ DECLARE v record; BEGIN \
+         FOR v IN WITH RECURSIVE dependents(oid, depth) AS ( \
+         SELECT r.ev_class, 1 FROM pg_depend d \
+         JOIN pg_rewrite r ON r.oid = d.objid \
+         JOIN pg_class t ON t.oid = d.refobjid \
+         JOIN pg_namespace tn ON tn.oid = t.relnamespace \
+         WHERE {rule_dep} AND r.ev_class <> t.oid \
+         AND tn.nspname = {} AND t.relname IN ({}) \
+         UNION \
+         SELECT r.ev_class, p.depth + 1 FROM dependents p \
+         JOIN pg_depend d ON d.refobjid = p.oid \
+         JOIN pg_rewrite r ON r.oid = d.objid \
+         WHERE {rule_dep} AND r.ev_class <> p.oid AND p.depth < 64) \
+         SELECT vc.relname, max(p.depth) AS depth FROM dependents p \
+         JOIN pg_class vc ON vc.oid = p.oid \
+         JOIN pg_namespace vn ON vn.oid = vc.relnamespace \
+         WHERE vc.relkind = 'v' AND vn.nspname = {} \
+         GROUP BY vc.relname ORDER BY max(p.depth) DESC, vc.relname \
+         LOOP EXECUTE format('DROP VIEW IF EXISTS %I.%I', {}, v.relname); END LOOP; \
+         END $archway$",
         quote_literal(schema),
         names.join(", "),
+        quote_literal(view_schema),
         quote_literal(view_schema),
     );
     Ok(Some(PostgresStatement::new(
@@ -844,6 +881,13 @@ pub fn plan_dependent_compat_view_drop(
             tables: tables.to_vec(),
         },
     )))
+}
+
+/// The plan's `CREATE SCHEMA`, skipped when no view remains to live in it.
+fn compat_schema_ddl(plan: &CompatViewsPlan) -> impl Iterator<Item = &String> {
+    Some(&plan.schema_statement)
+        .filter(|sql| plan.view_count > 0 && !sql.trim().is_empty())
+        .into_iter()
 }
 
 fn apply_compat_views<'a>(
@@ -1121,7 +1165,15 @@ impl PostgresDestination {
             .ok_or_else(|| DestinationError::TransportUnavailable("postgres".into()))?;
         let mut receipt =
             DestinationPublishReceipt::new("postgres", req, format!("pg-{}", req.publish_id));
-        let compat = req.compat_views_plan();
+        // A dedicated compatibility schema is reconciled even when no view remains, so
+        // views from an earlier plan cannot pin the tables this publish replaces.
+        let compat = req
+            .compat_views
+            .as_ref()
+            .filter(|plan| plan.view_count > 0 || plan.view_schema != schema);
+        if let Some(plan) = compat {
+            require_pg_identifier("compat view schema", &plan.view_schema)?;
+        }
         let run = |transport: &mut Box<dyn PostgresTransport>,
                    receipt: &mut DestinationPublishReceipt|
          -> Result<()> {
@@ -1152,7 +1204,9 @@ impl PostgresDestination {
                         transport.as_mut(),
                         &plan.view_schema,
                         plan.view_count,
-                        plan.statements(),
+                        compat_schema_ddl(plan)
+                            .chain(&plan.drop_statements)
+                            .chain(&plan.create_statements),
                     )?;
                 }
                 return Ok(());
@@ -1268,8 +1322,7 @@ impl PostgresDestination {
                 transport.execute_batch(&swap).map_err(tx_err("swap"))?;
             }
             if let Some(plan) = compat {
-                let creates =
-                    std::iter::once(&plan.schema_statement).chain(&plan.create_statements);
+                let creates = compat_schema_ddl(plan).chain(&plan.create_statements);
                 apply_compat_views(
                     transport.as_mut(),
                     &plan.view_schema,

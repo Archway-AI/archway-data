@@ -9,8 +9,8 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    CompatViewOptions, CursorFormat, ParentStreamSpec, RestError, RestSourceSpec, RestStreamSpec,
-    Result, SOURCE_SCHEMA_V2, SqlDialect, WriteDisposition,
+    ColumnType, CompatViewOptions, CursorFormat, ParentStreamSpec, RestError, RestSourceSpec,
+    RestStreamSpec, Result, SOURCE_SCHEMA_V2, SqlDialect, WriteDisposition,
     auth::AuthResolver,
     http::{MAX_RESPONSE_BYTES, Transport},
     loader::{self, Batch},
@@ -135,6 +135,9 @@ struct Parents {
     keys: Vec<Value>,
     seen: HashSet<Value>,
     truncated: bool,
+    /// Set for a `replace_by_parent` child, whose keys take one canonical spelling so
+    /// `1` and `"1"` are one parent, one `_archway_pk` and one delete predicate.
+    canonical: Option<ColumnType>,
 }
 
 impl Parents {
@@ -145,7 +148,11 @@ impl Parents {
                     v.is_number() || v.is_boolean() || v.as_str().is_some_and(|s| !s.is_empty())
                 })
                 .ok_or(RestError::Response("missing or invalid parent key"))?;
-            if self.seen.contains(key) {
+            let key = match self.canonical {
+                Some(ty) => loader::canonical_parent_value(ty, key)?,
+                None => key.clone(),
+            };
+            if self.seen.contains(&key) {
                 continue;
             }
             if self.keys.len() == spec.max_parents.unwrap_or(1_000) {
@@ -153,7 +160,7 @@ impl Parents {
                 break;
             }
             self.seen.insert(key.clone());
-            self.keys.push(key.clone());
+            self.keys.push(key);
         }
         Ok(())
     }
@@ -416,8 +423,11 @@ impl<'a> Session<'a> {
             .iter()
             .filter_map(|child| {
                 let parent = child.parent_stream.as_ref()?;
-                (parent.stream == stream.name)
-                    .then(|| (child.name.as_str(), parent, Parents::default()))
+                let output = Parents {
+                    canonical: child.replaced_parent_key().map(|(_, ty)| ty),
+                    ..Parents::default()
+                };
+                (parent.stream == stream.name).then_some((child.name.as_str(), parent, output))
             })
             .collect();
         let inputs = self
@@ -976,4 +986,50 @@ fn apply_compat_views(
     let (sql, count) = crate::erd_generator::render_source_compat_views(spec, &options)?;
     db.execute_batch(&sql)?;
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn replaced_parent_keys_collect_under_one_spelling() {
+        let spec = ParentStreamSpec {
+            stream: "products".into(),
+            parent_key: "id".into(),
+            placeholder: "product_id".into(),
+            inject_field: Some("product_id".into()),
+            max_parents: None,
+        };
+        let rows = [json!({"id": 1}), json!({"id": "1"}), json!({"id": 2})];
+        let mut parents = Parents {
+            canonical: Some(ColumnType::Bigint),
+            ..Parents::default()
+        };
+        parents.collect(&spec, &rows).unwrap();
+        assert_eq!(parents.keys, [json!("1"), json!("2")]);
+        let mut records = [json!({"id": "a"})];
+        inject(&mut records, "product_id", &parents.keys[0]).unwrap();
+        assert_eq!(records[0]["product_id"], "1");
+
+        let mut padded = Parents {
+            canonical: Some(ColumnType::Bigint),
+            ..Parents::default()
+        };
+        assert!(matches!(
+            padded.collect(&spec, &[json!({"id": "01"})]),
+            Err(RestError::Response("non-canonical parent key"))
+        ));
+        let mut text = Parents {
+            canonical: Some(ColumnType::Varchar),
+            ..Parents::default()
+        };
+        assert!(text.collect(&spec, &[json!({"id": 1})]).is_err());
+        // Other children keep the upstream spelling, as before.
+        let mut plain = Parents::default();
+        plain.collect(&spec, &rows).unwrap();
+        assert_eq!(plain.keys, [json!(1), json!("1"), json!(2)]);
+    }
 }

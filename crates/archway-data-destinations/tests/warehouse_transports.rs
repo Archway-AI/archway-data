@@ -1800,6 +1800,110 @@ fn postgres_dependent_view_cleanup_is_scoped_to_the_compat_schema() {
     ] {
         assert!(plan_dependent_compat_view_drop(views, schema, &[table.to_string()]).is_err());
     }
+    // A chain of compatibility views drops deepest first, never with CASCADE.
+    for fragment in [
+        "WITH RECURSIVE dependents(oid, depth)",
+        "JOIN pg_depend d ON d.refobjid = p.oid",
+        "GROUP BY vc.relname ORDER BY max(p.depth) DESC, vc.relname",
+    ] {
+        assert!(sql.contains(fragment), "{fragment}");
+    }
+    // PostgreSQL truncates a 64-byte name to another schema's 63-byte name.
+    let long = "v".repeat(64);
+    let limit = "v".repeat(63);
+    for (views, schema, table) in [
+        (long.as_str(), "analytics_shop", "orders"),
+        ("shop_fivetran", long.as_str(), "orders"),
+        ("shop_fivetran", "analytics_shop", long.as_str()),
+    ] {
+        let err = plan_dependent_compat_view_drop(views, schema, &[table.to_string()]);
+        assert!(
+            matches!(&err, Err(DestinationError::InvalidConfig(m)) if m.contains("63-byte")),
+            "{err:?}"
+        );
+    }
+    assert!(plan_dependent_compat_view_drop(&limit, "analytics_shop", &tables).is_ok());
+}
+
+#[test]
+fn postgres_refuses_a_long_compat_schema_before_any_statement() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let pg = InMemoryPostgresTransport::new();
+    let mut dest = DestinationRouter::new(env1(PG_ENV, &pg_dsn()))
+        .with_postgres_transport(Box::new(pg.clone()))
+        .route(&pg_spec("Analytics"))
+        .unwrap();
+    let long = format!("shop_fivetran_{}", "x".repeat(50));
+    assert_eq!(long.len(), 64);
+    for view_count in [0, 1] {
+        let plan = CompatViewsPlan {
+            view_schema: long.clone(),
+            schema_statement: format!("CREATE SCHEMA IF NOT EXISTS {long}"),
+            drop_statements: vec![],
+            create_statements: vec![],
+            view_count,
+        };
+        let req = DestinationPublishRequest::new("shop", &source).with_compat_views(Some(plan));
+        let err = dest.publish(&req).unwrap_err();
+        assert!(
+            matches!(&err, DestinationError::InvalidConfig(m) if m.contains("63-byte")),
+            "{err:?}"
+        );
+    }
+    assert!(pg.executed_verbs().is_empty());
+    assert!(pg.committed_compat_views().is_empty());
+}
+
+#[test]
+fn postgres_zero_view_plan_still_drops_stale_compat_views_before_the_swap() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let pg = InMemoryPostgresTransport::new();
+    let mut dest = DestinationRouter::new(env1(PG_ENV, &pg_dsn()))
+        .with_postgres_transport(Box::new(pg.clone()))
+        .route(&pg_spec("Analytics"))
+        .unwrap();
+    let req = DestinationPublishRequest::new("shop", &source);
+    dest.publish(&req).unwrap();
+    let empty = CompatViewsPlan {
+        view_schema: "shop_fivetran".into(),
+        schema_statement: "CREATE SCHEMA IF NOT EXISTS shop_fivetran".into(),
+        drop_statements: vec![],
+        create_statements: vec![],
+        view_count: 0,
+    };
+    let receipt = dest
+        .publish(
+            &req.clone()
+                .with_publish_id("second")
+                .with_compat_views(Some(empty.clone())),
+        )
+        .unwrap();
+    assert_eq!(receipt.compat_views_applied, 0);
+    // No view remains, so the schema is not created, yet stale views are still swept.
+    assert_eq!(
+        pg.committed_compat_views()
+            .into_iter()
+            .map(|s| s.op)
+            .collect::<Vec<_>>(),
+        [PostgresOp::DropDependentCompatViews {
+            view_schema: "shop_fivetran".into(),
+            schema: "analytics_shop".into(),
+            tables: vec!["line_items".into(), "orders".into()],
+        }]
+    );
+    assert!(!pg.committed_schemas().contains("shop_fivetran"));
+    // Views beside the data tables may be the user's own, so a shared schema sweeps nothing.
+    let shared = CompatViewsPlan {
+        view_schema: "analytics_shop".into(),
+        ..empty
+    };
+    dest.publish(&req.with_publish_id("third").with_compat_views(Some(shared)))
+        .unwrap();
+    assert_eq!(pg.committed_compat_views().len(), 1);
 }
 
 #[test]

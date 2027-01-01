@@ -1371,6 +1371,15 @@ impl ChildTableSpec {
 }
 
 impl RestStreamSpec {
+    /// The injected parent column and its declared type on a `replace_by_parent` stream.
+    pub(crate) fn replaced_parent_key(&self) -> Option<(&str, ColumnType)> {
+        if !self.replace_by_parent {
+            return None;
+        }
+        let fk = self.parent_stream.as_ref()?.inject_field.as_deref()?;
+        Some((fk, *self.column_types.get(fk)?))
+    }
+
     // For a projected [injected parent key, id], children join on the local ID.
     // The complete key still identifies the parent during merge and replacement.
     pub(crate) fn child_fk_index(&self) -> usize {

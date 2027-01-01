@@ -473,6 +473,18 @@ fn stage(
                 // JSON columns can contain objects inside arrays, with arbitrary key order.
                 record.sort_all_objects();
             }
+            // Every row, refreshed or truncated, stores the key the delete will match, so
+            // "01" never lands as BIGINT 1 and JSON 1 and "1" share one `_archway_pk`.
+            if let Some((fk, ty)) = stream.replaced_parent_key() {
+                let fields = record
+                    .as_object_mut()
+                    .ok_or(RestError::Response("expected record object"))?;
+                let key = fields
+                    .get(fk)
+                    .ok_or(RestError::Response("missing parent key"))?;
+                let key = canonical_parent_value(ty, key)?;
+                fields.insert(fk.to_owned(), key);
+            }
             let parts = tables[0].key_parts(&record, v2)?;
             let parent_pk = encode_key(&parts)?;
             let parent_seq = seq;
@@ -637,7 +649,13 @@ fn table_columns(conn: &Connection, dataset: &str, stream: &str) -> Result<Colum
         .collect::<duckdb::Result<_>>()?)
 }
 
-fn evolve(conn: &Connection, target: &str, columns: &mut Columns, child: bool) -> Result<String> {
+fn evolve(
+    conn: &Connection,
+    target: &str,
+    columns: &mut Columns,
+    child: bool,
+    parent_key: Option<&str>,
+) -> Result<String> {
     let metadata = if child {
         ", _archway_parent_pk VARCHAR, _archway_array_index BIGINT"
     } else {
@@ -675,6 +693,15 @@ fn evolve(conn: &Connection, target: &str, columns: &mut Columns, child: bool) -
                     Some(ty) => (!ty.matches_existing(old)).then_some(sql_type),
                     None => (old != sql_type && old != "VARCHAR").then_some("VARCHAR"),
                 };
+                // Casting "01" and "1" to one BIGINT, or 1 back to text, would merge or
+                // split parents before the replace deletes by key.
+                if change.is_some()
+                    && parent_key.is_some_and(|fk| fk.eq_ignore_ascii_case(&column.name))
+                {
+                    return Err(RestError::Invalid(
+                        "replace_by_parent parent column type differs from the existing table",
+                    ));
+                }
                 if let Some(ddl) = change {
                     conn.execute_batch(&format!(
                         "ALTER TABLE {target} ALTER COLUMN {name} TYPE {ddl}"
@@ -786,13 +813,9 @@ fn replace_parents(
     stream: &RestStreamSpec,
     keys: &[Value],
 ) -> Result<()> {
-    let invalid = || RestError::Invalid("replace_by_parent needs a typed parent key column");
-    let fk = stream
-        .parent_stream
-        .as_ref()
-        .and_then(|p| p.inject_field.as_deref())
-        .ok_or_else(invalid)?;
-    let ty = *stream.column_types.get(fk).ok_or_else(invalid)?;
+    let (fk, ty) = stream.replaced_parent_key().ok_or(RestError::Invalid(
+        "replace_by_parent needs a typed parent key column",
+    ))?;
     tx.execute_batch("CREATE TEMP TABLE _archway_refreshed_parents (parent_key VARCHAR)")?;
     {
         let mut appender =
@@ -816,7 +839,7 @@ fn replace_parents(
 
 /// Return the key only when its SQL value cannot equal another parent's, so `"01"` and
 /// `"1"` never share a BIGINT and a number never poses as a VARCHAR.
-fn canonical_parent_key(ty: ColumnType, key: &Value) -> Option<String> {
+pub(crate) fn canonical_parent_key(ty: ColumnType, key: &Value) -> Option<String> {
     match (ty, key) {
         (ColumnType::Bigint, Value::Number(n)) => n.as_i64().map(|n| n.to_string()),
         (ColumnType::Bigint, Value::String(s)) => s
@@ -827,6 +850,14 @@ fn canonical_parent_key(ty: ColumnType, key: &Value) -> Option<String> {
         (ColumnType::Varchar, Value::String(s)) => Some(s.clone()),
         _ => None,
     }
+}
+
+/// The one JSON spelling of a `replace_by_parent` key: a string, as Shopify's
+/// `legacyResourceId` already is, so JSON `1` and `"1"` share an `_archway_pk`.
+pub(crate) fn canonical_parent_value(ty: ColumnType, key: &Value) -> Result<Value> {
+    canonical_parent_key(ty, key)
+        .map(Value::String)
+        .ok_or(RestError::Response("non-canonical parent key"))
 }
 
 fn write_table(
@@ -840,7 +871,11 @@ fn write_table(
 ) -> Result<()> {
     let child = table_id != 0;
     let disposition = stream.write_disposition;
-    let mut select = evolve(tx, target, &mut table.columns, child)?;
+    let parent_key = stream
+        .replaced_parent_key()
+        .filter(|_| !child)
+        .map(|(fk, _)| fk);
+    let mut select = evolve(tx, target, &mut table.columns, child, parent_key)?;
     let rows = format!("FROM _archway_rest_stage WHERE table_id = {table_id}");
     if child {
         // A discarded parent version must never contribute children.
@@ -1021,6 +1056,160 @@ mod tests {
         ] {
             assert_eq!(canonical_parent_key(ty, &key), None, "{ty:?} {key}");
         }
+    }
+
+    fn variants(ty: ColumnType) -> RestStreamSpec {
+        RestStreamSpec {
+            name: "variants".into(),
+            primary_key: vec!["product_id".into(), "id".into()],
+            write_disposition: WriteDisposition::Merge,
+            parent_stream: Some(crate::ParentStreamSpec {
+                stream: "products".into(),
+                parent_key: "id".into(),
+                placeholder: "product_id".into(),
+                inject_field: Some("product_id".into()),
+                max_parents: None,
+            }),
+            column_types: BTreeMap::from([("product_id".into(), ty)]),
+            replace_by_parent: true,
+            ..RestStreamSpec::default()
+        }
+    }
+
+    /// Load one run: `rows` as a single page, then `refreshed` only when the run was complete.
+    fn run(
+        conn: &mut Connection,
+        stream: &RestStreamSpec,
+        rows: Vec<Value>,
+        refreshed: Option<Vec<Value>>,
+    ) -> Result<(u64, u64)> {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.blocking_send(Batch::Page(rows)).unwrap();
+        if let Some(keys) = refreshed {
+            tx.blocking_send(Batch::Refreshed(keys)).unwrap();
+        }
+        tx.blocking_send(Batch::Commit(None)).unwrap();
+        drop(tx);
+        load(conn, "src", stream, rx, true)
+    }
+
+    fn stored(conn: &Connection) -> Vec<String> {
+        conn.prepare(
+            "SELECT concat_ws('|', product_id, id, _archway_pk) FROM src.variants ORDER BY 1",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<duckdb::Result<_>>()
+        .unwrap()
+    }
+
+    fn database() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("shop.duckdb");
+        let conn = open(&path, "src").unwrap();
+        (dir, conn)
+    }
+
+    #[test]
+    fn json_number_and_string_parent_keys_are_one_parent() {
+        let (_dir, mut conn) = database();
+        let stream = variants(ColumnType::Bigint);
+        let rows = vec![
+            json!({"product_id": 1, "id": "a"}),
+            json!({"product_id": "1", "id": "a"}),
+            json!({"product_id": "2", "id": "x"}),
+        ];
+        run(&mut conn, &stream, rows, None).unwrap();
+        let expected = [r#"1|a|["1","a"]"#, r#"2|x|["2","x"]"#];
+        assert_eq!(stored(&conn), expected);
+        // Refreshing parent 1 with its other spelling replaces its row and keeps parent 2.
+        let rows = vec![json!({"product_id": 1, "id": "a"})];
+        run(&mut conn, &stream, rows, Some(vec![json!("1")])).unwrap();
+        assert_eq!(stored(&conn), expected);
+        let rows = vec![json!({"product_id": "1", "id": "b"})];
+        run(&mut conn, &stream, rows, Some(vec![json!("1")])).unwrap();
+        assert_eq!(stored(&conn), [r#"1|b|["1","b"]"#, r#"2|x|["2","x"]"#]);
+    }
+
+    #[test]
+    fn truncated_run_refuses_a_non_canonical_parent_key() {
+        let (_dir, mut conn) = database();
+        let stream = variants(ColumnType::Bigint);
+        run(
+            &mut conn,
+            &stream,
+            vec![json!({"product_id": "1", "id": "a"})],
+            None,
+        )
+        .unwrap();
+        for key in [
+            json!("01"),
+            json!("+1"),
+            json!(1.0),
+            json!(true),
+            Value::Null,
+        ] {
+            let rows = vec![json!({"product_id": key, "id": "b"})];
+            let failed = run(&mut conn, &stream, rows, None);
+            assert!(
+                matches!(failed, Err(RestError::Response("non-canonical parent key"))),
+                "{key}: {failed:?}"
+            );
+        }
+        let failed = run(&mut conn, &stream, vec![json!({"id": "b"})], None);
+        assert!(matches!(
+            failed,
+            Err(RestError::Response("missing parent key"))
+        ));
+        let failed = run(
+            &mut conn,
+            &variants(ColumnType::Varchar),
+            vec![json!({"product_id": 1, "id": "b"})],
+            None,
+        );
+        assert!(matches!(
+            failed,
+            Err(RestError::Response("non-canonical parent key"))
+        ));
+        assert_eq!(stored(&conn), [r#"1|a|["1","a"]"#]);
+    }
+
+    #[test]
+    fn parent_column_type_change_is_refused_without_touching_rows() {
+        let (_dir, mut conn) = database();
+        let rows = vec![
+            json!({"product_id": "01", "id": "a"}),
+            json!({"product_id": "1", "id": "a"}),
+        ];
+        run(&mut conn, &variants(ColumnType::Varchar), rows, None).unwrap();
+        let before = stored(&conn);
+        assert_eq!(before.len(), 2);
+        let rows = vec![json!({"product_id": "1", "id": "a"})];
+        let failed = run(
+            &mut conn,
+            &variants(ColumnType::Bigint),
+            rows,
+            Some(vec![json!("1")]),
+        );
+        assert!(matches!(failed, Err(RestError::Invalid(m)) if m.contains("parent column type")));
+        assert_eq!(stored(&conn), before);
+        let ty: String = conn
+            .query_row(
+                "SELECT data_type FROM information_schema.columns
+                 WHERE table_schema = 'src' AND table_name = 'variants' AND column_name = 'product_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ty, "VARCHAR");
+
+        let (_dir, mut conn) = database();
+        let rows = vec![json!({"product_id": "7", "id": "a"})];
+        run(&mut conn, &variants(ColumnType::Bigint), rows.clone(), None).unwrap();
+        let failed = run(&mut conn, &variants(ColumnType::Varchar), rows, None);
+        assert!(matches!(failed, Err(RestError::Invalid(m)) if m.contains("parent column type")));
+        assert_eq!(stored(&conn), [r#"7|a|["7","a"]"#]);
     }
 
     #[test]

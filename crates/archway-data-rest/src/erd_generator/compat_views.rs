@@ -32,6 +32,8 @@ impl CompatViewOptions {
     fn validate(&self) -> Result<()> {
         identifier(&self.source_schema)?;
         identifier(&self.view_schema)?;
+        self.fits(&self.source_schema)?;
+        self.fits(&self.view_schema)?;
         if let Some(catalog) = &self.catalog
             && (catalog.is_empty()
                 || catalog.chars().any(char::is_control)
@@ -41,6 +43,15 @@ impl CompatViewOptions {
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))))
         {
             return Err(Invalid("invalid compatibility catalog"));
+        }
+        Ok(())
+    }
+
+    /// PostgreSQL silently truncates names past `NAMEDATALEN - 1` bytes, so a longer
+    /// name would address another schema or view.
+    fn fits(&self, name: &str) -> Result<()> {
+        if self.dialect == SqlDialect::Postgres && name.len() > 63 {
+            return Err(Invalid("PostgreSQL identifier exceeds 63 bytes"));
         }
         Ok(())
     }
@@ -297,6 +308,8 @@ fn render(
             };
             identifier(table.name)?;
             identifier(view)?;
+            options.fits(table.name)?;
+            options.fits(view)?;
             if !names.insert(view.to_ascii_lowercase()) {
                 return Err(Invalid("duplicate compatibility view"));
             }

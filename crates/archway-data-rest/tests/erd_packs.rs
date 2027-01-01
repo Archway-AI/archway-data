@@ -1067,6 +1067,15 @@ fn compatibility_views_quote_and_cast_for_each_dialect() {
             CAST({q}created_at{q} AS {timestamp}) AS {q}created{q}\n  FROM {source};\n"
             )
         );
+        // PostgreSQL would truncate a 64-byte schema to another schema's name.
+        let long = CompatViewOptions {
+            view_schema: "v".repeat(64),
+            ..options
+        };
+        assert_eq!(
+            render_compat_views_sql(&pack.spec, &pack.erd_audit, &long).is_err(),
+            dialect == SqlDialect::Postgres
+        );
     }
 }
 
