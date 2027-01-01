@@ -15,6 +15,7 @@ mod native;
 mod orchestrator;
 mod publish;
 mod serve;
+mod setup;
 mod transform;
 mod util;
 
@@ -89,6 +90,14 @@ enum Command {
     Migrate(migrate::Args),
     /// Sync 30 days of synthetic commerce data offline and report sales and ad spend.
     Demo(demo::Args),
+    /// Open the local setup wizard for a native REST project.
+    Setup {
+        #[arg(long)]
+        dir: PathBuf,
+        /// Loopback address for the setup wizard.
+        #[arg(long, default_value = archway_data_ui::DEFAULT_UI_ADDR)]
+        addr: SocketAddr,
+    },
     /// Strictly validate an archway.sync-manifest/1 or /2 file.
     Validate {
         #[arg(long)]
@@ -235,8 +244,14 @@ enum Command {
     },
     /// Serve the read-only tenant dashboard (loopback only unless --allow-non-loopback).
     Ui {
-        #[arg(long)]
-        manifest: PathBuf,
+        #[arg(long, required_unless_present = "setup", conflicts_with = "setup")]
+        manifest: Option<PathBuf>,
+        /// Run the loopback-only setup wizard in place of the dashboard.
+        #[arg(long, conflicts_with = "allow_non_loopback")]
+        setup: bool,
+        /// Project directory for --setup.
+        #[arg(long, requires = "setup", required_if_eq("setup", "true"))]
+        dir: Option<PathBuf>,
         /// Dashboard bind address.
         #[arg(long, default_value = archway_data_ui::DEFAULT_UI_ADDR)]
         addr: SocketAddr,
@@ -573,11 +588,20 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
             print(&v);
             Ok(0)
         }
+        Command::Setup { dir, addr }
+        | Command::Ui {
+            setup: true,
+            dir: Some(dir),
+            addr,
+            ..
+        } => serve::setup(dir, addr, env),
         Command::Ui {
-            manifest,
+            manifest: Some(manifest),
             addr,
             allow_non_loopback,
+            ..
         } => serve::ui(load(&manifest)?, env, addr, allow_non_loopback),
+        Command::Ui { .. } => Err(CliError::failure("use --manifest or --setup --dir")),
         Command::Mcp {
             manifest,
             stdio: _,

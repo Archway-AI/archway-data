@@ -215,6 +215,42 @@ fn offline_demo_syncs_publishes_and_reconciles_real_databases() {
     );
 }
 
+fn assert_force_refused(root: &Path) {
+    let out = cli(root)
+        .args(["demo", "--dir", ".", "--force"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(
+        error["error"],
+        "refusing to use --force on a non-empty directory without a valid .archway-demo marker"
+    );
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+}
+
+#[test]
+fn force_refuses_to_claim_a_directory_with_an_unrelated_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let unrelated = root.join("unrelated.txt");
+    fs::write(&unrelated, "keep").unwrap();
+    assert_force_refused(&root);
+    assert!(!root.join(".archway-demo").exists());
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep");
+}
+
+#[test]
+fn force_refuses_an_oversized_marker_without_overwriting_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let marker = root.join(".archway-demo");
+    let fake = b"archway-data demo\nextra";
+    fs::write(&marker, fake).unwrap();
+    assert_force_refused(&root);
+    assert_eq!(fs::read(marker).unwrap(), fake);
+}
+
 #[test]
 fn force_refuses_symlinked_paths_and_unrelated_projects() {
     let tmp = tempfile::tempdir().unwrap();
