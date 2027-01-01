@@ -234,7 +234,7 @@ fn studio_page_is_self_contained_and_hash_pinned() {
     for preset in [
         "Daily net sales",
         "Top products",
-        "Blended ROAS by channel",
+        "Channel performance",
         "shopify_fivetran.order",
     ] {
         assert!(STUDIO_HTML.contains(preset), "{preset}");
@@ -518,6 +518,29 @@ fn studio_page_surfaces_partial_data_currency_estimates_and_exact_integers() {
         "daily_window",
         // The Daily net sales preset comes from the server's canonical KPI query.
         "data.presets",
+    ] {
+        assert!(STUDIO_HTML.contains(needle), "page lacks {needle}");
+    }
+    // Ad channels with mixed or unverified account currencies get a warning and per-currency
+    // amounts, never a slash-joined cross-currency total.
+    for needle in [
+        "currency_status",
+        "Currency warning: ",
+        "\"mixed\"",
+        "\"incomplete\"",
+        "(mixed currencies, not combined)",
+        "(account currency incomplete, not combined)",
+    ] {
+        assert!(STUDIO_HTML.contains(needle), "page lacks {needle}");
+    }
+    assert!(!STUDIO_HTML.contains(".join(\"/\")"));
+    // Every money preset groups by currency.
+    for needle in [
+        "GROUP BY l.title, o.currency",
+        "NOT coalesce(o.test, false)",
+        "NOT coalesce(l.gift_card, false)",
+        "ON s.customer_id = a.id",
+        "GROUP BY s.ad_network_type, a.currency_code",
     ] {
         assert!(STUDIO_HTML.contains(needle), "page lacks {needle}");
     }

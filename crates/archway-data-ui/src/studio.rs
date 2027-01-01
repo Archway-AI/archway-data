@@ -50,7 +50,7 @@ pub const STUDIO_HTML: &str = include_str!("studio.html");
 /// `tests/studio.rs` recomputes both digests from the page.
 pub const STUDIO_CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-GErmbo5HWW0IgCL3k/z330/1G+ltmXdnOSQ1n5H5VbY='; ",
+    "script-src 'sha256-OTZtOnvZeUPfRJrNFSg4xFAeBJWvfKuM1D2dpH4/vkE='; ",
     "style-src 'sha256-tkrSsLQSXBADbGAZXKXIww41ph+IG/dFSVzolNt8CW0='; ",
     "img-src 'self'; connect-src 'self'; ",
     "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",

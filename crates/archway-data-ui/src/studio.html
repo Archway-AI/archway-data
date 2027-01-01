@@ -143,10 +143,11 @@ td.num{text-align:right}
   // The Daily net sales SQL is the server's canonical KPI query, delivered in data.presets.
   var PRESETS = [
     { id: "daily_net_sales", label: "Daily net sales", connector: null, sql: null },
+    // Money presets group by currency: no preset ever sums across currencies.
     { label: "Top products", connector: "shopify", sql:
-      "SELECT title AS product,\n       sum(quantity) AS units,\n       sum(price * quantity) AS gross_revenue\nFROM src_shopify.order_line_items\nWHERE NOT coalesce(gift_card, false)\nGROUP BY 1\nORDER BY gross_revenue DESC\nLIMIT 10" },
-    { label: "Blended ROAS by channel", connector: "google_ads", sql:
-      "SELECT coalesce(ad_network_type, 'UNKNOWN') AS channel,\n       round(sum(cost_micros) / 1e6, 2) AS spend,\n       round(sum(CAST(conversions_value AS DOUBLE)), 2) AS conversion_value,\n       round(sum(CAST(conversions_value AS DOUBLE)) / nullif(sum(cost_micros) / 1e6, 0), 2) AS roas\nFROM src_google_ads.campaign_stats\nGROUP BY 1\nORDER BY spend DESC" },
+      "SELECT l.title AS product_title,\n       o.currency,\n       sum(l.quantity) AS units,\n       sum(l.price * l.quantity) AS gross_revenue\nFROM src_shopify.order_line_items AS l\nJOIN src_shopify.orders AS o ON o.id = l.order_id\nWHERE NOT coalesce(l.gift_card, false)\n  AND NOT coalesce(o.test, false)\nGROUP BY l.title, o.currency\nORDER BY o.currency, gross_revenue DESC\nLIMIT 10" },
+    { label: "Channel performance", connector: "google_ads", sql:
+      "SELECT coalesce(s.ad_network_type, 'UNKNOWN') AS channel,\n       a.currency_code,\n       round(sum(s.cost_micros) / 1e6, 2) AS spend,\n       round(sum(CAST(s.conversions_value AS DOUBLE)), 2) AS conversion_value,\n       round(sum(CAST(s.conversions_value AS DOUBLE)) / nullif(sum(s.cost_micros) / 1e6, 0), 2) AS roas\nFROM src_google_ads.campaign_stats AS s\nLEFT JOIN (SELECT DISTINCT id, currency_code FROM src_google_ads.accounts) AS a\n  ON s.customer_id = a.id\nGROUP BY s.ad_network_type, a.currency_code\nORDER BY a.currency_code, spend DESC" },
     { label: "shopify_fivetran.order", connector: "shopify", sql:
       "SELECT id, name, created_at, currency, subtotal_price,\n       current_subtotal_price, financial_status\nFROM shopify_fivetran.\"order\"\nORDER BY created_at\nLIMIT 25" }
   ];
@@ -216,6 +217,17 @@ td.num{text-align:right}
     renderChart(Array.isArray(data.daily) ? data.daily : [], data.reason, data.daily_window);
   }
 
+  function channelName(c) { return String(c.connector || c.channel); }
+  // One amount per currency, never a cross-currency total.
+  function channelSpend(c) {
+    if (c.status === "failed") { return "failed"; }
+    if (c.currency_status === "verified") { return amount(c.spend, c.currency); }
+    var parts = (Array.isArray(c.by_currency) ? c.by_currency : []).map(function (b) {
+      return amount(b.spend, b.currency || "in an unknown currency");
+    });
+    return (parts.length ? parts.join(" and ") : "-") + (c.currency_status === "mixed" ? " (mixed currencies, not combined)" : " (account currency incomplete, not combined)");
+  }
+
   function renderWarnings(data) {
     var partial = $("partial-warning"), notice = $("kpi-notice");
     var failed = Array.isArray(data.failed_sources) ? data.failed_sources : [];
@@ -232,10 +244,16 @@ td.num{text-align:right}
       notes.push("Shopify has orders in " + (data.currencies || []).join(", ") + ". KPIs and the chart show " + data.currency + " only, never a cross-currency sum: " +
         (Array.isArray(data.by_currency) ? data.by_currency : []).map(function (c) { return amount(c.net_sales, c.currency) + " net"; }).join(", ") + ".");
     }
+    var channels = (Array.isArray(data.channels) ? data.channels : []).filter(function (c) { return c.status === "ok" || c.status === "failed"; });
+    var unverified = channels.filter(function (c) { return c.currency_status === "mixed" || c.currency_status === "incomplete"; });
+    if (unverified.length) {
+      notes.push("Currency warning: " + unverified.map(function (c) {
+        return channelName(c) + (c.currency_status === "mixed" ? " spend spans multiple account currencies" : " has spend whose account currency is missing, blank or unmatched");
+      }).join("; ") + ". These channels are shown per currency only and are excluded from combined ad spend, blended ROAS and MER.");
+    }
     if (data.ad_spend_unavailable_reason) {
-      var channels = (Array.isArray(data.channels) ? data.channels : []).filter(function (c) { return c.status === "ok" || c.status === "failed"; });
       notes.push("Combined ad spend unavailable: " + data.ad_spend_unavailable_reason + "." + (channels.length ? " Per channel: " + channels.map(function (c) {
-        return c.channel + " " + (c.status === "failed" ? "failed" : amount(c.spend, c.currency || (c.currencies || []).join("/") || "currency unknown"));
+        return channelName(c) + " " + channelSpend(c);
       }).join(", ") + "." : ""));
     }
     notice.textContent = notes.join(" ");
