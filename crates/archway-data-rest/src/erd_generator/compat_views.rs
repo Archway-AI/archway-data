@@ -174,8 +174,7 @@ fn render(
     let mut sql = format!(
         "-- Archway Data is independent. Fivetran is a trademark of Fivetran Inc.\nCREATE SCHEMA IF NOT EXISTS {schema};\n"
     );
-    let shopify = dialect == SqlDialect::DuckDb
-        && matches!(spec.name.as_str(), "shopify" | "shopify_bulk")
+    let shopify = matches!(spec.name.as_str(), "shopify" | "shopify_bulk")
         && spec
             .vars
             .get("shop_domain")
@@ -235,18 +234,27 @@ fn render(
                 source = format!("query_table('{}')", source.replace('\'', "''"));
             }
             let dest = options.qualified(&options.view_schema, Some(view));
-            let select = table.select(dialect, aliases)?;
+            let mut select = table.select(dialect, aliases)?;
+            if shopify && view == "order_line" && !table.child {
+                // Paginated lines lack the bulk export's array index. Rank numeric GIDs per order.
+                let id = dialect.quote("id");
+                select.push_str(&format!(
+                    ", row_number() OVER (PARTITION BY {} ORDER BY length({id}), {id}) - 1 AS {}",
+                    dialect.quote("order_id"),
+                    dialect.quote("index")
+                ));
+            }
             if dialect == SqlDialect::Postgres {
                 sql.push_str(&format!("DROP VIEW IF EXISTS {dest};\nCREATE VIEW"));
             } else {
                 sql.push_str("CREATE OR REPLACE VIEW");
             }
             let mut query = format!("SELECT {select}\n  FROM {source}");
-            if shopify {
+            if shopify && dialect == SqlDialect::DuckDb {
                 query = shopify::dbt_query(view, query, &schema);
             }
             sql.push_str(&format!(" {dest} AS\n  {query};\n"));
-            if shopify && spec.name == "shopify" {
+            if shopify && dialect == SqlDialect::DuckDb && spec.name == "shopify" {
                 for (name, query) in shopify::dbt_arrays(view, &dest) {
                     if !names.insert(name.to_owned()) {
                         return Err(Invalid("duplicate compatibility view"));

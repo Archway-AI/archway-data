@@ -54,6 +54,7 @@ pub(super) fn shopify() -> ErdBlueprint {
         },
         vec![
             orders(),
+            order_line_items(),
             refunds(),
             customers(),
             products(),
@@ -252,9 +253,6 @@ fn order_line() -> EntityBlueprint {
         ],
     )
     .types(&[("order_id", Bigint)])
-    .table("order_line_items")
-    .alias("_archway_array_index", "index")
-    .deletes("Replace lines for each returned order. Reject incomplete line collections.")
 }
 
 fn money(amount: &str) -> Value {
@@ -294,7 +292,6 @@ fn orders() -> StreamBlueprint {
     // The parent fan-out reads the raw id. Bulk exports instead need the original GID for __parentId.
     let fields = format!(
         "id: legacyResourceId {ORDER_FIELDS}
-         lineItems(first: 25) {{ pageInfo {{ hasNextPage }} nodes {{ {LINE_FIELDS} }} }}
          shippingLines(first: 5) {{ pageInfo {{ hasNextPage }} nodes {{
            id title code source originalPriceSet {{ shopMoney {{ amount }} }}
            discountedPriceSet {{ shopMoney {{ amount }} }}
@@ -308,7 +305,6 @@ fn orders() -> StreamBlueprint {
     );
     let mut node = order_fixture();
     node["id"] = node["legacyResourceId"].clone();
-    node["lineItems"] = json!({"pageInfo":{"hasNextPage":false},"nodes":[line_fixture()]});
     node["shippingLines"] = json!({"pageInfo":{"hasNextPage":false},"nodes":[{
         "id":"gid://shopify/ShippingLine/103","title":"Standard","code":"STD","source":"shopify",
         "taxLines":[],"originalPriceSet":money("5.00"),"discountedPriceSet":money("5.00")
@@ -333,13 +329,6 @@ fn orders() -> StreamBlueprint {
         &fields,
         order().fk("customer_id", "customers.id"),
         node,
-    )
-    .child(
-        "lineItems.nodes",
-        "order_id",
-        order_line()
-            .fk("product_id", "products.id")
-            .fk("variant_id", "product_variants.id"),
     )
     .child(
         "shippingLines.nodes",
@@ -430,6 +419,41 @@ fn orders() -> StreamBlueprint {
         .fk("location_id", "locations.id")
         .pii(&["tracking_number", "tracking_url"]),
     )
+}
+
+fn order_line_items() -> StreamBlueprint {
+    let query = format!(
+        "query OrderLineItems($order_id: ID!, $after: String) {{
+            order(id: $order_id) {{
+                lineItems(first: 50, after: $after) {{
+                    nodes {{ {LINE_FIELDS} }}
+                    pageInfo {{ hasNextPage endCursor }}
+                }}
+            }}
+        }}"
+    );
+    let mut source = stream(
+        "order_line_items",
+        PATH,
+        "data.order.lineItems.nodes",
+        order_line()
+            .fk("order_id", "orders.id")
+            .fk("product_id", "products.id")
+            .fk("variant_id", "product_variants.id"),
+        json!({"data":{"order":{"lineItems":{
+            "nodes":[line_fixture()],"pageInfo":{"hasNextPage":false,"endCursor":"end"}
+        }}}}),
+    )
+    .parent(parent_id("orders", "order_id"))
+    .post(json!({"query":query,"variables":{
+        "order_id":"gid://shopify/Order/{{order_id}}","after":"{{after}}"
+    }}))
+    .pagination(body_cursor(
+        "data.order.lineItems.pageInfo.endCursor",
+        "after",
+    ));
+    source.spec.max_pages = 10_000;
+    source
 }
 
 fn refunds() -> StreamBlueprint {
@@ -674,7 +698,7 @@ fn locations() -> StreamBlueprint {
 
 fn inventory_items() -> StreamBlueprint {
     let fields = r#"legacyResourceId sku unitCost { amount currencyCode } tracked requiresShipping createdAt updatedAt
-           inventoryLevels(first: 10) { pageInfo { hasNextPage } nodes {
+           inventoryLevels(first: 8) { pageInfo { hasNextPage } nodes {
              id location { legacyResourceId } updatedAt
              quantities(names: ["available", "on_hand", "committed", "incoming", "reserved",
                                 "damaged", "safety_stock", "quality_control"]) { id name quantity updatedAt }
@@ -682,7 +706,7 @@ fn inventory_items() -> StreamBlueprint {
     connection(
         "inventory_items",
         "inventoryItems",
-        25,
+        10,
         fields,
         typed(
             "inventory_item",
@@ -864,7 +888,16 @@ pub(super) fn shopify_bulk() -> ErdBlueprint {
                 "objectCount":"2","url":"{{mock_download_url}}"
             }}}),
         )
-        .child("lineItems.nodes", "order_id", order_line());
+        .child(
+            "lineItems.nodes",
+            "order_id",
+            order_line()
+                .table("order_line_items")
+                .alias("_archway_array_index", "index")
+                .deletes(
+                    "Replace lines for each returned order. Reject incomplete line collections.",
+                ),
+        );
     orders.spec.child_tables[0].ndjson_id_prefix = Some("gid://shopify/LineItem/".into());
     pack("shopify_bulk", auth, vec![orders])
 }

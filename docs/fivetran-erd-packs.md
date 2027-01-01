@@ -49,13 +49,15 @@ Each entity records its grain, ordered primary key, local foreign keys mapped to
 
 Set `SHOPIFY_SHOP_DOMAIN` to the tenant host, such as `example-shop.myshopify.com`. For existing custom apps, `shopify` reads `SHOPIFY_ACCESS_TOKEN`. For eligible apps using [client credentials](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens/client-credentials-grant), set `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET`. Use the `shopify_bulk` auth block in either pack. Confirm access to protected customer fields and request `read_all_orders` for history beyond the default order window.
 
-The orders stream requests 10 orders per page for up to 10,000 pages. That gives the connector room for 100,000 updated orders per sync. [Shopify limits pagination](https://shopify.dev/docs/api/usage/limits#pagination-limits) to 25,000 objects per query. The refund stream looks up at most 10,000 distinct orders per sync.
+The `shopify` pack syncs orders incrementally. It filters by `updated_at` and requests GraphQL pages of ten orders with `orders(first: 10)`. For each returned order, it pages through line items 50 at a time and fetches refunds separately. The line and refund streams each allow up to 10,000 distinct orders and 10,000 pages per sync. All orders share the line stream's page limit.
 
-Use `shopify_bulk` for large historical backfills, especially for 100,000 orders or more. It polls the operation ID returned by its own submission and writes orders and lines to a separate schema. To combine backfill and incremental data, merge orders on `id` and lines on `order_id, id`.
+[Shopify limits pagination](https://shopify.dev/docs/api/usage/limits#pagination-limits) to 25,000 objects per query. For historical backfills over 25,000 objects, use `shopify_bulk`. It polls the submitted [Bulk Operation](https://shopify.dev/docs/apps/build/apis/graphql-admin/bulk-operations/queries) and loads orders and lines from NDJSON into a separate schema. To combine backfill and incremental data, merge orders on `id` and lines on `order_id, id`.
 
-The standard queries request up to 25 lines and 5 shipping lines per order, 25 variants per product, 10 levels per inventory item, and 100 lines and 50 adjustments per refund. The loader rejects incomplete nested pages. Use the bulk pack for large order line collections. Larger collections on other tables need separately paginated requests.
+The `order_line_items` stream merges on `order_id, id`. A later response that omits a line leaves the stored line in place. The `order_line` view assigns a zero-based `index` by numeric line ID within each order. The bulk pack keeps the exported line order.
 
-Every sync reads all inventory items and replaces each returned item's inventory levels. A stock change can update `InventoryLevel.updatedAt` without changing `InventoryItem.updatedAt`. Both tables keep a typed `updated_at` column.
+The loader rejects incomplete nested pages. Inline limits are 5 shipping lines per order, 25 variants per product, 8 levels per inventory item, and 100 lines and 50 adjustments per refund.
+
+Every sync performs a full merge refresh of `inventory_items` and replaces each returned item's inventory levels. The local cap is 100,000 items per sync (`max_pages = 10_000` at 10 items per page). Shopify's pagination limit still applies. A stock change can update `InventoryLevel.updatedAt` without changing `InventoryItem.updatedAt`. Both tables keep a typed `updated_at` column.
 
 For the [Fivetran Shopify package](https://github.com/fivetran/dbt_shopify), set these variables in `dbt_project.yml` and point the DuckDB profile at the synced database.
 

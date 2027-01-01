@@ -190,7 +190,25 @@ async fn shopify_resumes_orders_and_preserves_net_sales_and_inventory_joins() {
                         let query = body["query"].as_str().unwrap();
                         match stream {
                             "orders" => {
-                                assert!(query.contains(&format!("status:any updated_at:>={since}")))
+                                assert!(
+                                    query.contains(&format!("status:any updated_at:>={since}"))
+                                );
+                                assert!(!query.contains("lineItems"));
+                            }
+                            "order_line_items" => {
+                                assert!(query.contains("lineItems(first: 50, after: $after)"));
+                                let vars = &body["variables"];
+                                assert_eq!(vars["order_id"], "gid://shopify/Order/101");
+                                if vars["after"].is_null() {
+                                    let lines: Vec<_> = (52..102).map(|id| {
+                                        json!({"id":format!("gid://shopify/LineItem/{id}")})
+                                    }).collect();
+                                    return Json(json!({"data":{"order":{"lineItems":{
+                                        "nodes": lines,
+                                        "pageInfo":{"hasNextPage":true,"endCursor":"next-lines"}
+                                    }}}}));
+                                }
+                                assert_eq!(vars["after"], "next-lines");
                             }
                             "refunds" => {
                                 assert_eq!(body["variables"]["order_id"], "gid://shopify/Order/101")
@@ -258,13 +276,25 @@ async fn shopify_resumes_orders_and_preserves_net_sales_and_inventory_joins() {
         .unwrap();
     assert_eq!(net_sales, "70.1250");
 
+    // The 51st line carries the refund, discount and tax. Replaying both pages must merge it once.
+    let lines: (i64, i64, i64) = db
+        .query_row(
+            r#"SELECT count(*), count(DISTINCT "index"), min("index")
+           FROM shopify_fivetran.order_line WHERE order_id = 101"#,
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(lines, (51, 51, 0));
+
     // dbt_shopify casts the REST-style line ID to numeric and joins allocations separately.
     let line: (String, i64, String, String) = db.query_row(
         r#"SELECT raw.id, l.id::BIGINT, d.amount::VARCHAR, t.price::VARCHAR
            FROM shopify_fivetran.order_line l
-           JOIN src_shopify.order_line_items raw ON raw.order_id = l.order_id AND raw._archway_array_index = l."index"
+           JOIN src_shopify.order_line_items raw ON raw.order_id = l.order_id AND raw.id = 'gid://shopify/LineItem/' || l.id
            JOIN shopify_fivetran.discount_allocation d ON d.order_line_id = l.id
-           JOIN shopify_fivetran.tax_line t ON t.order_line_id = l.id"#,
+           JOIN shopify_fivetran.tax_line t ON t.order_line_id = l.id
+           WHERE l."index" = 50 AND typeof(raw.order_id) = 'BIGINT'"#,
         [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
     ).unwrap();
     assert_eq!(
@@ -407,14 +437,13 @@ fn rejects_inconsistent_contracts_and_unsafe_artifacts() {
 #[test]
 fn shopify_inline_limits_fail_closed_on_incomplete_children() {
     for (stream, parent, collection, limit) in [
-        ("orders", "/data/orders/nodes/0", "lineItems", 25),
         ("orders", "/data/orders/nodes/0", "shippingLines", 5),
         ("products", "/data/products/nodes/0", "variants", 25),
         (
             "inventory_items",
             "/data/inventoryItems/nodes/0",
             "inventoryLevels",
-            10,
+            8,
         ),
         ("refunds", "/data/order/refunds/0", "refundLineItems", 100),
         ("refunds", "/data/order/refunds/0", "orderAdjustments", 50),
