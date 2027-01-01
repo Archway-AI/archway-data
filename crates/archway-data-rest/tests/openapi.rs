@@ -135,8 +135,13 @@ paths:
   /invoices:
     get:
       parameters:
-        - {in: query, name: offset, schema: {type: integer}}
-        - {in: query, name: limit, schema: {type: integer}}
+        - name: offset
+          in: query
+          schema: {type: integer}
+        - name: limit
+          in: query
+          schema:
+            type: integer
       responses:
         '200':
           description: |
@@ -287,6 +292,204 @@ fn invalid_documents_and_unresolvable_schemas_fail_closed() {
 }
 
 #[test]
+fn json_and_yaml_allow_a_leading_bom_but_reject_duplicate_json_keys() {
+    let (_temp, root) = canonical_temp();
+    let mut document = document();
+    // Legal JSON numbers in extensions can exceed the machine float range.
+    document["x-example"] = serde_json::from_str("1e400").unwrap();
+    let doc = document.to_string();
+    for (name, contents) in [("bom.json", doc.as_str()), ("bom.yaml", YAML)] {
+        let file = root.join(name);
+        fs::write(&file, format!("\u{feff}{contents}")).unwrap();
+        let pack = generate_openapi_pack(&file, Some("sample")).unwrap();
+        assert_eq!(pack.spec.streams[0].name, "invoices");
+    }
+    for file in ["duplicate.json", "duplicate.yaml"] {
+        let file = root.join(file);
+        // These spellings decode to the same key inside the servers array.
+        let duplicate = doc.replacen(
+            r#""url":"#,
+            r#""u\u0072l":"https://other.example.org","url":"#,
+            1,
+        );
+        fs::write(&file, duplicate).unwrap();
+        let error = generate_openapi_pack(&file, Some("sample")).unwrap_err();
+        assert!(error.to_string().contains("duplicate OpenAPI JSON key"));
+    }
+}
+
+#[test]
+fn parameterized_and_vendor_json_media_types_describe_collections() {
+    let (_temp, root) = canonical_temp();
+    for (mime, supported) in [
+        ("application/json; charset=utf-8", true),
+        ("Application/Vnd.Sample+JSON; version=1", true),
+        ("text/sample+json", false),
+    ] {
+        let mut doc = document();
+        let content = &mut doc["paths"]["/invoices"]["get"]["responses"]["200"]["content"];
+        *content = json!({mime: content["application/json"]});
+        let pack = generate(&root, &doc);
+        if supported {
+            assert_eq!(pack.unwrap().spec.streams[0].name, "invoices");
+        } else {
+            assert!(pack.is_err());
+        }
+    }
+}
+
+#[test]
+fn unsupported_collections_report_their_paths_and_preserve_usable_streams() {
+    let (_temp, root) = canonical_temp();
+    let mut doc = document();
+    doc["components"]["schemas"]["Recursive"] = json!({"$ref": "#/components/schemas/Recursive"});
+    let valid = doc["paths"]["/invoices"].clone();
+    for (path, schema) in [
+        (
+            "/recursive",
+            json!({"$ref": "#/components/schemas/Recursive"}),
+        ),
+        ("/boolean", json!(true)),
+        (
+            "/conflict",
+            json!({"allOf":[{"type":"array"},{"type":"string"}]}),
+        ),
+        (
+            "/dotted",
+            json!({"type":"array","items":{"type":"object","properties":{"line.id":{"type":"integer"}}}}),
+        ),
+        (
+            "/colliding",
+            json!({"type":"array","items":{"type":"object","properties":{"lineId":{"type":"integer"},"line_id":{"type":"integer"}}}}),
+        ),
+    ] {
+        let mut item = valid.clone();
+        item["get"]["responses"]["200"]["content"]["application/json"]["schema"] = schema;
+        doc["paths"][path] = item;
+    }
+    for path in ["/", "/required", "/v2/invoices"] {
+        doc["paths"][path] = valid.clone();
+    }
+    doc["paths"]["/required"]["get"]["parameters"] =
+        json!([{"name":"tenant","in":"query","required":true,"schema":{"type":"string"}}]);
+    let pack = generate(&root, &doc).unwrap();
+    assert_eq!(pack.spec.streams.len(), 1);
+    assert_eq!(pack.spec.streams[0].path, "/invoices");
+    assert_eq!(pack.skipped_endpoints.len(), 8);
+    for (path, reason) in [
+        ("/recursive", "cycle"),
+        ("/boolean", "schema"),
+        ("/conflict", "type"),
+        ("/dotted", "property"),
+        ("/colliding", "collision"),
+        ("/", "name"),
+        ("/required", "parameter"),
+        ("/v2/invoices", "collision"),
+    ] {
+        assert!(pack.skipped_endpoints[path].contains(reason), "{path}");
+    }
+    doc["paths"].as_object_mut().unwrap().remove("/invoices");
+    doc["paths"].as_object_mut().unwrap().remove("/v2/invoices");
+    assert!(generate(&root, &doc).is_err());
+}
+
+#[test]
+fn collections_have_independent_budgets_for_shared_schema_references() {
+    let (_temp, root) = canonical_temp();
+    let mut doc = document();
+    let mut shared = json!({"$ref":"#/components/schemas/Identity"});
+    for i in 1..=11 {
+        doc["components"]["schemas"][format!("S{i}")] = json!({"allOf":[shared, shared]});
+        shared = json!({"$ref": format!("#/components/schemas/S{i}")});
+    }
+    doc["paths"] = json!({});
+    for i in 0..7 {
+        doc["paths"][format!("/collection_{i}")] = json!({"get":{"responses":{"200":{"content":{
+            "application/json":{"schema":{"type":"array","items":shared}}
+        }}}}});
+    }
+    let pack = generate(&root, &doc).unwrap();
+    assert_eq!(pack.spec.streams.len(), 7);
+    assert!(pack.skipped_endpoints.is_empty());
+
+    let mut large = doc["paths"]["/collection_0"].clone();
+    large["get"]["responses"]["200"]["content"]["application/json"]["schema"]["items"] =
+        json!({"allOf": vec![shared; 8]});
+    doc["paths"]["/large"] = large;
+    let pack = generate(&root, &doc).unwrap();
+    assert_eq!(pack.spec.streams.len(), 7);
+    assert_eq!(
+        pack.skipped_endpoints["/large"],
+        "OpenAPI schema expansion limit"
+    );
+}
+
+#[test]
+fn shared_schemas_bound_generated_sources_and_nested_fixture_samples() {
+    let (_temp, root) = canonical_temp();
+    let mut doc = document();
+    let properties: serde_json::Map<_, _> = (0..400)
+        .map(|i| (format!("field_{i}"), json!({"type":"string"})))
+        .collect();
+    doc["components"]["schemas"]["Wide"] = json!({"type":"object","properties":properties});
+    doc["components"]["schemas"]["Row"] = json!({"type":"object","properties":{
+        "id":{"type":"integer"}, "metadata":{"$ref":"#/components/schemas/Wide"}
+    }});
+    doc["paths"] = json!({});
+    for i in 0..100 {
+        doc["paths"][format!("/stream_{i}")] = json!({"get":{"responses":{"200":{"content":{
+            "application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/Row"}}}
+        }}}}});
+    }
+    let pack = generate(&root, &doc).unwrap();
+    assert_eq!(pack.spec.streams.len(), 100);
+    assert_eq!(
+        pack.fixtures["stream_0_page1.json"][0]["metadata"]["field_0"],
+        "sample"
+    );
+    let last = &pack.fixtures["stream_99_page1.json"][0];
+    assert_eq!(last["id"], 1);
+    assert!(last["metadata"].as_object().unwrap().is_empty());
+
+    doc["components"]["schemas"]["Row"] = json!({"$ref":"#/components/schemas/Wide"});
+    let err = generate(&root, &doc).unwrap_err();
+    assert!(err.to_string().contains("source exceeds 256 KiB"));
+}
+
+#[test]
+fn page_sizes_respect_exclusive_bounds_and_enumerated_values() {
+    let (_temp, root) = canonical_temp();
+    for (version, schema, probe, sync) in [
+        (
+            "3.0.3",
+            json!({"minimum":5,"exclusiveMinimum":true,"maximum":20,"exclusiveMaximum":true}),
+            6,
+            19,
+        ),
+        (
+            "3.1.0",
+            json!({"exclusiveMinimum":5,"exclusiveMaximum":20,"enum":[5,7,12,20],"default":18}),
+            7,
+            12,
+        ),
+    ] {
+        let mut doc = document();
+        doc["openapi"] = json!(version);
+        let endpoint = &mut doc["paths"]["/invoices"];
+        endpoint["parameters"][0]["schema"] = schema;
+        endpoint["get"]["parameters"] =
+            json!([{"name":"page","in":"query","schema":{"type":"integer"}}]);
+        let pack = generate(&root, &doc).unwrap();
+        assert_eq!(
+            pack.spec.probe.unwrap().query_params["limit"],
+            probe.to_string()
+        );
+        assert!(matches!(pack.spec.streams[0].pagination,
+            PaginationSpec::PageNumber {page_size, ..} if page_size == sync));
+    }
+}
+
+#[test]
 fn page_number_streams_and_probes_use_the_declared_query_parameters() {
     let (_temp, root) = canonical_temp();
     let mut doc = document();
@@ -392,4 +595,77 @@ fn oauth_client_credentials_request_only_the_collection_scopes() {
         matches!(&pack.spec.auth, AuthSpec::OAuth2ClientCredentials{token_url,scope:Some(scopes),..}
         if token_url == "https://api.example.org/token" && scopes == "invoices.read regions.read")
     );
+}
+
+#[test]
+fn relative_oauth_token_urls_follow_server_path_resolution() {
+    let (_temp, root) = canonical_temp();
+    for (base, reference, expected) in [
+        ("https://h/v1", "oauth/token", "https://h/oauth/token"),
+        ("https://h/v1/", "oauth/token", "https://h/v1/oauth/token"),
+        ("https://h/v1/", "/oauth/token", "https://h/oauth/token"),
+        (
+            "https://{region}.example.org/{version}/api/",
+            "../oauth/token",
+            "https://{{var.region}}.example.org/{{var.version}}/oauth/token",
+        ),
+    ] {
+        let mut doc = document();
+        doc["servers"][0]["url"] = json!(base);
+        doc["components"]["securitySchemes"]["auth"] = json!({
+            "type":"oauth2","flows":{"clientCredentials":{"tokenUrl":reference, "scopes":{}}}
+        });
+        let pack = generate(&root, &doc).unwrap();
+        assert!(
+            matches!(&pack.spec.auth, AuthSpec::OAuth2ClientCredentials { token_url, .. }
+            if token_url == expected),
+            "{base} + {reference}"
+        );
+    }
+}
+
+#[test]
+fn implicit_auth_requires_one_supported_scheme_and_no_security_declarations() {
+    let (_temp, root) = canonical_temp();
+    let mut doc = document();
+    doc.as_object_mut().unwrap().remove("security");
+    assert!(matches!(
+        generate(&root, &doc).unwrap().spec.auth,
+        AuthSpec::Bearer { .. }
+    ));
+    doc["components"]["securitySchemes"]["auth"] =
+        json!({"type":"apiKey","in":"cookie","name":"session"});
+    let err = generate(&root, &doc).err().unwrap().to_string();
+    assert!(
+        err.contains("unsupported implicit OpenAPI security scheme"),
+        "{err}"
+    );
+
+    // Credentials declared only on a POST must never be attached to the public GET.
+    doc["paths"]["/other"]["post"]["security"] = json!([{"auth":[]}]);
+    assert!(matches!(
+        generate(&root, &doc).unwrap().spec.auth,
+        AuthSpec::None
+    ));
+}
+
+#[test]
+fn skipping_a_get_cannot_bypass_url_or_security_validation() {
+    let (_temp, root) = canonical_temp();
+    let mut doc = document();
+    doc["paths"]["/unusable"] = json!({"get":{"responses":{"200":{"content":{
+        "application/json":{"schema":false}
+    }}}}});
+    doc["components"]["securitySchemes"]["cookieAuth"] =
+        json!({"type":"apiKey","in":"cookie","name":"session"});
+    doc["paths"]["/unusable"]["get"]["security"] = json!([{"cookieAuth":[]}]);
+    assert!(generate(&root, &doc).is_err());
+    doc["paths"]["/unusable"]["get"]["security"] = json!([]);
+    assert!(generate(&root, &doc).is_err());
+    doc["paths"]["/unusable"]["get"]
+        .as_object_mut()
+        .unwrap()
+        .remove("security");
+    doc["paths"]["/unusable"]["get"]["servers"] = json!([{"url":"https://10.0.0.1"}]);
+    assert!(generate(&root, &doc).is_err());
 }

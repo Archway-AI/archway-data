@@ -182,6 +182,7 @@ fn write_openapi(
     force: bool,
 ) -> Result<Value, CliError> {
     let mut report = summary(pack);
+    report["skipped_endpoints"] = json!(pack.skipped_endpoints);
     if verify {
         let staging = tempfile::tempdir().map_err(cli_error)?;
         let root = staging.path().canonicalize().map_err(cli_error)?;

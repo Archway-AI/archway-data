@@ -1,3 +1,6 @@
+//! Parented exports spool the full byte-bounded download before applying
+//! `max_records` to roots. A child of an early root can appear on the last line.
+
 use std::{
     collections::HashMap,
     fs::File,
@@ -20,8 +23,9 @@ const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const BATCH_SIZE: usize = 1_000;
 const MAX_DEPTH: usize = 128;
 
-const MAX_SPOOL_LINES: usize = 1_000_000;
-const MAX_ID_BYTES: usize = 64 * 1024 * 1024;
+// Charge each record for its metadata, parent slot, ID map entry and tree links.
+// Encoded record and parent ID strings are charged separately.
+const RECORD_INDEX_BYTES: usize = 160;
 const MAX_BATCH_WEIGHT: usize = 128 * 1024 * 1024;
 
 struct Record<'a> {
@@ -37,8 +41,8 @@ struct Spool<'a> {
     tables: &'a [ChildTableSpec],
     file: BufWriter<File>,
     offset: u64,
-    lines: usize,
-    id_bytes: usize,
+    lines_left: usize,
+    index_bytes_left: usize,
     // JSON spelling distinguishes numeric IDs from strings containing the same digits.
     // A repeated leaf ID is harmless until another record names it as its parent.
     ids: HashMap<String, Option<usize>>,
@@ -47,14 +51,16 @@ struct Spool<'a> {
 }
 
 impl<'a> Spool<'a> {
-    fn new(parent_key: &'a str, tables: &'a [ChildTableSpec]) -> Result<Self> {
+    fn new(parent_key: &'a str, tables: &'a [ChildTableSpec], max_bytes: usize) -> Result<Self> {
         Ok(Self {
             parent_key,
             tables,
             file: BufWriter::new(tempfile::tempfile()?),
             offset: 0,
-            lines: 0,
-            id_bytes: 0,
+            lines_left: (max_bytes / 64).clamp(1_000_000, 16_000_000),
+            // Four index bytes per download byte leave room for compact Shopify IDs.
+            // Keep a 1 MiB allowance for small downloads and a 1 GiB absolute ceiling.
+            index_bytes_left: max_bytes.saturating_mul(4).clamp(1 << 20, 1 << 30),
             ids: HashMap::new(),
             parents: Vec::new(),
             records: Vec::new(),
@@ -62,10 +68,10 @@ impl<'a> Spool<'a> {
     }
 
     fn push(&mut self, line: &[u8]) -> Result<()> {
-        self.lines += 1;
-        if self.lines > MAX_SPOOL_LINES {
-            return Err(Response("NDJSON line count limit exceeded"));
-        }
+        self.lines_left = self
+            .lines_left
+            .checked_sub(1)
+            .ok_or(Response("NDJSON line count limit exceeded"))?;
         if line.trim_ascii().is_empty() {
             return Ok(());
         }
@@ -86,11 +92,13 @@ impl<'a> Spool<'a> {
         };
 
         let record_id = row.get("id").and_then(id);
-        self.id_bytes +=
-            parent.as_ref().map_or(0, String::len) + record_id.as_ref().map_or(0, String::len);
-        if self.id_bytes > MAX_ID_BYTES {
-            return Err(Response("NDJSON ID index exceeds byte limit"));
-        }
+        let index_bytes = RECORD_INDEX_BYTES
+            + parent.as_ref().map_or(0, String::len)
+            + record_id.as_ref().map_or(0, String::len);
+        self.index_bytes_left = self
+            .index_bytes_left
+            .checked_sub(index_bytes)
+            .ok_or(Response("NDJSON record index exceeds byte limit"))?;
         if let Some(id) = record_id {
             self.ids
                 .entry(id)
@@ -279,7 +287,7 @@ pub(super) async fn read(
     mut emit: impl AsyncFnMut(Vec<Value>) -> Result<()>,
 ) -> Result<Reply> {
     let mut spool = parent_id
-        .map(|key| Spool::new(key, &stream.child_tables))
+        .map(|key| Spool::new(key, &stream.child_tables, download.remaining_bytes()))
         .transpose()?;
     let mut reply = Reply::extract(Default::default(), Value::Array(vec![]), "", true)?;
     let mut line = Vec::new();

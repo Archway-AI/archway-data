@@ -823,6 +823,10 @@ async fn bulk_validates_the_entire_parent_graph_before_applying_caps() {
 
 #[tokio::test]
 async fn bulk_bounds_line_count_and_assembled_tree_size() {
+    let opts = ExecutionOptions {
+        max_async_download_bytes: 32 * 1024 * 1024,
+        ..options()
+    };
     for (payload, error) in [
         ("\n".repeat(1_000_001), "NDJSON line count limit exceeded"),
         (
@@ -831,11 +835,69 @@ async fn bulk_bounds_line_count_and_assembled_tree_size() {
         ),
     ] {
         let spec = parented_source(payload).await;
-        let result = RestSourceExecutor::probe(&spec, &BTreeMap::new(), options()).await;
+        let result = RestSourceExecutor::probe(&spec, &BTreeMap::new(), opts).await;
         assert!(
             matches!(result, Err(RestError::Response(reason)) if reason == error),
             "{result:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn bulk_line_budget_scales_past_one_million_records() {
+    use std::fmt::Write;
+
+    let mut payload = String::new();
+    for order in 0..1000 {
+        writeln!(payload, "{{\"id\":{order}}}").unwrap();
+        for item in 0..1000 {
+            let id = 1000 + order * 1000 + item;
+            writeln!(
+                payload,
+                "{{\"id\":{id},\"__parentId\":{order},\"kind\":\"lines\"}}"
+            )
+            .unwrap();
+        }
+    }
+    let mut spec = parented_source(payload).await;
+    spec.streams[0].max_records = Some(1);
+    let small = ExecutionOptions {
+        max_async_download_bytes: 64_000_000,
+        ..options()
+    };
+    assert!(matches!(
+        RestSourceExecutor::probe(&spec, &BTreeMap::new(), small).await,
+        Err(RestError::Response("NDJSON line count limit exceeded"))
+    ));
+    let report = RestSourceExecutor::probe(&spec, &BTreeMap::new(), options())
+        .await
+        .unwrap();
+    assert_eq!(report.records_found, 1);
+}
+
+#[tokio::test]
+async fn bulk_index_budget_counts_records_and_encoded_ids() {
+    let opts = ExecutionOptions {
+        max_async_download_bytes: 256 * 1024,
+        ..options()
+    };
+    for prefix in ["", "order-"] {
+        let payload = (0..6200)
+            .map(|id| format!("{{\"id\":\"{prefix}{id}\"}}\n"))
+            .collect();
+        let mut spec = parented_source(payload).await;
+        spec.streams[0].max_records = Some(1);
+        let report = RestSourceExecutor::probe(&spec, &BTreeMap::new(), opts).await;
+        if prefix.is_empty() {
+            assert_eq!(report.unwrap().records_found, 1);
+        } else {
+            assert!(matches!(
+                report,
+                Err(RestError::Response(
+                    "NDJSON record index exceeds byte limit"
+                ))
+            ));
+        }
     }
 }
 

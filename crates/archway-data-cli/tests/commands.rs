@@ -445,7 +445,9 @@ fn generate_source_from_openapi_replays_json_and_yaml_and_writes_the_same_pack()
         "openapi": "3.0.3", "info": {"title":"Inventory", "version":"1"},
         "servers": [{"url":"https://inventory.example.com"}],
         "security": [{"api":[]}], "components": components,
-        "paths": {"/items": {"get": {
+        "paths": {"/unsupported": {"get": {"responses":{"200":{"content":{
+            "application/json":{"schema":false}
+        }}}}}, "/items": {"get": {
             "parameters": [{"in":"query", "name":"limit", "schema":{"type":"integer"}}],
             "responses": {"200":response}
         }}}
@@ -488,6 +490,12 @@ paths:
         }
         let report = cli(&root, &args, &[], 0);
         assert_eq!(report["provider"], "inventory");
+        if input == "inventory.json" {
+            assert_eq!(
+                report["skipped_endpoints"]["/unsupported"],
+                "invalid OpenAPI response schema"
+            );
+        }
         let offline = &report["verification"]["offline"];
         assert_eq!(offline["passed"], true);
         let stream = &offline["streams"][0];

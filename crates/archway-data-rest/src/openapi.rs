@@ -13,6 +13,10 @@ use crate::{
     SourceVarSpec, VarFormat, WriteDisposition, render_compat_views_sql,
 };
 
+const MAX_SOURCE_BYTES: usize = 256 * 1024;
+const SOURCE_TOO_LARGE: crate::RestError = Invalid("generated OpenAPI source exceeds 256 KiB");
+const SCHEMA_VISITS: usize = 65_536;
+
 fn snake_case(text: &str) -> String {
     let mut name = String::new();
     let mut previous_lower = false;
@@ -157,7 +161,7 @@ impl<'a> Shape<'a> {
         }
     }
 
-    fn sample(&self, name: &str) -> Value {
+    fn sample(&self, name: &str, nested_budget: &mut usize) -> Value {
         match self.column_type(name) {
             ColumnType::Bigint => json!(1),
             ColumnType::Double | ColumnType::Decimal => json!(12.5),
@@ -165,12 +169,19 @@ impl<'a> Shape<'a> {
             ColumnType::Date => json!("2000-01-01"),
             ColumnType::Timestamptz => json!("2000-01-01T00:00:00Z"),
             ColumnType::Json if self.kind == Some("array") || self.items.is_some() => json!([]),
-            ColumnType::Json => Value::Object(
-                self.properties
-                    .iter()
-                    .map(|(&k, v)| (k.into(), v.sample(k)))
-                    .collect(),
-            ),
+            ColumnType::Json => {
+                // Nested JSON values are illustrative. Always emit the projected column,
+                // even after the pack's allowance for optional fixture fields runs out.
+                let mut fields = serde_json::Map::new();
+                for (&key, shape) in &self.properties {
+                    let Some(left) = nested_budget.checked_sub(1 + key.len().div_ceil(64)) else {
+                        break;
+                    };
+                    *nested_budget = left;
+                    fields.insert(key.into(), shape.sample(key, nested_budget));
+                }
+                Value::Object(fields)
+            }
             ColumnType::Varchar => json!("sample"),
         }
     }
@@ -296,18 +307,67 @@ impl<'a> Resolver<'a> {
             let Some(content) = response["content"].as_object() else {
                 continue;
             };
-            let media = content.get("application/json").or_else(|| {
-                content
-                    .iter()
-                    .filter(|(key, _)| key.ends_with("+json"))
-                    .min_by_key(|(key, _)| *key)
-                    .map(|(_, v)| v)
-            });
-            if let Some(schema) = media.and_then(|m| m.get("schema")) {
+            let schema = content
+                .iter()
+                .filter_map(|(key, media)| {
+                    let mime = key.split(';').next()?.trim().to_ascii_lowercase();
+                    let subtype = mime.strip_prefix("application/")?;
+                    let preferred = subtype == "json";
+                    if preferred || subtype.strip_suffix("+json").is_some_and(|s| !s.is_empty()) {
+                        Some((!preferred, key, media.get("schema")?))
+                    } else {
+                        None
+                    }
+                })
+                .min_by_key(|(vendor, key, _)| (*vendor, *key));
+            if let Some((_, _, schema)) = schema {
                 return self.shape(schema, &mut Vec::new(), 0).map(Some);
             }
         }
         Ok(None)
+    }
+}
+
+fn supported_security_scheme(scheme: &Value) -> bool {
+    match scheme["type"].as_str() {
+        Some("http") => scheme["scheme"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("basic") || s.eq_ignore_ascii_case("bearer")),
+        Some("apiKey") => scheme["in"] == "header",
+        Some("oauth2") => ["clientCredentials", "authorizationCode", "refreshToken"]
+            .iter()
+            .any(|&flow| scheme["flows"].get(flow).is_some()),
+        _ => false,
+    }
+}
+
+fn implicit_security(doc: &Value) -> Result<Option<&str>> {
+    let Some(schemes) = doc.pointer("/components/securitySchemes") else {
+        return Ok(None);
+    };
+    let schemes = schemes
+        .as_object()
+        .ok_or(Invalid("invalid OpenAPI security schemes"))?;
+    let operations = [
+        "get", "put", "post", "delete", "options", "head", "patch", "trace",
+    ];
+    if doc.get("security").is_some()
+        || doc["paths"].as_object().is_some_and(|paths| {
+            paths.values().any(|item| {
+                operations
+                    .iter()
+                    .any(|&method| item[method].get("security").is_some())
+            })
+        })
+    {
+        return Ok(None);
+    }
+    let mut entries = schemes.iter();
+    match (entries.next(), entries.next()) {
+        (None, _) => Ok(None),
+        (Some((name, scheme)), None) if supported_security_scheme(scheme) => Ok(Some(name)),
+        (Some(_), None) => Err(Invalid("unsupported implicit OpenAPI security scheme")),
+        _ => Err(Invalid("ambiguous OpenAPI security schemes")),
     }
 }
 
@@ -316,22 +376,11 @@ impl<'a> Resolver<'a> {
 fn security_requirement<'a>(
     doc: &'a Value,
     get: &'a Value,
+    implicit: Option<&'a str>,
 ) -> Result<Option<(&'a str, &'a [Value])>> {
-    let schemes = doc
-        .pointer("/components/securitySchemes")
-        .map(|v| {
-            v.as_object()
-                .ok_or(Invalid("invalid OpenAPI security schemes"))
-        })
-        .transpose()?;
+    let schemes = doc.pointer("/components/securitySchemes");
     let Some(requirements) = get.get("security").or_else(|| doc.get("security")) else {
-        return match schemes.map(|s| s.len()).unwrap_or_default() {
-            0 => Ok(None),
-            1 => Ok(schemes
-                .and_then(|s| s.keys().next())
-                .map(|name| (name.as_str(), &[][..]))),
-            _ => Err(Invalid("ambiguous OpenAPI security schemes")),
-        };
+        return Ok(implicit.map(|name| (name, &[][..])));
     };
     let requirements = requirements
         .as_array()
@@ -349,23 +398,12 @@ fn security_requirement<'a>(
         if names.len() == 1
             && let Some((name, scopes)) = names.iter().next()
             && let Some(scheme) = schemes.and_then(|s| s.get(name))
+            && supported_security_scheme(scheme)
         {
-            let supported = match scheme["type"].as_str() {
-                Some("http") => scheme["scheme"].as_str().is_some_and(|s| {
-                    s.eq_ignore_ascii_case("basic") || s.eq_ignore_ascii_case("bearer")
-                }),
-                Some("apiKey") => scheme["in"] == "header",
-                Some("oauth2") => ["clientCredentials", "authorizationCode", "refreshToken"]
-                    .iter()
-                    .any(|&flow| scheme["flows"].get(flow).is_some()),
-                _ => false,
-            };
-            if supported {
-                let scopes = scopes
-                    .as_array()
-                    .ok_or(Invalid("invalid OpenAPI security scopes"))?;
-                return Ok(Some((name, scopes.as_slice())));
-            }
+            let scopes = scopes
+                .as_array()
+                .ok_or(Invalid("invalid OpenAPI security scopes"))?;
+            return Ok(Some((name, scopes.as_slice())));
         }
     }
     Err(Invalid("unsupported OpenAPI security requirements"))
@@ -379,17 +417,39 @@ fn token_endpoint(base: &str, raw: &str) -> Result<String> {
     {
         return Err(Invalid("unsafe OpenAPI OAuth2 token URL"));
     }
-    if url::Url::parse(raw).is_ok() {
-        return Ok(raw.into());
+    match url::Url::parse(raw) {
+        Ok(_) => return Ok(raw.into()),
+        Err(url::ParseError::RelativeUrlWithoutBase) => (),
+        Err(_) => return Err(Invalid("invalid OpenAPI OAuth2 token URL")),
     }
-    if raw.starts_with('/') {
-        let (scheme, tail) = base
-            .split_once("://")
-            .ok_or(Invalid("invalid OpenAPI server"))?;
-        let authority = tail.split('/').next().unwrap_or_default();
-        return Ok(format!("{scheme}://{authority}{raw}"));
+
+    // RFC 3986 section 5.2. A server template can contain case-sensitive
+    // variables in its authority and path, so preserve literal segments here.
+    let (_, tail) = base
+        .split_once("://")
+        .ok_or(Invalid("invalid OpenAPI server"))?;
+    let origin_len = base.len() - tail.len() + tail.find('/').unwrap_or(tail.len());
+    let (origin, base_path) = base.split_at(origin_len);
+    let directory = base_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let path = if raw.starts_with('/') {
+        raw.to_owned()
+    } else {
+        format!("{directory}/{raw}")
+    };
+    let mut segments = Vec::new();
+    for segment in path[1..].split('/') {
+        match segment {
+            "." => (),
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(segment),
+        }
     }
-    Ok(format!("{}/{raw}", base.trim_end_matches('/')))
+    if path.ends_with("/.") || path.ends_with("/..") {
+        segments.push("");
+    }
+    Ok(format!("{origin}/{}", segments.join("/")))
 }
 
 fn authentication(
@@ -721,12 +781,37 @@ struct Collection {
 }
 
 impl Collection {
+    fn from_get(
+        document: &Value,
+        path: &str,
+        item: &Value,
+        get: &Value,
+        nested_budget: &mut usize,
+    ) -> Result<Self> {
+        // Charge expansions within this response, including repeated references in allOf.
+        let mut resolver = Resolver {
+            document,
+            budget: SCHEMA_VISITS,
+        };
+        let response = resolver
+            .response(get)?
+            .ok_or(Invalid("no supported OpenAPI JSON response schema"))?;
+        let (records_path, row) =
+            collection(&response).ok_or(Invalid("OpenAPI response is not a collection"))?;
+        let params = query_parameters(&resolver, item, get)?;
+        let endpoint =
+            Self::from_schema(path, &params, &response, records_path, row, nested_budget)?;
+        endpoint.stream.validate(true)?;
+        Ok(endpoint)
+    }
+
     fn from_schema(
         path: &str,
         params: &Parameters<'_>,
         response: &Shape<'_>,
         records_path: &str,
         row: &Shape<'_>,
+        nested_budget: &mut usize,
     ) -> Result<Self> {
         if row.properties.is_empty() {
             return Err(Invalid(
@@ -734,7 +819,8 @@ impl Collection {
             ));
         }
         let name = snake_case(path.trim_end_matches('/').rsplit('/').next().unwrap_or(""));
-        crate::spec::identifier(&name)?;
+        crate::spec::identifier(&name)
+            .map_err(|_| Invalid("OpenAPI path has no valid stream name"))?;
         let limit = PageLimit::infer(params)?;
         let mut stream = RestStreamSpec {
             compat_view: Some(name.clone()),
@@ -761,7 +847,7 @@ impl Collection {
             {
                 return Err(Invalid("OpenAPI column name collision"));
             }
-            record.insert(key.into(), shape.sample(&column));
+            record.insert(key.into(), shape.sample(&column, nested_budget));
             stream.column_map.insert(key.into(), column);
         }
         let candidate = format!("{}_id", stream.name.trim_end_matches('s'));
@@ -944,29 +1030,24 @@ pub fn generate_openapi_pack_with_views(
     let paths = document["paths"]
         .as_object()
         .ok_or(Invalid("missing OpenAPI paths"))?;
-    let mut resolver = Resolver {
-        document: &document,
-        budget: 65_536,
-    };
+    let implicit = implicit_security(&document)?;
     let mut collections = Vec::new();
+    let mut stream_names = BTreeSet::new();
+    let mut skipped_endpoints = BTreeMap::new();
+    let mut stream_bytes_left = MAX_SOURCE_BYTES;
+    let mut nested_budget = SCHEMA_VISITS;
     let mut selected = None;
     let mut scopes = BTreeSet::new();
     for (path, item) in paths {
         let Some(get) = item.get("get") else { continue };
-        if !path.starts_with('/') || path.contains(['{', '}']) {
-            continue;
+        if !path.starts_with('/') {
+            return Err(Invalid("OpenAPI paths must start with a slash"));
         }
-        let Some(response) = resolver.response(get)? else {
-            continue;
-        };
-        let Some((records_path, row)) = collection(&response) else {
-            continue;
-        };
+        crate::spec::validate_path(path)?;
         if item.get("servers").is_some() || get.get("servers").is_some() {
             return Err(Invalid("per-operation OpenAPI servers are unsupported"));
         }
-        let params = query_parameters(&resolver, item, get)?;
-        let security = security_requirement(&document, get)?;
+        let security = security_requirement(&document, get, implicit)?;
         let scheme = security.map(|(name, _)| name);
         if selected
             .replace(scheme)
@@ -976,26 +1057,43 @@ pub fn generate_openapi_pack_with_views(
                 "collections require different OpenAPI security schemes",
             ));
         }
-        if let Some((_, required)) = security {
-            for scope in required {
-                let scope = scope
+        let required_scopes = security
+            .into_iter()
+            .flat_map(|(_, required)| required)
+            .map(|value| {
+                value
                     .as_str()
                     .filter(|s| {
                         !s.is_empty()
                             && s.bytes()
                                 .all(|b| matches!(b, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
                     })
-                    .ok_or(Invalid("invalid OpenAPI scope name"))?;
-                scopes.insert(scope);
-            }
+                    .ok_or(Invalid("invalid OpenAPI scope name"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if path.contains(['{', '}']) {
+            skipped_endpoints.insert(path.clone(), "OpenAPI path requires parameters".into());
+            continue;
         }
-        collections.push(Collection::from_schema(
-            path,
-            &params,
-            &response,
-            records_path,
-            row,
-        )?);
+        let mut sample_budget = nested_budget;
+        match Collection::from_get(&document, path, item, get, &mut sample_budget) {
+            Ok(endpoint) if stream_names.insert(endpoint.stream.name.clone()) => {
+                // An individual stream takes at least this much space in the source.
+                stream_bytes_left = stream_bytes_left
+                    .checked_sub(crate::studio::pretty(&endpoint.stream)?.len())
+                    .ok_or(SOURCE_TOO_LARGE)?;
+                nested_budget = sample_budget;
+                collections.push(endpoint);
+                scopes.extend(required_scopes);
+            }
+            Ok(_) => {
+                skipped_endpoints.insert(path.clone(), "OpenAPI stream name collision".into());
+            }
+            Err(Invalid(reason)) => {
+                skipped_endpoints.insert(path.clone(), reason.into());
+            }
+            Err(error) => return Err(error),
+        }
     }
     // Put the probe first so offline Studio serves its response envelope before replay.
     collections.sort_by(|a, b| a.probe_rank().cmp(&b.probe_rank()));
@@ -1052,12 +1150,13 @@ pub fn generate_openapi_pack_with_views(
         spec.streams.push(stream);
     }
     spec.validate()?;
-    if crate::studio::pretty(&spec)?.len() > 256 * 1024 {
-        return Err(Invalid("generated OpenAPI source exceeds 256 KiB"));
+    if crate::studio::pretty(&spec)?.len() > MAX_SOURCE_BYTES {
+        return Err(SOURCE_TOO_LARGE);
     }
     let compat_views_sql = render_compat_views_sql(&spec, &audit, &options)?;
     Ok(GeneratedPack {
         spec,
+        skipped_endpoints,
         fixtures,
         erd_audit: audit,
         compat_views_sql,
@@ -1071,9 +1170,14 @@ fn read_document(path: &Path) -> Result<Value> {
     let bytes = read_regular_file_bounded(path, 2 * 1024 * 1024)
         .map_err(|_| Invalid("OpenAPI input must be a regular file of at most 2 MiB"))?;
     let text = std::str::from_utf8(&bytes).map_err(|_| Invalid("OpenAPI input must be UTF-8"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text.trim_start().starts_with(['{', '[']) {
-        match serde_json::from_str(text) {
+        use archway_data_core::json_strict::{StrictJsonError, parse_unique_json};
+        match parse_unique_json(text) {
             Ok(document) => return Ok(document),
+            Err(StrictJsonError::DuplicateKey(_)) => {
+                return Err(Invalid("duplicate OpenAPI JSON key"));
+            }
             Err(_)
                 if !matches!(
                     path.extension().and_then(|ext| ext.to_str()),
