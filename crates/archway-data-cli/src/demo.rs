@@ -48,11 +48,13 @@ const DIRS: [&str; 5] = ["work", "state", "receipts", "sources", "lake"];
 const MARKER: &[u8] = b"archway-data demo\n";
 
 fn private_dir(path: &Path) -> Result<(), CliError> {
-    refuse_symlink_components(path).map_err(cli_error)?;
+    // Only the OS root links (/tmp and /var on macOS) are expanded. Any other symlink fails.
+    let path = serve::trusted_system_root(path);
+    refuse_symlink_components(&path).map_err(cli_error)?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(path)
+        .create(&path)
         .map_err(cli_error)
 }
 
@@ -280,18 +282,11 @@ fn commerce(manifest: &StoreManifest) -> Result<Value, CliError> {
     }))
 }
 
-/// Loopback URL of the Studio page that is safe to hand to a browser opener, if any.
+/// Studio URL that is safe to hand to a browser opener: the listener's own loopback address
+/// (an explicit `127.0.0.2` stays `127.0.0.2`), or loopback for an unspecified bind.
 fn browser_url(addr: SocketAddr) -> Option<String> {
-    let port = addr.port();
-    match addr.ip() {
-        std::net::IpAddr::V4(ip) if ip.is_loopback() || ip.is_unspecified() => {
-            Some(format!("http://127.0.0.1:{port}/studio"))
-        }
-        std::net::IpAddr::V6(ip) if ip.is_loopback() || ip.is_unspecified() => {
-            Some(format!("http://[::1]:{port}/studio"))
-        }
-        _ => None,
-    }
+    (addr.ip().is_loopback() || addr.ip().is_unspecified())
+        .then(|| format!("{}/studio", serve::dashboard_url(addr)))
 }
 
 fn browser_opener() -> Option<&'static str> {
@@ -315,7 +310,14 @@ fn open_browser(addr: SocketAddr, disabled: bool) -> &'static str {
     if disabled {
         return "disabled";
     }
-    let (Some(url), Some(opener)) = (browser_url(addr), browser_opener()) else {
+    match browser_opener() {
+        Some(opener) => launch_opener(std::ffi::OsStr::new(opener), addr),
+        None => "unsupported",
+    }
+}
+
+fn launch_opener(opener: &std::ffi::OsStr, addr: SocketAddr) -> &'static str {
+    let Some(url) = browser_url(addr) else {
         return "unsupported";
     };
     match std::process::Command::new(opener)
@@ -435,4 +437,71 @@ pub fn run(args: Args) -> Result<i32, CliError> {
         print(&summary);
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn browser_url_keeps_an_explicit_loopback_bind() {
+        for (bind, url) in [
+            ("127.0.0.2:4120", Some("http://127.0.0.2:4120/studio")),
+            ("127.0.0.1:4120", Some("http://127.0.0.1:4120/studio")),
+            ("0.0.0.0:4120", Some("http://127.0.0.1:4120/studio")),
+            ("[::1]:4120", Some("http://[::1]:4120/studio")),
+            ("[::]:4120", Some("http://[::1]:4120/studio")),
+            ("192.0.2.10:4120", None),
+        ] {
+            assert_eq!(browser_url(addr(bind)).as_deref(), url, "{bind}");
+        }
+    }
+
+    #[test]
+    fn opener_receives_the_exact_url_and_never_blocks_the_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let args = tmp.path().join("args");
+        let done = tmp.path().join("done");
+        let opener = tmp.path().join("fake-open");
+        fs::write(
+            &opener,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.tmp'\n/bin/mv '{0}.tmp' '{0}'\n/bin/sleep 5\n: > '{1}'\n",
+                args.display(),
+                done.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            launch_opener(opener.as_os_str(), addr("127.0.0.2:4120")),
+            "launched"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!done.exists());
+        while !args.exists() {
+            assert!(started.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            fs::read_to_string(&args).unwrap(),
+            "http://127.0.0.2:4120/studio\n"
+        );
+        assert_eq!(
+            launch_opener(tmp.path().join("missing").as_os_str(), addr("127.0.0.1:1")),
+            "unavailable"
+        );
+        assert_eq!(
+            launch_opener(opener.as_os_str(), addr("192.0.2.10:4120")),
+            "unsupported"
+        );
+        assert_eq!(open_browser(addr("127.0.0.1:1"), true), "disabled");
+    }
 }

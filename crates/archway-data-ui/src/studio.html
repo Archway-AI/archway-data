@@ -61,6 +61,10 @@ th .t{display:block;font-size:10px;color:#5d6875;font-weight:400}
 td.null{color:#5d6875;font-style:italic}
 td.num{text-align:right}
 .error{color:var(--bad)}
+.banner{border:1px solid #5b4214;background:#1d1608;color:var(--ads);border-radius:8px;padding:10px 14px;font-size:13px}
+.banner.bad{border-color:#5b2626;background:#1d0c0c;color:var(--bad)}
+.kind.warn{color:var(--ads);border-color:#5b4214}
+.est{color:var(--muted);font-style:italic}
 </style>
 </head>
 <body>
@@ -70,10 +74,13 @@ td.num{text-align:right}
 <span class="badge" id="version">v?</span>
 <span class="badge" id="parity">parity ?</span>
 <span class="badge" id="backend">backend ?</span>
+<span class="badge" id="currency">currency ?</span>
 <span class="spacer"></span>
 <a href="/">Ops overview</a>
 </header>
 <main>
+<div class="banner bad" id="partial-warning" role="alert" hidden></div>
+<div class="banner" id="kpi-notice" role="status" hidden></div>
 <section class="kpis" aria-label="Commerce KPIs">
 <div class="card"><div class="label">Net sales</div><div class="value" id="k-net">-</div></div>
 <div class="card"><div class="label">Orders</div><div class="value" id="k-orders">-</div></div>
@@ -87,7 +94,7 @@ td.num{text-align:right}
 <div class="card">
 <h2>Daily net sales vs ad spend (last 30 days)</h2>
 <svg id="chart" viewBox="0 0 760 240" role="img" aria-label="Daily net sales and ad spend"></svg>
-<div class="legend"><span><span class="swatch sales"></span>Net sales</span><span><span class="swatch ads"></span>Ad spend</span><span id="chart-note"></span></div>
+<div class="legend"><span><span class="swatch sales"></span>Net sales</span><span id="legend-ads"><span class="swatch ads"></span>Ad spend</span><span id="chart-note"></span></div>
 </div>
 <div class="card">
 <h2>Fivetran vs Archway: MAR savings</h2>
@@ -105,6 +112,7 @@ td.num{text-align:right}
 <h2>Schema &amp; Fivetran-compatible views</h2>
 <input id="filter" type="search" placeholder="Filter tables and views" aria-label="Filter tables and views">
 <div class="tree" id="tree"><span class="muted small">Loading schema</span></div>
+<div class="small muted"><span class="est">~1,234 est.</span> is an estimated row count from DuckDB table statistics, not an exact count.</div>
 </div>
 <div class="card">
 <h2>Read-only SQL explorer</h2>
@@ -128,12 +136,13 @@ td.num{text-align:right}
 (function () {
   var $ = function (id) { return document.getElementById(id); };
   var SVG = "http://www.w3.org/2000/svg";
-  var usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
   var usd0 = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
   var int = new Intl.NumberFormat("en-US");
+  var fmt = { code: "", cur: null, cur0: null };
+  var NUMERIC = /^(TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT|UHUGEINT|FLOAT|DOUBLE|DECIMAL)/;
+  // The Daily net sales SQL is the server's canonical KPI query, delivered in data.presets.
   var PRESETS = [
-    { label: "Daily net sales", connector: "shopify", sql:
-      "SELECT CAST(left(CAST(created_at AS VARCHAR), 10) AS DATE) AS day,\n       count(*) AS orders,\n       sum(current_subtotal_price) AS net_sales\nFROM src_shopify.orders\nWHERE currency = 'USD'\nGROUP BY 1\nORDER BY 1" },
+    { id: "daily_net_sales", label: "Daily net sales", connector: null, sql: null },
     { label: "Top products", connector: "shopify", sql:
       "SELECT title AS product,\n       sum(quantity) AS units,\n       sum(price * quantity) AS gross_revenue\nFROM src_shopify.order_line_items\nWHERE NOT coalesce(gift_card, false)\nGROUP BY 1\nORDER BY gross_revenue DESC\nLIMIT 10" },
     { label: "Blended ROAS by channel", connector: "google_ads", sql:
@@ -156,7 +165,16 @@ td.num{text-align:right}
   }
   function clear(node) { while (node.firstChild) { node.removeChild(node.firstChild); } }
   function num(v) { return typeof v === "number" && isFinite(v) ? v : null; }
-  function money(v) { return num(v) === null ? "-" : usd.format(v); }
+  function setCurrency(code) {
+    fmt.code = typeof code === "string" && /^[A-Z]{3}$/.test(code) ? code : "";
+    try {
+      fmt.cur = fmt.code ? new Intl.NumberFormat("en-US", { style: "currency", currency: fmt.code }) : null;
+      fmt.cur0 = fmt.code ? new Intl.NumberFormat("en-US", { style: "currency", currency: fmt.code, maximumFractionDigits: 0 }) : null;
+    } catch (e) { fmt.cur = null; fmt.cur0 = null; }
+  }
+  function money(v) { return num(v) === null ? "-" : fmt.cur ? fmt.cur.format(v) : v.toFixed(2); }
+  function money0(v) { return fmt.cur0 ? fmt.cur0.format(v) : String(Math.round(v)); }
+  function amount(v, code) { return num(v) === null ? "-" : v.toFixed(2) + (code ? " " + code : ""); }
   function ratio(v) { return num(v) === null ? "-" : v.toFixed(2) + "x"; }
   function badge(node, text, tone) { node.textContent = text; node.className = "badge" + (tone ? " " + tone : ""); }
   function getJson(path) {
@@ -170,7 +188,10 @@ td.num{text-align:right}
     badge($("version"), "v" + (data.version || "?"), "");
     var parity = (data.parity && data.parity.status) || "unknown";
     badge($("parity"), "parity " + parity, parity === "ok" ? "ok" : parity === "unknown" ? "warn" : "bad");
-    badge($("backend"), data.status === "ok" ? "duckdb read-only" : "data unavailable", data.status === "ok" ? "ok" : "warn");
+    badge($("backend"), data.status === "ok" ? "duckdb read-only" : data.status === "partial" ? "partial data" : "data unavailable", data.status === "ok" ? "ok" : data.status === "partial" ? "bad" : "warn");
+    setCurrency(data.currency);
+    badge($("currency"), data.currency ? String(data.currency) + (data.multi_currency ? " of " + (data.currencies || []).length : "") : "no currency", data.multi_currency ? "warn" : "");
+    renderWarnings(data);
     $("k-conn").textContent = int.format(data.active_connectors || 0);
     var t = data.totals || {};
     $("k-net").textContent = money(t.net_sales);
@@ -183,28 +204,70 @@ td.num{text-align:right}
     var select = $("connector");
     clear(select);
     connectors.forEach(function (name) { var o = el("option", "", name); o.value = name; select.appendChild(o); });
-    renderChart(Array.isArray(data.daily) ? data.daily : [], data.reason);
+    (Array.isArray(data.presets) ? data.presets : []).forEach(function (p) {
+      PRESETS.forEach(function (q) {
+        if (q.id && p && q.id === p.id && typeof p.sql === "string" && typeof p.connector === "string") {
+          q.sql = p.sql;
+          q.connector = p.connector;
+          if (q.button) { q.button.hidden = false; }
+        }
+      });
+    });
+    renderChart(Array.isArray(data.daily) ? data.daily : [], data.reason, data.daily_window);
   }
 
-  function renderChart(days, reason) {
+  function renderWarnings(data) {
+    var partial = $("partial-warning"), notice = $("kpi-notice");
+    var failed = Array.isArray(data.failed_sources) ? data.failed_sources : [];
+    var sources = data.sources || {};
+    if (data.status === "partial" || failed.length) {
+      partial.textContent = "Partial data: " + failed.map(function (name) {
+        var s = sources[name] || {};
+        return String(name) + (s.reason ? " (" + s.reason + ")" : "");
+      }).join(", ") + " could not be read. Failed sources are never counted as zero, so combined ad spend, blended ROAS and MER are withheld.";
+      partial.hidden = false;
+    } else { partial.hidden = true; }
+    var notes = [];
+    if (data.multi_currency) {
+      notes.push("Shopify has orders in " + (data.currencies || []).join(", ") + ". KPIs and the chart show " + data.currency + " only, never a cross-currency sum: " +
+        (Array.isArray(data.by_currency) ? data.by_currency : []).map(function (c) { return amount(c.net_sales, c.currency) + " net"; }).join(", ") + ".");
+    }
+    if (data.ad_spend_unavailable_reason) {
+      var channels = (Array.isArray(data.channels) ? data.channels : []).filter(function (c) { return c.status === "ok" || c.status === "failed"; });
+      notes.push("Combined ad spend unavailable: " + data.ad_spend_unavailable_reason + "." + (channels.length ? " Per channel: " + channels.map(function (c) {
+        return c.channel + " " + (c.status === "failed" ? "failed" : amount(c.spend, c.currency || (c.currencies || []).join("/") || "currency unknown"));
+      }).join(", ") + "." : ""));
+    }
+    notice.textContent = notes.join(" ");
+    notice.hidden = !notes.length;
+  }
+
+  function renderChart(days, reason, win) {
     var chart = $("chart");
     clear(chart);
     var W = 760, H = 240, L = 64, R = 12, T = 12, B = 28;
-    var max = 0;
-    days.forEach(function (d) { max = Math.max(max, num(d.net_sales) || 0, num(d.ad_spend) || 0); });
-    if (!days.length || max <= 0) {
+    var hasAds = days.some(function (d) { return num(d.ad_spend) !== null; });
+    var series = [["net_sales", "#4ade80"]].concat(hasAds ? [["ad_spend", "#f59e0b"]] : []);
+    var max = 0, min = 0;
+    days.forEach(function (d) {
+      series.forEach(function (s) { var v = num(d[s[0]]) || 0; max = Math.max(max, v); min = Math.min(min, v); });
+    });
+    $("legend-ads").hidden = !hasAds;
+    if (!days.length || max === min) {
       chart.appendChild(svg("text", { x: W / 2, y: H / 2, fill: "#8b97a5", "text-anchor": "middle", "font-size": 13 }, reason || "No daily data yet"));
+      $("chart-note").textContent = "";
       return;
     }
+    // One x step per calendar day: the server zero-fills a contiguous window.
     var step = days.length > 1 ? (W - L - R) / (days.length - 1) : 0;
     var x = function (i) { return L + (days.length > 1 ? i * step : (W - L - R) / 2); };
-    var y = function (v) { return T + (H - T - B) * (1 - v / max); };
+    var y = function (v) { return T + (H - T - B) * (max - v) / (max - min); };
     for (var g = 0; g <= 4; g++) {
-      var gv = max * g / 4, gy = y(gv);
-      chart.appendChild(svg("line", { x1: L, x2: W - R, y1: gy, y2: gy, stroke: "#232a33", "stroke-width": 1 }));
-      chart.appendChild(svg("text", { x: L - 8, y: gy + 4, fill: "#8b97a5", "text-anchor": "end", "font-size": 11 }, usd0.format(gv)));
+      var gv = min + (max - min) * g / 4, gy = y(gv);
+      chart.appendChild(svg("line", { x1: L, x2: W - R, y1: gy, y2: gy, stroke: gv === 0 ? "#3a4450" : "#232a33", "stroke-width": 1 }));
+      chart.appendChild(svg("text", { x: L - 8, y: gy + 4, fill: "#8b97a5", "text-anchor": "end", "font-size": 11 }, money0(gv)));
     }
-    [["net_sales", "#4ade80"], ["ad_spend", "#f59e0b"]].forEach(function (s) {
+    series.forEach(function (s) {
       var pts = days.map(function (d, i) { return x(i).toFixed(1) + "," + y(num(d[s[0]]) || 0).toFixed(1); }).join(" ");
       chart.appendChild(svg("polyline", { points: pts, fill: "none", stroke: s[1], "stroke-width": 2, "stroke-linejoin": "round" }));
       days.forEach(function (d, i) {
@@ -216,7 +279,8 @@ td.num{text-align:right}
     [0, days.length - 1].forEach(function (i) {
       chart.appendChild(svg("text", { x: x(i), y: H - 8, fill: "#8b97a5", "text-anchor": i ? "end" : "start", "font-size": 11 }, String(days[i].date)));
     });
-    $("chart-note").textContent = days.length + " days";
+    var note = win && win.start ? win.start + " to " + win.end + ", " + win.observed_days + " of " + win.days + " days with activity (" + (win.timezone || "UTC") + ")" : days.length + " days";
+    $("chart-note").textContent = note + (hasAds ? "" : ", ad spend not combined");
   }
 
   var marTimer = null, marSeq = 0;
@@ -250,6 +314,8 @@ td.num{text-align:right}
       box.open = true;
       var summary = el("summary", "", c.connector);
       if (c.status !== "ok") { summary.appendChild(el("span", "kind", c.status)); }
+      if (c.objects_truncated) { summary.appendChild(el("span", "kind warn", "objects truncated")); }
+      if (c.columns_truncated) { summary.appendChild(el("span", "kind warn", "columns truncated")); }
       box.appendChild(summary);
       (Array.isArray(c.objects) ? c.objects : []).forEach(function (o) {
         var b = el("button", "item");
@@ -257,8 +323,16 @@ td.num{text-align:right}
         var full = o.schema + "." + o.name;
         b.appendChild(el("span", "n", full));
         b.appendChild(el("span", "kind" + (o.kind === "view" ? " view" : ""), o.kind));
-        if (num(o.row_count) !== null) { b.appendChild(el("span", "muted", int.format(o.row_count))); }
-        b.title = (Array.isArray(o.columns) ? o.columns : []).map(function (col) { return col.name + " " + col.type; }).join("\n");
+        var cols = Array.isArray(o.columns) ? o.columns : [];
+        if (o.columns_truncated) { b.appendChild(el("span", "kind warn", cols.length + "/" + (num(o.column_count) === null ? "?" : int.format(o.column_count)) + " cols")); }
+        if (num(o.row_count) !== null) {
+          var exact = o.row_count_exact === true;
+          var rows = el("span", exact ? "muted" : "est", (exact ? "" : "~") + int.format(o.row_count) + (exact ? "" : " est."));
+          rows.title = exact ? "Exact row count" : "Estimated row count from DuckDB table statistics";
+          b.appendChild(rows);
+        }
+        b.title = cols.map(function (col) { return col.name + " " + col.type; }).join("\n") +
+          (o.columns_truncated ? "\n... more columns not shown (" + (num(o.column_count) === null ? "unknown" : int.format(o.column_count)) + " total)" : "");
         b.addEventListener("click", function () {
           $("connector").value = c.connector;
           $("sql").value = "SELECT *\nFROM " + quoteIdent(o.schema) + "." + quoteIdent(o.name) + "\nLIMIT 50";
@@ -277,14 +351,16 @@ td.num{text-align:right}
     clear(grid);
     var table = el("table"), head = el("thead"), hr = el("tr"), tbody = el("tbody");
     var columns = Array.isArray(body.columns) ? body.columns : [];
+    var types = Array.isArray(body.column_types) ? body.column_types : columns.map(function (c) { return c.type; });
     columns.forEach(function (c) { var th = el("th", "", c.name); th.appendChild(el("span", "t", c.type)); hr.appendChild(th); });
     head.appendChild(hr);
     (Array.isArray(body.rows) ? body.rows : []).forEach(function (row) {
       var tr = el("tr");
-      row.forEach(function (v) {
+      row.forEach(function (v, i) {
         var td;
         if (v === null) { td = el("td", "null", "NULL"); }
-        else if (typeof v === "number") { td = el("td", "num", String(v)); }
+        // Exact decimals and 64-bit integers arrive as strings: show their digits verbatim.
+        else if (typeof v === "number" || (typeof v === "string" && NUMERIC.test(String(types[i] || "")))) { td = el("td", "num", String(v)); }
         else if (typeof v === "object") { td = el("td", "", JSON.stringify(v)); }
         else { td = el("td", "", String(v)); }
         td.title = td.textContent;
@@ -323,7 +399,9 @@ td.num{text-align:right}
   PRESETS.forEach(function (p) {
     var b = el("button", "btn", p.label);
     b.type = "button";
-    b.addEventListener("click", function () { $("connector").value = p.connector; $("sql").value = p.sql; runQuery(); });
+    b.hidden = p.sql === null;
+    b.addEventListener("click", function () { if (p.sql === null) { return; } $("connector").value = p.connector; $("sql").value = p.sql; runQuery(); });
+    p.button = b;
     $("presets").appendChild(b);
   });
   $("run").addEventListener("click", runQuery);
@@ -338,7 +416,7 @@ td.num{text-align:right}
     var data = res.body || {};
     renderKpis(data);
     var preview = PRESETS[PRESETS.length - 1];
-    if (data.status === "ok" && Array.isArray(data.connectors) && data.connectors.indexOf(preview.connector) >= 0) {
+    if ((data.status === "ok" || data.status === "partial") && Array.isArray(data.connectors) && data.connectors.indexOf(preview.connector) >= 0) {
       $("connector").value = preview.connector;
       $("sql").value = preview.sql;
       runQuery();

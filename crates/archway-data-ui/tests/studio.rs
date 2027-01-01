@@ -26,10 +26,14 @@ const SECRET: &str = "shpat-studio-test-credential";
 #[derive(Default)]
 struct Fake {
     calls: Mutex<Vec<(String, String, usize)>>,
+    kpis: Option<Value>,
 }
 
 impl StudioBackend for Fake {
     fn kpis(&self, _: &StoreManifest) -> Result<Value, String> {
+        if let Some(doc) = &self.kpis {
+            return Ok(doc.clone());
+        }
         Ok(json!({
             "totals": {"net_sales": 1639.0, "orders": 24},
             "daily": [{"date": "2026-01-01", "net_sales": 80.1, "ad_spend": 10.0}],
@@ -450,4 +454,74 @@ async fn studio_responses_scrub_manifest_secrets() {
     assert_eq!(failed.code, 400);
     assert!(!failed.body.contains(SECRET));
     assert!(failed.body.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn kpis_keep_a_partial_backend_status_and_refuse_unknown_ones() {
+    let partial = Fake {
+        kpis: Some(json!({
+            "status": "partial", "failed_sources": ["google_ads"],
+            "sources": {"shopify": {"status": "ok"}, "google_ads": {"status": "failed", "reason": "connector database has not been synced yet"}},
+            "totals": {"net_sales": 10.0, "ad_spend": null, "mer": null},
+            "ad_spend_unavailable_reason": "google_ads failed: connector database has not been synced yet",
+        })),
+        ..Fake::default()
+    };
+    let (_tmp, router) = app(Some(Arc::new(partial)));
+    let body = get(&router, "/api/studio/kpis").await.json();
+    assert_eq!(body["status"], "partial");
+    assert_eq!(body["failed_sources"], json!(["google_ads"]));
+    assert_eq!(body["totals"]["ad_spend"], Value::Null);
+    assert_eq!(body["merchant_id"], "example-store");
+
+    for status in [json!("great"), json!(1), json!(null)] {
+        let fake = Fake {
+            kpis: Some(json!({"status": status, "totals": {}})),
+            ..Fake::default()
+        };
+        let (_tmp, app) = app(Some(Arc::new(fake)));
+        let body = get(&app, "/api/studio/kpis").await.json();
+        assert_eq!(body["status"], "unavailable", "{status}");
+        assert_eq!(
+            body["reason"],
+            "Studio backend returned an invalid KPI status"
+        );
+    }
+    for status in ["ok", "partial", "empty", "unavailable"] {
+        let fake = Fake {
+            kpis: Some(json!({"status": status})),
+            ..Fake::default()
+        };
+        let (_tmp, app) = app(Some(Arc::new(fake)));
+        assert_eq!(get(&app, "/api/studio/kpis").await.json()["status"], status);
+    }
+}
+
+#[test]
+fn studio_page_surfaces_partial_data_currency_estimates_and_exact_integers() {
+    // The banner names failed sources and explains suppressed ad metrics.
+    for needle in [
+        "id=\"partial-warning\"",
+        "failed_sources",
+        "ad_spend_unavailable_reason",
+        "multi_currency",
+        "by_currency",
+        "data.currency",
+        // Estimated row counts and independently truncated columns are labelled.
+        "row_count_exact",
+        " est.",
+        "columns_truncated",
+        "objects_truncated",
+        // 64-bit integers arrive as exact strings with their DuckDB types.
+        "column_types",
+        // The chart plots a calendar window, not only observed days.
+        "daily_window",
+        // The Daily net sales preset comes from the server's canonical KPI query.
+        "data.presets",
+    ] {
+        assert!(STUDIO_HTML.contains(needle), "page lacks {needle}");
+    }
+    // No client-side copy of an order-dated net sales query remains.
+    assert!(!STUDIO_HTML.contains("sum(current_subtotal_price)"));
+    assert!(!STUDIO_HTML.contains("WHERE currency = 'USD'"));
 }

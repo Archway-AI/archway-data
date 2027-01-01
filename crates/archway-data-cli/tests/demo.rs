@@ -945,3 +945,615 @@ fn demo_open_serves_the_studio_cockpit_read_only() {
     }
     stop(ui);
 }
+
+// ------------------------------------------------------------ studio financial regressions
+
+/// A synced demo project in its own directory, ready for fixture edits.
+fn demo_project() -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    run(cli(&root).args(["demo", "--dir", "."]));
+    (tmp, root)
+}
+
+fn demo_db(root: &Path, connector: &str) -> std::path::PathBuf {
+    let manifest = load_manifest(&root.join(MANIFEST)).unwrap();
+    connector_db_path(&manifest, manifest.connector(connector).unwrap()).unwrap()
+}
+
+/// Apply `sql` to a connector database while no server holds it open.
+fn edit_db(root: &Path, connector: &str, sql: &str) {
+    Connection::open(demo_db(root, connector))
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+}
+
+fn serve_ui(cwd: &Path, manifest: &Path) -> (Dashboard, String) {
+    let mut ui = Dashboard(
+        cli(cwd)
+            .args(["ui", "--manifest"])
+            .arg(manifest)
+            .args(["--addr", "127.0.0.1:0"])
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(ui.0.stderr.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let started: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"));
+    assert_eq!(started["event"], "ui_listening", "{line}");
+    let addr = started["addr"].as_str().unwrap().to_owned();
+    (ui, addr)
+}
+
+fn kpis(addr: &str) -> Value {
+    let reply = http(addr, "GET", "/api/studio/kpis", &[], "");
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    reply.json()
+}
+
+const SHOPIFY_EVENTS_FIXTURE: &str = r#"
+    DELETE FROM src_shopify.order_adjustments;
+    DELETE FROM src_shopify.order_line_refunds;
+    DELETE FROM src_shopify.refund_shipping_lines;
+    DELETE FROM src_shopify.refunds;
+    DELETE FROM src_shopify.order_line_items;
+    DELETE FROM src_shopify.orders;
+    INSERT INTO src_shopify.orders (_archway_pk, id, currency, created_at, processed_at,
+                                    total_discounts, subtotal_price, test, taxes_included) VALUES
+        ('1', 1, 'USD', '2026-03-01 10:00:00+00', '2026-03-01 10:00:00+00', 10, 90, false, false),
+        ('2', 2, 'USD', '2026-03-01 11:00:00+00', '2026-03-01 11:00:00+00', 0, 500, true, false),
+        ('3', 3, 'USD', '2026-03-01 12:00:00+00', NULL, 0, 70, NULL, false),
+        ('4', 4, 'USD', '2026-03-03 09:00:00+00', '2026-03-03 09:00:00+00', 0, 120, false, true),
+        ('5', 5, 'EUR', '2026-03-02 09:00:00+00', '2026-03-02 09:00:00+00', 0, 999, false, false);
+    INSERT INTO src_shopify.order_line_items (_archway_pk, id, order_id, price, quantity, gift_card,
+                                              tax_lines, discount_allocations, total_discount) VALUES
+        ('l1', 'l1', 1, 100, 1, false, '[]', '[]', 10),
+        ('l2', 'l2', 2, 500, 1, false, '[]', '[]', 0),
+        ('l3a', 'l3a', 3, 50, 1, true, '[]', '[]', 0),
+        ('l3b', 'l3b', 3, 20, 1, false, '[]', '[]', 0),
+        ('l4', 'l4', 4, 60, 2, false, '[{"priceSet":{"shopMoney":{"amount":"20.00"}}}]', '[]', 0),
+        ('l5', 'l5', 5, 999, 1, false, '[]', '[]', 0);
+    INSERT INTO src_shopify.refunds (_archway_pk, id, order_id, created_at, processed_at, total_refunded) VALUES
+        ('r1', 'r1', 1, '2026-03-01 23:00:00+00', '2026-03-02 08:00:00+00', 45),
+        ('r2', 'r2', 4, '2026-03-05 10:00:00+00', NULL, 60),
+        ('r3', 'r3', 2, '2026-03-02 10:00:00+00', '2026-03-02 10:00:00+00', 500);
+    INSERT INTO src_shopify.order_line_refunds (_archway_pk, id, refund_id, order_line_id, quantity,
+                                                subtotal, total_tax) VALUES
+        ('c1', 'c1', 'r1', 'l1', 1, 40, 0),
+        ('c2', 'c2', 'r2', 'l4', 1, 60, 10),
+        ('c3', 'c3', 'r3', 'l2', 1, 500, 0);
+    INSERT INTO src_shopify.order_adjustments (_archway_pk, id, refund_id, reason, amount, tax_amount) VALUES
+        ('a1', 'a1', 'r1', 'SHIPPING_REFUND', 5, 0);
+"#;
+
+#[test]
+fn studio_kpis_use_event_dated_accounting_per_currency() {
+    let (_tmp, root) = demo_project();
+    edit_db(&root, "shopify", SHOPIFY_EVENTS_FIXTURE);
+    // A EUR ad account never joins USD totals.
+    edit_db(
+        &root,
+        "meta_ads",
+        "UPDATE src_meta_ads.accounts SET currency = 'EUR'",
+    );
+    let (ui, addr) = serve_ui(&root, &root.join(MANIFEST));
+    let k = kpis(&addr);
+    assert_eq!(k["status"], "ok", "{k}");
+    assert_eq!(k["currency"], "USD");
+    assert_eq!(k["multi_currency"], true);
+    assert_eq!(k["currencies"], serde_json::json!(["EUR", "USD"]));
+    let eur = k["by_currency"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["currency"] == "EUR")
+        .unwrap();
+    assert_eq!(eur["orders"], 1);
+    assert_eq!(eur["net_sales"], 999.0);
+
+    // Test order 2 and its refund are excluded, the gift card line is not merchandise, the
+    // tax-inclusive order drops its $20 tax and each refund lands on its own event date.
+    let t = &k["totals"];
+    assert_eq!(t["orders"], 3, "{t}");
+    assert_eq!(t["gross_sales"], 220.0);
+    assert_eq!(t["discounts"], 10.0);
+    assert_eq!(t["returns"], 90.0);
+    assert_eq!(t["net_sales"], 120.0);
+    assert_eq!(t["refunds"], 105.0);
+    assert_eq!(t["ad_spend"], Value::Null);
+    assert_eq!(t["blended_roas"], Value::Null);
+    assert_eq!(t["mer"], Value::Null);
+    assert_eq!(t["meta_ads_spend"], Value::Null);
+    assert_eq!(t["google_ads_spend"], 159.06);
+    let reason = k["ad_spend_unavailable_reason"].as_str().unwrap();
+    assert!(
+        reason.contains("meta_ads") && reason.contains("EUR"),
+        "{reason}"
+    );
+
+    // A contiguous 30-day calendar window ending on the latest event, zero-filled.
+    let daily = k["daily"].as_array().unwrap();
+    assert_eq!(daily.len(), 30);
+    assert_eq!(daily[0]["date"], "2026-02-04");
+    assert_eq!(daily[29]["date"], "2026-03-05");
+    assert_eq!(k["daily_window"]["start"], "2026-02-04");
+    assert_eq!(k["daily_window"]["end"], "2026-03-05");
+    assert_eq!(k["daily_window"]["observed_days"], 4);
+    let day = |date: &str| daily.iter().find(|d| d["date"] == date).unwrap().clone();
+    let expect = |date: &str, orders: i64, net: f64, returns: f64, refunds: f64| {
+        let d = day(date);
+        assert_eq!(d["orders"], orders, "{d}");
+        assert_eq!(d["net_sales"], net, "{d}");
+        assert_eq!(d["returns"], returns, "{d}");
+        assert_eq!(d["refunds"], refunds, "{d}");
+        assert_eq!(d["ad_spend"], Value::Null, "{d}");
+    };
+    expect("2026-03-01", 2, 110.0, 0.0, 0.0);
+    expect("2026-03-02", 0, -40.0, 40.0, 45.0);
+    expect("2026-03-03", 1, 100.0, 0.0, 0.0);
+    expect("2026-03-04", 0, 0.0, 0.0, 0.0);
+    expect("2026-03-05", 0, -50.0, 50.0, 60.0);
+    expect("2026-02-04", 0, 0.0, 0.0, 0.0);
+    let net: f64 = daily.iter().map(|d| d["net_sales"].as_f64().unwrap()).sum();
+    assert_eq!(net, 120.0);
+
+    // The Daily net sales preset is the very same query, in exact decimals.
+    let preset = k["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["label"] == "Daily net sales")
+        .unwrap();
+    assert_eq!(preset["connector"], "shopify");
+    let rows = studio_query(&addr, "shopify", preset["sql"].as_str().unwrap());
+    assert_eq!(rows.code, 200, "{}", rows.body);
+    let rows = rows.json();
+    let names: Vec<_> = rows["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "event_date",
+            "currency",
+            "orders",
+            "gross_sales",
+            "discounts",
+            "returns",
+            "net_sales",
+            "refunds"
+        ]
+    );
+    assert_eq!(
+        rows["rows"],
+        serde_json::json!([
+            [
+                "2026-03-01",
+                "USD",
+                2,
+                "120.0000",
+                "10.0000",
+                "0.0000",
+                "110.0000",
+                "0.0000"
+            ],
+            [
+                "2026-03-02",
+                "EUR",
+                1,
+                "999.0000",
+                "0.0000",
+                "0.0000",
+                "999.0000",
+                "0.0000"
+            ],
+            [
+                "2026-03-02",
+                "USD",
+                0,
+                "0.0000",
+                "0.0000",
+                "40.0000",
+                "-40.0000",
+                "45.0000"
+            ],
+            [
+                "2026-03-03",
+                "USD",
+                1,
+                "100.0000",
+                "0.0000",
+                "0.0000",
+                "100.0000",
+                "0.0000"
+            ],
+            [
+                "2026-03-05",
+                "USD",
+                0,
+                "0.0000",
+                "0.0000",
+                "50.0000",
+                "-50.0000",
+                "60.0000"
+            ]
+        ])
+    );
+    stop(ui);
+}
+
+#[test]
+fn studio_combines_ad_spend_only_in_the_verified_shopify_currency() {
+    let (_tmp, root) = demo_project();
+    let manifest = root.join(MANIFEST);
+    let check = |meta_sql: &str, google_sql: &str| {
+        edit_db(&root, "meta_ads", meta_sql);
+        edit_db(&root, "google_ads", google_sql);
+        let (ui, addr) = serve_ui(&root, &manifest);
+        let k = kpis(&addr);
+        stop(ui);
+        k
+    };
+
+    let mixed = check(
+        "UPDATE src_meta_ads.accounts SET currency = 'USD'",
+        "INSERT INTO src_google_ads.accounts (_archway_pk, id, currency_code) VALUES ('2', 2, 'EUR')",
+    );
+    assert_eq!(mixed["status"], "ok");
+    assert_eq!(mixed["totals"]["ad_spend"], Value::Null, "{mixed}");
+    assert_eq!(mixed["totals"]["mer"], Value::Null);
+    assert_eq!(mixed["totals"]["blended_roas"], Value::Null);
+    assert_eq!(mixed["totals"]["meta_ads_spend"], 191.25);
+    let reason = mixed["ad_spend_unavailable_reason"].as_str().unwrap();
+    assert!(
+        reason.contains("google_ads") && reason.contains("multiple"),
+        "{reason}"
+    );
+    let google = mixed["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["channel"] == "google_ads")
+        .unwrap()
+        .clone();
+    assert_eq!(google["currency"], Value::Null);
+    assert_eq!(google["currencies"], serde_json::json!(["EUR", "USD"]));
+    assert!(
+        mixed["daily"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["ad_spend"].is_null())
+    );
+
+    let unknown = check(
+        "SELECT 1",
+        "DELETE FROM src_google_ads.accounts WHERE id = 2;
+         UPDATE src_google_ads.accounts SET currency_code = NULL",
+    );
+    assert_eq!(unknown["totals"]["ad_spend"], Value::Null);
+    let reason = unknown["ad_spend_unavailable_reason"].as_str().unwrap();
+    assert!(
+        reason.contains("google_ads") && reason.contains("unknown"),
+        "{reason}"
+    );
+
+    let verified = check(
+        "SELECT 1",
+        "UPDATE src_google_ads.accounts SET currency_code = 'USD'",
+    );
+    let t = &verified["totals"];
+    assert_eq!(verified["ad_spend_unavailable_reason"], Value::Null);
+    assert_eq!(t["ad_spend"], 350.31);
+    assert_eq!(t["blended_roas"], 3.86);
+    assert_eq!(t["mer"], 4.68);
+    for channel in verified["channels"].as_array().unwrap() {
+        assert_eq!(channel["currency"], "USD", "{channel}");
+    }
+}
+
+#[test]
+fn studio_partial_source_failure_suppresses_blended_metrics() {
+    let (_tmp, root) = demo_project();
+    let manifest = root.join(MANIFEST);
+    let google = demo_db(&root, "google_ads");
+    let original = fs::read(&google).unwrap();
+    for broken in [Some(&b"not a duckdb database"[..]), None] {
+        match broken {
+            Some(bytes) => fs::write(&google, bytes).unwrap(),
+            None => fs::remove_file(&google).unwrap(),
+        }
+        let (ui, addr) = serve_ui(&root, &manifest);
+        let k = kpis(&addr);
+        let page = http(&addr, "GET", "/studio", &[], "").body;
+        stop(ui);
+        assert_eq!(k["status"], "partial", "{k}");
+        assert_eq!(k["failed_sources"], serde_json::json!(["google_ads"]));
+        assert_eq!(k["sources"]["shopify"]["status"], "ok");
+        assert_eq!(k["sources"]["meta_ads"]["status"], "ok");
+        assert_eq!(k["sources"]["google_ads"]["status"], "failed");
+        assert!(k["sources"]["google_ads"]["reason"].is_string());
+        let t = &k["totals"];
+        assert_eq!(t["net_sales"], 1639.0);
+        assert_eq!(t["meta_ads_spend"], 191.25);
+        assert_eq!(t["google_ads_spend"], Value::Null);
+        assert_eq!(t["ad_spend"], Value::Null, "failed spend is never zero");
+        assert_eq!(t["blended_roas"], Value::Null);
+        assert_eq!(t["mer"], Value::Null);
+        assert_eq!(t["attributed_revenue"], Value::Null);
+        let reason = k["ad_spend_unavailable_reason"].as_str().unwrap();
+        assert!(reason.contains("google_ads"), "{reason}");
+        assert!(
+            k["daily"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["ad_spend"].is_null())
+        );
+        assert!(page.contains("id=\"partial-warning\""));
+    }
+
+    // An unconfigured connector is not a failure.
+    fs::write(&google, &original).unwrap();
+    let mut doc: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    for connector in doc["connectors"].as_array_mut().unwrap() {
+        if connector["name"] == "google_ads" {
+            connector["enabled"] = Value::Bool(false);
+        }
+    }
+    fs::write(&manifest, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+    let (ui, addr) = serve_ui(&root, &manifest);
+    let k = kpis(&addr);
+    stop(ui);
+    assert_eq!(k["status"], "ok", "{k}");
+    assert_eq!(k["sources"]["google_ads"]["status"], "unconfigured");
+    assert_eq!(k["failed_sources"], serde_json::json!([]));
+    assert_eq!(k["totals"]["ad_spend"], 191.25);
+    assert_eq!(k["totals"]["mer"], 8.57);
+}
+
+#[test]
+fn studio_query_keeps_64_bit_integers_exact_and_schema_flags_estimates_and_wide_tables() {
+    let (_tmp, root) = demo_project();
+    let columns: Vec<String> = (0..501).map(|i| format!("1 AS c{i}")).collect();
+    edit_db(
+        &root,
+        "stripe",
+        &format!(
+            "CREATE TABLE src_stripe.wide AS SELECT {}",
+            columns.join(", ")
+        ),
+    );
+    let (ui, addr) = serve_ui(&root, &root.join(MANIFEST));
+    let reply = studio_query(
+        &addr,
+        "shopify",
+        "SELECT 9007199254740993::BIGINT AS id, -9007199254740993::BIGINT AS neg,
+                9007199254740991::BIGINT AS max_safe, 18446744073709551615::UBIGINT AS ubig,
+                42::HUGEINT AS small, [9007199254740993]::BIGINT[] AS ids",
+    );
+    assert_eq!(reply.code, 200, "{}", reply.body);
+    let body = reply.json();
+    assert_eq!(
+        body["rows"],
+        serde_json::json!([[
+            "9007199254740993",
+            "-9007199254740993",
+            9_007_199_254_740_991_i64,
+            "18446744073709551615",
+            42,
+            ["9007199254740993"]
+        ]])
+    );
+    assert!(reply.body.contains("\"9007199254740993\""));
+    assert_eq!(
+        body["column_types"],
+        // DuckDB reports HUGEINT through Arrow as DECIMAL(38,0).
+        serde_json::json!([
+            "BIGINT",
+            "BIGINT",
+            "BIGINT",
+            "UBIGINT",
+            "DECIMAL(38,0)",
+            "LIST"
+        ])
+    );
+
+    let schema = http(&addr, "GET", "/api/studio/schema", &[], "").json();
+    stop(ui);
+    let connector = |name: &str| {
+        schema["connectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["connector"] == name)
+            .unwrap()
+            .clone()
+    };
+    let stripe = connector("stripe");
+    assert_eq!(stripe["objects_truncated"], false);
+    assert_eq!(stripe["columns_truncated"], true);
+    assert_eq!(stripe["truncated"], true);
+    let wide = stripe["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["name"] == "wide")
+        .unwrap()
+        .clone();
+    assert_eq!(wide["columns"].as_array().unwrap().len(), 500);
+    assert_eq!(wide["column_count"], 501);
+    assert_eq!(wide["columns_truncated"], true);
+    let shopify = connector("shopify");
+    assert_eq!(shopify["truncated"], false);
+    assert_eq!(shopify["columns_truncated"], false);
+    let orders = shopify["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["schema"] == "src_shopify" && o["name"] == "orders")
+        .unwrap()
+        .clone();
+    assert_eq!(orders["row_count_exact"], false);
+    assert_eq!(orders["columns_truncated"], false);
+}
+
+#[test]
+fn demo_and_studio_accept_macos_tmp_roots_but_refuse_user_symlinks() {
+    // On macOS /tmp and /var are system links into /private. Only those are expanded.
+    let tmp = tempfile::Builder::new()
+        .prefix("archway-w7b-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let base = Path::new("/tmp").join(tmp.path().file_name().unwrap());
+    let dir = base.join("demo");
+    let result = run(cli(&base).args(["demo", "--dir"]).arg(&dir));
+    let canonical = dir.canonicalize().unwrap();
+    assert_eq!(result["directory"], canonical.to_str().unwrap());
+
+    // Serve a manifest whose data roots are spelled through /tmp. Manifest loading itself
+    // refuses symlinked spec paths, so those stay canonical.
+    let manifest = canonical.join(MANIFEST);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    for key in ["work_root", "state_root", "receipt_dir"] {
+        let spelled = doc[key]
+            .as_str()
+            .unwrap()
+            .replace(canonical.to_str().unwrap(), dir.to_str().unwrap());
+        assert!(spelled.starts_with("/tmp/"), "{spelled}");
+        doc[key] = Value::String(spelled);
+    }
+    for connector in doc["connectors"].as_array_mut().unwrap() {
+        let spec = canonical.join(connector["spec_path"].as_str().unwrap());
+        connector["spec_path"] = Value::String(spec.to_str().unwrap().to_owned());
+    }
+    let spelled = canonical.join("tmp-manifest.json");
+    fs::write(&spelled, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+    let (ui, addr) = serve_ui(&base, &spelled);
+    let k = kpis(&addr);
+    assert_eq!(k["status"], "ok", "{k}");
+    assert_eq!(k["totals"]["net_sales"], 1639.0);
+    let schema = http(&addr, "GET", "/api/studio/schema", &[], "").json();
+    for c in schema["connectors"].as_array().unwrap() {
+        assert_eq!(c["status"], "ok", "{c}");
+    }
+
+    // A user symlink to the database file is refused.
+    let duck = canonical.join("work/duckdb");
+    let meta = duck.join("meta_ads_raw.duckdb");
+    let copy = canonical.join("meta_copy.duckdb");
+    fs::rename(&meta, &copy).unwrap();
+    symlink(&copy, &meta).unwrap();
+    let k = kpis(&addr);
+    assert_eq!(k["status"], "partial", "{k}");
+    assert_eq!(k["sources"]["meta_ads"]["status"], "failed");
+    assert!(
+        k["sources"]["meta_ads"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("symlink")
+    );
+    fs::remove_file(&meta).unwrap();
+    fs::rename(&copy, &meta).unwrap();
+
+    // So is a symlinked directory anywhere below the root: the raw database directory...
+    let real = canonical.join("work/duckdb-real");
+    fs::rename(&duck, &real).unwrap();
+    symlink(&real, &duck).unwrap();
+    let refused = |k: &Value, needle: &str| {
+        assert_eq!(k["status"], "unavailable", "{k}");
+        for source in ["shopify", "meta_ads", "google_ads"] {
+            assert_eq!(k["sources"][source]["status"], "failed", "{k}");
+            let reason = k["sources"][source]["reason"].as_str().unwrap();
+            assert!(reason.contains(needle), "{reason}");
+        }
+    };
+    refused(&kpis(&addr), "DuckDB");
+    fs::remove_file(&duck).unwrap();
+    fs::rename(&real, &duck).unwrap();
+    assert_eq!(kpis(&addr)["status"], "ok");
+
+    // ...and the work root itself.
+    let work = canonical.join("work");
+    let moved = canonical.join("work-real");
+    fs::rename(&work, &moved).unwrap();
+    symlink(&moved, &work).unwrap();
+    refused(&kpis(&addr), "symlink");
+    let schema = http(&addr, "GET", "/api/studio/schema", &[], "").json();
+    for c in schema["connectors"].as_array().unwrap() {
+        assert_eq!(c["status"], "unavailable", "{c}");
+        assert!(c["reason"].as_str().unwrap().contains("symlink"), "{c}");
+    }
+    stop(ui);
+
+    // The demo refuses a symlinked directory below /tmp too.
+    fs::create_dir(base.join("real")).unwrap();
+    symlink(base.join("real"), base.join("link")).unwrap();
+    let out = cli(&base)
+        .args(["demo", "--dir"])
+        .arg(base.join("link/demo"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("must not be a symlink") && error.contains("/link"),
+        "{error}"
+    );
+    assert!(!base.join("real/demo").exists());
+}
+
+#[test]
+fn demo_open_hands_the_exact_studio_url_to_the_opener_without_blocking() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let args = root.join("opener-args");
+    let done = root.join("opener-done");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.tmp'\n/bin/mv '{0}.tmp' '{0}'\n/bin/sleep 3\n: > '{1}'\n",
+        args.display(),
+        done.display()
+    );
+    for name in ["open", "xdg-open"] {
+        let path = bin.join(name);
+        fs::write(&path, &script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::create_dir(root.join("project")).unwrap();
+    let started = std::time::Instant::now();
+    let mut server = Dashboard(
+        cli(&root.join("project"))
+            .args(["demo", "--open", "--dir", ".", "--addr", "127.0.0.1:0"])
+            .env("PATH", &bin)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(server.0.stdout.take().unwrap()).lines();
+    let summary: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert_eq!(summary["browser"], "launched");
+    assert!(!done.exists(), "the demo waited for the opener");
+    let studio = summary["studio_url"].as_str().unwrap().to_owned();
+    assert!(studio.starts_with("http://127.0.0.1:") && studio.ends_with("/studio"));
+    while !args.exists() {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(fs::read_to_string(&args).unwrap(), format!("{studio}\n"));
+    let addr = studio
+        .strip_prefix("http://")
+        .and_then(|s| s.strip_suffix("/studio"))
+        .unwrap();
+    assert_eq!(http(addr, "GET", "/studio", &[], "").code, 200);
+    stop(server);
+}

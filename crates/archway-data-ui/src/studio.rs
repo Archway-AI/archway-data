@@ -25,11 +25,16 @@ use std::{sync::Arc, time::SystemTime};
 /// enforce their own read-only SQL admission in [`StudioBackend::query`]. Error strings
 /// are shown to the operator after secret scrubbing, so they must not contain row data.
 pub trait StudioBackend: Send + Sync {
-    /// Commerce KPIs: `totals`, `channels` and a `daily` series of at most 30 days.
+    /// Commerce KPIs: `totals`, `channels`, `sources` and a contiguous `daily` calendar
+    /// series of at most 30 days. An optional `status` must be one of [`KPI_STATUSES`]:
+    /// a configured source that failed makes the document `partial`, never `ok`. Money
+    /// from different currencies is never summed.
     fn kpis(&self, manifest: &StoreManifest) -> Result<Value, String>;
-    /// Tables and views per enabled connector.
+    /// Tables and views per enabled connector, with `objects_truncated`,
+    /// `columns_truncated` and `row_count_exact` flags.
     fn schema(&self, manifest: &StoreManifest) -> Result<Value, String>;
-    /// `{columns, rows, row_count, truncated}` for at most `limit` rows.
+    /// `{columns, column_types, rows, row_count, truncated}` for at most `limit` rows.
+    /// Integers beyond JavaScript's safe range are decimal strings.
     fn query(
         &self,
         manifest: &StoreManifest,
@@ -45,11 +50,14 @@ pub const STUDIO_HTML: &str = include_str!("studio.html");
 /// `tests/studio.rs` recomputes both digests from the page.
 pub const STUDIO_CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-fsCkSuDvNGqoi2BX0mpluDEFTBRKHRemDH9M5aA65Mg='; ",
-    "style-src 'sha256-sqGCa69AX65gnNV9PGdwLF2mPSNteXSWE0nztlTmrEA='; ",
+    "script-src 'sha256-GErmbo5HWW0IgCL3k/z330/1G+ltmXdnOSQ1n5H5VbY='; ",
+    "style-src 'sha256-tkrSsLQSXBADbGAZXKXIww41ph+IG/dFSVzolNt8CW0='; ",
     "img-src 'self'; connect-src 'self'; ",
     "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 );
+
+/// Statuses a backend may report for its KPI document. Absent means `ok`.
+pub const KPI_STATUSES: [&str; 4] = ["ok", "partial", "empty", "unavailable"];
 
 pub const MAX_QUERY_BODY_BYTES: usize = 32 * 1024;
 pub const MAX_SQL_BYTES: usize = 16 * 1024;
@@ -134,6 +142,14 @@ async fn kpis(State(app): State<Arc<Dashboard>>) -> Output {
             Some(backend) => backend.kpis(manifest),
         };
         match data {
+            Ok(Value::Object(fields))
+                if fields
+                    .get("status")
+                    .is_some_and(|s| !s.as_str().is_some_and(|s| KPI_STATUSES.contains(&s))) =>
+            {
+                body["status"] = json!("unavailable");
+                body["reason"] = json!("Studio backend returned an invalid KPI status");
+            }
             Ok(Value::Object(fields)) => {
                 body["status"] = json!("ok");
                 for (key, value) in fields {

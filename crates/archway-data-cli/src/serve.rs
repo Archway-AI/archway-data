@@ -243,6 +243,31 @@ impl StudioDbError {
     }
 }
 
+/// Expand only the macOS system links `/tmp` and `/var` into `/private`, exactly like
+/// `commands::macos_duckdb_path`. Every other component stays subject to symlink checks.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_system_root(path: &std::path::Path) -> PathBuf {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.starts_with(b"/tmp/") || bytes.starts_with(b"/var/") {
+        let mut expanded = std::ffi::OsString::from("/private");
+        expanded.push(path);
+        return expanded.into();
+    }
+    path.to_path_buf()
+}
+
+/// `path` with this platform's trusted OS root links expanded, ready for symlink checks.
+#[cfg(target_os = "macos")]
+pub(crate) fn trusted_system_root(path: &std::path::Path) -> PathBuf {
+    macos_system_root(path)
+}
+
+/// `path` with this platform's trusted OS root links expanded, ready for symlink checks.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn trusted_system_root(path: &std::path::Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 fn studio_connector<'a>(
     manifest: &'a StoreManifest,
     name: &str,
@@ -278,6 +303,7 @@ fn open_studio_db(
             "connector database must be inside work_root",
         ));
     }
+    let path = trusted_system_root(&path);
     archway_data_core::refuse_symlink_components(&path)
         .map_err(|_| StudioDbError::Refused("connector database path contains a symlink"))?;
     let before = match std::fs::symlink_metadata(&path) {
@@ -433,6 +459,18 @@ fn duck_type_name(t: &duckdb::arrow::datatypes::DataType) -> String {
     }
 }
 
+/// JavaScript's `Number.MAX_SAFE_INTEGER`: larger magnitudes lose digits in a browser.
+const MAX_SAFE_JSON_INTEGER: u128 = 9_007_199_254_740_991;
+
+/// An integer as a JSON number when a browser can hold it exactly, otherwise as its
+/// decimal string (64-bit Shopify IDs, for example).
+fn exact_int(v: i128) -> Value {
+    match i64::try_from(v) {
+        Ok(n) if v.unsigned_abs() <= MAX_SAFE_JSON_INTEGER => json!(n),
+        _ => json!(v.to_string()),
+    }
+}
+
 fn studio_cell(value: duckdb::types::Value) -> Value {
     use chrono::{DateTime, NaiveDate, NaiveTime};
     use duckdb::types::Value as D;
@@ -449,13 +487,13 @@ fn studio_cell(value: duckdb::types::Value) -> Value {
         D::TinyInt(v) => json!(v),
         D::SmallInt(v) => json!(v),
         D::Int(v) => json!(v),
-        D::BigInt(v) => json!(v),
+        D::BigInt(v) => exact_int(v.into()),
         D::UTinyInt(v) => json!(v),
         D::USmallInt(v) => json!(v),
         D::UInt(v) => json!(v),
-        D::UBigInt(v) => json!(v),
-        D::HugeInt(v) => i64::try_from(v).map_or_else(|_| json!(v.to_string()), |n| json!(n)),
-        D::UHugeInt(v) => u64::try_from(v).map_or_else(|_| json!(v.to_string()), |n| json!(n)),
+        D::UBigInt(v) => exact_int(v.into()),
+        D::HugeInt(v) => exact_int(v),
+        D::UHugeInt(v) => i128::try_from(v).map_or_else(|_| json!(v.to_string()), exact_int),
         D::Float(v) => float(f64::from(v)),
         D::Double(v) => float(v),
         // Exact decimal text: never round money through f64.
@@ -539,247 +577,675 @@ fn duck_text(value: &duckdb::types::Value) -> Option<String> {
     }
 }
 
-#[derive(Default)]
-struct StudioDay {
-    orders: i64,
-    net_units: i64,
-    refund_units: i64,
-    ad_cents: i64,
+/// Canonical event-dated Shopify sales ledger, one row per `(event_date, currency)`.
+///
+/// Headline KPIs, the daily series and the cockpit's "Daily net sales" preset all run this
+/// exact text. Test orders are excluded. Gift card lines are not merchandise. Tax is removed
+/// from tax-inclusive lines and returns. Orders land on `coalesce(processed_at, created_at)`
+/// and refunds on their own `coalesce(processed_at, created_at)`, never on the order's date.
+/// `net_sales = gross_sales - discounts - returns` in `DECIMAL(18,4)`. Days are UTC dates:
+/// `epoch_us` keeps the bucketing independent of any session time zone.
+pub(crate) const SHOPIFY_DAILY_SALES_SQL: &str = "WITH sale_orders AS (
+    SELECT id, currency, coalesce(taxes_included, false) AS taxes_included,
+           CAST(make_timestamp(epoch_us(coalesce(processed_at, created_at))) AS DATE) AS event_date,
+           CAST(coalesce(total_discounts, 0) AS DECIMAL(18,4)) AS total_discounts
+    FROM src_shopify.orders
+    WHERE coalesce(test, false) = false
+), order_lines AS (
+    SELECT l.order_id,
+           CAST(sum(CASE WHEN coalesce(l.gift_card, false) THEN 0
+               ELSE CAST(l.price AS DECIMAL(18,4)) * l.quantity
+                  - CASE WHEN o.taxes_included THEN coalesce((
+                        SELECT sum(CAST(json_extract_string(t.value, '$.priceSet.shopMoney.amount') AS DECIMAL(18,4)))
+                        FROM json_each(l.tax_lines) AS t), 0) ELSE 0 END
+           END) AS DECIMAL(18,4)) AS gross_sales,
+           CAST(sum(CASE WHEN coalesce(l.gift_card, false) THEN coalesce((
+                   SELECT sum(CAST(json_extract_string(d.value, '$.allocatedAmountSet.shopMoney.amount') AS DECIMAL(18,4)))
+                   FROM json_each(l.discount_allocations) AS d), l.total_discount, 0)
+               ELSE 0 END) AS DECIMAL(18,4)) AS gift_card_discounts
+    FROM src_shopify.order_line_items AS l JOIN sale_orders AS o ON o.id = l.order_id
+    GROUP BY l.order_id
+), refund_events AS (
+    SELECT r.id, r.order_id, o.currency, o.taxes_included,
+           CAST(make_timestamp(epoch_us(coalesce(r.processed_at, r.created_at))) AS DATE) AS event_date,
+           CAST(coalesce(r.total_refunded, 0) AS DECIMAL(18,4)) AS refunded
+    FROM src_shopify.refunds AS r JOIN sale_orders AS o ON o.id = r.order_id
+), returned AS (
+    SELECT c.refund_id,
+           CASE WHEN coalesce(l.gift_card, false) THEN CAST(0 AS DECIMAL(18,4))
+                ELSE CAST(coalesce(c.subtotal, 0) AS DECIMAL(18,4))
+                   - CASE WHEN r.taxes_included THEN CAST(coalesce(c.total_tax, 0) AS DECIMAL(18,4))
+                          ELSE CAST(0 AS DECIMAL(18,4)) END
+           END AS amount
+    FROM src_shopify.order_line_refunds AS c JOIN refund_events AS r ON r.id = c.refund_id
+    LEFT JOIN src_shopify.order_line_items AS l ON l.order_id = r.order_id AND l.id = c.order_line_id
+    UNION ALL
+    SELECT a.refund_id, CAST(coalesce(a.amount, 0) AS DECIMAL(18,4))
+    FROM src_shopify.order_adjustments AS a JOIN refund_events AS r ON r.id = a.refund_id
+    WHERE lower(replace(a.reason, ' ', '_')) IN ('restock', 'restocking_fee', 'return_fee')
+), events AS (
+    SELECT o.event_date, o.currency, 1 AS orders,
+           coalesce(l.gross_sales, CAST(0 AS DECIMAL(18,4))) AS gross_sales,
+           o.total_discounts - coalesce(l.gift_card_discounts, CAST(0 AS DECIMAL(18,4))) AS discounts,
+           CAST(0 AS DECIMAL(18,4)) AS returns, CAST(0 AS DECIMAL(18,4)) AS refunds
+    FROM sale_orders AS o LEFT JOIN order_lines AS l ON l.order_id = o.id
+    UNION ALL
+    SELECT r.event_date, r.currency, 0, CAST(0 AS DECIMAL(18,4)), CAST(0 AS DECIMAL(18,4)),
+           coalesce((SELECT sum(x.amount) FROM returned AS x WHERE x.refund_id = r.id),
+                    CAST(0 AS DECIMAL(18,4))),
+           r.refunded
+    FROM refund_events AS r
+)
+SELECT event_date, currency, CAST(sum(orders) AS BIGINT) AS orders,
+       CAST(sum(gross_sales) AS DECIMAL(18,4)) AS gross_sales,
+       CAST(sum(discounts) AS DECIMAL(18,4)) AS discounts,
+       CAST(sum(returns) AS DECIMAL(18,4)) AS returns,
+       CAST(sum(gross_sales) - sum(discounts) - sum(returns) AS DECIMAL(18,4)) AS net_sales,
+       CAST(sum(refunds) AS DECIMAL(18,4)) AS refunds
+FROM events
+WHERE event_date IS NOT NULL
+GROUP BY event_date, currency
+ORDER BY event_date, currency";
+
+/// Money is carried as exact integer ten-thousandths ("units") between DuckDB and JSON.
+const UNITS: f64 = 10_000.0;
+const DAILY_WINDOW_DAYS: u64 = 30;
+
+const META_TOTALS: &str = "SELECT CAST(sum(spend) * 10000 AS BIGINT),
+        (SELECT CAST(sum(CAST(json_extract_string(a.value, 'value') AS DECIMAL(18,4))) * 10000 AS BIGINT)
+         FROM src_meta_ads.insights AS i CROSS JOIN json_each(i.action_values) AS a
+         WHERE json_extract_string(a.value, 'action_type') = 'purchase')
+     FROM src_meta_ads.insights";
+const META_DAILY: &str = "SELECT CAST(date AS VARCHAR), CAST(sum(spend) * 10000 AS BIGINT)
+     FROM src_meta_ads.insights WHERE date IS NOT NULL GROUP BY 1 ORDER BY 1";
+const META_CURRENCIES: &str =
+    "SELECT DISTINCT upper(trim(currency)) FROM src_meta_ads.accounts ORDER BY 1 NULLS FIRST";
+const GOOGLE_TOTALS: &str = "SELECT CAST(round(sum(cost_micros) / 100.0) AS BIGINT),
+        CAST(sum(CAST(conversions_value AS DECIMAL(18,4))) * 10000 AS BIGINT)
+     FROM src_google_ads.campaign_stats";
+const GOOGLE_DAILY: &str =
+    "SELECT CAST(date AS VARCHAR), CAST(round(sum(cost_micros) / 100.0) AS BIGINT)
+     FROM src_google_ads.campaign_stats WHERE date IS NOT NULL GROUP BY 1 ORDER BY 1";
+const GOOGLE_CURRENCIES: &str =
+    "SELECT DISTINCT upper(trim(currency_code)) FROM src_google_ads.accounts
+     ORDER BY 1 NULLS FIRST";
+
+type StudioResult = Vec<Vec<duckdb::types::Value>>;
+
+/// What one commerce source contributed to the KPI document.
+enum KpiSource {
+    Unconfigured,
+    Failed(String),
+    Loaded(Vec<StudioResult>),
 }
 
-/// Outcome of the fixed KPI queries against one connector.
-fn kpi_source(
-    manifest: &StoreManifest,
-    dataset: &str,
-    queries: &[&str],
-) -> (&'static str, Vec<Vec<Vec<duckdb::types::Value>>>) {
+/// Run the fixed KPI queries against the enabled connector that owns `dataset`.
+fn kpi_source(manifest: &StoreManifest, dataset: &str, queries: &[&str]) -> KpiSource {
     let Some(connector) = manifest
         .enabled_connectors()
         .find(|c| c.dataset_name == dataset)
     else {
-        return ("not_configured", Vec::new());
+        return KpiSource::Unconfigured;
     };
     let db = match open_studio_db(manifest, connector) {
         Ok(db) => db,
-        Err(e) => return (e.status(), Vec::new()),
+        Err(e) => return KpiSource::Failed(e.message().to_owned()),
     };
     let mut results = Vec::new();
     for sql in queries {
         match studio_rows(&db, sql, 100_000) {
             Ok((_, rows)) => results.push(rows),
-            Err(_) => return ("error", Vec::new()),
+            // DuckDB diagnostics can quote row values, so keep them off the wire.
+            Err(_) => {
+                return KpiSource::Failed(
+                    "KPI query failed against the connector database".to_owned(),
+                );
+            }
         }
     }
-    ("ok", results)
+    KpiSource::Loaded(results)
+}
+
+fn money(units: i64) -> f64 {
+    units as f64 / UNITS
+}
+
+fn ratio(numerator: Option<i64>, denominator: Option<i64>) -> Value {
+    match (numerator, denominator) {
+        (Some(n), Some(d)) if d > 0 => json!(crate::round_to(n as f64 / d as f64, 2)),
+        _ => Value::Null,
+    }
+}
+
+fn parse_day(value: Option<&duckdb::types::Value>) -> Option<chrono::NaiveDate> {
+    chrono::NaiveDate::parse_from_str(&value.and_then(duck_text)?, "%Y-%m-%d").ok()
+}
+
+#[derive(Default, Clone, Copy)]
+struct Sales {
+    orders: i64,
+    gross: i64,
+    discounts: i64,
+    returns: i64,
+    net: i64,
+    refunds: i64,
+}
+
+impl Sales {
+    fn from_row(row: &[duckdb::types::Value]) -> Sales {
+        let at = |i: usize| row.get(i).and_then(duck_int).unwrap_or(0);
+        Sales {
+            orders: at(2),
+            gross: at(3),
+            discounts: at(4),
+            returns: at(5),
+            net: at(6),
+            refunds: at(7),
+        }
+    }
+
+    fn add(&mut self, other: Sales) {
+        self.orders += other.orders;
+        self.gross += other.gross;
+        self.discounts += other.discounts;
+        self.returns += other.returns;
+        self.net += other.net;
+        self.refunds += other.refunds;
+    }
+
+    fn json(self) -> Value {
+        json!({
+            "orders": self.orders, "gross_sales": money(self.gross),
+            "discounts": money(self.discounts), "returns": money(self.returns),
+            "net_sales": money(self.net), "refunds": money(self.refunds),
+        })
+    }
+}
+
+/// Shopify sales per currency and per `(currency, day)` from the canonical ledger.
+#[derive(Default)]
+struct ShopifySales {
+    by_currency: std::collections::BTreeMap<String, Sales>,
+    by_day:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<chrono::NaiveDate, Sales>>,
+}
+
+impl ShopifySales {
+    fn from_rows(rows: &StudioResult) -> ShopifySales {
+        let mut sales = ShopifySales::default();
+        for row in rows {
+            let Some(day) = parse_day(row.first()) else {
+                continue;
+            };
+            let currency = row
+                .get(1)
+                .and_then(duck_text)
+                .filter(|c| !c.trim().is_empty())
+                .unwrap_or_else(|| "UNKNOWN".to_owned());
+            let values = Sales::from_row(row);
+            sales
+                .by_currency
+                .entry(currency.clone())
+                .or_default()
+                .add(values);
+            sales
+                .by_day
+                .entry(currency)
+                .or_default()
+                .entry(day)
+                .or_default()
+                .add(values);
+        }
+        sales
+    }
+
+    /// The currency with the most orders (ties broken alphabetically).
+    fn primary(&self) -> Option<&str> {
+        self.by_currency
+            .iter()
+            .max_by(|a, b| a.1.orders.cmp(&b.1.orders).then_with(|| b.0.cmp(a.0)))
+            .map(|(currency, _)| currency.as_str())
+    }
+}
+
+/// One advertising connector's spend, attributed revenue and account currency metadata.
+struct AdChannel {
+    name: &'static str,
+    status: &'static str,
+    reason: Option<String>,
+    spend: Option<i64>,
+    revenue: Option<i64>,
+    daily: std::collections::BTreeMap<chrono::NaiveDate, i64>,
+    /// Distinct non-empty account currencies and whether any account lacks one.
+    currencies: Vec<String>,
+    currency_missing: bool,
+}
+
+impl AdChannel {
+    fn new(name: &'static str, source: KpiSource) -> AdChannel {
+        let mut channel = AdChannel {
+            name,
+            status: "unconfigured",
+            reason: None,
+            spend: None,
+            revenue: None,
+            daily: Default::default(),
+            currencies: Vec::new(),
+            currency_missing: false,
+        };
+        let results = match source {
+            KpiSource::Unconfigured => return channel,
+            KpiSource::Failed(reason) => {
+                channel.status = "failed";
+                channel.reason = Some(reason);
+                return channel;
+            }
+            KpiSource::Loaded(results) => results,
+        };
+        let totals = results.first().and_then(|rows| rows.first());
+        channel.spend = totals.and_then(|row| row.first()).and_then(duck_int);
+        channel.revenue = totals.and_then(|row| row.get(1)).and_then(duck_int);
+        for row in results.get(1).into_iter().flatten() {
+            if let Some(day) = parse_day(row.first()) {
+                *channel.daily.entry(day).or_default() +=
+                    row.get(1).and_then(duck_int).unwrap_or(0);
+            }
+        }
+        let accounts = results.get(2).map(Vec::as_slice).unwrap_or_default();
+        for row in accounts {
+            match row.first().and_then(duck_text).filter(|c| !c.is_empty()) {
+                Some(currency) => channel.currencies.push(currency),
+                None => channel.currency_missing = true,
+            }
+        }
+        channel.currency_missing |= accounts.is_empty();
+        channel.status = if channel.spend.is_some() {
+            "ok"
+        } else {
+            "empty"
+        };
+        channel
+    }
+
+    /// The single verified account currency, or why there is none.
+    fn currency(&self) -> Result<&str, String> {
+        match self.currencies.as_slice() {
+            _ if self.currency_missing => Err(format!("{} account currency is unknown", self.name)),
+            [one] => Ok(one),
+            many => Err(format!(
+                "{} accounts use multiple currencies ({})",
+                self.name,
+                many.join(", ")
+            )),
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "channel": self.name, "status": self.status, "reason": self.reason,
+            "currency": self.currency().ok(), "currencies": self.currencies,
+            "spend": self.spend.map(money), "attributed_revenue": self.revenue.map(money),
+            "roas": ratio(self.revenue, self.spend),
+        })
+    }
+}
+
+fn source_json(status: &str, reason: Option<&str>) -> Value {
+    json!({"status": status, "reason": reason})
+}
+
+fn studio_kpis(manifest: &StoreManifest) -> Value {
+    use std::collections::{BTreeMap, BTreeSet};
+    let shop_sql = format!(
+        "SELECT CAST(event_date AS VARCHAR), currency, orders,
+                CAST(gross_sales * 10000 AS BIGINT), CAST(discounts * 10000 AS BIGINT),
+                CAST(returns * 10000 AS BIGINT), CAST(net_sales * 10000 AS BIGINT),
+                CAST(refunds * 10000 AS BIGINT)
+         FROM (\n{SHOPIFY_DAILY_SALES_SQL}\n) AS daily_sales"
+    );
+    let (shop, meta, google) = std::thread::scope(|scope| {
+        let meta = scope.spawn(|| {
+            kpi_source(
+                manifest,
+                "src_meta_ads",
+                &[META_TOTALS, META_DAILY, META_CURRENCIES],
+            )
+        });
+        let google = scope.spawn(|| {
+            kpi_source(
+                manifest,
+                "src_google_ads",
+                &[GOOGLE_TOTALS, GOOGLE_DAILY, GOOGLE_CURRENCIES],
+            )
+        });
+        let shop = kpi_source(manifest, "src_shopify", &[&shop_sql]);
+        let failed = || KpiSource::Failed("KPI worker failed".to_owned());
+        (
+            shop,
+            meta.join().unwrap_or_else(|_| failed()),
+            google.join().unwrap_or_else(|_| failed()),
+        )
+    });
+
+    // Shopify: every currency is kept apart, headline and daily use the primary one.
+    let (shop_status, shop_reason, sales) = match shop {
+        KpiSource::Unconfigured => ("unconfigured", None, None),
+        KpiSource::Failed(reason) => ("failed", Some(reason), None),
+        KpiSource::Loaded(results) => {
+            let sales = ShopifySales::from_rows(results.first().unwrap_or(&Vec::new()));
+            let status = if sales.by_currency.is_empty() {
+                "empty"
+            } else {
+                "ok"
+            };
+            (status, None, Some(sales))
+        }
+    };
+    let primary = sales.as_ref().and_then(ShopifySales::primary);
+    let primary_sales = primary.and_then(|c| sales.as_ref()?.by_currency.get(c).copied());
+    let currencies: Vec<&String> = sales
+        .as_ref()
+        .map(|s| s.by_currency.keys().collect())
+        .unwrap_or_default();
+    let by_currency: Vec<Value> = sales
+        .as_ref()
+        .map(|s| {
+            s.by_currency
+                .iter()
+                .map(|(currency, totals)| {
+                    let mut row = totals.json();
+                    row["currency"] = json!(currency);
+                    row
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Ads: combine only verified accounts in the Shopify KPI currency, and never a failure.
+    let ads = [
+        AdChannel::new("meta_ads", meta),
+        AdChannel::new("google_ads", google),
+    ];
+    let mut problems = Vec::new();
+    let mut compatible = Vec::new();
+    for ad in &ads {
+        match ad.status {
+            "failed" => problems.push(format!(
+                "{} failed: {}",
+                ad.name,
+                ad.reason.as_deref().unwrap_or("unavailable")
+            )),
+            "ok" => match (ad.currency(), primary) {
+                (Err(problem), _) => problems.push(problem),
+                (Ok(_), None) => problems.push(format!(
+                    "{} spend cannot be compared: Shopify KPI currency is unknown",
+                    ad.name
+                )),
+                (Ok(currency), Some(shop)) if currency != shop => problems.push(format!(
+                    "{} reports {currency} but Shopify KPIs are in {shop}",
+                    ad.name
+                )),
+                (Ok(_), Some(_)) => compatible.push(ad),
+            },
+            _ => {}
+        }
+    }
+    let combined = problems.is_empty() && !compatible.is_empty();
+    let ad_spend_unavailable_reason = if combined {
+        None
+    } else if problems.is_empty() {
+        Some("No Meta Ads or Google Ads spend is available".to_owned())
+    } else {
+        Some(problems.join("; "))
+    };
+    let ad_spend = combined.then(|| compatible.iter().filter_map(|ad| ad.spend).sum::<i64>());
+    let attributed = combined
+        .then(|| {
+            compatible
+                .iter()
+                .filter_map(|ad| ad.revenue)
+                .reduce(|a, b| a + b)
+        })
+        .flatten();
+    let channel_spend = |name: &str| {
+        compatible
+            .iter()
+            .find(|ad| ad.name == name)
+            .and_then(|ad| ad.spend)
+            .map(money)
+    };
+
+    // A contiguous calendar window ending on the latest observed event, zero-filled.
+    let shop_days = primary.and_then(|c| sales.as_ref()?.by_day.get(c));
+    let mut observed: BTreeSet<chrono::NaiveDate> = shop_days
+        .map(|d| d.keys().copied().collect())
+        .unwrap_or_default();
+    let mut ad_days: BTreeMap<chrono::NaiveDate, i64> = BTreeMap::new();
+    if combined {
+        for ad in &compatible {
+            for (day, units) in &ad.daily {
+                *ad_days.entry(*day).or_default() += units;
+                observed.insert(*day);
+            }
+        }
+    }
+    let window = observed.last().map(|end| {
+        let start = *end - chrono::Days::new(DAILY_WINDOW_DAYS - 1);
+        (start, *end)
+    });
+    let mut daily = Vec::new();
+    if let Some((start, end)) = window {
+        for day in start.iter_days().take_while(|d| *d <= end) {
+            let mut row = shop_days
+                .map(|days| days.get(&day).copied().unwrap_or_default().json())
+                .unwrap_or_else(|| json!({}));
+            row["date"] = json!(day.to_string());
+            row["ad_spend"] =
+                json!(combined.then(|| money(ad_days.get(&day).copied().unwrap_or(0))));
+            daily.push(row);
+        }
+    }
+    let daily_window = window.map(|(start, end)| {
+        json!({
+            "start": start.to_string(), "end": end.to_string(), "days": DAILY_WINDOW_DAYS,
+            "observed_days": observed.range(start..=end).count(), "timezone": "UTC",
+        })
+    });
+
+    // Overall status: a failed configured source is never reported as complete data.
+    let statuses = [
+        ("shopify", shop_status, shop_reason.clone()),
+        (ads[0].name, ads[0].status, ads[0].reason.clone()),
+        (ads[1].name, ads[1].status, ads[1].reason.clone()),
+    ];
+    let configured = statuses.iter().filter(|s| s.1 != "unconfigured").count();
+    let failed: Vec<&str> = statuses
+        .iter()
+        .filter(|s| s.1 == "failed")
+        .map(|s| s.0)
+        .collect();
+    let loaded = statuses.iter().filter(|s| s.1 == "ok").count();
+    let (status, reason) = if configured == 0 {
+        (
+            "empty",
+            Some("No Shopify, Meta Ads or Google Ads connector is enabled".to_owned()),
+        )
+    } else if failed.len() == configured {
+        (
+            "unavailable",
+            Some(format!("Could not read {}", failed.join(", "))),
+        )
+    } else if !failed.is_empty() {
+        (
+            "partial",
+            Some(format!(
+                "Partial data: {} could not be read, so combined ad spend, blended ROAS and MER are withheld",
+                failed.join(", ")
+            )),
+        )
+    } else if loaded == 0 {
+        (
+            "empty",
+            Some("Enabled commerce sources have no orders or ad spend yet".to_owned()),
+        )
+    } else {
+        ("ok", None)
+    };
+
+    let presets: Vec<Value> = manifest
+        .enabled_connectors()
+        .find(|c| c.dataset_name == "src_shopify")
+        .map(|c| {
+            json!({
+                "id": "daily_net_sales", "label": "Daily net sales",
+                "connector": c.name, "sql": SHOPIFY_DAILY_SALES_SQL,
+            })
+        })
+        .into_iter()
+        .collect();
+    let totals = primary_sales.unwrap_or_default();
+    let shop_total = |units: i64| primary_sales.map(|_| money(units));
+    let mut body = json!({
+        "status": status,
+        "currency": primary,
+        "currencies": currencies,
+        "multi_currency": currencies.len() > 1,
+        "by_currency": by_currency,
+        "totals": {
+            "orders": primary_sales.map(|s| s.orders),
+            "gross_sales": shop_total(totals.gross),
+            "discounts": shop_total(totals.discounts),
+            "returns": shop_total(totals.returns),
+            "net_sales": shop_total(totals.net),
+            "refunds": shop_total(totals.refunds),
+            "ad_spend": ad_spend.map(money),
+            "meta_ads_spend": channel_spend("meta_ads"),
+            "google_ads_spend": channel_spend("google_ads"),
+            "attributed_revenue": attributed.map(money),
+            "blended_roas": ratio(attributed, ad_spend),
+            "mer": ratio(primary_sales.map(|s| s.net), ad_spend),
+        },
+        "ad_spend_unavailable_reason": ad_spend_unavailable_reason,
+        "channels": ads.iter().map(AdChannel::json).collect::<Vec<_>>(),
+        "daily": daily,
+        "daily_window": daily_window,
+        "sources": {
+            "shopify": source_json(shop_status, shop_reason.as_deref()),
+            "meta_ads": source_json(ads[0].status, ads[0].reason.as_deref()),
+            "google_ads": source_json(ads[1].status, ads[1].reason.as_deref()),
+        },
+        "failed_sources": failed,
+        "presets": presets,
+    });
+    if let Some(reason) = reason {
+        body["reason"] = json!(reason);
+    }
+    body
+}
+
+const SCHEMA_OBJECTS_SQL: &str =
+    "SELECT schema_name, table_name, 'table', CAST(estimated_size AS BIGINT)
+     FROM duckdb_tables()
+     WHERE NOT internal AND NOT temporary AND database_name = current_database()
+       AND schema_name NOT IN ('information_schema', 'pg_catalog')
+     UNION ALL
+     SELECT schema_name, view_name, 'view', CAST(NULL AS BIGINT)
+     FROM duckdb_views()
+     WHERE NOT internal AND NOT temporary AND database_name = current_database()
+       AND schema_name NOT IN ('information_schema', 'pg_catalog')
+     ORDER BY 1, 2";
+const SCHEMA_COLUMNS_SQL: &str = "SELECT schema_name, table_name, column_name, data_type
+     FROM duckdb_columns()
+     WHERE NOT internal AND database_name = current_database()
+       AND schema_name NOT IN ('information_schema', 'pg_catalog')
+     ORDER BY schema_name, table_name, column_index";
+const MAX_SCHEMA_COLUMN_ROWS: usize = MAX_SCHEMA_OBJECTS * 64;
+
+fn connector_schema(
+    manifest: &StoreManifest,
+    connector: &archway_data_manifest::ConnectorSpec,
+) -> Value {
+    let db = match open_studio_db(manifest, connector) {
+        Ok(db) => db,
+        Err(e) => {
+            return json!({
+                "connector": connector.name, "status": e.status(),
+                "reason": e.message(), "objects": []
+            });
+        }
+    };
+    let (objects, columns) = match (
+        studio_rows(&db, SCHEMA_OBJECTS_SQL, MAX_SCHEMA_OBJECTS + 1),
+        studio_rows(&db, SCHEMA_COLUMNS_SQL, MAX_SCHEMA_COLUMN_ROWS + 1),
+    ) {
+        (Ok((_, objects)), Ok((_, columns))) => (objects, columns),
+        _ => {
+            return json!({
+                "connector": connector.name, "status": "error",
+                "reason": "cannot read the DuckDB catalog", "objects": []
+            });
+        }
+    };
+    // Columns beyond the catalog row cap may belong to any object.
+    let catalog_truncated = columns.len() > MAX_SCHEMA_COLUMN_ROWS;
+    let mut by_object: HashMap<(String, String), (usize, Vec<Value>)> = HashMap::new();
+    for row in columns.iter().take(MAX_SCHEMA_COLUMN_ROWS) {
+        if let [schema, table, name, kind] = row.as_slice() {
+            let (count, list) = by_object
+                .entry((
+                    duck_text(schema).unwrap_or_default(),
+                    duck_text(table).unwrap_or_default(),
+                ))
+                .or_default();
+            *count += 1;
+            if list.len() < MAX_SCHEMA_COLUMNS {
+                list.push(json!({"name": duck_text(name), "type": duck_text(kind)}));
+            }
+        }
+    }
+    let objects_truncated = objects.len() > MAX_SCHEMA_OBJECTS;
+    let mut columns_truncated = catalog_truncated;
+    let objects: Vec<Value> = objects
+        .iter()
+        .take(MAX_SCHEMA_OBJECTS)
+        .filter_map(|row| {
+            let [schema, name, kind, rows] = row.as_slice() else {
+                return None;
+            };
+            let (schema, name) = (duck_text(schema)?, duck_text(name)?);
+            let (count, columns) = by_object
+                .remove(&(schema.clone(), name.clone()))
+                .unwrap_or_default();
+            let truncated = count > columns.len() || catalog_truncated;
+            columns_truncated |= truncated;
+            Some(json!({
+                "schema": schema, "name": name, "kind": duck_text(kind),
+                // `estimated_size` comes from table statistics, never a count(*).
+                "row_count": duck_int(rows), "row_count_exact": false,
+                "compat_view": name_is_compat(&schema),
+                "column_count": count, "columns_truncated": truncated,
+                "columns": columns
+            }))
+        })
+        .collect();
+    json!({
+        "connector": connector.name, "status": "ok",
+        "objects_truncated": objects_truncated, "columns_truncated": columns_truncated,
+        "truncated": objects_truncated || columns_truncated,
+        "objects": objects
+    })
 }
 
 impl archway_data_ui::StudioBackend for DuckDbStudioBackend {
     fn kpis(&self, manifest: &StoreManifest) -> Result<Value, String> {
-        let sales = format!(
-            "SELECT orders, CAST(gross_sales * 10000 AS BIGINT), CAST(total_refunded * 10000 AS BIGINT),
-                    CAST(net_sales * 10000 AS BIGINT)
-             FROM ({}) AS sales",
-            archway_data_rest::shopify_demo_sales_sql()
-        );
-        const SHOPIFY_DAILY: &str = "SELECT left(CAST(created_at AS VARCHAR), 10) AS day, count(*),
-                CAST(coalesce(sum(CAST(current_subtotal_price AS DECIMAL(18,4))), 0) * 10000 AS BIGINT),
-                CAST(coalesce(sum(CAST(subtotal_price AS DECIMAL(18,4))
-                    - CAST(current_subtotal_price AS DECIMAL(18,4))), 0) * 10000 AS BIGINT)
-             FROM src_shopify.orders
-             WHERE currency = 'USD' AND created_at IS NOT NULL
-             GROUP BY 1 ORDER BY 1";
-        const META_TOTALS: &str = "SELECT (SELECT CAST(sum(spend) * 100 AS BIGINT) FROM src_meta_ads.insights),
-                CAST(sum(CAST(json_extract_string(a.value, 'value') AS DECIMAL(18,2))) * 100 AS BIGINT)
-             FROM src_meta_ads.insights i CROSS JOIN json_each(i.action_values) AS a
-             WHERE json_extract_string(a.value, 'action_type') = 'purchase'";
-        const META_DAILY: &str =
-            "SELECT left(CAST(date AS VARCHAR), 10), CAST(sum(spend) * 100 AS BIGINT)
-             FROM src_meta_ads.insights WHERE date IS NOT NULL GROUP BY 1 ORDER BY 1";
-        const GOOGLE_TOTALS: &str = "SELECT CAST(sum(cost_micros) / 10000 AS BIGINT),
-                CAST(sum(CAST(conversions_value AS DECIMAL(18,2))) * 100 AS BIGINT)
-             FROM src_google_ads.campaign_stats";
-        const GOOGLE_DAILY: &str =
-            "SELECT left(CAST(date AS VARCHAR), 10), CAST(sum(cost_micros) / 10000 AS BIGINT)
-             FROM src_google_ads.campaign_stats WHERE date IS NOT NULL GROUP BY 1 ORDER BY 1";
-
-        let (shop_status, shop) = kpi_source(manifest, "src_shopify", &[&sales, SHOPIFY_DAILY]);
-        let (meta_status, meta) = kpi_source(manifest, "src_meta_ads", &[META_TOTALS, META_DAILY]);
-        let (google_status, google) =
-            kpi_source(manifest, "src_google_ads", &[GOOGLE_TOTALS, GOOGLE_DAILY]);
-
-        let first = |results: &[Vec<Vec<duckdb::types::Value>>], col: usize| {
-            results
-                .first()
-                .and_then(|rows| rows.first())
-                .and_then(|row| row.get(col))
-                .and_then(duck_int)
-        };
-        let mut days: std::collections::BTreeMap<String, StudioDay> = Default::default();
-        if let Some(rows) = shop.get(1) {
-            for row in rows {
-                if let (Some(day), Some(orders)) = (
-                    row.first().and_then(duck_text),
-                    row.get(1).and_then(duck_int),
-                ) {
-                    let entry = days.entry(day).or_default();
-                    entry.orders += orders;
-                    entry.net_units += row.get(2).and_then(duck_int).unwrap_or(0);
-                    entry.refund_units += row.get(3).and_then(duck_int).unwrap_or(0);
-                }
-            }
-        }
-        for source in [&meta, &google] {
-            for row in source.get(1).into_iter().flatten() {
-                if let Some(day) = row.first().and_then(duck_text) {
-                    days.entry(day).or_default().ad_cents +=
-                        row.get(1).and_then(duck_int).unwrap_or(0);
-                }
-            }
-        }
-        let skip = days.len().saturating_sub(30);
-        let shop_money = |units: i64| units as f64 / 10_000.0;
-        let dollars = |cents: i64| cents as f64 / 100.0;
-        let daily: Vec<Value> = days
-            .into_iter()
-            .skip(skip)
-            .map(|(date, d)| {
-                json!({
-                    "date": date, "orders": d.orders, "net_sales": shop_money(d.net_units),
-                    "refunds": shop_money(d.refund_units), "ad_spend": dollars(d.ad_cents)
-                })
-            })
-            .collect();
-
-        let net = first(&shop, 3);
-        let meta_spend = first(&meta, 0);
-        let google_spend = first(&google, 0);
-        let meta_rev = first(&meta, 1);
-        let google_rev = first(&google, 1);
-        let spend = (meta_spend.is_some() || google_spend.is_some())
-            .then(|| meta_spend.unwrap_or(0) + google_spend.unwrap_or(0));
-        let revenue = (meta_rev.is_some() || google_rev.is_some())
-            .then(|| meta_rev.unwrap_or(0) + google_rev.unwrap_or(0));
-        let ratio = |num: Option<f64>, den: Option<i64>| match (num, den) {
-            (Some(n), Some(d)) if d > 0 => json!(crate::round_to(n / dollars(d), 2)),
-            _ => Value::Null,
-        };
-        let channel = |name: &str, spend: Option<i64>, rev: Option<i64>, status: &str| {
-            json!({
-                "channel": name, "status": status,
-                "spend": spend.map(dollars), "attributed_revenue": rev.map(dollars),
-                "roas": ratio(rev.map(dollars), spend)
-            })
-        };
-        let any_ok = [shop_status, meta_status, google_status].contains(&"ok");
-        let mut body = json!({
-            "currency": "USD",
-            "totals": {
-                "orders": first(&shop, 0),
-                "gross_sales": first(&shop, 1).map(shop_money),
-                "refunds": first(&shop, 2).map(shop_money),
-                "net_sales": net.map(shop_money),
-                "ad_spend": spend.map(dollars),
-                "meta_ads_spend": meta_spend.map(dollars),
-                "google_ads_spend": google_spend.map(dollars),
-                "attributed_revenue": revenue.map(dollars),
-                "blended_roas": ratio(revenue.map(dollars), spend),
-                "mer": ratio(net.map(shop_money), spend),
-            },
-            "channels": [
-                channel("meta_ads", meta_spend, meta_rev, meta_status),
-                channel("google_ads", google_spend, google_rev, google_status),
-            ],
-            "daily": daily,
-            "sources": {"shopify": shop_status, "meta_ads": meta_status, "google_ads": google_status},
-        });
-        if !any_ok {
-            body["status"] = json!("empty");
-            body["reason"] = json!("No synced Shopify, Meta Ads or Google Ads database yet");
-        }
-        Ok(body)
+        Ok(studio_kpis(manifest))
     }
 
     fn schema(&self, manifest: &StoreManifest) -> Result<Value, String> {
-        const OBJECTS: &str =
-            "SELECT schema_name, table_name, 'table', CAST(estimated_size AS BIGINT)
-             FROM duckdb_tables()
-             WHERE NOT internal AND NOT temporary AND database_name = current_database()
-               AND schema_name NOT IN ('information_schema', 'pg_catalog')
-             UNION ALL
-             SELECT schema_name, view_name, 'view', CAST(NULL AS BIGINT)
-             FROM duckdb_views()
-             WHERE NOT internal AND NOT temporary AND database_name = current_database()
-               AND schema_name NOT IN ('information_schema', 'pg_catalog')
-             ORDER BY 1, 2";
-        const COLUMNS: &str = "SELECT schema_name, table_name, column_name, data_type
-             FROM duckdb_columns()
-             WHERE NOT internal AND database_name = current_database()
-               AND schema_name NOT IN ('information_schema', 'pg_catalog')
-             ORDER BY schema_name, table_name, column_index";
-        let mut connectors = Vec::new();
-        for connector in manifest.enabled_connectors() {
-            let db = match open_studio_db(manifest, connector) {
-                Ok(db) => db,
-                Err(e) => {
-                    connectors.push(json!({
-                        "connector": connector.name, "status": e.status(),
-                        "reason": e.message(), "objects": []
-                    }));
-                    continue;
-                }
-            };
-            let (objects, columns) = match (
-                studio_rows(&db, OBJECTS, MAX_SCHEMA_OBJECTS + 1),
-                studio_rows(&db, COLUMNS, MAX_SCHEMA_OBJECTS * 64),
-            ) {
-                (Ok((_, objects)), Ok((_, columns))) => (objects, columns),
-                _ => {
-                    connectors.push(json!({
-                        "connector": connector.name, "status": "error",
-                        "reason": "cannot read the DuckDB catalog", "objects": []
-                    }));
-                    continue;
-                }
-            };
-            let mut by_object: HashMap<(String, String), Vec<Value>> = HashMap::new();
-            for row in &columns {
-                if let [schema, table, name, kind] = row.as_slice() {
-                    let list = by_object
-                        .entry((
-                            duck_text(schema).unwrap_or_default(),
-                            duck_text(table).unwrap_or_default(),
-                        ))
-                        .or_default();
-                    if list.len() < MAX_SCHEMA_COLUMNS {
-                        list.push(json!({"name": duck_text(name), "type": duck_text(kind)}));
-                    }
-                }
-            }
-            let truncated = objects.len() > MAX_SCHEMA_OBJECTS;
-            let objects: Vec<Value> = objects
-                .iter()
-                .take(MAX_SCHEMA_OBJECTS)
-                .filter_map(|row| {
-                    let [schema, name, kind, rows] = row.as_slice() else {
-                        return None;
-                    };
-                    let (schema, name) = (duck_text(schema)?, duck_text(name)?);
-                    let columns = by_object
-                        .remove(&(schema.clone(), name.clone()))
-                        .unwrap_or_default();
-                    Some(json!({
-                        "schema": schema, "name": name, "kind": duck_text(kind),
-                        "row_count": duck_int(rows), "row_count_exact": false,
-                        "compat_view": name_is_compat(&schema),
-                        "columns": columns
-                    }))
-                })
-                .collect();
-            connectors.push(json!({
-                "connector": connector.name, "status": "ok", "truncated": truncated,
-                "objects": objects
-            }));
-        }
+        let connectors: Vec<Value> = manifest
+            .enabled_connectors()
+            .map(|connector| connector_schema(manifest, connector))
+            .collect();
         Ok(json!({"schema": "archway.studio-schema/1", "connectors": connectors}))
     }
 
@@ -810,6 +1276,7 @@ impl archway_data_ui::StudioBackend for DuckDbStudioBackend {
             .map(|row| Value::Array(row.into_iter().map(studio_cell).collect()))
             .collect();
         Ok(json!({
+            "column_types": columns.iter().map(|(_, kind)| kind.clone()).collect::<Vec<_>>(),
             "columns": columns
                 .into_iter()
                 .map(|(name, kind)| json!({"name": name, "type": kind}))
@@ -1111,6 +1578,66 @@ mod tests {
             .unwrap_err();
             assert!(err.message.contains("did not drain"), "{}", err.message);
         });
+    }
+
+    // ------------------------------------------------------------ studio backend
+
+    #[test]
+    fn only_the_macos_tmp_and_var_roots_are_expanded() {
+        let expand = |p: &str| macos_system_root(std::path::Path::new(p));
+        assert_eq!(expand("/tmp/a/b"), PathBuf::from("/private/tmp/a/b"));
+        assert_eq!(
+            expand("/var/folders/x"),
+            PathBuf::from("/private/var/folders/x")
+        );
+        for unchanged in [
+            "/tmpx/a",
+            "/private/tmp/a",
+            "tmp/a",
+            "/home/tmp/a",
+            "/Users/x",
+            "/tmp",
+        ] {
+            assert_eq!(expand(unchanged), PathBuf::from(unchanged), "{unchanged}");
+        }
+    }
+
+    #[test]
+    fn integers_beyond_the_javascript_safe_range_become_exact_strings() {
+        use duckdb::types::Value as D;
+        assert_eq!(
+            studio_cell(D::BigInt(9_007_199_254_740_991)),
+            json!(9_007_199_254_740_991_i64)
+        );
+        assert_eq!(
+            studio_cell(D::BigInt(9_007_199_254_740_993)),
+            json!("9007199254740993")
+        );
+        assert_eq!(
+            studio_cell(D::BigInt(-9_007_199_254_740_993)),
+            json!("-9007199254740993")
+        );
+        assert_eq!(
+            studio_cell(D::BigInt(i64::MIN)),
+            json!(i64::MIN.to_string())
+        );
+        assert_eq!(
+            studio_cell(D::UBigInt(u64::MAX)),
+            json!(u64::MAX.to_string())
+        );
+        assert_eq!(
+            studio_cell(D::HugeInt(i128::MIN)),
+            json!(i128::MIN.to_string())
+        );
+        assert_eq!(
+            studio_cell(D::UHugeInt(u128::MAX)),
+            json!(u128::MAX.to_string())
+        );
+        assert_eq!(studio_cell(D::HugeInt(-42)), json!(-42));
+        assert_eq!(
+            studio_cell(D::List(vec![D::BigInt(9_007_199_254_740_993), D::Int(1)])),
+            json!(["9007199254740993", 1])
+        );
     }
 
     // ------------------------------------------------------------ mcp install
