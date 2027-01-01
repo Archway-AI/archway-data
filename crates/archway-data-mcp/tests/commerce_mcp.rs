@@ -1239,6 +1239,9 @@ fn invalid_arguments_are_refused_before_any_database_is_opened() {
         json!({"start_date": "2026-03-02", "end_date": "2026-03-01"}),
         json!({"currency": "usd"}),
         json!({"currency": "US"}),
+        json!({"currency": "ZZZ"}),
+        json!({"currency": "XXX"}),
+        json!({"currency": " USD"}),
         json!({"currency": "USD'; DROP TABLE x; --"}),
         json!({"granularity": "weekly"}),
         json!({"include_sql": "yes"}),
@@ -1247,6 +1250,15 @@ fn invalid_arguments_are_refused_before_any_database_is_opened() {
         let e = err(&server, "data_commerce_metrics", args.clone());
         assert_eq!(e["error"], "invalid_arguments", "{args}: {e}");
     }
+}
+
+#[test]
+fn the_currency_filter_accepts_every_assigned_iso_code_including_xad() {
+    let fx = fixture();
+    // XAD (Arab Accounting Dinar) is assigned since ISO 4217 Amendment 179.
+    let doc = metrics(&fx.server(), json!({"currency": "XAD"}));
+    assert_eq!(doc["filters"]["currency"], "XAD");
+    assert_eq!(doc["rows"], json!([]));
 }
 
 #[test]

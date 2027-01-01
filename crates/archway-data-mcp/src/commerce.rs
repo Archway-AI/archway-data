@@ -157,9 +157,9 @@ fn parse_request<'a>(arguments: &'a Value) -> Result<Request<'a>, ToolError> {
         return Err(invalid("start_date must not be after end_date"));
     }
     let currency = args.opt_str("currency", 3)?;
-    if currency.is_some_and(|c| c.len() != 3 || !c.bytes().all(|b| b.is_ascii_uppercase())) {
+    if currency.is_some_and(|c| ISO_4217_CODES.binary_search(&c).is_err()) {
         return Err(invalid(
-            "currency must be a 3-letter upper-case ISO 4217 code",
+            "currency must be an assigned 3-letter upper-case ISO 4217 code",
         ));
     }
     let summary = match args.opt_str("granularity", 16)? {
@@ -554,9 +554,11 @@ fn currency_sql(schema: &str, column: &str) -> String {
 }
 
 /// The ISO 4217 codes of money an account can be billed in, sorted for binary search:
-/// every active currency and fund code, plus `ANG` and `BGN`, which were withdrawn in
-/// 2025-2026 and are still reported by accounts opened before. The codes that name no
-/// currency (`XXX`, `XTS`, precious metals, bond and settlement units) are left out.
+/// every active currency and fund code (`XAD` since Amendment 179 of 2025-05-12), plus
+/// `ANG` and `BGN`, which were withdrawn in 2025-2026 and are still reported by
+/// accounts opened before. The codes that name no currency (`XXX`, `XTS`, precious
+/// metals, bond and settlement units) are left out. The upper-case `currency` filter
+/// is checked against the same table.
 #[rustfmt::skip]
 const ISO_4217_CODES: &[&str] = &[
     "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM", "BBD",
@@ -572,7 +574,7 @@ const ISO_4217_CODES: &[&str] = &[
     "SAR", "SBD", "SCR", "SDG", "SEK", "SGD", "SHP", "SLE", "SOS", "SRD", "SSP", "STN",
     "SVC", "SYP", "SZL", "THB", "TJS", "TMT", "TND", "TOP", "TRY", "TTD", "TWD", "TZS",
     "UAH", "UGX", "USD", "USN", "UYI", "UYU", "UYW", "UZS", "VED", "VES", "VND", "VUV",
-    "WST", "XAF", "XCD", "XCG", "XOF", "XPF", "YER", "ZAR", "ZMW", "ZWG",
+    "WST", "XAD", "XAF", "XCD", "XCG", "XOF", "XPF", "YER", "ZAR", "ZMW", "ZWG",
 ];
 
 /// The ISO 4217 code of a raw account currency: an assigned currency code once all
@@ -1297,7 +1299,7 @@ mod tests {
                 "{unassigned}"
             );
         }
-        for code in ["USD", "EUR", "GBP", "CAD", "AUD", "JPY", " jpy\n"] {
+        for code in ["USD", "EUR", "GBP", "CAD", "AUD", "JPY", "XAD", " jpy\n"] {
             assert_eq!(judge(&[Some(code)]), Ok(code.trim().to_ascii_uppercase()));
         }
         assert_eq!(
