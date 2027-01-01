@@ -64,24 +64,37 @@ From a local clone:
 cargo install --path crates/archway-data-cli --locked
 ```
 
-### Run with Docker
-
-```sh
-docker compose -f docker-compose.quickstart.yml run --rm archway-data --help
-```
-
 ## Quickstart
 
-Run the 60-second offline Shopify starter demo from a repository clone. No credentials or network calls are required.
+Run the offline demo with the CLI built from this checkout.
 
 ```sh
-git clone https://github.com/Archway-AI/archway-data.git
-cd archway-data
-archway-data validate --manifest fixtures/shopify-starter-manifest.example.json
-archway-data test-connector --spec fixtures/sources/shopify.rest.json --fixtures fixtures/shopify
+archway-data demo --serve
 ```
 
-`validate` checks the manifest and GraphQL spec. `test-connector` replays synthetic Shopify order fixtures twice into a temporary DuckDB database and merges `orders` on `id`, so both runs report one row. See [Configure and test a connector](docs/connectors.md) to point the starter at a live shop or scaffold a project with `archway-data init`.
+Open [the dashboard](http://127.0.0.1:4120) to inspect connector health, schema changes, publish receipts and doctor checks. Press Ctrl+C to stop the server. Omit `--serve` to print the results and exit.
+
+The demo syncs 30 days of synthetic orders, email and SMS activity, ads and payments for Northwind Goods. It uses the native Shopify, Klaviyo, Meta Ads, Google Ads and Stripe packs. Only the upstream APIs run on a temporary loopback server. No credentials or internet access are needed.
+
+The CLI writes DuckDB databases, a ledger, receipts and a Parquet lake to `./archway-demo`. Run these commands to check the saved data again.
+
+```sh
+archway-data reconcile --manifest archway-demo/store-manifest.json
+archway-data healthcheck --manifest archway-demo/store-manifest.json
+archway-data ui --manifest archway-demo/store-manifest.json
+```
+
+The saved source URLs end in `.demo.invalid` after the run. Use `archway-data demo --force` to rebuild the sample. Use `init` for live sources.
+
+### Run with Docker
+
+From a local clone, run the same demo and open [the dashboard](http://127.0.0.1:4120).
+
+```sh
+docker compose -f docker-compose.quickstart.yml up
+```
+
+The container stores the sample in memory. Stopping it clears the data.
 
 ## Why Archway Data?
 
@@ -98,10 +111,11 @@ Use [Connector Studio](docs/connectors.md) to scaffold and replay a REST source 
 ```sh
 archway-data new-source sales --template hubspot --output-dir sources
 archway-data test-connector --spec sources/sales/source.rest.json --fixtures sources/sales/fixtures
-archway-data init --dir shop --pack hubspot --pack github
+archway-data init --dir shop --bundle shopify-growth
+archway-data generate-source --list
 ```
 
-The Rust `rest_source` engine includes HubSpot, GitHub, Linear, TikTok Ads and PostHog packs.
+All 21 native REST packs work with `init`, `new-source`, `generate-source` and `migrate`. The `shopify-growth` bundle selects the five demo providers. The `shopify-subs` bundle adds Recharge.
 The `sql_source` engine reads PostgreSQL via `COPY` and MySQL or MariaDB over protocol v10.
 The [SQL library](docs/sql-sources.md) also decodes and applies PostgreSQL `pgoutput` change events.
 Neither native source needs a Python interpreter.
@@ -116,6 +130,8 @@ One binary, `archway-data`. Results go to stdout as one sorted JSON line; errors
 
 | Command | What it does |
 | --- | --- |
+| `demo` | Runs an offline commerce sync, publishes Parquet files and checks parity. Add `--serve` to open the dashboard. |
+| `migrate` | Converts a Fivetran or Airbyte inventory to a disabled project for review. |
 | `init` | Creates a project with a store manifest, source specs, private runtime directories and a ledger. |
 | `doctor` | Checks the host, ledger, specs and credential availability offline. |
 | `new-destination` | Generates a destination plugin contract. |
@@ -126,7 +142,7 @@ One binary, `archway-data`. Results go to stdout as one sorted JSON line; errors
 | `healthcheck` | Native drop-in for `deploy/healthcheck.py`. |
 | `fleet` | Repeat `--manifest` to check multiple tenants. Override health thresholds with `--max-failures` and `--max-lag-seconds`. |
 | `cdc` | Applies one PostgreSQL logical replication cycle to DuckDB. Supply `--spec`, `--duckdb` and `--dataset`. |
-| `generate-source` | Use `--list` to compare the available ERD packs. Write one with `--provider` and `--output-dir`. Add `--verify` for an offline replay. |
+| `generate-source` | Use `--list` to compare the native REST packs. Write one with `--provider` and `--output-dir`. Add `--verify` for an offline replay. |
 | `connect` | Credential checks plus optional strictly read-only live probes. |
 | `sync` | Runs due connectors, then transforms, store views, receipts and alerts. `--no-skip-unchanged` rebuilds compiled DAGs even when their inputs are unchanged. |
 | `backfill` | Resumable chunked backfills. |
