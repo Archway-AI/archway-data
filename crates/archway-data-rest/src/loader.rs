@@ -487,9 +487,11 @@ pub const LEGACY_ERASURE_RESOLVED: &str = "_archway_erasure_log_resolved";
 /// webhook secret, never of any customer ID.
 pub const LEGACY_KEY_CHECK: &str = "legacy_key_check";
 
-/// Refusal while unresolved legacy receipts exist and the key is missing or wrong.
+/// Refusal while unresolved legacy receipts exist and the key is missing, has no
+/// independently established verifier, or fails it.
 pub const LEGACY_ERASURE_KEY_REQUIRED: &str = "unmigrated legacy customer erasure receipts \
-    require the original SHOPIFY_WEBHOOK_SECRET to prevent GDPR replay";
+    require the original SHOPIFY_WEBHOOK_SECRET to prevent GDPR replay, verified by a \
+    recorded key check (a verified key migration must establish it first)";
 
 /// The Shopify webhook signing secret, held as its HMAC-SHA256 key block so it stays
 /// `Copy` inside [`crate::ExecutionOptions`]. Legacy erasure receipts are
@@ -675,32 +677,55 @@ pub fn resolve_legacy_receipts(
     Ok(())
 }
 
-/// Record the verifier of the webhook secret that keys legacy receipts, unless one is
-/// recorded already. Returns whether `key` matches the recorded verifier.
+/// Explicit, verified migration of the webhook secret that keys legacy receipts: record
+/// its verifier only when `key` provably is that secret, because it reproduces the legacy
+/// receipt of `erased_customer` (a customer the operator knows the legacy webhook erased;
+/// canonical decimal ID). A recorded verifier is never replaced. Returns whether `key` is
+/// (now) the recorded secret; nothing is written otherwise. Loads never record a verifier
+/// themselves, so a first secret is never trusted merely because it was supplied.
 pub fn record_legacy_key_check(
     conn: &Connection,
     dataset: &str,
     key: &LegacyErasureKey,
+    erased_customer: &str,
 ) -> Result<bool> {
-    ensure_erasure_registry(conn, dataset)?;
+    if let Some(check) = legacy_key_check(conn, dataset)? {
+        return Ok(check == key.key_check());
+    }
+    let receipt = key.receipt(erased_customer.trim());
+    if !table_exists(conn, dataset, LEGACY_ERASURE_LOG)? {
+        return Ok(false);
+    }
     let schema = schema(conn, dataset)?;
-    let recorded: Option<String> = conn
+    let proven: i64 = conn.query_row(
+        &format!("SELECT count(*) FROM {schema}.{LEGACY_ERASURE_LOG} WHERE customer_id_hash = ?"),
+        [&receipt],
+        |r| r.get(0),
+    )?;
+    if proven == 0 {
+        return Ok(false);
+    }
+    ensure_erasure_registry(conn, dataset)?;
+    conn.execute(
+        &format!("INSERT INTO {schema}.{ERASURE_META} VALUES (?, ?)"),
+        params![LEGACY_KEY_CHECK, key.key_check()],
+    )?;
+    Ok(true)
+}
+
+/// The recorded legacy key verifier, if any. Read-only: creates nothing.
+fn legacy_key_check(conn: &Connection, dataset: &str) -> Result<Option<String>> {
+    if !table_exists(conn, dataset, ERASURE_META)? {
+        return Ok(None);
+    }
+    let schema = schema(conn, dataset)?;
+    Ok(conn
         .query_row(
             &format!("SELECT value FROM {schema}.{ERASURE_META} WHERE key = ?"),
             [LEGACY_KEY_CHECK],
             |r| r.get(0),
         )
-        .optional()?;
-    match recorded {
-        Some(check) => Ok(check == key.key_check()),
-        None => {
-            conn.execute(
-                &format!("INSERT INTO {schema}.{ERASURE_META} VALUES (?, ?)"),
-                params![LEGACY_KEY_CHECK, key.key_check()],
-            )?;
-            Ok(true)
-        }
-    }
+        .optional()?)
 }
 
 /// Legacy receipts not yet resolved into the salted registry.
@@ -727,8 +752,11 @@ fn unresolved_legacy_receipts(conn: &Connection, dataset: &str) -> Result<HashSe
 
 /// Load the registry when either erasure table exists or unresolved legacy receipts do;
 /// `None` otherwise. Unresolved legacy receipts can only be matched with the original
-/// webhook secret, so without it (or with a key that fails the recorded verifier) the
-/// load is refused instead of reinserting an erased customer.
+/// webhook secret, and only a verifier established independently of the load (by
+/// [`record_legacy_key_check`]'s verified migration) can tell that secret from another.
+/// So while unresolved receipts exist, the load is refused without a key, without a
+/// recorded verifier, or with a key that fails it, instead of trusting a first secret and
+/// reinserting an erased customer. A refusal writes nothing.
 pub(crate) fn erasure(
     conn: &Connection,
     dataset: &str,
@@ -741,7 +769,7 @@ pub(crate) fn erasure(
         None
     } else {
         let key = legacy_key.ok_or(RestError::Invalid(LEGACY_ERASURE_KEY_REQUIRED))?;
-        if !record_legacy_key_check(conn, dataset, &key)? {
+        if legacy_key_check(conn, dataset)?.is_none_or(|check| check != key.key_check()) {
             return Err(RestError::Invalid(LEGACY_ERASURE_KEY_REQUIRED));
         }
         Some((key, unresolved))

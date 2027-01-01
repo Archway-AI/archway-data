@@ -495,6 +495,22 @@ fn cursor(root: &Path, stream: &str) -> Option<String> {
         .ok()
 }
 
+/// The durable backfill staging database, read-only (a bounded or failed run keeps its
+/// completed chunks there instead of in production).
+fn staged(root: &Path) -> Connection {
+    read_only(&root.join("work/duckdb/shop.backfill.duckdb"))
+}
+
+fn staged_cursor(root: &Path, stream: &str) -> Option<String> {
+    staged(root)
+        .query_row(
+            "SELECT cursor_value FROM src_shop._archway_rest_state WHERE stream_name = ?",
+            [stream],
+            |r| r.get(0),
+        )
+        .ok()
+}
+
 /// Seed the raw database with a live incremental cursor, as a regular sync would leave it.
 fn seed_live_cursor(root: &Path, value: &str) {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -543,27 +559,32 @@ fn a_partial_backfill_never_moves_the_live_cursor_past_an_unfinished_chunk() {
         [("2024-01-31T00:00:00Z".into(), "2024-02-01T00:00:00Z".into())]
     );
     // The live cursor must not jump to Jan 31, or incremental syncs would skip Jan 2..30.
+    // A bounded run never replaces production: the chunk waits in the staging database.
+    let prod = root.join("work/duckdb/shop.duckdb");
+    let seeded = sha256(&prod);
     assert_eq!(
-        cursor(&root, "orders").as_deref(),
+        staged_cursor(&root, "orders").as_deref(),
         Some("2024-01-01T00:00:00Z")
     );
     assert_eq!(
-        cursor(&root, "backfill:orders"),
+        staged_cursor(&root, "backfill:orders"),
         Some(iso(noon(30))),
         "the chunk's high-water mark is held for promotion"
     );
     assert_eq!(
-        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        scalar(&staged(&root), "SELECT count(*) FROM src_shop.orders"),
         1
     );
+    assert_eq!(sha256(&prod), seeded);
 
     // A few more chunks still leave a gap (Jan 2..27), so the cursor stays put.
     let more = cli(&root, &[&backfill[..], &["--max-chunks", "3"]].concat(), 0);
     assert_eq!(more["connectors"][0]["chunks_completed_this_run"], 3);
     assert_eq!(
-        cursor(&root, "orders").as_deref(),
+        staged_cursor(&root, "orders").as_deref(),
         Some("2024-01-01T00:00:00Z")
     );
+    assert_eq!(sha256(&prod), seeded);
 
     // Once Jan 1..30 finish too, the live cursor advances to the newest loaded order.
     let rest = cli(&root, &backfill, 0);
@@ -587,8 +608,9 @@ fn a_crash_between_the_duckdb_commit_and_the_ledger_update_converges() {
     let backfill = ["backfill", "--manifest", MANIFEST];
     let first = cli(&root, &[&backfill[..], &["--max-chunks", "1"]].concat(), 0);
     assert_eq!(first["connectors"][0]["chunks_completed_this_run"], 1);
-    let loaded = scalar(&db(&root), "SELECT count(*) FROM src_shop.orders");
+    let loaded = scalar(&staged(&root), "SELECT count(*) FROM src_shop.orders");
     assert!(loaded > 0);
+    assert!(!root.join("work/duckdb/shop.duckdb").exists());
 
     // The chunk's rows are committed to DuckDB, but the process died before SQLite
     // recorded the chunk as completed: it is still `running`.
@@ -656,7 +678,7 @@ fn a_shortened_range_never_promotes_a_cursor_across_a_missing_day() {
     // Jan 4 completes first.
     let first = cli(&root, &[&backfill[..], &["--max-chunks", "1"]].concat(), 0);
     assert_eq!(first["connectors"][0]["chunks_completed_this_run"], 1);
-    assert_eq!(cursor(&root, "backfill:orders"), Some(iso(noon(3))));
+    assert_eq!(staged_cursor(&root, "backfill:orders"), Some(iso(noon(3))));
 
     // The end date shrinks to Jan 2, dropping pending Jan 3 but keeping completed Jan 4.
     set_backfill(&root, range("2024-01-02"));
@@ -672,14 +694,20 @@ fn a_shortened_range_never_promotes_a_cursor_across_a_missing_day() {
             .starts_with("backfill_coverage_gap: no completed chunk covers 2024-01-03..2024-01-03"),
         "{error}"
     );
-    // Jan 4's cursor is never promoted over the unloaded Jan 3.
+    // Jan 4's cursor is never promoted over the unloaded Jan 3, and production is never
+    // replaced while the gap stands.
     assert_eq!(
         cursor(&root, "orders").as_deref(),
         Some("2024-01-01T00:00:00Z")
     );
-    assert_eq!(cursor(&root, "backfill:orders"), Some(iso(noon(3))));
+    assert_eq!(cursor(&root, "backfill:orders"), None);
     assert_eq!(
-        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        staged_cursor(&root, "orders").as_deref(),
+        Some("2024-01-01T00:00:00Z")
+    );
+    assert_eq!(staged_cursor(&root, "backfill:orders"), Some(iso(noon(3))));
+    assert_eq!(
+        scalar(&staged(&root), "SELECT count(*) FROM src_shop.orders"),
         2
     );
 
@@ -801,10 +829,10 @@ fn a_held_cursor_from_a_pruned_failed_chunk_is_never_promoted() {
     seed_live_cursor(&root, "2024-01-01T00:00:00Z");
     let backfill = ["backfill", "--manifest", MANIFEST];
 
-    // 2. Jan 4 commits its held cursor to DuckDB...
+    // 2. Jan 4 commits its held cursor to the staging database...
     let first = cli(&root, &[&backfill[..], &["--max-chunks", "1"]].concat(), 0);
     assert_eq!(first["connectors"][0]["chunks_completed_this_run"], 1);
-    assert_eq!(cursor(&root, "backfill:orders"), Some(iso(noon(3))));
+    assert_eq!(staged_cursor(&root, "backfill:orders"), Some(iso(noon(3))));
     // 3. ...but SQLite never records it, and its reclaimed retry fails.
     let ledger = rusqlite::Connection::open(
         root.join("state")
@@ -844,10 +872,14 @@ fn a_held_cursor_from_a_pruned_failed_chunk_is_never_promoted() {
     let error = row["error"].as_str().unwrap();
     assert!(error.starts_with("backfill_coverage_gap"), "{error}");
     assert_eq!(
+        staged_cursor(&root, "orders").as_deref(),
+        Some("2024-01-01T00:00:00Z")
+    );
+    assert_eq!(staged_cursor(&root, "backfill:orders"), Some(iso(noon(3))));
+    assert_eq!(
         cursor(&root, "orders").as_deref(),
         Some("2024-01-01T00:00:00Z")
     );
-    assert_eq!(cursor(&root, "backfill:orders"), Some(iso(noon(3))));
 
     // Widening the range back queues Jan 3 and Jan 4; then the held cursor is covered.
     set_backfill(&root, range("2024-01-04"));
@@ -1252,25 +1284,217 @@ fn an_account_change_invalidates_completed_chunks_and_the_daemon_reruns_them() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(statuses, ["completed", "pending", "pending"]);
-    // The promoted database was rebuilt from empty for the new account: zero account A
-    // rows (Jan 2 and 3 were only ever loaded under A), no account A live cursor and no
-    // account A held cursor. Only the new account's Jan 1 row and its own held cursor.
-    assert_eq!(meta(&root, "account_id").as_deref(), Some("other-account"));
+    // A bounded tick never replaces production: it still holds account A's verified
+    // generation, while the staging database was rebuilt from empty for the new account:
+    // zero account A rows (Jan 2 and 3 were only ever loaded under A), no account A live
+    // cursor and no account A held cursor. Only the new account's Jan 1 row and its own
+    // held cursor.
+    drop(conn);
+    assert_eq!(meta(&root, "account_id").as_deref(), Some("shop"));
     assert_eq!(
         scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        3
+    );
+    let dir = root.join("work/duckdb");
+    assert!(dir.join("shop.backfill.duckdb").is_file());
+    assert_eq!(
+        scalar(&staged(&root), "SELECT count(*) FROM src_shop.orders"),
         1
     );
     assert_eq!(
-        scalar(&db(&root), "SELECT count(*) FROM src_shop.order_line_items"),
+        scalar(
+            &staged(&root),
+            "SELECT count(*) FROM src_shop.order_line_items"
+        ),
         LINES_PER_ORDER
     );
-    assert_eq!(cursor(&root, "orders"), None);
-    assert_eq!(cursor(&root, "backfill:orders"), Some(iso(noon(0))));
-    let dir = root.join("work/duckdb");
+    assert_eq!(staged_cursor(&root, "orders"), None);
+    assert_eq!(staged_cursor(&root, "backfill:orders"), Some(iso(noon(0))));
+
+    // The finishing run loads the rest under the new account and promotes once.
+    let finished = cli(&root, &["backfill", "--manifest", MANIFEST], 0);
+    assert_eq!(finished["connectors"][0]["chunks_completed_this_run"], 2);
+    assert_eq!(order_windows(&shop.take_requests()).len(), 2);
+    assert_eq!(meta(&root, "account_id").as_deref(), Some("other-account"));
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        3
+    );
+    assert_eq!(cursor(&root, "orders"), Some(iso(noon(2))));
+    assert_eq!(cursor(&root, "backfill:orders"), None);
     assert!(!dir.join("shop.backfill.duckdb").exists());
     assert!(!dir.join("shop.resume.duckdb").exists());
 }
 
 fn meta(root: &Path, key: &str) -> Option<String> {
     cursor(root, &format!("meta:{key}"))
+}
+
+fn set_account(root: &Path, account: &str) {
+    let mut doc: Value = serde_json::from_slice(&fs::read(root.join(MANIFEST)).unwrap()).unwrap();
+    doc["connectors"][0]["account_id"] = json!(account);
+    fs::write(root.join(MANIFEST), doc.to_string()).unwrap();
+}
+
+/// Publish the raw database to a local Parquet lake (syncs and backfills write only to a
+/// DuckDB destination, so the lake is configured for the publish alone).
+fn publish_to_lake(root: &Path, code: i32) -> Value {
+    let manifest = fs::read(root.join(MANIFEST)).unwrap();
+    let mut doc: Value = serde_json::from_slice(&manifest).unwrap();
+    doc["connectors"][0]["destination"] = json!({
+        "kind": "parquet_lake",
+        "base_uri": format!("file://{}", root.join("lake").display()),
+    });
+    fs::write(root.join(MANIFEST), doc.to_string()).unwrap();
+    let out = cli(
+        root,
+        &["publish", "--manifest", MANIFEST, "--connector", "shop"],
+        code,
+    );
+    fs::write(root.join(MANIFEST), manifest).unwrap();
+    out
+}
+
+fn generation(root: &Path) -> archway_data_ledger::RawGeneration {
+    archway_data_ledger::SyncLedger::open_read_only(root.join("state"))
+        .unwrap()
+        .raw_generation("shop")
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn bounded_and_gapped_backfills_never_replace_verified_production() {
+    let noon = |day: i64| EPOCH_START + day * 86_400 + 43_200;
+    // One order at noon on each of Jan 2, 3 and 4 2024.
+    let shop = Arc::new(Shop::at((1..4).map(noon)));
+    let url = shop.serve();
+    let range = |end: &str| {
+        json!({"enabled": true, "start_date": "2024-01-02", "end_date": end,
+               "chunk_days": 1, "order": "newest_first"})
+    };
+    let (_tmp, root) = project(&url, 250, 10, range("2024-01-04"));
+    let synced = cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    assert_eq!(synced["connectors"][0]["status"], "ok", "{synced}");
+    let dir = root.join("work/duckdb");
+    let prod = dir.join("shop.duckdb");
+    let verified = generation(&root);
+    assert!(verified.complete_sync_verified);
+    let bytes = sha256(&prod);
+    let untouched = |stage: &str| {
+        assert_eq!(sha256(&prod), bytes, "{stage} replaced production");
+        assert_eq!(generation(&root), verified, "{stage} recorded a generation");
+        assert!(!dir.join("shop.duckdb.wal").exists(), "{stage}");
+        assert!(dir.join("shop.backfill.duckdb").is_file(), "{stage}");
+        assert!(dir.join("shop.backfill.json").is_file(), "{stage}");
+    };
+    let backfill = ["backfill", "--manifest", MANIFEST];
+
+    // A run bounded by max_chunks stops with chunks pending.
+    let bounded = cli(&root, &[&backfill[..], &["--max-chunks", "1"]].concat(), 0);
+    assert_eq!(bounded["connectors"][0]["chunks_completed_this_run"], 1);
+    assert_eq!(bounded["connectors"][0]["progress"]["pending"], 2);
+    untouched("a bounded run");
+
+    // A coverage gap (the shortened range dropped pending Jan 3 behind completed Jan 4)
+    // fails without replacing production either.
+    set_backfill(&root, range("2024-01-02"));
+    let gapped = cli(&root, &backfill, 1);
+    let row = &gapped["connectors"][0];
+    assert!(
+        row["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("backfill_coverage_gap"),
+        "{row}"
+    );
+    untouched("a run with a coverage gap");
+
+    // The finishing run covers every day with no failure and promotes once, reusing the
+    // staged chunks.
+    shop.take_requests();
+    set_backfill(&root, range("2024-01-04"));
+    let done = cli(&root, &backfill, 0);
+    assert_eq!(done["connectors"][0]["chunks_completed_this_run"], 1);
+    assert_eq!(
+        order_windows(&shop.take_requests()),
+        [("2024-01-03T00:00:00Z".into(), "2024-01-04T00:00:00Z".into())]
+    );
+    let promoted = generation(&root);
+    assert_eq!(promoted.source, "backfill");
+    assert_eq!(promoted.generation_sha256, sha256(&prod));
+    assert!(promoted.complete_sync_verified);
+    assert!(!dir.join("shop.backfill.duckdb").exists());
+    assert!(!dir.join("shop.backfill.json").exists());
+}
+
+#[test]
+fn a_backfill_under_another_spec_never_inherits_complete_sync_verification() {
+    let noon = |day: i64| EPOCH_START + day * 86_400 + 43_200;
+    let shop = Arc::new(Shop::at((0..3).map(noon)));
+    let url = shop.serve();
+    let backfill = json!({"enabled": true, "start_date": "2024-01-01", "end_date": "2024-01-03",
+                          "chunk_days": 1, "order": "oldest_first"});
+    let (_tmp, root) = project(&url, 250, 10, backfill);
+    // Spec A: a complete sync is verified and publishes.
+    cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    assert!(generation(&root).complete_sync_verified);
+    publish_to_lake(&root, 0);
+
+    // Spec B: a complete backfill on top of spec A's generation is not a complete sync
+    // of spec B.
+    let spec_path = root.join("source.json");
+    let mut spec_b = fs::read(&spec_path).unwrap();
+    spec_b.extend_from_slice(b"\n");
+    fs::write(&spec_path, &spec_b).unwrap();
+    let done = cli(&root, &["backfill", "--manifest", MANIFEST], 0);
+    assert_eq!(done["connectors"][0]["status"], "ok", "{done}");
+    let recorded = generation(&root);
+    assert_eq!(recorded.source, "backfill");
+    assert_eq!(
+        recorded.spec_sha256.as_deref(),
+        Some(sha256(&spec_path).as_str())
+    );
+    assert!(!recorded.complete_sync_verified, "{recorded:?}");
+    let refused = publish_to_lake(&root, 1);
+    assert_eq!(
+        refused["diagnostic_code"], "unverified_raw_generation",
+        "{refused}"
+    );
+
+    // A complete sync under spec B certifies it.
+    cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    assert!(generation(&root).complete_sync_verified);
+    publish_to_lake(&root, 0);
+}
+
+#[test]
+fn a_sync_for_another_account_invalidates_the_first_accounts_backfill() {
+    let noon = |day: i64| EPOCH_START + day * 86_400 + 43_200;
+    let shop = Arc::new(Shop::at((0..3).map(noon)));
+    let url = shop.serve();
+    let backfill = json!({"enabled": true, "start_date": "2024-01-01", "end_date": "2024-01-03",
+                          "chunk_days": 1, "order": "oldest_first"});
+    let (_tmp, root) = project(&url, 250, 10, backfill);
+    // Account A completes its backfill.
+    let done = cli(&root, &["backfill", "--manifest", MANIFEST], 0);
+    assert_eq!(done["connectors"][0]["chunks_completed_this_run"], 3);
+    assert!(chunks(&root).iter().all(|c| c.2 == "completed"));
+    // Account B syncs (production is rebuilt for B), then account A syncs again
+    // (rebuilt from empty for A: A's history is gone from production).
+    set_account(&root, "account-b");
+    cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    assert_eq!(meta(&root, "account_id").as_deref(), Some("account-b"));
+    set_account(&root, "shop");
+    cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    assert_eq!(meta(&root, "account_id").as_deref(), Some("shop"));
+    // A's old completions no longer describe production: they were invalidated, so the
+    // backfill reloads A's history instead of skipping it.
+    let statuses: Vec<String> = chunks(&root).into_iter().map(|c| c.2).collect();
+    assert!(statuses.iter().all(|s| s != "completed"), "{statuses:?}");
+    shop.take_requests();
+    let reloaded = cli(&root, &["backfill", "--manifest", MANIFEST], 0);
+    assert_eq!(reloaded["connectors"][0]["chunks_completed_this_run"], 3);
+    assert_eq!(order_windows(&shop.take_requests()).len(), 3);
+    assert!(chunks(&root).iter().all(|c| c.2 == "completed"));
 }

@@ -662,3 +662,183 @@ fn a_preview_dir_whose_receipts_land_in_the_production_receipt_dir_is_refused() 
         assert!(api.take_children().is_empty(), "nothing was extracted");
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Wave 6A round 4.
+
+fn raw_generation(root: &Path) -> archway_data_ledger::RawGeneration {
+    archway_data_ledger::SyncLedger::open_read_only(root.join("state"))
+        .unwrap()
+        .raw_generation("sales")
+        .unwrap()
+        .unwrap()
+}
+
+/// Start a sync that blocks on parent `hang_from`'s children; returns once it got there.
+fn hung_sync(root: &Path, api: &Arc<Api>, hang_from: u64) -> std::process::Child {
+    api.take_children();
+    api.hang_from.store(hang_from, Ordering::SeqCst);
+    let child = command(root, &["sync", "--manifest", MANIFEST, "--force"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !api.children_seen.lock().unwrap().contains(&hang_from) {
+        assert!(
+            Instant::now() < deadline,
+            "the fan-out never reached parent {hang_from}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    child
+}
+
+#[test]
+fn a_mid_run_spec_edit_never_changes_the_recorded_spec_digest() {
+    let api = Api::new(40);
+    let url = api.serve();
+    let (_tmp, root) = project(&url, "duckdb");
+    let spec_path = root.join("source.json");
+    let executed = fs::read(&spec_path).unwrap();
+    let mut child = hung_sync(&root, &api, 20);
+    // The spec file changes while the sync runs with the bytes it loaded.
+    let mut edited = executed.clone();
+    edited.extend_from_slice(b"\n\n");
+    fs::write(&spec_path, &edited).unwrap();
+    api.hang_from.store(u64::MAX, Ordering::SeqCst);
+    assert!(child.wait().unwrap().success());
+    let recorded = raw_generation(&root);
+    assert!(recorded.complete_sync_verified);
+    assert_eq!(
+        recorded.spec_sha256.as_deref(),
+        Some(format!("{:x}", Sha256::digest(&executed)).as_str()),
+        "the ledger names a spec the sync never executed"
+    );
+    // A standalone publish under the edited spec refuses; the executed spec publishes.
+    set_destination(&root, lake(&root));
+    let refused = publish(&root, &[], 1);
+    assert_eq!(refused["diagnostic_code"], "unverified_raw_generation");
+    assert!(
+        refused["error"].as_str().unwrap().contains("source spec"),
+        "{refused}"
+    );
+    fs::write(&spec_path, &executed).unwrap();
+    publish(&root, &[], 0);
+}
+
+#[test]
+fn a_wal_only_production_commit_invalidates_a_stale_resume_checkpoint() {
+    const PARENTS: u64 = 600;
+    let api = Api::new(PARENTS);
+    let url = api.serve();
+    let (_tmp, root) = project(&url, "duckdb");
+    cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    let dir = root.join("work/duckdb");
+    let prod = dir.join("sales.duckdb");
+    // A second sync is killed mid fan-out: its durable checkpoint was copied from the
+    // production generation as it was then.
+    let mut child = hung_sync(&root, &api, 401);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    api.hang_from.store(u64::MAX, Ordering::SeqCst);
+    assert!(dir.join("sales.resume.duckdb").is_file());
+    assert!(dir.join("sales.resume.json").is_file());
+    // Then a committed write lands in production's WAL only.
+    commit_to_wal_only(&prod, 999_999);
+    assert!(fs::metadata(dir.join("sales.duckdb.wal")).unwrap().len() > 0);
+    // The resumed sync must not promote the stale checkpoint over that commit.
+    let ok = cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    assert_eq!(ok["connectors"][0]["status"], "ok", "{ok}");
+    let conn = Connection::open(&prod).unwrap();
+    let kept: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM source.parents WHERE id = 999999",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        kept, 1,
+        "the WAL-only commit was lost to a stale checkpoint"
+    );
+    drop(conn);
+    assert_eq!(count(&prod, "children"), PARENTS);
+}
+
+/// The on-disk state a crash right after `rename(2)` leaves: a new generation in place,
+/// its promotion intent beside it, and the ledger still naming the previous generation.
+fn crash_after_rename(root: &Path) -> String {
+    let dir = root.join("work/duckdb");
+    let prod = dir.join("sales.duckdb");
+    let staged = dir.join("sales.resume.duckdb");
+    fs::copy(&prod, &staged).unwrap();
+    let conn = Connection::open(&staged).unwrap();
+    conn.execute_batch("INSERT INTO source.parents (id, amount) VALUES (777777, 1); CHECKPOINT;")
+        .unwrap();
+    drop(conn);
+    assert!(!dir.join("sales.resume.duckdb.wal").exists());
+    let sha = sha256(&staged);
+    let previous = raw_generation(root);
+    let intent = json!({
+        "connector": "sales",
+        "source": "sync",
+        "run_id": "crashed-run",
+        "sha256": sha,
+        "account_id": previous.account_id,
+        "spec_sha256": previous.spec_sha256,
+        "complete_sync_verified": true,
+    });
+    fs::write(dir.join("sales.promote-intent.json"), intent.to_string()).unwrap();
+    fs::rename(&staged, &prod).unwrap();
+    assert_ne!(raw_generation(root).generation_sha256, sha);
+    sha
+}
+
+#[test]
+fn a_crash_after_the_promotion_rename_is_reconciled_by_publish_and_sync() {
+    let api = Api::new(30);
+    let url = api.serve();
+    let (_tmp, root) = project(&url, "duckdb");
+    cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    let intent = root.join("work/duckdb/sales.promote-intent.json");
+    // A sync writes and clears its durable intent around every promotion.
+    assert!(!intent.exists());
+
+    let sha = crash_after_rename(&root);
+    set_destination(&root, lake(&root));
+    let published = publish(&root, &[], 0);
+    assert_eq!(published["rows_exported"], 61, "{published}");
+    let recorded = raw_generation(&root);
+    assert_eq!(recorded.generation_sha256, sha);
+    assert!(recorded.complete_sync_verified);
+    assert!(!intent.exists());
+
+    // A restarted sync reconciles the same way before it runs.
+    set_destination(&root, json!({"kind": "duckdb", "raw_subdir": "duckdb"}));
+    let sha = crash_after_rename(&root);
+    api.fail_from.store(1, Ordering::SeqCst);
+    let failed = cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 1);
+    assert_eq!(failed["connectors"][0]["status"], "failed", "{failed}");
+    let recorded = raw_generation(&root);
+    assert_eq!(recorded.generation_sha256, sha);
+    assert!(recorded.complete_sync_verified);
+    assert!(!intent.exists());
+
+    // An intent whose digest is not production's (a crash before the rename) is
+    // dropped without recording anything.
+    api.fail_from.store(u64::MAX, Ordering::SeqCst);
+    set_destination(&root, lake(&root));
+    let before = raw_generation(&root);
+    fs::write(
+        &intent,
+        json!({"connector": "sales", "source": "sync", "run_id": "x", "sha256": "00",
+               "account_id": "sales", "spec_sha256": before.spec_sha256,
+               "complete_sync_verified": true})
+        .to_string(),
+    )
+    .unwrap();
+    publish(&root, &[], 0);
+    assert_eq!(raw_generation(&root), before);
+    assert!(!intent.exists());
+}

@@ -34,6 +34,36 @@ pub(crate) fn fingerprint(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
+/// Identity of the complete on-disk state of a database: [`fingerprint`] of the main file
+/// plus its companion `.wal` (presence, length and SHA-256). A commit that lands only in
+/// the WAL changes it even when the main file is untouched, so anything derived from the
+/// database (a resume checkpoint, a backfill staging copy) is bound to every committed
+/// write. `None` when neither file exists.
+// `tests/webhooks.rs` compiles this module without the native loader.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn state_fingerprint(path: &Path) -> Result<Option<String>, String> {
+    let main = fingerprint(path)?;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push(".wal");
+    let wal = PathBuf::from(wal);
+    let wal = match fs::symlink_metadata(&wal) {
+        Ok(meta) if meta.file_type().is_file() => {
+            Some(format!("{}:{}", meta.len(), file_sha256(&wal)?))
+        }
+        Ok(_) => return Err("raw database WAL is not a regular file".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err("cannot inspect raw database WAL".into()),
+    };
+    Ok(match (main, wal) {
+        (None, None) => None,
+        (main, wal) => Some(format!(
+            "{}|wal:{}",
+            main.as_deref().unwrap_or("absent"),
+            wal.as_deref().unwrap_or("absent")
+        )),
+    })
+}
+
 pub(crate) fn file_sha256(path: &Path) -> Result<String, String> {
     let mut file = File::open(path).map_err(|_| "cannot read raw database")?;
     let mut hasher = Sha256::new();
@@ -154,6 +184,34 @@ pub(crate) fn inherited_provenance(
             account_id: account_id.map(str::to_owned),
             spec_sha256: None,
         },
+    })
+}
+
+/// The provenance a backfill run of `account_id` under the spec digest `spec_sha256`
+/// inherits from the generation at `path`: verified only when that file is exactly a
+/// recorded, complete-sync verified generation of the same account *and* spec. A backfill
+/// under another spec is never a complete sync of it, so it stays unverified until a
+/// complete sync runs under that spec.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn inherited_provenance_bound(
+    ledger: &SyncLedger,
+    connector: &str,
+    path: &Path,
+    account_id: &str,
+    spec_sha256: &str,
+) -> Result<Provenance, String> {
+    let verified = match check_generation(ledger, connector, path)? {
+        GenerationCheck::Verified(g) => {
+            g.complete_sync_verified
+                && g.account_id.as_deref() == Some(account_id)
+                && g.spec_sha256.as_deref() == Some(spec_sha256)
+        }
+        GenerationCheck::Unrecorded | GenerationCheck::Mismatch => false,
+    };
+    Ok(Provenance {
+        verified,
+        account_id: Some(account_id.to_owned()),
+        spec_sha256: Some(spec_sha256.to_owned()),
     })
 }
 

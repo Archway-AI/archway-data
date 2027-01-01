@@ -2,9 +2,11 @@
 //! claimed chunk, or one sub-day interval of a bisected day) into a scratch copy of its
 //! durable staging database and commits it there only once it loaded cleanly, marking
 //! the chunk completed (or recording the sub-day interval) afterwards; a failed or
-//! truncated unit is discarded. Production is replaced once, at the end of a run with no
-//! failed chunk, so a failed run leaves it byte-for-byte untouched while its completed
-//! chunks stay in the staging database for the next run. A whole-day chunk that still
+//! truncated unit is discarded. Production is replaced once, by the run that finishes the
+//! whole planned range (no failed or pending chunk, gap-free coverage, promoted cursors),
+//! so a failed, bounded (`max_chunks`), yielded or gapped run leaves it byte-for-byte
+//! untouched while its completed chunks stay in the staging database for the finishing
+//! run. A whole-day chunk that still
 //! truncates is bisected into half-open UTC sub-day intervals
 //! (`12h -> 6h -> 3h -> 1h -> 15m -> 1m`) inside the same run instead of failing, and
 //! completed sub-day intervals persist across process restarts. Chunk completions are
@@ -448,7 +450,20 @@ impl<'a> Orchestrator<'a> {
     ) -> Result<RestTotals, CliError> {
         let bf = &connector.backfill;
         let mut t = RestTotals::default();
-        let binding = crate::native::backfill_binding(connector).map_err(CliError::failure)?;
+        let fail = |t: &mut RestTotals, code: &str, e: &str| {
+            t.failed += 1;
+            t.error = Some(scrub_tail(&format!("{code}: {e}"), &self.secrets, 300));
+        };
+        // The spec is read once: this run executes, binds its chunks to, stamps and records
+        // exactly these bytes, whatever happens to the file meanwhile.
+        let loaded = match crate::native::load_rest(connector) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                fail(&mut t, "backfill_spec_invalid", &e);
+                return Ok(t);
+            }
+        };
+        let binding = loaded.binding(connector);
         // Chunks of another spec or account, or of unknown provenance, never count.
         let invalidated = self
             .ledger
@@ -485,10 +500,6 @@ impl<'a> Orchestrator<'a> {
             NaiveDate::parse_from_str(s, "%Y-%m-%d")
                 .map_err(|_| CliError::failure(format!("invalid chunk date {s:?}")))
         };
-        let fail = |t: &mut RestTotals, code: &str, e: &str| {
-            t.failed += 1;
-            t.error = Some(scrub_tail(&format!("{code}: {e}"), &self.secrets, 300));
-        };
         // Reuse (or reseed) the durable staging database. Chunks only a stale staging
         // database held go back to `pending` before anything is claimed.
         let mut staged = match crate::native::BackfillStage::open(
@@ -499,6 +510,7 @@ impl<'a> Orchestrator<'a> {
             run_id,
             &self.ledger,
             invalidated > 0,
+            loaded,
         ) {
             Ok(stage) => stage,
             Err(e) => {
@@ -705,10 +717,18 @@ impl<'a> Orchestrator<'a> {
                 });
             }
         }
-        // A failed chunk keeps production byte-for-byte untouched: the completed units
-        // wait in the staging database for the next run. Otherwise production is
-        // replaced once, after the schema policy accepted the staging database.
-        if !chunk_failed {
+        // Production is replaced only by the run that finishes the whole planned range: no
+        // failed chunk, no failure of any kind (coverage gap, cursor promotion), no chunk
+        // left pending (a max_chunks bound or a yield to a due sync) and gap-free coverage.
+        // Anything else keeps production byte-for-byte untouched while the completed units
+        // wait in the staging database for the finishing run.
+        let progress = self
+            .ledger
+            .backfill_progress(&connector.name, Some("primary"))
+            .map_err(ledger_err)?;
+        let remaining = progress.total - progress.completed;
+        let covered = matches!(coverage, BackfillCoverage::Complete { .. });
+        if !chunk_failed && t.failed == 0 && !t.yielded && remaining == 0 && covered {
             lease.check()?;
             let mut before = Some(before);
             let mut observation = None;

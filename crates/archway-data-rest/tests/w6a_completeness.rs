@@ -667,39 +667,130 @@ async fn generated_shopify_replay_keeps_erased_customers_and_tracking_out() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn customers_erased_only_in_the_legacy_log_stay_erased_and_migrate() {
-    let spec = erasure_shop().await;
-    let dir = tempfile::tempdir().unwrap();
-    let path = database(&dir, "shop.duckdb");
-    let key = LegacyErasureKey::new(b"webhook-signing-secret").unwrap();
+/// A database as the pre-v0.4.1 webhook left it: `customers/redact` kept only a keyed
+/// receipt of customer 201 (and order 103 as a raw ID), and no key verifier exists.
+fn untouched_legacy(path: &Path, key: &LegacyErasureKey) {
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE SCHEMA src_shopify;
+         CREATE TABLE src_shopify._archway_erasure_log(
+            customer_id_hash VARCHAR PRIMARY KEY, erased_at TIMESTAMPTZ NOT NULL);
+         CREATE TABLE src_shopify._archway_redacted_orders(order_id BIGINT);
+         INSERT INTO src_shopify._archway_redacted_orders VALUES (103);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO src_shopify._archway_erasure_log VALUES (?, current_timestamp)",
+        [key.receipt("201")],
+    )
+    .unwrap();
+}
+
+fn customer_201(path: &Path) -> bool {
+    count(
+        path,
+        "SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'src_shopify' \
+         AND table_name = 'customers'",
+    ) > 0
+        && count(
+            path,
+            "SELECT count(*) FROM src_shopify.customers WHERE id = 201",
+        ) > 0
+}
+
+fn key_verifiers(path: &Path) -> i64 {
+    if count(
+        path,
+        "SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'src_shopify' \
+         AND table_name = '_archway_erasure_meta'",
+    ) == 0
     {
-        // Before v0.4.1, `customers/redact` kept only a keyed receipt of customer 201
-        // (and order 103 as a raw ID).
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch(
-            "CREATE SCHEMA src_shopify;
-             CREATE TABLE src_shopify._archway_erasure_log(
-                customer_id_hash VARCHAR PRIMARY KEY, erased_at TIMESTAMPTZ NOT NULL);
-             CREATE TABLE src_shopify._archway_redacted_orders(order_id BIGINT);
-             INSERT INTO src_shopify._archway_redacted_orders VALUES (103);",
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO src_shopify._archway_erasure_log VALUES (?, current_timestamp)",
-            [key.receipt("201")],
-        )
-        .unwrap();
+        return 0;
     }
-    let with_key = ExecutionOptions {
+    count(
+        path,
+        "SELECT count(*) FROM src_shopify._archway_erasure_meta WHERE key = 'legacy_key_check'",
+    )
+}
+
+fn refused(result: Result<archway_data_rest::RestSyncReceipt, RestError>) {
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains(
+            "unmigrated legacy customer erasure receipts require the original \
+             SHOPIFY_WEBHOOK_SECRET to prevent GDPR replay"
+        ),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn untouched_legacy_receipts_fail_closed_until_a_verified_key_migration() {
+    let spec = erasure_shop().await;
+    let key = LegacyErasureKey::new(b"webhook-signing-secret").unwrap();
+    let wrong_key = LegacyErasureKey::new(b"another-secret").unwrap();
+    let with = |key: LegacyErasureKey| ExecutionOptions {
         legacy_erasure_key: Some(key),
         ..options()
     };
-    RestSourceExecutor::sync(&spec, &shop_env(), &path, DATASET, with_key)
+
+    // An untouched legacy database (no verifier) refuses every first secret: a missing
+    // one, a wrong one, and even the original, because nothing independent vouches for
+    // it. A refusal never persists a verifier and never reinserts customer 201.
+    let dir = tempfile::tempdir().unwrap();
+    let path = database(&dir, "shop.duckdb");
+    untouched_legacy(&path, &key);
+    refused(RestSourceExecutor::sync(&spec, &shop_env(), &path, DATASET, options()).await);
+    refused(RestSourceExecutor::sync(&spec, &shop_env(), &path, DATASET, with(wrong_key)).await);
+    assert!(!customer_201(&path), "a wrong first secret reinserted 201");
+    assert_eq!(key_verifiers(&path), 0, "a wrong first secret was trusted");
+    refused(RestSourceExecutor::sync(&spec, &shop_env(), &path, DATASET, with(key)).await);
+    assert!(!customer_201(&path));
+    assert_eq!(key_verifiers(&path), 0);
+
+    // An explicit migration establishes the verifier only with cryptographic proof: the
+    // secret must reproduce the legacy receipt of a customer the operator names.
+    {
+        let db = Connection::open(&path).unwrap();
+        assert!(
+            !archway_data_rest::record_legacy_key_check(&db, "src_shopify", &wrong_key, "201")
+                .unwrap()
+        );
+        assert!(
+            !archway_data_rest::record_legacy_key_check(&db, "src_shopify", &key, "202").unwrap()
+        );
+    }
+    assert_eq!(key_verifiers(&path), 0, "an unproven key was recorded");
+    {
+        let db = Connection::open(&path).unwrap();
+        assert!(
+            archway_data_rest::record_legacy_key_check(&db, "src_shopify", &key, "201").unwrap()
+        );
+        // The verifier is an HMAC of a fixed label: no customer ID is stored.
+        let stored: String = db
+            .query_row(
+                "SELECT value FROM src_shopify._archway_erasure_meta WHERE key = 'legacy_key_check'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, key.key_check());
+        // A verifier, once established, is never replaced by another key.
+        assert!(
+            !archway_data_rest::record_legacy_key_check(&db, "src_shopify", &wrong_key, "201")
+                .unwrap()
+        );
+    }
+    assert_eq!(key_verifiers(&path), 1);
+
+    // With the verifier in place a wrong key is still refused ...
+    refused(RestSourceExecutor::sync(&spec, &shop_env(), &path, DATASET, with(wrong_key)).await);
+    assert!(!customer_201(&path), "a wrong key reinserted customer 201");
+    // ... and the original secret migrates the receipt and keeps 201 out.
+    RestSourceExecutor::sync(&spec, &shop_env(), &path, DATASET, with(key))
         .await
         .unwrap();
-    assert_erased(&path, "a replay with the webhook key");
-    // The match recorded the salted digest, so a later load without the key still erases.
+    assert_erased(&path, "a replay with the verified webhook key");
     assert_eq!(
         count(
             &path,
@@ -707,121 +798,16 @@ async fn customers_erased_only_in_the_legacy_log_stay_erased_and_migrate() {
         ),
         1
     );
+    // Every receipt is resolved now, so a later load needs no key, and another key
+    // no longer matters.
     RestSourceExecutor::sync(&spec, &shop_env(), &path, DATASET, options())
         .await
         .unwrap();
     assert_erased(&path, "a replay without the key after migration");
-    // Every receipt is resolved now, so even a different key no longer matters.
-    let other_key = ExecutionOptions {
-        legacy_erasure_key: LegacyErasureKey::new(b"another-secret"),
-        ..options()
-    };
-    RestSourceExecutor::sync(&spec, &shop_env(), &path, DATASET, other_key)
+    RestSourceExecutor::sync(&spec, &shop_env(), &path, DATASET, with(wrong_key))
         .await
         .unwrap();
     assert_erased(&path, "a replay with another key after migration");
-
-    // An unresolved legacy receipt without the original secret fails closed: a missing
-    // key or a wrong one never reinserts customer 201.
-    let other = tempfile::tempdir().unwrap();
-    let plain = database(&other, "shop.duckdb");
-    {
-        let db = Connection::open(&plain).unwrap();
-        db.execute_batch(
-            "CREATE SCHEMA src_shopify;
-             CREATE TABLE src_shopify._archway_erasure_log(
-                customer_id_hash VARCHAR PRIMARY KEY, erased_at TIMESTAMPTZ NOT NULL);",
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO src_shopify._archway_erasure_log VALUES (?, current_timestamp)",
-            [key.receipt("201")],
-        )
-        .unwrap();
-    }
-    let customer_201 = |path: &Path| {
-        count(
-            path,
-            "SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'src_shopify' \
-             AND table_name = 'customers'",
-        ) > 0
-            && count(
-                path,
-                "SELECT count(*) FROM src_shopify.customers WHERE id = 201",
-            ) > 0
-    };
-    let refused = |result: Result<archway_data_rest::RestSyncReceipt, RestError>| {
-        let error = result.unwrap_err().to_string();
-        assert!(
-            error.contains(
-                "unmigrated legacy customer erasure receipts require the original \
-                 SHOPIFY_WEBHOOK_SECRET to prevent GDPR replay"
-            ),
-            "{error}"
-        );
-    };
-    refused(RestSourceExecutor::sync(&spec, &shop_env(), &plain, DATASET, options()).await);
-    assert!(
-        !customer_201(&plain),
-        "a missing key reinserted customer 201"
-    );
-    // The first key seen records a verifier (an HMAC of a fixed label, no customer ID).
-    let original = ExecutionOptions {
-        legacy_erasure_key: Some(key),
-        ..options()
-    };
-    let wrong = ExecutionOptions {
-        legacy_erasure_key: LegacyErasureKey::new(b"another-secret"),
-        ..options()
-    };
-    let third = tempfile::tempdir().unwrap();
-    let verified = database(&third, "shop.duckdb");
-    fs_copy(&plain, &verified);
-    {
-        let db = Connection::open(&verified).unwrap();
-        db.execute_batch(
-            "CREATE TABLE src_shopify._archway_erasure_meta(key VARCHAR PRIMARY KEY, value VARCHAR NOT NULL)",
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO src_shopify._archway_erasure_meta VALUES ('legacy_key_check', ?)",
-            [key.key_check()],
-        )
-        .unwrap();
-    }
-    refused(RestSourceExecutor::sync(&spec, &shop_env(), &verified, DATASET, wrong).await);
-    assert!(
-        !customer_201(&verified),
-        "a wrong key reinserted customer 201"
-    );
-    assert!(
-        !rows(
-            &verified,
-            "SELECT value FROM src_shopify._archway_erasure_meta"
-        )
-        .iter()
-        .any(|v| v.contains("201"))
-    );
-    // The original secret passes the verifier, migrates the receipt and keeps 201 out.
-    RestSourceExecutor::sync(&spec, &shop_env(), &verified, DATASET, original)
-        .await
-        .unwrap();
-    assert!(!customer_201(&verified));
-    RestSourceExecutor::sync(&spec, &shop_env(), &verified, DATASET, options())
-        .await
-        .unwrap();
-    assert!(
-        !customer_201(&verified),
-        "migrated receipts keep 201 erased"
-    );
-}
-
-fn fs_copy(from: &Path, to: &Path) {
-    std::fs::copy(from, to).unwrap();
-    let wal = |p: &Path| PathBuf::from(format!("{}.wal", p.display()));
-    if wal(from).exists() {
-        std::fs::copy(wal(from), wal(to)).unwrap();
-    }
 }
 
 // ---------------------------------------------------------------------------------------

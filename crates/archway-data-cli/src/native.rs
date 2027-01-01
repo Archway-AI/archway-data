@@ -12,23 +12,42 @@
 //! progress and the production generation, spec and account are unchanged; otherwise it
 //! is discarded.
 //!
+//! Every run reads its source spec exactly once: the executed spec and its SHA-256 come
+//! from the same bytes, and that one digest binds the working copy, the stamp inside the
+//! promoted database and the generation recorded in the ledger. A spec edited mid-run
+//! never changes what the run records.
+//!
+//! Tokens bind working copies to production's complete on-disk state: the main file's
+//! identity plus its `.wal` (presence, length, SHA-256), so a commit that lands only in
+//! production's WAL invalidates a stale copy instead of being replaced by it.
+//!
 //! Before any rename, committed frames of production's own WAL are merged into its file
 //! with `FORCE CHECKPOINT`; if that fails, promotion aborts with production intact. No
-//! WAL is ever set aside, renamed or deleted.
+//! WAL is ever set aside, renamed or deleted. Syncs and backfills then promote the same
+//! way: a durable `<stem>.promote-intent.json` (staged digest, connector, account, spec,
+//! verification) is written and fsynced, the stage is renamed over production and the
+//! directory fsynced, the generation is recorded in the ledger, and only then are the
+//! intent and the run's token removed. A run (sync, backfill) or standalone `publish`
+//! that finds an intent whose digest is production's records that generation first; an
+//! intent production does not match (a crash before the rename) is dropped.
 //!
 //! A backfill run accumulates every completed chunk (and sub-day interval) in one durable
-//! `<stem>.backfill.duckdb`, bound by `<stem>.backfill.json` to the production generation
-//! it was seeded from, the spec and the account. Each unit loads into a scratch copy of
-//! it and is committed into it only when clean. Production is replaced once, when a run
-//! ends without a failed chunk; a failed run leaves production byte-for-byte untouched
-//! and the next run resumes from the staging database. If the staging database goes
-//! stale, the chunks it alone held are returned to `pending`.
+//! `<stem>.backfill.duckdb`, bound by `<stem>.backfill.json` to the production state it
+//! was seeded from, the spec and the account. Each unit loads into a scratch copy of it
+//! and is committed into it only when clean. Production is replaced once, when a run
+//! finishes the whole planned range: no failed chunk, no pending chunk, gap-free coverage
+//! and promoted cursors. A bounded, yielded, gapped or failed run leaves production
+//! byte-for-byte untouched and the next run resumes from the staging database. If the
+//! staging database goes stale, the chunks it alone held are returned to `pending`.
 //!
 //! When production was written for another account (by its own `meta:account_id` stamp,
-//! or the ledger's record for an unstamped file), syncs and backfills start from an empty
-//! database that keeps only the erasure registry: no previous-account row, live or held
-//! cursor, worklist or resume state survives. The stamp only changes when the rebuilt
-//! generation is promoted, so an interrupted rebind is detected again on the next run.
+//! or the ledger's record for an unstamped file), syncs and backfills share one rebind
+//! path: both staging families (resume and backfill, with their tokens) not already
+//! rebuilding for the current account are discarded and every backfill chunk returns to
+//! `pending`, then the run starts from an empty database that keeps only the erasure
+//! registry: no previous-account row, live or held cursor, worklist or resume state
+//! survives. The stamp only changes when the rebuilt generation is promoted, so an
+//! interrupted rebind is detected (and invalidated) again on the next run.
 //!
 //! `sync --allow-truncated` loads into an isolated preview directory instead and never
 //! touches the production file, the ledger or any publish target.
@@ -43,7 +62,9 @@ use archway_data_core::{
     OperationLock, read_regular_file_bounded, refuse_symlink_components, resolve_lenient,
 };
 use archway_data_ledger::{BackfillBinding, SyncLedger};
-use archway_data_manifest::{ConnectorSpec, StoreManifest, connector_db_path};
+use archway_data_manifest::{
+    ConnectorKind, ConnectorSpec, StoreManifest, connector_db_path, parse_strict_json,
+};
 use archway_data_ops::NativeSpec;
 use archway_data_rest::{
     BackfillInterval, ExecutionOptions, LoadOutcome, RestSourceExecutor, RestSourceSpec,
@@ -53,7 +74,8 @@ use sha2::{Digest, Sha256};
 use tokio::runtime::Handle;
 
 pub(crate) use crate::generation::{
-    Provenance, file_sha256, fingerprint, has_wal, inherited_provenance, record_generation,
+    Provenance, file_sha256, fingerprint, has_wal, inherited_provenance_bound, record_generation,
+    state_fingerprint,
 };
 
 pub(crate) struct NativeLoad {
@@ -89,12 +111,75 @@ pub(crate) fn spec_sha256(connector: &ConnectorSpec) -> Result<String, String> {
     Ok(format!("{:x}", Sha256::digest(&bytes)))
 }
 
-/// The binding backfill chunk completions are recorded under.
+/// The binding backfill chunk completions are recorded under, from the spec file as it is
+/// now (for planning; a run binds to [`LoadedRest::binding`]).
 pub(crate) fn backfill_binding(connector: &ConnectorSpec) -> Result<BackfillBinding, String> {
     Ok(BackfillBinding {
         spec_sha256: spec_sha256(connector)?,
         account_id: connector.account_id.clone(),
     })
+}
+
+/// Read a native connector's source spec once and parse it from exactly those bytes,
+/// returning the spec with their SHA-256: the one immutable `(spec, spec_sha256)` a run
+/// executes, stamps and records. Validation matches `NativeSpec::load`; a diagnostic
+/// never echoes spec contents.
+fn load_source(connector: &ConnectorSpec) -> Result<(NativeSpec, String), String> {
+    let invalid = || format!("invalid source spec for {}", connector.name);
+    if !connector.kind.is_native() {
+        return Err("expected a native source".into());
+    }
+    let path = connector.spec_path.as_deref().ok_or_else(invalid)?;
+    refuse_symlink_components(path).map_err(|_| invalid())?;
+    let bytes = read_regular_file_bounded(path, MAX_SPEC_BYTES).map_err(|_| invalid())?;
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    let doc = parse_strict_json(text).map_err(|_| invalid())?;
+    let source = match connector.kind {
+        ConnectorKind::RestSource => {
+            let spec: RestSourceSpec = serde_json::from_value(doc).map_err(|_| invalid())?;
+            spec.validate().map_err(|_| invalid())?;
+            NativeSpec::Rest(Box::new(spec))
+        }
+        ConnectorKind::SqlSource => {
+            let spec: archway_data_sql_source::SqlSourceSpec =
+                serde_json::from_value(doc).map_err(|_| invalid())?;
+            spec.validate().map_err(|_| invalid())?;
+            if !spec.require_readonly {
+                return Err("SQL sources require read-only verification".into());
+            }
+            NativeSpec::Sql(spec)
+        }
+        _ => return Err(invalid()),
+    };
+    Ok((source, sha))
+}
+
+/// A `rest_source` spec loaded once for a backfill run, with the digest of its bytes.
+pub(crate) struct LoadedRest {
+    spec: Box<RestSourceSpec>,
+    sha256: String,
+}
+
+impl LoadedRest {
+    /// The binding this run's chunk completions are recorded under.
+    pub(crate) fn binding(&self, connector: &ConnectorSpec) -> BackfillBinding {
+        BackfillBinding {
+            spec_sha256: self.sha256.clone(),
+            account_id: connector.account_id.clone(),
+        }
+    }
+}
+
+/// Load a `rest_source` spec once for a backfill run and refuse one whose streams cannot
+/// be backfilled by date window.
+pub(crate) fn load_rest(connector: &ConnectorSpec) -> Result<LoadedRest, String> {
+    let (source, sha256) = load_source(connector)?;
+    let NativeSpec::Rest(spec) = source else {
+        return Err("only rest_source connectors support date-window backfill".into());
+    };
+    RestSourceExecutor::validate_backfill_spec(&spec).map_err(|e| e.to_string())?;
+    Ok(LoadedRest { spec, sha256 })
 }
 
 fn sibling(path: &Path, tag: &str) -> Result<PathBuf, String> {
@@ -245,14 +330,163 @@ fn replace(from: &Path, to: &Path) -> Result<(), String> {
         .map_err(|_| "cannot flush raw directory".into())
 }
 
-/// Atomically replace `prod` with the closed, checkpointed `staged` database and return
-/// the promoted generation's SHA-256. Production's committed WAL frames are checkpointed
-/// into it first; any failure before the rename leaves production as it was.
-fn promote(staged: &Path, prod: &Path) -> Result<String, String> {
+/// What a promotion installs, recorded durably before its rename so a crash between the
+/// rename and the ledger write is reconciled instead of leaving an unrecorded generation.
+struct Intent<'a> {
+    connector: &'a str,
+    /// `sync` or `backfill`: which run's token described the stage.
+    source: &'a str,
+    run_id: &'a str,
+    provenance: &'a Provenance,
+}
+
+/// `<stem>.promote-intent.json` beside production.
+fn intent_path(prod: &Path) -> Result<PathBuf, String> {
+    let path = sibling(prod, "promote-intent")?.with_extension("json");
+    refuse_symlink_components(&path).map_err(|_| "unsafe promotion intent path")?;
+    Ok(path)
+}
+
+/// The resume checkpoint of `prod` and its token.
+fn resume_paths(prod: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let db = sibling(prod, "resume")?;
+    let token = db.with_extension("json");
+    refuse_symlink_components(&token).map_err(|_| "unsafe resume path")?;
+    Ok((db, token))
+}
+
+/// Seal the closed stage and merge production's committed WAL frames into its file;
+/// returns the stage's SHA-256. Any failure leaves production as it was.
+fn prepare_promotion(staged: &Path, prod: &Path) -> Result<String, String> {
     let sha = seal(staged)?;
     flush_production_wal(prod)?;
-    replace(staged, prod)?;
     Ok(sha)
+}
+
+/// Durably write the intent (fsynced), `rename(2)` the stage over production and fsync
+/// the directory. A failed rename removes the intent again; once the rename happened the
+/// intent stays until the generation is recorded.
+fn install(staged: &Path, prod: &Path, intent: &Intent<'_>, sha: &str) -> Result<(), String> {
+    let path = intent_path(prod)?;
+    let doc = json!({
+        "connector": intent.connector,
+        "source": intent.source,
+        "run_id": intent.run_id,
+        "sha256": sha,
+        "account_id": intent.provenance.account_id,
+        "spec_sha256": intent.provenance.spec_sha256,
+        "complete_sync_verified": intent.provenance.verified,
+    });
+    archway_data_core::atomic_write_0600(&path, doc.to_string().as_bytes())
+        .map_err(|_| "cannot write the promotion intent")?;
+    if fs::rename(staged, prod).is_err() {
+        let _ = fs::remove_file(&path);
+        return Err("cannot promote staged raw database".into());
+    }
+    File::open(prod.parent().ok_or("missing raw directory")?)
+        .and_then(|d| d.sync_all())
+        .map_err(|_| "cannot flush raw directory".into())
+}
+
+/// Record the installed generation in the ledger, then remove the run's `token` and the
+/// intent (in that order: until the ledger write succeeded, the intent is what lets a
+/// restart record it).
+fn record_promotion(
+    ledger: &SyncLedger,
+    prod: &Path,
+    intent: &Intent<'_>,
+    sha: String,
+    token: &Path,
+) -> Result<(), String> {
+    record_generation(
+        ledger,
+        intent.connector,
+        intent.run_id,
+        intent.source,
+        prod,
+        Some(sha),
+        intent.provenance,
+    )?;
+    let _ = fs::remove_file(token);
+    // A leftover intent only ever re-records this same generation.
+    let _ = fs::remove_file(intent_path(prod)?);
+    Ok(())
+}
+
+/// Atomically replace `prod` with the closed, checkpointed `staged` database behind a
+/// durable intent and return the promoted generation's SHA-256. Production's committed
+/// WAL frames are checkpointed into it first; any failure before the rename leaves
+/// production as it was.
+fn promote(staged: &Path, prod: &Path, intent: &Intent<'_>) -> Result<String, String> {
+    let sha = prepare_promotion(staged, prod)?;
+    install(staged, prod, intent, &sha)?;
+    Ok(sha)
+}
+
+/// Finish a promotion a crash interrupted between its rename and its ledger write: when
+/// `prod` is exactly the digest its intent names (and carries no WAL), record that
+/// generation with the intent's provenance and drop the run's now-promoted token. An
+/// intent production does not match (a crash before the rename, or a later writer) is
+/// dropped without recording anything. Callers hold the production write lock.
+fn reconcile_promotion(ledger: &SyncLedger, connector: &str, prod: &Path) -> Result<(), String> {
+    let path = intent_path(prod)?;
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("cannot inspect the promotion intent".into()),
+        Ok(_) => {}
+    }
+    if let Some(doc) = read_token(&path) {
+        let text = |key: &str| doc.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let token = match text("source").as_deref() {
+            Some("sync") => Some(resume_paths(prod)?.1),
+            Some("backfill") => Some(backfill_paths(prod)?.1),
+            _ => None,
+        };
+        if let (Some(token), Some(sha)) = (token, text("sha256"))
+            && text("connector").as_deref() == Some(connector)
+            && fingerprint(prod)?.is_some()
+            && !has_wal(prod)
+            && file_sha256(prod)? == sha
+        {
+            let provenance = Provenance {
+                verified: doc.get("complete_sync_verified").and_then(|v| v.as_bool()) == Some(true),
+                account_id: text("account_id"),
+                spec_sha256: text("spec_sha256"),
+            };
+            let source = text("source").unwrap_or_default();
+            let run_id = text("run_id").unwrap_or_else(|| "reconciled".into());
+            let intent = Intent {
+                connector,
+                source: &source,
+                run_id: &run_id,
+                provenance: &provenance,
+            };
+            return record_promotion(ledger, prod, &intent, sha, &token);
+        }
+    }
+    fs::remove_file(&path).map_err(|_| "cannot clear the promotion intent".into())
+}
+
+/// Reconcile an interrupted promotion of `connector`'s raw database `prod` before a
+/// standalone `publish` verifies its generation. Touches nothing (no ledger write, no
+/// lock) unless an intent is present.
+pub(crate) fn reconcile_pending_promotion(
+    manifest: &StoreManifest,
+    connector: &ConnectorSpec,
+    prod: &Path,
+    lock_timeout: Duration,
+) -> Result<(), String> {
+    if connector.kind != ConnectorKind::RestSource
+        || fs::symlink_metadata(intent_path(prod)?).is_err()
+    {
+        return Ok(());
+    }
+    refuse_symlink_components(prod).map_err(|_| "unsafe raw database path")?;
+    let ledger =
+        SyncLedger::open(&manifest.state_root).map_err(|e| format!("ledger error: {e}"))?;
+    let _lock = OperationLock::acquire_exclusive(prod, lock_timeout)
+        .map_err(|_| "cannot lock raw DuckDB for writing")?;
+    reconcile_promotion(&ledger, &connector.name, prod)
 }
 
 /// `_archway_rest_state` provenance keys a `rest_source` database records about itself.
@@ -294,6 +528,66 @@ fn account_changed(
     Ok(recorded.is_some_and(|account| account != connector.account_id))
 }
 
+/// The one account-rebind path of syncs and backfills. When production belongs to another
+/// account than `connector`'s, discard every staging copy that is not already rebuilding
+/// for the current account (the resume checkpoint and the backfill staging database, each
+/// with its token) and return every backfill chunk to `pending` (the ledger first), so no
+/// completion recorded against the previous production survives the switch. Production's
+/// stamp changes only when the rebuilt generation is promoted, so a crash anywhere before
+/// that re-detects the rebind and repeats this idempotently. Returns whether production
+/// belongs to another account (the run must start from a fresh database).
+fn rebind_account(
+    ledger: &SyncLedger,
+    connector: &ConnectorSpec,
+    prod: &Path,
+) -> Result<bool, String> {
+    if !account_changed(ledger, connector, prod)? {
+        return Ok(false);
+    }
+    let base = state_fingerprint(prod)?;
+    // A copy seeded fresh for this account from this very production state.
+    let rebuilding = |token: &Path| {
+        read_token(token).is_some_and(|t| {
+            t.get("fresh") == Some(&json!(true))
+                && t.get("account_id") == Some(&json!(connector.account_id))
+                && t.get("base_fingerprint") == Some(&json!(base))
+        })
+    };
+    let (resume_db, resume_token) = resume_paths(prod)?;
+    if !rebuilding(&resume_token) {
+        let _ = fs::remove_file(&resume_token);
+        remove_db(&resume_db);
+    }
+    let (staged, token) = backfill_paths(prod)?;
+    if !rebuilding(&token) {
+        ledger
+            .reset_backfill_chunks(&connector.name, "primary", None)
+            .map_err(|e| format!("cannot reset backfill chunks: {e}"))?;
+        let _ = fs::remove_file(&token);
+        remove_db(&staged);
+    }
+    Ok(true)
+}
+
+/// Whether `connector`'s production raw database belongs to another account, so its
+/// backfill history must be rebuilt (the next sync or backfill runs [`rebind_account`]).
+/// Read-only, under a shared lock.
+pub(crate) fn rebind_pending(
+    manifest: &StoreManifest,
+    connector: &ConnectorSpec,
+    ledger: &SyncLedger,
+    lock_timeout: Duration,
+) -> Result<bool, String> {
+    let prod = connector_db_path(manifest, connector).map_err(|e| e.to_string())?;
+    refuse_symlink_components(&prod).map_err(|_| "unsafe raw database path")?;
+    if fingerprint(&prod)?.is_none() {
+        return Ok(false);
+    }
+    let _lock = OperationLock::acquire_shared_readonly(&prod, lock_timeout)
+        .map_err(|_| "cannot lock raw DuckDB for reading")?;
+    account_changed(ledger, connector, &prod)
+}
+
 /// The webhook secret (`SHOPIFY_WEBHOOK_SECRET`) that keyed legacy erasure receipts.
 const LEGACY_ERASURE_SECRET_ENV: &str = "SHOPIFY_WEBHOOK_SECRET";
 
@@ -322,16 +616,16 @@ struct Prepared {
 fn prepare_rest(
     connector: &ConnectorSpec,
     env: &HashMap<String, String>,
+    spec: Box<RestSourceSpec>,
 ) -> Result<Prepared, String> {
-    let source = NativeSpec::load(connector)
-        .map_err(|e| e.to_string())?
-        .ok_or("expected a native source")?;
+    let source = NativeSpec::Rest(spec);
     check_credentials(&source, connector, env)?;
+    let scoped = source.scoped_env(env);
     let NativeSpec::Rest(spec) = source else {
-        return Err("only rest_source connectors support date-window backfill".into());
+        unreachable!("constructed as a rest_source above")
     };
     Ok(Prepared {
-        scoped: NativeSpec::Rest(spec.clone()).scoped_env(env),
+        scoped,
         options: rest_options(env)?,
         spec,
     })
@@ -353,15 +647,6 @@ fn check_credentials(
     Ok(())
 }
 
-/// The provenance of a complete sync of `connector`.
-fn complete_sync(connector: &ConnectorSpec) -> Result<Provenance, String> {
-    Ok(Provenance {
-        verified: true,
-        account_id: Some(connector.account_id.clone()),
-        spec_sha256: Some(spec_sha256(connector)?),
-    })
-}
-
 /// The pre-promotion gate of a complete load: evaluates the closed working copy and
 /// refuses promotion with a reason (e.g. a frozen schema violation).
 pub(crate) type Gate<'g> = &'g mut dyn FnMut(&Path) -> Result<(), String>;
@@ -380,9 +665,8 @@ pub(crate) fn sync(
     target: Target<'_>,
     gate: Gate<'_>,
 ) -> Result<NativeLoad, String> {
-    let source = NativeSpec::load(connector)
-        .map_err(|e| e.to_string())?
-        .ok_or("expected a native source")?;
+    // The one read of the spec this run executes, stamps and records.
+    let (source, spec_sha) = load_source(connector)?;
     check_credentials(&source, connector, env)?;
     let prod = connector_db_path(manifest, connector).map_err(|e| e.to_string())?;
     if let Target::Preview(root) = target {
@@ -398,12 +682,13 @@ pub(crate) fn sync(
         NativeSpec::Sql(spec) => return sync_sql(connector, env, handle, &spec, &prod),
     };
     clean_orphans(&prod)?;
+    reconcile_promotion(ledger, &connector.name, &prod)?;
     let scoped = NativeSpec::Rest(spec.clone()).scoped_env(env);
     let options = rest_options(env)?;
     // Another account's production generation is never the base of this one.
-    let rebind = account_changed(ledger, connector, &prod)?;
-    let resume = Resume::new(&prod, connector)?;
-    let work = resume.open(&prod, rebind)?;
+    let rebind = rebind_account(ledger, connector, &prod)?;
+    let resume = Resume::new(&prod, connector, &spec_sha, rebind)?;
+    let work = resume.open(&prod)?;
     let result = handle.block_on(RestSourceExecutor::sync(
         &spec,
         &scoped,
@@ -441,7 +726,7 @@ pub(crate) fn sync(
         resume.settle(&connector.dataset_name, parent_truncated);
         return Ok(load);
     }
-    if let Err(e) = stamp(&work, connector, &resume.spec) {
+    if let Err(e) = stamp(&work, connector, &spec_sha) {
         resume.discard();
         return Err(e);
     }
@@ -451,23 +736,26 @@ pub(crate) fn sync(
         load.blocked = Some(reason);
         return Ok(load);
     }
-    let sha = match promote(&work, &prod) {
+    let provenance = Provenance {
+        verified: true,
+        account_id: Some(connector.account_id.clone()),
+        spec_sha256: Some(spec_sha),
+    };
+    let intent = Intent {
+        connector: &connector.name,
+        source: "sync",
+        run_id,
+        provenance: &provenance,
+    };
+    let sha = match promote(&work, &prod, &intent) {
         Ok(sha) => sha,
         Err(e) => {
             resume.discard();
             return Err(e);
         }
     };
+    record_promotion(ledger, &prod, &intent, sha, &resume.meta)?;
     resume.discard();
-    record_generation(
-        ledger,
-        &connector.name,
-        run_id,
-        "sync",
-        &prod,
-        Some(sha),
-        &complete_sync(connector)?,
-    )?;
     Ok(load)
 }
 
@@ -638,30 +926,37 @@ fn preview(
 struct Resume {
     db: PathBuf,
     meta: PathBuf,
+    /// Production's complete state (file and WAL) the copy was taken from.
     base: Option<String>,
     spec: String,
     account: String,
     dataset: String,
+    /// Seeded empty (erasure registry only) because production belongs to another account.
+    fresh: bool,
 }
 
 impl Resume {
-    fn new(prod: &Path, connector: &ConnectorSpec) -> Result<Self, String> {
-        let mut resume = Self::bound(prod, spec_sha256(connector)?, connector.account_id.clone())?;
+    fn new(
+        prod: &Path,
+        connector: &ConnectorSpec,
+        spec: &str,
+        fresh: bool,
+    ) -> Result<Self, String> {
+        let mut resume = Self::bound(prod, spec.to_owned(), connector.account_id.clone(), fresh)?;
         resume.dataset.clone_from(&connector.dataset_name);
         Ok(resume)
     }
 
-    fn bound(prod: &Path, spec: String, account: String) -> Result<Self, String> {
-        let db = sibling(prod, "resume")?;
-        let meta = db.with_extension("json");
-        refuse_symlink_components(&meta).map_err(|_| "unsafe resume path")?;
+    fn bound(prod: &Path, spec: String, account: String, fresh: bool) -> Result<Self, String> {
+        let (db, meta) = resume_paths(prod)?;
         Ok(Self {
             db,
             meta,
-            base: fingerprint(prod)?,
+            base: state_fingerprint(prod)?,
             spec,
             account,
             dataset: "source".into(),
+            fresh,
         })
     }
 
@@ -670,15 +965,16 @@ impl Resume {
             "base_fingerprint": self.base,
             "spec_sha256": self.spec,
             "account_id": self.account,
+            "fresh": self.fresh,
         })
     }
 
     /// The working copy to extract into: the still-valid checkpoint, or a fresh copy of
-    /// production (a stale checkpoint, from another generation, spec or account, is
-    /// deleted). With `fresh` (production belongs to another account) the copy is an
+    /// production (a stale checkpoint, from another production state, spec or account, is
+    /// deleted). When `fresh` (production belongs to another account) the copy is an
     /// empty database keeping only production's erasure registry. The token is written
     /// before extraction starts, so a crash mid-run leaves a resumable pair.
-    fn open(&self, prod: &Path, fresh: bool) -> Result<PathBuf, String> {
+    fn open(&self, prod: &Path) -> Result<PathBuf, String> {
         let valid = read_regular_file_bounded(&self.meta, 4096)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -688,7 +984,7 @@ impl Resume {
             return Ok(self.db.clone());
         }
         self.discard();
-        if fresh {
+        if self.fresh {
             seed_fresh(prod, &self.db, &self.dataset)?;
         } else {
             copy_db(prod, &self.db)?;
@@ -753,10 +1049,11 @@ pub(crate) fn has_pending_backfill(manifest: &StoreManifest, connector: &Connect
 /// whole chunk, or one sub-day interval of a bisected day) loads into a scratch copy of
 /// it (`<stem>.staging.<run_id>.duckdb`) and is committed into it only when the unit
 /// completed cleanly; a failed or truncated unit is discarded. Production is replaced
-/// once, by [`Self::finish`], when a run ends without a failed chunk.
+/// once, by [`Self::finish`], which the caller invokes only when the whole planned range
+/// is complete (no failed or pending chunk, gap-free coverage, promoted cursors).
 ///
-/// The token (`<stem>.backfill.json`) binds the staging database to the production
-/// generation it was seeded from, the spec and the account, and lists the chunks whose
+/// The token (`<stem>.backfill.json`) binds the staging database to the production state
+/// (file and WAL) it was seeded from, the spec and the account, and lists the chunks whose
 /// rows exist only there. A later run reuses it while the binding holds. Otherwise those
 /// chunks go back to `pending` in the ledger before the staging database is discarded and
 /// reseeded: from production, or from an empty database when production belongs to
@@ -772,6 +1069,8 @@ pub(crate) struct BackfillStage {
     account: String,
     spec: String,
     base: Option<String>,
+    /// Seeded empty (erasure registry only) because production belongs to another account.
+    fresh: bool,
     /// Chunks completed only in the staging database.
     chunks: Vec<i64>,
     /// The staging database differs from production and must be promoted.
@@ -787,9 +1086,11 @@ fn read_token(path: &Path) -> Option<serde_json::Value> {
 }
 
 impl BackfillStage {
-    /// Lock production and open (reuse or reseed) the staging database. `rebound` means
-    /// this run invalidated chunks of another spec or account in the ledger, so held
-    /// backfill cursors inherited from production are stale too.
+    /// Lock production and open (reuse or reseed) the staging database for a run of the
+    /// spec `loaded` (read once by the caller). `rebound` means this run invalidated
+    /// chunks of another spec or account in the ledger, so held backfill cursors inherited
+    /// from production are stale too.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         manifest: &StoreManifest,
         connector: &ConnectorSpec,
@@ -798,53 +1099,28 @@ impl BackfillStage {
         run_id: &str,
         ledger: &SyncLedger,
         rebound: bool,
+        loaded: LoadedRest,
     ) -> Result<Self, String> {
-        let prepared = prepare_rest(connector, env)?;
+        let LoadedRest { spec, sha256 } = loaded;
+        let prepared = prepare_rest(connector, env, spec)?;
         let prod = connector_db_path(manifest, connector).map_err(|e| e.to_string())?;
         private_parent(&prod)?;
         let lock = OperationLock::acquire_exclusive(&prod, lock_timeout)
             .map_err(|_| "cannot lock raw DuckDB for writing")?;
         clean_orphans(&prod)?;
+        // A promotion renamed over production but stopped before recording it: record it.
+        reconcile_promotion(ledger, &connector.name, &prod)?;
+        // After an account change nothing of production (or of the ledger's chunks) counts.
+        let fresh = rebind_account(ledger, connector, &prod)?;
         let (staged, token) = backfill_paths(&prod)?;
         let scratch = sibling(&prod, &format!("staging.{run_id}"))?;
-        let spec = spec_sha256(connector)?;
+        let spec = sha256;
         let account = connector.account_id.clone();
-        let mut doc = read_token(&token);
-        // A promotion renamed the staging database over production but stopped before
-        // recording it: record it now.
-        if let Some(done) = doc.as_ref().and_then(|d| d.get("promoting"))
-            && let Some(sha) = done.get("sha256").and_then(|v| v.as_str())
-            && fs::symlink_metadata(&staged).is_err()
-            && fingerprint(&prod)?.is_some()
-            && !has_wal(&prod)
-            && file_sha256(&prod)? == sha
-        {
-            let str_of = |key: &str| {
-                doc.as_ref()
-                    .and_then(|d| d.get(key))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-            };
-            let provenance = Provenance {
-                verified: done.get("verified").and_then(|v| v.as_bool()) == Some(true),
-                account_id: str_of("account_id"),
-                spec_sha256: str_of("spec_sha256"),
-            };
-            record_generation(
-                ledger,
-                &connector.name,
-                run_id,
-                "backfill",
-                &prod,
-                Some(sha.to_owned()),
-                &provenance,
-            )?;
-            fs::remove_file(&token).map_err(|_| "cannot clear the backfill staging token")?;
-            doc = None;
-        }
-        let base = fingerprint(&prod)?;
-        let mut provenance = inherited_provenance(ledger, &connector.name, &prod, Some(&account))?;
-        provenance.spec_sha256 = Some(spec.clone());
+        let doc = read_token(&token);
+        let base = state_fingerprint(&prod)?;
+        // Verified only when production is a complete sync of this account *and* spec.
+        let provenance =
+            inherited_provenance_bound(ledger, &connector.name, &prod, &account, &spec)?;
         let listed: Vec<i64> = doc
             .as_ref()
             .and_then(|d| d.get("chunks"))
@@ -855,6 +1131,7 @@ impl BackfillStage {
             d.get("base_fingerprint") == Some(&json!(base))
                 && d.get("spec_sha256") == Some(&json!(spec))
                 && d.get("account_id") == Some(&json!(account))
+                && d.get("fresh").and_then(|v| v.as_bool()).unwrap_or(false) == fresh
         }) && fs::symlink_metadata(&staged).is_ok_and(|m| m.file_type().is_file());
         let mut stage = Self {
             prod,
@@ -867,6 +1144,7 @@ impl BackfillStage {
             account,
             spec,
             base,
+            fresh,
             chunks: Vec::new(),
             dirty: false,
             provenance,
@@ -884,7 +1162,6 @@ impl BackfillStage {
         }
         // Stale or missing. Chunks only the discarded database held are reloaded; after
         // an account change nothing of production counts, so every chunk is.
-        let fresh = account_changed(ledger, connector, &stage.prod)?;
         let reset = if fresh { None } else { Some(listed.as_slice()) };
         if reset.is_none_or(|ids| !ids.is_empty()) {
             ledger
@@ -915,18 +1192,18 @@ impl BackfillStage {
                 stage.dirty = true;
             }
         }
-        stage.write_token(None)?;
+        stage.write_token()?;
         Ok(stage)
     }
 
-    fn write_token(&self, promoting: Option<(&str, bool)>) -> Result<(), String> {
+    fn write_token(&self) -> Result<(), String> {
         let doc = json!({
             "base_fingerprint": self.base,
             "spec_sha256": self.spec,
             "account_id": self.account,
+            "fresh": self.fresh,
             "chunks": self.chunks,
             "dirty": self.dirty,
-            "promoting": promoting.map(|(sha, verified)| json!({"sha256": sha, "verified": verified})),
         });
         archway_data_core::atomic_write_0600(&self.token, doc.to_string().as_bytes())
             .map_err(|_| "cannot write the backfill staging token".into())
@@ -990,7 +1267,7 @@ impl BackfillStage {
         {
             self.chunks.push(id);
         }
-        self.write_token(None)
+        self.write_token()
     }
 
     /// Whether the staging database holds backfill cursors awaiting promotion.
@@ -1023,11 +1300,12 @@ impl BackfillStage {
         Ok(promoted)
     }
 
-    /// End of a run without a failed chunk: stamp the account and spec, let `gate`
-    /// (the schema policy) judge the staging database, then promote it over production
-    /// and record the generation, verified only if the generation it was seeded from was.
-    /// Returns the gate's refusal, if any (production untouched, staging kept). A run
-    /// that changed nothing drops the staging copy and leaves production as is.
+    /// End of a run that completed the whole planned range: stamp the account and spec,
+    /// let `gate` (the schema policy) judge the staging database, then promote it over
+    /// production behind a durable intent and record the generation, verified only if the
+    /// generation it was seeded from is a complete sync of this account and spec. Returns
+    /// the gate's refusal, if any (production untouched, staging kept). A run that changed
+    /// nothing drops the staging copy and leaves production as is.
     pub(crate) fn finish(
         &mut self,
         ledger: &SyncLedger,
@@ -1047,23 +1325,19 @@ impl BackfillStage {
         if let Err(reason) = gate(&self.staged) {
             return Ok(Some(reason));
         }
-        let sha = seal(&self.staged)?;
-        flush_production_wal(&self.prod)?;
-        // The checkpoint may have changed production's identity: rebind the token so a
-        // crash before the rename still resumes from this staging database.
-        self.base = fingerprint(&self.prod)?;
-        self.write_token(Some((&sha, self.provenance.verified)))?;
-        replace(&self.staged, &self.prod)?;
-        record_generation(
-            ledger,
-            &self.connector,
+        let sha = prepare_promotion(&self.staged, &self.prod)?;
+        // The checkpoint may have changed production's state: rebind the token so a crash
+        // before the rename still resumes from this staging database.
+        self.base = state_fingerprint(&self.prod)?;
+        self.write_token()?;
+        let intent = Intent {
+            connector: &self.connector,
+            source: "backfill",
             run_id,
-            "backfill",
-            &self.prod,
-            Some(sha),
-            &self.provenance,
-        )?;
-        let _ = fs::remove_file(&self.token);
+            provenance: &self.provenance,
+        };
+        install(&self.staged, &self.prod, &intent, &sha)?;
+        record_promotion(ledger, &self.prod, &intent, sha, &self.token)?;
         self.chunks.clear();
         self.dirty = false;
         Ok(None)
@@ -1116,7 +1390,16 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
-    use crate::generation::{GenerationCheck, check_generation};
+    use crate::generation::{GenerationCheck, check_generation, inherited_provenance};
+
+    fn intent(provenance: &Provenance) -> Intent<'_> {
+        Intent {
+            connector: "shop",
+            source: "sync",
+            run_id: "run",
+            provenance,
+        }
+    }
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -1202,7 +1485,12 @@ mod tests {
         // A stage that cannot be promoted (uncheckpointed) aborts before production.
         let staged = dir.join("raw.staging.x.duckdb");
         uncheckpointed(&staged, &[7]);
-        assert!(promote(&staged, &prod).is_err());
+        let provenance = Provenance::default();
+        assert!(promote(&staged, &prod, &intent(&provenance)).is_err());
+        assert!(
+            !intent_path(&prod).unwrap().exists(),
+            "no intent before a rename"
+        );
         assert_eq!(fs::read(&prod).unwrap(), db_bytes);
         assert_eq!(fs::read(wal(&prod)).unwrap(), wal_bytes);
         remove_db(&staged);
@@ -1225,8 +1513,11 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        let sha = promote(&stage, &prod).unwrap();
+        let sha = promote(&stage, &prod, &intent(&provenance)).unwrap();
         assert_eq!(sha, file_sha256(&prod).unwrap());
+        // The intent outlives the rename until the generation is recorded.
+        let written = read_token(&intent_path(&prod).unwrap()).unwrap();
+        assert_eq!(written["sha256"], json!(sha));
         assert!(!wal(&prod).exists());
         assert!(!stage.exists());
         assert_eq!(ids(&prod), [1, 2, 3]);
@@ -1255,8 +1546,10 @@ mod tests {
         conn.execute_batch("CREATE TABLE t AS SELECT 2 AS id")
             .unwrap();
         drop(conn);
-        assert!(promote(&stage, &prod).is_err());
+        let provenance = Provenance::default();
+        assert!(promote(&stage, &prod, &intent(&provenance)).is_err());
         assert!(stage.exists(), "the stage was never renamed");
+        assert!(!intent_path(&prod).unwrap().exists());
         assert_eq!(fs::read(wal(&prod)).unwrap(), before.1);
     }
 
@@ -1266,34 +1559,46 @@ mod tests {
         let dir = fs::canonicalize(dir.path()).unwrap();
         let prod = dir.join("raw.duckdb");
         fs::write(&prod, b"generation").unwrap();
-        let resume = |account: &str| Resume::bound(&prod, "spec".into(), account.into()).unwrap();
-        let work = resume("a").open(&prod, false).unwrap();
+        let resume =
+            |account: &str| Resume::bound(&prod, "spec".into(), account.into(), false).unwrap();
+        let work = resume("a").open(&prod).unwrap();
         assert_eq!(mode(&work), 0o600);
         // Progress committed into the working copy (or a crash) leaves it in place.
         fs::write(&work, b"generation+progress").unwrap();
         assert_eq!(
-            fs::read(resume("a").open(&prod, false).unwrap()).unwrap(),
+            fs::read(resume("a").open(&prod).unwrap()).unwrap(),
             b"generation+progress"
         );
         // Another account never inherits it: a fresh copy of production.
         assert_eq!(
-            fs::read(resume("b").open(&prod, false).unwrap()).unwrap(),
+            fs::read(resume("b").open(&prod).unwrap()).unwrap(),
             b"generation"
         );
         fs::write(&work, b"generation+b").unwrap();
         // Nor does another spec.
-        let other = Resume::bound(&prod, "spec2".into(), "b".into()).unwrap();
-        assert_eq!(
-            fs::read(other.open(&prod, false).unwrap()).unwrap(),
-            b"generation"
-        );
+        let other = Resume::bound(&prod, "spec2".into(), "b".into(), false).unwrap();
+        assert_eq!(fs::read(other.open(&prod).unwrap()).unwrap(), b"generation");
         // Nor a changed production generation.
-        let spec2 = || Resume::bound(&prod, "spec2".into(), "b".into()).unwrap();
+        let spec2 = || Resume::bound(&prod, "spec2".into(), "b".into(), false).unwrap();
         fs::write(&work, b"generation+c").unwrap();
         fs::write(&prod, b"generation-2").unwrap();
         assert_eq!(
-            fs::read(spec2().open(&prod, false).unwrap()).unwrap(),
+            fs::read(spec2().open(&prod).unwrap()).unwrap(),
             b"generation-2"
+        );
+        // Nor a commit that changed only production's WAL.
+        fs::write(&work, b"generation+d").unwrap();
+        fs::write(wal(&prod), b"committed frame").unwrap();
+        assert_eq!(
+            fs::read(spec2().open(&prod).unwrap()).unwrap(),
+            b"generation-2"
+        );
+        assert_eq!(fs::read(wal(&work)).unwrap(), b"committed frame");
+        fs::write(&work, b"generation+e").unwrap();
+        fs::write(wal(&prod), b"committed frame 2").unwrap();
+        assert_ne!(
+            fs::read(spec2().open(&prod).unwrap()).unwrap(),
+            b"generation+e"
         );
         spec2().discard();
         assert!(!work.exists());

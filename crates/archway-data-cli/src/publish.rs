@@ -267,6 +267,9 @@ fn copy_snapshot(source: &Path, to: &Path) -> Result<(), CliError> {
 /// WAL, copies the main file into a private snapshot and digests those exact bytes. The
 /// snapshot (not `source`) is what the destination publishes, so a missing lock sidecar
 /// or a writer racing the publish cannot substitute other bytes.
+///
+/// A promotion a crash interrupted after its rename (its durable intent still beside the
+/// raw database) is reconciled into the ledger first, so its verification is not lost.
 fn verify_generation(
     manifest: &StoreManifest,
     connector: &ConnectorSpec,
@@ -275,6 +278,13 @@ fn verify_generation(
     if connector.kind != ConnectorKind::RestSource {
         return Ok(Ok(None));
     }
+    crate::native::reconcile_pending_promotion(
+        manifest,
+        connector,
+        &source_paths(manifest, connector).0,
+        std::time::Duration::from_secs(120),
+    )
+    .map_err(CliError::failure)?;
     let ledger = archway_data_ledger::SyncLedger::open_read_only(&manifest.state_root)
         .map_err(|e| CliError::failure(format!("ledger error: {e}")))?;
     let spec = crate::native::spec_sha256(connector).map_err(CliError::failure)?;

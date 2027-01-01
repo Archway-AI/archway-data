@@ -1395,7 +1395,8 @@ impl<'a> Orchestrator<'a> {
     }
 
     /// Connectors the daemon should advance after live syncs: backfill enabled and not
-    /// complete (never seeded, chunks outstanding, or a `rest_source` whose held backfill
+    /// complete (never seeded, chunks outstanding, staged chunks awaiting promotion, a
+    /// `rest_source` whose production belongs to another account, or whose held backfill
     /// cursors were never promoted), and not currently due for a sync.
     pub fn backfill_candidates(&self) -> Result<Vec<String>, CliError> {
         let now = Utc::now();
@@ -1424,9 +1425,19 @@ impl<'a> Orchestrator<'a> {
                     continue;
                 }
             }
-            // A failed or interrupted run left completed chunks awaiting promotion.
+            // A failed, bounded or interrupted run left completed chunks awaiting
+            // promotion, or production belongs to another account, so this account's
+            // history must be reloaded whatever its old chunks say.
             if c.kind == ConnectorKind::RestSource
-                && crate::native::has_pending_backfill(self.manifest, c)
+                && (crate::native::has_pending_backfill(self.manifest, c)
+                    || crate::native::rebind_pending(
+                        self.manifest,
+                        c,
+                        &self.ledger,
+                        DB_WRITE_LOCK_TIMEOUT,
+                    )
+                    // Unreadable state: let the backfill run itself report the error.
+                    .unwrap_or(true))
             {
                 out.push(c.name.clone());
                 continue;
