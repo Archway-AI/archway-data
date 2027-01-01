@@ -1,4 +1,4 @@
-//! The seven governed agent tools of `archway.agent-surface.v1`.
+//! The eleven governed agent tools of `archway.agent-surface.v1`.
 //!
 //! Every tool resolves its files from the pinned manifest only. Read-only tools open the
 //! ledger with [`SyncLedger::open_read_only`] and never create or modify a file. Every
@@ -13,12 +13,17 @@ use archway_data_core::{
     read_regular_file_bounded, refuse_symlink, refuse_symlink_components, scrub_json,
     secret_variants,
 };
+use archway_data_engine::{EngineError, run_reconcile};
 use archway_data_ledger::{
     ConnectorState, LEDGER_FILENAME, SyncLedger, parse_iso_utc, plan_backfill_chunks,
 };
 use archway_data_manifest::{ConnectorSpec, ScheduleSpec, StoreManifest, load_manifest};
 use archway_data_ops::{
-    HealthOptions, collect_secret_values, healthcheck, scaffold_new_source_with,
+    HealthOptions, collect_secret_values, healthcheck, run_doctor, scaffold_new_source_with,
+};
+use archway_data_rest::{
+    builtin_pack, builtin_pack_names, list_bundles, list_erd_packs, resolve_bundle,
+    scaffold_rest_source,
 };
 use chrono::{NaiveDate, Utc};
 use serde_json::{Map, Value, json};
@@ -55,6 +60,10 @@ pub const TOOL_NAMES: &[&str] = &[
     "data_plan",
     "data_reconcile_summary",
     "data_query_analytics",
+    "data_describe_schema",
+    "data_doctor",
+    "data_list_packs",
+    "data_reconcile",
     "data_scaffold_source",
 ];
 
@@ -70,6 +79,10 @@ const MAX_NAME_LEN: usize = 128;
 
 fn connector_arg_schema() -> Value {
     json!({"type": "string", "minLength": 1, "maxLength": MAX_NAME_LEN, "description": "Optional connector name from the manifest."})
+}
+
+fn target_arg_schema() -> Value {
+    json!({"type": "string", "minLength": 1, "maxLength": MAX_NAME_LEN, "description": "\"store_snapshot\", a connector name, or \"raw:<connector>\"."})
 }
 
 /// Exact JSON Schema descriptors for `tools/list`.
@@ -111,18 +124,41 @@ pub fn descriptors(config: &McpServerConfig) -> Vec<Value> {
         }),
         json!({
             "name": "data_query_analytics",
-            "description": format!("Strictly read-only SQL analytics query. target is \"store_snapshot\" or a connector name from the manifest (never a path). sql must be exactly one SELECT that touches no files, network, settings or table functions. Returns {{columns, rows, row_count, truncated}} capped at {} rows and {} bytes.", config.max_query_rows, config.max_response_bytes),
+            "description": format!("Strictly read-only SQL query. target is \"store_snapshot\", a connector name (its analytics DuckDB when a transform has built one, else its raw DuckDB holding src_<connector>.* tables and <connector>_fivetran.* compatibility views) or \"raw:<connector>\" for the raw DuckDB explicitly; never a path. sql must be exactly one SELECT that touches no files, network, settings or table functions. Returns {{database, columns, rows, row_count, truncated}} capped at {} rows and {} bytes.", config.max_query_rows, config.max_response_bytes),
             "inputSchema": {"type": "object", "properties": {
-                "target": {"type": "string", "minLength": 1, "maxLength": MAX_NAME_LEN, "description": "\"store_snapshot\" or a connector name."},
+                "target": target_arg_schema(),
                 "sql": {"type": "string", "minLength": 1, "maxLength": query::MAX_SQL_BYTES, "description": "One read-only DuckDB SELECT statement."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": config.max_query_rows, "description": "Row cap for this query."}
             }, "required": ["target", "sql"], "additionalProperties": false}
         }),
         json!({
+            "name": "data_describe_schema",
+            "description": "Read-only catalog of one DuckDB target: every schema, base table and view (including <connector>_fivetran compatibility views) with column names, types and bounded row counts. Runs only fixed catalog SQL; never executes caller SQL.",
+            "inputSchema": {"type": "object", "properties": {"target": target_arg_schema()}, "required": ["target"], "additionalProperties": false}
+        }),
+        json!({
+            "name": "data_doctor",
+            "description": "Read-only host audit of the pinned manifest (roots, disk, ledger quick_check, locks, interpreters and credential presence, never values). Returns the scrubbed archway.doctor/1 document.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+        }),
+        json!({
+            "name": "data_list_packs",
+            "description": "List the built-in zero-Python REST packs (streams, credential env names, ERD-generated, compatibility-view support) and the named bundles. Optionally restrict to one bundle.",
+            "inputSchema": {"type": "object", "properties": {
+                "bundle": {"type": "string", "minLength": 1, "maxLength": MAX_NAME_LEN, "description": "Optional bundle name, e.g. shopify-growth."}
+            }, "additionalProperties": false}
+        }),
+        json!({
+            "name": "data_reconcile",
+            "description": "Run the manifest's configured parity checks live against read-only DuckDB (or the configured reference) and return the archway.reconcile-receipt/1 document. Never records results in the ledger and never writes files.",
+            "inputSchema": {"type": "object", "properties": {"connector": connector_arg_schema()}, "additionalProperties": false}
+        }),
+        json!({
             "name": "data_scaffold_source",
-            "description": "Draft-only: generate a dlt_source starter kit (source.py, test_source.py, manifest-snippet.json) under the configured scaffold root. Disabled unless allow_scaffold_root is configured. Never edits the live manifest.",
+            "description": "Draft-only: generate a connector starter kit under the configured scaffold root. template \"rest\" (default) writes a zero-Python native REST source (source.rest.json, fixtures, manifest-snippet.json, README.md); a built-in pack name (e.g. \"shopify\", \"stripe\") writes that pack renamed; \"dlt\" writes the legacy Python dlt_source kit. Disabled unless allow_scaffold_root is configured. Never edits the live manifest.",
             "inputSchema": {"type": "object", "properties": {
                 "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{1,48}$", "description": "snake_case connector name."},
+                "template": {"type": "string", "minLength": 1, "maxLength": MAX_NAME_LEN, "description": "\"rest\" (default), \"dlt\", or a built-in pack name from data_list_packs."},
                 "force": {"type": "boolean", "description": "Overwrite the generated files in an existing draft directory."}
             }, "required": ["name"], "additionalProperties": false}
         }),
@@ -211,18 +247,8 @@ pub fn call_tool(
         return None;
     }
     let manifest = load_manifest(&config.manifest_path);
-    let mut secrets: Vec<String> = config
-        .secret_values
-        .iter()
-        .filter(|s| !s.is_empty())
-        .flat_map(|s| secret_variants(s))
-        .collect();
-    if let Ok(m) = &manifest {
-        let env: HashMap<String, String> = std::env::vars().collect();
-        secrets.extend(collect_secret_values(m, &env));
-    }
-    secrets.sort();
-    secrets.dedup();
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let secrets = secret_set(config, manifest.as_ref().ok(), &env);
     let pinned = || {
         manifest.as_ref().map_err(|e| {
             ToolError::new(
@@ -245,10 +271,37 @@ pub fn call_tool(
         "data_query_analytics" => {
             pinned().and_then(|m| query::data_query_analytics(config, m, &budget, arguments))
         }
-        "data_scaffold_source" => data_scaffold_source(config, arguments),
+        "data_describe_schema" => {
+            pinned().and_then(|m| data_describe_schema(m, &budget, arguments))
+        }
+        "data_doctor" => pinned().and_then(|m| data_doctor(m, &env, arguments)),
+        "data_list_packs" => data_list_packs(arguments),
+        "data_reconcile" => pinned().and_then(|m| data_reconcile(m, &env, arguments)),
+        "data_scaffold_source" => data_scaffold_source(config, &budget, arguments),
         _ => return None,
     };
     Some(finish(&budget, name, result))
+}
+
+/// Every literal secret scrubbed from results: configured extras plus the values of the
+/// manifest's credential environment variables, with their encoded variants.
+pub(crate) fn secret_set(
+    config: &McpServerConfig,
+    manifest: Option<&StoreManifest>,
+    env: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut secrets: Vec<String> = config
+        .secret_values
+        .iter()
+        .filter(|s| !s.is_empty())
+        .flat_map(|s| secret_variants(s))
+        .collect();
+    if let Some(m) = manifest {
+        secrets.extend(collect_secret_values(m, env));
+    }
+    secrets.sort();
+    secrets.dedup();
+    secrets
 }
 
 /// Serialized length of a JSON value (used for coarse pre-budgeting of query rows).
@@ -730,6 +783,129 @@ fn data_reconcile_summary(manifest: &StoreManifest, arguments: &Value) -> ToolRe
     }))
 }
 
+fn data_describe_schema(
+    manifest: &StoreManifest,
+    budget: &FrameBudget<'_>,
+    arguments: &Value,
+) -> ToolResult {
+    let args = Args::new(arguments, &["target"])?;
+    let target = args.str("target", MAX_NAME_LEN)?;
+    query::describe_schema(
+        manifest,
+        target,
+        "data_describe_schema",
+        budget.secrets,
+        &|payload| budget.fits(payload),
+    )
+}
+
+fn data_doctor(
+    manifest: &StoreManifest,
+    env: &HashMap<String, String>,
+    arguments: &Value,
+) -> ToolResult {
+    Args::new(arguments, &[])?;
+    let report = run_doctor(manifest, env);
+    serde_json::to_value(&report)
+        .map_err(|_| ToolError::new("doctor_failed", "cannot encode the doctor report"))
+}
+
+/// One built-in pack as listed by `data_list_packs`.
+pub(crate) fn pack_summary(name: &str) -> Option<Value> {
+    let spec = builtin_pack(name)?;
+    let compat_views = spec.compat_views.as_ref().is_some_and(|v| v.enabled);
+    let streams: Vec<&str> = spec.streams.iter().map(|s| s.name.as_str()).collect();
+    Some(json!({
+        "name": name,
+        "base_url": spec.base_url,
+        "erd_generated": list_erd_packs().contains(&name),
+        "compat_views": compat_views,
+        "compat_view_schema": compat_views.then(|| format!("{name}{}", query::COMPAT_SCHEMA_SUFFIX)),
+        "stream_count": streams.len(),
+        "streams": streams,
+        "secret_env_names": spec.all_env_names(),
+        "bundles": list_bundles()
+            .into_iter()
+            .filter(|b| resolve_bundle(b).is_some_and(|members| members.contains(&name)))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+fn data_list_packs(arguments: &Value) -> ToolResult {
+    let args = Args::new(arguments, &["bundle"])?;
+    let bundle = args.opt_str("bundle", MAX_NAME_LEN)?;
+    let members: Option<&[&str]> = match bundle {
+        None => None,
+        Some(b) => Some(resolve_bundle(b).ok_or_else(|| {
+            ToolError::new(
+                "unknown_bundle",
+                format!("bundle must be one of: {}", list_bundles().join(", ")),
+            )
+        })?),
+    };
+    let packs: Vec<Value> = builtin_pack_names()
+        .filter(|name| members.is_none_or(|m| m.contains(name)))
+        .filter_map(pack_summary)
+        .collect();
+    let bundles: Vec<Value> = list_bundles()
+        .into_iter()
+        .map(|b| json!({"name": b, "packs": resolve_bundle(b).unwrap_or_default()}))
+        .collect();
+    Ok(json!({
+        "contract": AGENT_SURFACE_CONTRACT,
+        "tool": "data_list_packs",
+        "bundle": bundle,
+        "pack_count": packs.len(),
+        "packs": packs,
+        "bundles": bundles,
+        "templates": ["rest", "dlt"],
+    }))
+}
+
+fn data_reconcile(
+    manifest: &StoreManifest,
+    env: &HashMap<String, String>,
+    arguments: &Value,
+) -> ToolResult {
+    let args = Args::new(arguments, &["connector"])?;
+    let selected = args.opt_str("connector", MAX_NAME_LEN)?;
+    let mut scoped = manifest.clone();
+    if let Some(name) = selected {
+        select_connectors(manifest, Some(name))?;
+        scoped.reconcile.checks.retain(|c| c.connector == name);
+        if scoped.reconcile.enabled && scoped.reconcile.checks.is_empty() {
+            return Ok(json!({
+                "contract": AGENT_SURFACE_CONTRACT,
+                "tool": "data_reconcile",
+                "connector": name,
+                "receipt": {"schema": "archway.reconcile-receipt/1", "status": "skipped", "reason": "no_checks_for_connector", "checked_at_utc": null, "checks": []},
+                "ledger_written": false,
+            }));
+        }
+    }
+    // `ledger: None`: results are returned only, never recorded.
+    let receipt = run_reconcile(&scoped, env, None, None).map_err(|e| match e {
+        EngineError::MissingReferenceEnv => ToolError::new(
+            "missing_reference_env",
+            "a reconcile reference_env variable is missing or empty in the server environment",
+        ),
+        EngineError::Destination => ToolError::new(
+            "destination_disabled",
+            "a reconciled connector's destination is not enabled",
+        ),
+        other => ToolError::new("reconcile_failed", other.to_string()),
+    })?;
+    let receipt = serde_json::to_value(&receipt)
+        .map_err(|_| ToolError::new("reconcile_failed", "cannot encode the reconcile receipt"))?;
+    Ok(json!({
+        "contract": AGENT_SURFACE_CONTRACT,
+        "tool": "data_reconcile",
+        "connector": selected,
+        "receipt": receipt,
+        "ledger_written": false,
+    }))
+}
+
 fn valid_scaffold_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     (2..=49).contains(&bytes.len())
@@ -739,20 +915,116 @@ fn valid_scaffold_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
 }
 
-fn data_scaffold_source(config: &McpServerConfig, arguments: &Value) -> ToolResult {
+/// Default `data_scaffold_source` template: a zero-Python native REST source.
+const DEFAULT_SCAFFOLD_TEMPLATE: &str = "rest";
+/// Legacy Python `dlt_source` template.
+const DLT_TEMPLATE: &str = "dlt";
+
+fn relative_to(path: &Path, roots: &[&Path]) -> String {
+    roots
+        .iter()
+        .find_map(|root| path.strip_prefix(root).ok())
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A drafted scaffold's report, or a compact success receipt when the full report would
+/// not fit the frame: the files already exist, so a successful write never turns into a
+/// tool error.
+fn scaffold_receipt(budget: &FrameBudget<'_>, full: Value) -> Value {
+    if budget.fits(&full) {
+        return full;
+    }
+    let files: Vec<Value> = full["files"].as_array().cloned().unwrap_or_default();
+    let mut receipt = json!({
+        "contract": AGENT_SURFACE_CONTRACT,
+        "tool": "data_scaffold_source",
+        "status": "drafted",
+        "compact": true,
+        "connector": full["name"],
+        "template": full["template"],
+        "dir": full["dir"],
+        "files_created": files.len(),
+        "files": [],
+        "files_truncated": false,
+    });
+    // Keep as many relative paths as fit, in order.
+    let mut shown = Vec::new();
+    for file in &files {
+        shown.push(file.clone());
+        receipt["files"] = Value::Array(shown.clone());
+        if !budget.fits(&receipt) {
+            shown.pop();
+            break;
+        }
+    }
+    receipt["files_truncated"] = json!(shown.len() < files.len());
+    receipt["files"] = Value::Array(shown);
+    if budget.fits(&receipt) {
+        return receipt;
+    }
+    minimal_scaffold_receipt(&full["name"], &full["template"], files.len())
+}
+
+/// The smallest success receipt `data_scaffold_source` can return; the last resort of
+/// [`scaffold_receipt`] and the shape preflighted before any file is written.
+fn minimal_scaffold_receipt(name: &Value, template: &Value, files_created: usize) -> Value {
+    json!({
+        "status": "drafted",
+        "connector": name,
+        "template": template,
+        "files_created": files_created,
+    })
+}
+
+fn data_scaffold_source(
+    config: &McpServerConfig,
+    budget: &FrameBudget<'_>,
+    arguments: &Value,
+) -> ToolResult {
     let Some(root) = config.allow_scaffold_root.as_ref() else {
         return Err(ToolError::new(
             "scaffold_disabled",
             "data_scaffold_source is disabled: the server has no allow_scaffold_root configured",
         ));
     };
-    let args = Args::new(arguments, &["name", "force"])?;
+    let args = Args::new(arguments, &["name", "template", "force"])?;
     let name = args.str("name", 64)?;
     let force = args.opt_bool("force")?.unwrap_or(false);
+    let template = args
+        .opt_str("template", MAX_NAME_LEN)?
+        .unwrap_or(DEFAULT_SCAFFOLD_TEMPLATE);
     if !valid_scaffold_name(name) {
         return Err(ToolError::new(
             "invalid_arguments",
             "name must match ^[a-z][a-z0-9_]{1,48}$",
+        ));
+    }
+    if template != DEFAULT_SCAFFOLD_TEMPLATE
+        && template != DLT_TEMPLATE
+        && !builtin_pack_names().any(|p| p == template)
+    {
+        return Err(ToolError::new(
+            "invalid_arguments",
+            "template must be \"rest\", \"dlt\" or a built-in pack name (see data_list_packs)",
+        ));
+    }
+    // Preflight the smallest success receipt (with the widest possible file count) before
+    // writing anything: if even that cannot be delivered for this request id, no reply
+    // could report the drafted files, so refuse while the disk is still untouched.
+    if !budget.fits(&minimal_scaffold_receipt(
+        &json!(name),
+        &json!(template),
+        usize::MAX,
+    )) {
+        return Err(ToolError::new(
+            "response_too_large",
+            format!(
+                "a scaffold receipt would exceed max_response_bytes ({}) for this request id; \
+                 nothing was written",
+                budget.max
+            ),
         ));
     }
     let unsafe_root = || {
@@ -773,32 +1045,61 @@ fn data_scaffold_source(config: &McpServerConfig, arguments: &Value) -> ToolResu
     refuse_symlink(&target)
         .map_err(|_| ToolError::new("symlink_refused", "scaffold target must not be a symlink"))?;
     let canonical_root = std::fs::canonicalize(root).map_err(|_| unsafe_root())?;
-    let report = scaffold_new_source_with(name, root, force)
+    let roots = [root.as_path(), canonical_root.as_path()];
+    let confined =
+        |dir: &Path| std::fs::canonicalize(dir).is_ok_and(|d| d.starts_with(&canonical_root));
+    if template == DLT_TEMPLATE {
+        let report = scaffold_new_source_with(name, root, force)
+            .map_err(|e| ToolError::new("scaffold_refused", e.to_string()))?;
+        if !confined(&report.dir) {
+            return Err(unsafe_root());
+        }
+        return Ok(scaffold_receipt(
+            budget,
+            json!({
+                "contract": AGENT_SURFACE_CONTRACT,
+                "tool": "data_scaffold_source",
+                "status": "drafted",
+                "template": template,
+                "name": report.name,
+                "dir": relative_to(&report.dir, &roots),
+                "files": report.files.iter().map(|f| relative_to(f, &roots)).collect::<Vec<_>>(),
+                "api_key_env": report.api_key_env,
+                "manifest_snippet": report.manifest_snippet,
+                "note": "Draft only: review the generated files, then add the connector to the manifest through the normal change process.",
+            }),
+        ));
+    }
+    let report = scaffold_rest_source(name, Some(template), root, force)
         .map_err(|e| ToolError::new("scaffold_refused", e.to_string()))?;
-    if !report.dir.starts_with(&canonical_root) {
+    if !confined(&report.directory) {
         return Err(unsafe_root());
     }
-    let files: Vec<String> = report
-        .files
-        .iter()
-        .map(|f| {
-            f.strip_prefix(&canonical_root)
-                .unwrap_or(f)
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    Ok(json!({
-        "contract": AGENT_SURFACE_CONTRACT,
-        "tool": "data_scaffold_source",
-        "status": "drafted",
-        "name": report.name,
-        "dir": report.dir.strip_prefix(&canonical_root).unwrap_or(&report.dir).to_string_lossy(),
-        "files": files,
-        "api_key_env": report.api_key_env,
-        "manifest_snippet": report.manifest_snippet,
-        "note": "Draft only: review the generated files, then add the connector to the manifest through the normal change process.",
-    }))
+    let required_env = report
+        .manifest_snippet
+        .get("required_env")
+        .cloned()
+        .unwrap_or(Value::Array(Vec::new()));
+    Ok(scaffold_receipt(
+        budget,
+        json!({
+            "contract": AGENT_SURFACE_CONTRACT,
+            "tool": "data_scaffold_source",
+            "status": "drafted",
+            "template": template,
+            "name": name,
+            "dir": relative_to(&report.directory, &roots),
+            "files": report.files.iter().map(|f| relative_to(f, &roots)).collect::<Vec<_>>(),
+            "required_env": required_env,
+            "manifest_snippet": report.manifest_snippet,
+            "next_steps": [
+                "archway-data test-connector --spec source.rest.json --fixtures fixtures",
+                "add manifest-snippet.json to the manifest through the normal change process",
+                "archway-data connect --manifest <manifest> --live-probe --require-readonly",
+            ],
+            "note": "Draft only: review the generated files, then add the connector to the manifest through the normal change process.",
+        }),
+    ))
 }
 
 #[cfg(test)]

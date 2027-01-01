@@ -260,10 +260,18 @@ enum Command {
         allow_non_loopback: bool,
     },
     /// Serve the MCP agent surface over stdio (default) or loopback HTTP.
-    #[command(group(ArgGroup::new("transport").args(["stdio", "http"]).multiple(false)))]
+    ///
+    /// `mcp install` registers this binary with an MCP client (Claude, Cursor or Codex).
+    #[command(
+        group(ArgGroup::new("transport").args(["stdio", "http"]).multiple(false)),
+        args_conflicts_with_subcommands = true,
+        subcommand_negates_reqs = true
+    )]
     Mcp {
-        #[arg(long)]
-        manifest: PathBuf,
+        #[command(subcommand)]
+        action: Option<serve::McpCommand>,
+        #[arg(long, required = true)]
+        manifest: Option<PathBuf>,
         /// Newline-delimited JSON-RPC on stdin/stdout (the default transport).
         #[arg(long)]
         stdio: bool,
@@ -603,7 +611,15 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
         } => serve::ui(load(&manifest)?, env, addr, allow_non_loopback),
         Command::Ui { .. } => Err(CliError::failure("use --manifest or --setup --dir")),
         Command::Mcp {
-            manifest,
+            action: Some(serve::McpCommand::Install(args)),
+            ..
+        } => serve::run_mcp_install(&args, env),
+        Command::Mcp { manifest: None, .. } => {
+            Err(CliError::failure("use --manifest or mcp install"))
+        }
+        Command::Mcp {
+            action: None,
+            manifest: Some(manifest),
             stdio: _,
             http,
             allow_non_loopback,

@@ -201,6 +201,10 @@ fn stdio_lifecycle_initialize_through_every_tool() {
             "data_query_analytics",
             json!({"target": "shop", "sql": "SELECT count(*) AS n FROM orders"}),
         ),
+        ("data_describe_schema", json!({"target": "shop"})),
+        ("data_doctor", json!({})),
+        ("data_list_packs", json!({"bundle": "shopify-growth"})),
+        ("data_reconcile", json!({})),
         ("data_scaffold_source", json!({"name": "example_feed"})),
     ];
     let mut lines = vec![
@@ -221,7 +225,7 @@ fn stdio_lifecycle_initialize_through_every_tool() {
         );
     }
     lines.push("{not json".into());
-    lines.push(request(30, "resources/list", json!({})).to_string());
+    lines.push(request(30, "prompts/list", json!({})).to_string());
     lines.push(request(31, "tools/call", json!({"name": "rm_rf", "arguments": {}})).to_string());
     lines.push(json!({"jsonrpc": "1.0", "id": 32, "method": "ping"}).to_string());
     let input = lines.join("\r\n") + "\n";
@@ -233,13 +237,16 @@ fn stdio_lifecycle_initialize_through_every_tool() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    // initialize, ping, tools/list, 7 tools, parse error, unknown method, unknown tool, bad version.
+    // initialize, ping, tools/list, 11 tools, parse error, unknown method, unknown tool, bad version.
     assert_eq!(responses.len(), 3 + calls.len() + 4, "{responses:#?}");
 
     let init = &responses[0];
     assert_eq!(init["id"], 1);
     assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
-    assert_eq!(init["result"]["capabilities"], json!({"tools": {}}));
+    assert_eq!(
+        init["result"]["capabilities"],
+        json!({"tools": {}, "resources": {}})
+    );
     assert_eq!(
         init["result"]["serverInfo"],
         json!({"name": "archway-data", "version": env!("CARGO_PKG_VERSION")})
@@ -281,9 +288,22 @@ fn stdio_lifecycle_initialize_through_every_tool() {
     assert_eq!(health["schema"], "archway.sync-health/1");
     let (q, _) = tool_text(&responses[8]);
     assert_eq!(q["rows"], json!([[ORDER_ROWS]]));
-    let (draft, _) = tool_text(&responses[9]);
+    let (schema, _) = tool_text(&responses[9]);
+    assert_eq!(schema["relations"][0]["name"], "orders");
+    let (doctor, _) = tool_text(&responses[10]);
+    assert_eq!(doctor["schema"], "archway.doctor/1");
+    let (packs, _) = tool_text(&responses[11]);
+    assert_eq!(packs["pack_count"], 5);
+    let (reconcile, _) = tool_text(&responses[12]);
+    assert_eq!(reconcile["receipt"]["status"], "skipped");
+    let (draft, _) = tool_text(&responses[13]);
     assert_eq!(draft["status"], "drafted");
-    assert!(scaffold_root.join("example_feed/source.py").is_file());
+    assert_eq!(draft["template"], "rest");
+    assert!(
+        scaffold_root
+            .join("example_feed/source.rest.json")
+            .is_file()
+    );
 
     let tail = &responses[3 + calls.len()..];
     assert_eq!(tail[0]["error"]["code"], -32700);
@@ -976,14 +996,14 @@ fn query_target_comes_only_from_the_manifest() {
         );
         assert_eq!(v["error"], "unknown_target", "{target}: {v}");
     }
-    // Declared connector without an analytics database.
+    // Declared connector without an analytics database falls back to its (absent) raw DB.
     assert_eq!(
         call_err(
             &s,
             "data_query_analytics",
             json!({"target": "pay", "sql": "SELECT 1"})
         )["error"],
-        "target_unsupported"
+        "database_missing"
     );
 }
 
@@ -1112,20 +1132,28 @@ fn scaffold_is_disabled_by_default_and_confined_when_enabled() {
     config.allow_scaffold_root = Some(root.clone());
     let s = McpServer::new(config.clone()).unwrap();
 
-    let ok = call_ok(&s, "data_scaffold_source", json!({"name": "example_feed"}));
+    let ok = call_ok(
+        &s,
+        "data_scaffold_source",
+        json!({"name": "example_feed", "template": "dlt"}),
+    );
     assert_eq!(ok["dir"], "example_feed");
     assert_eq!(ok["api_key_env"], "EXAMPLE_FEED_API_KEY");
     for f in ["source.py", "test_source.py", "manifest-snippet.json"] {
         assert!(root.join("example_feed").join(f).is_file(), "{f}");
     }
     assert_eq!(
-        call_err(&s, "data_scaffold_source", json!({"name": "example_feed"}))["error"],
+        call_err(
+            &s,
+            "data_scaffold_source",
+            json!({"name": "example_feed", "template": "dlt"})
+        )["error"],
         "scaffold_refused"
     );
     call_ok(
         &s,
         "data_scaffold_source",
-        json!({"name": "example_feed", "force": true}),
+        json!({"name": "example_feed", "template": "dlt", "force": true}),
     );
 
     for name in [
@@ -1531,7 +1559,49 @@ fn mutating_tools_never_run_when_their_reply_could_be_undeliverable() {
     assert_oversize_error(&reply, Value::Null);
     assert!(!root.join("huge_id_feed").exists());
 
-    // A normal single request still drafts.
-    s.handle_value(scaffold(json!(3), "single_feed")).unwrap();
-    assert!(root.join("single_feed/source.py").is_file());
+    // A normal single request drafts and is delivered as a success: the full report is
+    // over the 1 KiB frame, so a compact receipt replaces it instead of a tool error.
+    let reply = s.handle_value(scaffold(json!(3), "single_feed")).unwrap();
+    assert_eq!(reply["id"], 3);
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert!(reply.to_string().len() <= 1024, "{reply}");
+    let receipt: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["status"], "drafted", "{receipt}");
+    assert_eq!(receipt["connector"], "single_feed");
+    assert_eq!(receipt["template"], "rest");
+    assert!(receipt["files_created"].as_u64().unwrap() >= 1, "{receipt}");
+    assert!(root.join("single_feed/source.rest.json").is_file());
+}
+
+#[test]
+fn scaffold_with_a_long_id_either_succeeds_or_writes_nothing() {
+    let fx = fixture();
+    let root = fx.root.join("drafts");
+    fs::create_dir(&root).unwrap();
+    let mut config = fx.config();
+    config.allow_scaffold_root = Some(root.clone());
+    config.max_response_bytes = 1024;
+    let s = McpServer::new(config).unwrap();
+    for template in ["rest", "dlt"] {
+        let name = format!("long_id_{template}_feed");
+        let id = json!("a".repeat(900));
+        let reply = s
+            .handle_value(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "data_scaffold_source",
+                    "arguments": {"name": name, "template": template}}}))
+            .unwrap();
+        assert!(reply.to_string().len() <= 1024, "{reply}");
+        let succeeded = reply.get("error").is_none() && reply["result"]["isError"] == false;
+        if succeeded {
+            assert!(root.join(&name).is_dir(), "{reply}");
+        } else {
+            assert!(
+                !root.join(&name).exists(),
+                "refused but wrote files: {reply}"
+            );
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "{reply}");
+        }
+    }
 }

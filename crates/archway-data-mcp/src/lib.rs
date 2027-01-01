@@ -4,14 +4,19 @@
 //! * [`protocol`] — JSON-RPC 2.0 / MCP `2024-11-05` dispatcher ([`McpServer`]).
 //! * [`stdio`] — newline-delimited transport over any `BufRead` / `Write` pair.
 //! * [`http`] — loopback-only Axum transport (`POST /mcp`, `GET /healthz`).
-//! * [`tools`] — the seven governed agent tools. Six are strictly read-only; the seventh
+//! * [`tools`] — the eleven governed agent tools. Ten are strictly read-only; the eleventh
 //!   (`data_scaffold_source`) only drafts files under an explicitly configured root.
+//! * [`resources`] — read-only `archway://schema/*`, `archway://erd-audit/*` and
+//!   `archway://freshness` resources.
+//! * [`install`] — one-command MCP client configuration for Claude, Cursor and Codex.
 #![forbid(unsafe_code)]
 
 pub mod http;
+pub mod install;
 mod paths;
 pub mod protocol;
 mod query;
+pub mod resources;
 pub mod stdio;
 pub mod tools;
 

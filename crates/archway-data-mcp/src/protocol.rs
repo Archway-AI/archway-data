@@ -4,11 +4,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use serde_json::{Map, Value, json};
 
-use crate::tools;
 use crate::{
     AGENT_SURFACE_CONTRACT, MAX_REQUEST_BYTES, MIN_RESPONSE_BYTES, McpError, McpServerConfig,
     PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION,
 };
+use crate::{resources, tools};
 
 /// JSON-RPC parse error.
 pub const PARSE_ERROR: i64 = -32700;
@@ -299,6 +299,9 @@ impl McpServer {
                 tools::call_tool(&self.config, name, &arguments, call.id, call.budget)
                     .ok_or_else(|| (INVALID_PARAMS, "unknown tool".to_string()))
             }
+            "resources/list" => resources::list(&self.config),
+            "resources/templates/list" => Ok(resources::templates()),
+            "resources/read" => resources::read(&self.config, params, call.id, call.budget),
             _ => Err((METHOD_NOT_FOUND, "method not found".into())),
         }
     }
@@ -306,12 +309,14 @@ impl McpServer {
     fn initialize_result() -> Value {
         json!({
             "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {}, "resources": {}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             "instructions": format!(
                 "{AGENT_SURFACE_CONTRACT}: governed archway-data tools pinned to one tenant manifest. \
-                 Six tools are strictly read-only; data_scaffold_source only drafts files when an \
-                 allow_scaffold_root is configured."
+                 Every tool and resource is strictly read-only except data_scaffold_source, which \
+                 only drafts files when an allow_scaffold_root is configured. Query targets are \
+                 \"store_snapshot\", a connector name, or \"raw:<connector>\"; call \
+                 data_describe_schema first to see src_* tables and *_fivetran compatibility views."
             ),
             "_meta": {"archway/contract": AGENT_SURFACE_CONTRACT},
         })

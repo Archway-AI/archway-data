@@ -141,6 +141,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "toml_edit",
 ]
 
 [[package]]
@@ -266,6 +267,7 @@ dependencies = [
  "archway-data-ledger",
  "archway-data-manifest",
  "archway-data-ops",
+ "archway-data-rest",
  "axum",
  "chrono",
  "duckdb",
@@ -274,6 +276,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "toml_edit",
 ]
 
 [[package]]
