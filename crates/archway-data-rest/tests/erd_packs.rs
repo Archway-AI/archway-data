@@ -53,6 +53,14 @@ const PACKS: &[(&str, &str)] = &[
     ),
     ("braze", "campaigns canvases segments campaign_analytics"),
     ("gong", "calls call_parties users workspaces"),
+    ("gorgias", "tickets ticket_tags customers messages"),
+    (
+        "shipbob",
+        "orders order_products shipments inventory products",
+    ),
+    ("loop_returns", "returns return_line_items return_exchanges"),
+    ("google_search_console", "search_analytics"),
+    ("postscript", "subscribers campaigns automations events"),
 ];
 
 #[test]

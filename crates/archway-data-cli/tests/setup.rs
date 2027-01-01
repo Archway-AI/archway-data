@@ -120,7 +120,7 @@ fn catalog_and_initialization_match_the_native_project() {
     let catalog = app.api("catalog", None);
     assert!(!root.exists());
     let packs = catalog["packs"].as_array().unwrap();
-    assert_eq!(packs.len(), 21);
+    assert_eq!(packs.len(), 26);
     for pack in packs {
         let spec = archway_data_rest::builtin_pack(pack["name"].as_str().unwrap()).unwrap();
         assert_eq!(pack["stream_count"], spec.streams.len());

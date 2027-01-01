@@ -429,7 +429,7 @@ fn list_packs_reports_builtin_packs_bundles_and_compat_views() {
     let s = fx.server();
     let v = call_ok(&s, "data_list_packs", json!({}));
     let packs = v["packs"].as_array().unwrap();
-    assert!(packs.len() >= 21, "{}", packs.len());
+    assert_eq!(packs.len(), 26);
     assert_eq!(v["pack_count"].as_u64().unwrap() as usize, packs.len());
     let mut names: Vec<&str> = packs.iter().map(|p| p["name"].as_str().unwrap()).collect();
     names.sort_unstable();
