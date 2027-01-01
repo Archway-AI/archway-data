@@ -54,12 +54,13 @@ fn spec() -> Value {
 #[test]
 fn cdc_applies_overrides_before_validation_and_requires_dsn_before_writing() {
     let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().canonicalize().unwrap();
     let mut doc = spec();
     doc["max_transactions"] = json!(0);
     doc["idle_timeout_ms"] = json!(0);
     doc["max_wal_lag_bytes"] = json!(0);
-    fs::write(tmp.path().join("cdc.json"), doc.to_string()).unwrap();
-    cli(tmp.path(), CDC, &[], 2);
+    fs::write(root.join("cdc.json"), doc.to_string()).unwrap();
+    cli(root, CDC, &[], 2);
     for mode in ["auto", "always", "never"] {
         let mut args = CDC.to_vec();
         args.extend([
@@ -72,31 +73,31 @@ fn cdc_applies_overrides_before_validation_and_requires_dsn_before_writing() {
             "--max-wal-lag-bytes",
             "1048576",
         ]);
-        let report = cli(tmp.path(), &args, &[], 3);
+        let report = cli(root, &args, &[], 3);
         assert!(report["error"].as_str().unwrap().contains("DSN"));
     }
-    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
 }
 
 #[test]
 fn cdc_rejects_bad_json_fields_and_locks_the_target_before_sync() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let root = &tmp.path().canonicalize().unwrap();
     let file = root.join("cdc.json");
     fs::write(&file, r#"{"invalid_marker":"unexpected"}"#).unwrap();
-    cli(&root, CDC, &[], 2);
+    cli(root, CDC, &[], 2);
     fs::write(&file, spec().to_string()).unwrap();
     let mut reserved = CDC.to_vec();
     *reserved.last_mut().unwrap() = "pg_catalog";
-    cli(&root, &reserved, &[], 2);
+    cli(root, &reserved, &[], 2);
     let db = root.join("raw.duckdb");
     let lock = OperationLock::acquire_exclusive(&db, Duration::ZERO).unwrap();
     let env = &[("SOURCE_PG_DSN", "invalid_marker")];
-    let busy = cli(&root, CDC, env, 2);
+    let busy = cli(root, CDC, env, 2);
     assert!(busy["error"].as_str().unwrap().contains("lock"));
     assert!(!db.exists());
     drop(lock);
-    let invalid = cli(&root, CDC, env, 2);
+    let invalid = cli(root, CDC, env, 2);
     assert!(
         invalid["error"]
             .as_str()
@@ -108,28 +109,35 @@ fn cdc_rejects_bad_json_fields_and_locks_the_target_before_sync() {
 #[test]
 fn generate_source_lists_all_providers_with_counts_in_name_order() {
     let tmp = tempfile::tempdir().unwrap();
-    let report = cli(tmp.path(), &["generate-source", "--list"], &[], 0);
+    let root = &tmp.path().canonicalize().unwrap();
+    let report = cli(root, &["generate-source", "--list"], &[], 0);
     let providers = report["providers"].as_array().unwrap();
-    let mut expected = archway_data_rest::list_erd_packs().to_vec();
+    let mut expected: Vec<_> = archway_data_rest::builtin_pack_names().collect();
+    assert_eq!(expected.len(), 21);
     assert_eq!(providers.len(), expected.len());
     expected.sort_unstable();
     for (pack, name) in providers.iter().zip(expected) {
         assert_eq!(pack["provider"], name);
-        for field in ["streams", "entities", "improvements"] {
+        for field in ["streams", "entities"] {
             assert!(pack[field].as_u64().unwrap() > 0);
         }
+        assert_eq!(
+            pack["improvements"].as_u64().unwrap() > 0,
+            archway_data_rest::list_erd_packs().contains(&name)
+        );
     }
-    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
 }
 
 #[test]
 fn generate_source_verification_failure_leaves_output_absent() {
     let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().canonicalize().unwrap();
     // Offline verification needs a temporary workspace.
-    let invalid = tmp.path().join("not-a-directory");
+    let invalid = root.join("not-a-directory");
     fs::write(&invalid, []).unwrap();
     cli(
-        tmp.path(),
+        root,
         &[
             "generate-source",
             "--provider",
@@ -141,12 +149,13 @@ fn generate_source_verification_failure_leaves_output_absent() {
         &[("TMPDIR", invalid.to_str().unwrap())],
         2,
     );
-    assert!(!tmp.path().join("pack").exists());
+    assert!(!root.join("pack").exists());
 }
 
 #[test]
 fn generate_source_writes_and_verifies_stripe_and_requires_force_to_overwrite() {
     let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().canonicalize().unwrap();
     let mut args = vec![
         "generate-source",
         "--provider",
@@ -155,11 +164,11 @@ fn generate_source_writes_and_verifies_stripe_and_requires_force_to_overwrite() 
         "pack",
         "--verify",
     ];
-    let report = cli(tmp.path(), &args, &[], 0);
+    let report = cli(root, &args, &[], 0);
     assert_eq!(report["verification"]["offline"]["passed"], true);
     let views = report["verification"]["view_rows"].as_object().unwrap();
     assert_eq!(views.len(), 15);
-    let dir = tmp.path().join("pack");
+    let dir = root.join("pack");
     let read = |name: &str| fs::read(dir.join(name)).unwrap();
     let spec: archway_data_rest::RestSourceSpec =
         serde_json::from_slice(&read("source.rest.json")).unwrap();
@@ -175,16 +184,17 @@ fn generate_source_writes_and_verifies_stripe_and_requires_force_to_overwrite() 
     assert!(sql.contains(r#"FROM "src_stripe"."customers""#));
     assert!(fs::read_dir(dir.join("fixtures")).unwrap().count() > 0);
     args.pop();
-    cli(tmp.path(), &args, &[], 2);
+    cli(root, &args, &[], 2);
     args.push("--force");
-    cli(tmp.path(), &args, &[], 0);
+    cli(root, &args, &[], 0);
 }
 
 #[test]
 fn generate_source_verifies_custom_schemas_and_exports_bigquery_views() {
     let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().canonicalize().unwrap();
     let report = cli(
-        tmp.path(),
+        root,
         &[
             "generate-source",
             "--provider",
@@ -203,7 +213,7 @@ fn generate_source_verifies_custom_schemas_and_exports_bigquery_views() {
         0,
     );
     assert_eq!(report["verification"]["offline"]["passed"], true);
-    let pack = tmp.path().join("pack");
+    let pack = root.join("pack");
     let sql = fs::read_to_string(pack.join("compat_views.sql")).unwrap();
     assert!(sql.contains("CREATE SCHEMA IF NOT EXISTS `migration`"));
     assert!(sql.contains("FROM `orders_raw.orders`"));
@@ -216,7 +226,7 @@ fn generate_source_verifies_custom_schemas_and_exports_bigquery_views() {
 #[test]
 fn fleet_counts_healthy_and_degraded_tenants_and_rejects_duplicates() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+    let root = &tmp.path().canonicalize().unwrap();
     for id in ["first", "second"] {
         cli(root, &["init", "--dir", id, "--merchant-id", id], &[], 0);
     }
@@ -248,4 +258,163 @@ fn fleet_counts_healthy_and_degraded_tenants_and_rejects_duplicates() {
     cli(root, &args, &[], 1);
     args.extend(["--manifest", "first/store-manifest.json"]);
     cli(root, &args, &[], 2);
+}
+
+fn check_project(dir: &Path, expected: &[&str]) {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::PermissionsExt;
+    let manifest = archway_data_manifest::load_manifest(&dir.join("store-manifest.json")).unwrap();
+    assert_eq!(manifest.connectors.len(), expected.len());
+    let mut keys = BTreeSet::new();
+    let mut required = BTreeSet::new();
+    for (connector, name) in manifest.connectors.iter().zip(expected) {
+        assert_eq!(connector.name, *name);
+        assert_eq!(connector.kind.as_str(), "rest_source");
+        assert!(connector.enabled && connector.venv_python.as_os_str().is_empty());
+        let source = dir.join("sources").join(name);
+        assert_eq!(
+            connector.spec_path.as_ref().unwrap(),
+            &source.join("source.rest.json")
+        );
+        let spec: archway_data_rest::RestSourceSpec =
+            serde_json::from_slice(&fs::read(source.join("source.rest.json")).unwrap()).unwrap();
+        spec.validate().unwrap();
+        assert_eq!(spec.name, *name);
+        assert_eq!(connector.required_env, spec.required_env_names());
+        assert!(
+            !connector
+                .required_env
+                .iter()
+                .any(|k| k == "GOOGLE_ADS_LOGIN_CUSTOMER_ID")
+        );
+        keys.extend(spec.all_env_names().into_iter().map(str::to_owned));
+        required.extend(connector.required_env.iter().cloned());
+        if archway_data_rest::list_erd_packs().contains(name) {
+            let sql = fs::read_to_string(source.join("compat_views.sql")).unwrap();
+            assert!(sql.contains(&format!("FROM \"src_{name}\".")));
+            let audit: archway_data_rest::ErdPackAudit =
+                serde_json::from_slice(&fs::read(source.join("erd-audit.json")).unwrap()).unwrap();
+            assert_eq!(audit.provider, *name);
+            assert!(!audit.entities.is_empty());
+        }
+    }
+    for name in ["work", "state", "receipts"] {
+        assert_eq!(
+            fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    let env = fs::read_to_string(dir.join(".env.example")).unwrap();
+    let lines: Vec<_> = env.lines().collect();
+    assert_eq!(lines.len(), keys.len());
+    for (line, key) in lines.iter().zip(keys) {
+        assert_eq!(
+            *line,
+            if required.contains(&key) {
+                format!("{key}=")
+            } else {
+                format!("{key}= # optional")
+            }
+        );
+    }
+}
+
+#[test]
+fn named_bundles_write_complete_native_projects_and_distinguish_optional_credentials() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let providers = [
+        "shopify",
+        "klaviyo",
+        "meta_ads",
+        "google_ads",
+        "stripe",
+        "recharge",
+    ];
+    for (bundle, count) in [("shopify-growth", 5), ("shopify-subs", 6)] {
+        cli(
+            &root,
+            &["init", "--dir", bundle, "--bundle", bundle],
+            &[],
+            0,
+        );
+        let project = root.join(bundle);
+        check_project(&project, &providers[..count]);
+        let env = fs::read_to_string(project.join(".env.example")).unwrap();
+        for line in [
+            "SHOPIFY_SHOP_DOMAIN=",
+            "META_ADS_ACCOUNT_ID=",
+            "GOOGLE_ADS_CUSTOMER_ID=",
+            "GOOGLE_ADS_DEVELOPER_TOKEN=",
+            "GOOGLE_ADS_LOGIN_CUSTOMER_ID= # optional",
+        ] {
+            assert!(env.lines().any(|s| s == line), "missing {line}");
+        }
+    }
+}
+
+#[test]
+fn individual_packs_work_in_init_and_new_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for name in archway_data_rest::builtin_pack_names() {
+        cli(&root, &["init", "--dir", name, "--pack", name], &[], 0);
+        check_project(&root.join(name), &[name]);
+        let report = cli(
+            &root,
+            &[
+                "new-source",
+                name,
+                "--template",
+                name,
+                "--output-dir",
+                "scaffolds",
+            ],
+            &[],
+            0,
+        );
+        assert_eq!(report["manifest_snippet"]["kind"], "rest_source");
+        let scaffold = root.join("scaffolds").join(name);
+        assert!(scaffold.join("manifest-snippet.json").is_file());
+        assert!(scaffold.join("README.md").is_file());
+        assert!(
+            fs::read_dir(scaffold.join("fixtures"))
+                .unwrap()
+                .next()
+                .is_some()
+        );
+        let files = ["source.rest.json", "compat_views.sql", "erd-audit.json"];
+        let count = if archway_data_rest::list_erd_packs().contains(&name) {
+            3
+        } else {
+            1
+        };
+        for file in &files[..count] {
+            assert_eq!(
+                fs::read(scaffold.join(file)).unwrap(),
+                fs::read(root.join(name).join("sources").join(name).join(file)).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn generate_source_replays_v1_packs_before_writing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for name in ["hubspot", "github", "linear", "tiktok_ads", "posthog"] {
+        let args = [
+            "generate-source",
+            "--provider",
+            name,
+            "--output-dir",
+            name,
+            "--verify",
+        ];
+        let report = cli(&root, &args, &[], 0);
+        assert_eq!(report["verification"]["offline"]["passed"], true);
+        assert!(root.join(name).join("fixtures/page1.json").is_file());
+        assert!(root.join(name).join("source.rest.json").is_file());
+        cli(&root, &args, &[], 2);
+    }
 }

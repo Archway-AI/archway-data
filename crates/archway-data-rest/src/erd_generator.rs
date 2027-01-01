@@ -384,22 +384,34 @@ mod compat_views;
 pub use compat_views::render_compat_views_sql;
 pub(crate) use compat_views::render_source_compat_views;
 
-pub fn write_generated_pack(pack: &GeneratedPack, out_dir: &Path, force: bool) -> Result<()> {
-    crate::private_dir(out_dir)?;
-    if !force && std::fs::read_dir(out_dir)?.next().is_some() {
-        return Err(RestError::Exists);
+impl GeneratedPack {
+    pub(crate) fn review_files(&self) -> Result<Vec<(String, String)>> {
+        Ok(vec![
+            ("erd-audit.json".into(), studio::pretty(&self.erd_audit)?),
+            ("compat_views.sql".into(), self.compat_views_sql.clone()),
+        ])
     }
-    let mut files = vec![
-        ("source.rest.json".into(), studio::pretty(&pack.spec)?),
-        ("erd-audit.json".into(), studio::pretty(&pack.erd_audit)?),
-        ("compat_views.sql".into(), pack.compat_views_sql.clone()),
-    ];
-    for (name, value) in &pack.fixtures {
+}
+
+pub(crate) fn fixture_files(fixtures: &BTreeMap<String, Value>) -> Result<Vec<(String, String)>> {
+    let mut files = Vec::new();
+    for (name, value) in fixtures {
         if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) {
             return Err(Invalid("invalid fixture file name"));
         }
         files.push((format!("fixtures/{name}"), studio::pretty(value)?));
     }
+    Ok(files)
+}
+
+pub fn write_generated_pack(pack: &GeneratedPack, out_dir: &Path, force: bool) -> Result<()> {
+    crate::private_dir(out_dir)?;
+    if !force && std::fs::read_dir(out_dir)?.next().is_some() {
+        return Err(RestError::Exists);
+    }
+    let mut files = pack.review_files()?;
+    files.push(("source.rest.json".into(), studio::pretty(&pack.spec)?));
+    files.extend(fixture_files(&pack.fixtures)?);
     studio::write_all(out_dir, files, force)?;
     Ok(())
 }

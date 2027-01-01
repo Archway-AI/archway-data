@@ -29,21 +29,35 @@ async fn every_generated_template_replays_with_no_external_credentials() {
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let packs = list_builtin_packs();
     for template in packs.iter().map(|p| Some(p.name.as_str())).chain([None]) {
-        let scaffold = scaffold_rest_source("local_copy", template, &root, true).unwrap();
+        let out = root.join(template.unwrap_or("generic"));
+        let scaffold = scaffold_rest_source("local_copy", template, &out, false).unwrap();
         check_private(&scaffold.directory, &scaffold.files);
-        assert_eq!(scaffold.files.len(), 4);
         let fixtures = scaffold.directory.join("fixtures");
         let file = scaffold.directory.join("source.rest.json");
         let source: RestSourceSpec = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(source.name, "local_copy");
         let report = test_rest_source_offline(&file, &fixtures).await.unwrap();
         assert!(report.passed && report.secrets_scrubbed);
-        assert_eq!(report.probe.requests_made, 1);
-        assert_eq!(report.first_sync.rows_loaded, source.streams.len() as u64);
+        if source.schema == archway_data_rest::SOURCE_SCHEMA_V2 {
+            assert!(scaffold.directory.join("erd-audit.json").is_file());
+            let sql = fs::read_to_string(scaffold.directory.join("compat_views.sql")).unwrap();
+            assert!(sql.contains(r#"FROM "src_local_copy"."#));
+            for stream in &source.streams {
+                assert!(
+                    fixtures
+                        .join(format!("{}_page1.json", stream.name))
+                        .is_file()
+                );
+            }
+        } else {
+            assert_eq!(scaffold.files.len(), 4);
+            assert_eq!(report.probe.requests_made, 1);
+            assert_eq!(report.first_sync.rows_loaded, source.streams.len() as u64);
+        }
         assert_eq!(report.streams.len(), source.streams.len());
         for stream in report.streams {
-            assert_eq!(stream.rows_after_first, 1);
-            assert_eq!(stream.rows_after_second, 1);
+            assert!(stream.rows_after_first > 0);
+            assert_eq!(stream.rows_after_second, stream.rows_after_first);
             assert_eq!(stream.duplicate_merge_keys, 0);
             assert_ne!(stream.cursor_persisted, Some(false));
         }

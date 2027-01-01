@@ -40,7 +40,20 @@ archway-data doctor --manifest store-manifest.json
 ```
 
 The default merchant is `demo` and the default pack is `hubspot`. Repeat `--pack`
-to add `github`, `linear`, `tiktok_ads` or `posthog`. Edit the placeholders in
+to select any combination of the 21 packs shown by `generate-source --list`.
+To select a bundle, use `--bundle` in place of `--pack`.
+
+```sh
+archway-data init --dir growth --bundle shopify-growth
+archway-data init --dir subscriptions --bundle shopify-subs
+```
+
+Both bundles include Shopify, Klaviyo, Meta Ads, Google Ads and Stripe.
+The subscriptions bundle also includes Recharge. Each source has its own
+`sources/<name>/source.rest.json`. Review the compatibility views and ERD
+audit in the same directory for v2 packs.
+
+Edit the placeholders in
 [the REST specs](declarative-rest-sources.md). Provide the variables listed in
 `.env.example` through your process environment. The CLI does not load that file.
 Run `doctor` again. It exits 0 for success or warnings, 1 for failed checks
@@ -71,14 +84,43 @@ archway-data generate-source --provider stripe --output-dir sources/stripe --ver
 ```
 
 The list shows stream, entity and improvement counts for all registered providers.
-Generation writes `source.rest.json`, `erd-audit.json`, `compat_views.sql` and
-`fixtures/`. Use `--force` to replace files. The optional offline verification
+Generation writes `source.rest.json` and `fixtures/`. The 16 ERD packs also
+include `erd-audit.json` and `compat_views.sql`. Use `--force` to replace files. The optional offline verification
 reports row counts for the generated tables and compatibility views.
 
 To use the generated pack, set `spec_path` to the generated
-`sources/stripe/source.rest.json` and `dataset_name` to `stripe` in a
+`sources/stripe/source.rest.json` and `dataset_name` to `src_stripe` in a
 `rest_source` connector. Review its environment variable names and replace
 any account placeholders before a live run.
+
+## Migrate a connector inventory
+
+Choose one command for your export.
+
+```sh
+archway-data migrate --from fivetran --input sources.yml --output-dir migrated
+archway-data migrate --from airbyte --input connections.json --output-dir migrated
+```
+
+Migration reads provider names and generates fresh settings. It leaves the
+connectors disabled. Review `migrated/README.md` and supply the variables in
+`migrated/.env.example`. Lines marked `# optional` can stay unset. Check the
+source specs and account settings before enabling connectors in the manifest.
+Native REST and SQL connectors run in Rust. The report lists providers that
+need an external runtime or a custom `dlt_source`.
+
+## Check the offline demo totals
+
+`archway-data demo` runs four parity checks against the synced tables.
+It compares the orders to the distinct order IDs on lines, the line total to
+the order subtotal plus discounts, and the subtotal less refunds to the
+current subtotal. The fourth check compares Meta Ads spend to a monthly
+control total.
+
+Shopify subtotals already include discounts. Net sales subtract refunds
+once. Average order value divides net sales by the number of orders.
+Blended ROAS divides the two ad platforms' attributed revenue by total ad
+spend. Blended MER uses net sales over the same spend.
 
 ## Configure a SQL snapshot
 

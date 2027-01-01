@@ -95,6 +95,35 @@ fn open_readonly_parity_db(path: &Path) -> Result<Connection, EngineError> {
     Ok(Connection::open_with_flags(path, config)?)
 }
 
+/// Read one aggregate row (counts or scaled integers) from a connector's raw database.
+/// Apply the same SQL and connection restrictions as local parity checks.
+pub fn read_integer_totals<const N: usize>(
+    manifest: &StoreManifest,
+    connector: &str,
+    sql: &str,
+) -> Result<[i64; N], EngineError> {
+    let connector = manifest
+        .connector(connector)
+        .ok_or(EngineError::InvalidInput)?;
+    let path = connector_db_path(manifest, connector)?;
+    let query = parse_readonly_query(sql, Dialect::DuckDb)?;
+    let db = open_readonly_parity_db(&path)?;
+    let mut stmt = db.prepare(&query.to_string())?;
+    let mut rows = stmt.query([])?;
+    let row = rows.next()?.ok_or(EngineError::InvalidInput)?;
+    if row.as_ref().column_count() != N {
+        return Err(EngineError::InvalidInput);
+    }
+    let mut totals = [0; N];
+    for (i, total) in totals.iter_mut().enumerate() {
+        *total = row.get(i)?;
+    }
+    if rows.next()?.is_some() {
+        return Err(EngineError::InvalidInput);
+    }
+    Ok(totals)
+}
+
 fn duckdb_rows(path: &Path, sql: &str) -> Result<ReferenceRows, EngineError> {
     let db = open_readonly_parity_db(path)?;
     let mut stmt = db.prepare(sql)?;

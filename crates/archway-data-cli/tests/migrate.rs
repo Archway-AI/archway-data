@@ -5,6 +5,8 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
 
+use archway_data_manifest::load_manifest;
+use archway_data_rest::{RestSourceSpec, generate_erd_pack, list_erd_packs};
 use serde_json::{Value, json};
 
 const MARKER: &str = "synthetic-migration-marker";
@@ -40,7 +42,7 @@ fn check_tree(path: &Path) {
         if child.is_dir() {
             check_tree(&child);
         } else {
-            assert!(!fs::read_to_string(child).unwrap().contains(MARKER));
+            assert!(!String::from_utf8_lossy(&fs::read(child).unwrap()).contains(MARKER));
         }
     }
 }
@@ -66,6 +68,22 @@ fn migrate(platform: &str, input: &str) -> (Value, Value) {
     assert_eq!(report["source_platform"], platform);
     let output = root.join("out");
     check_tree(&output);
+    let readme = fs::read_to_string(output.join("README.md")).unwrap();
+    for connector in report["migrated_connectors"].as_array().unwrap() {
+        if connector["kind"] == "archway_package" {
+            let step = format!(
+                "{} requires an external Python runtime or a custom dlt_source.",
+                connector["name"].as_str().unwrap()
+            );
+            assert!(readme.contains(&step));
+            assert!(
+                report["manual_followups"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(step))
+            );
+        }
+    }
     for dir in ["work", "state", "receipts"] {
         assert!(output.join(dir).is_dir());
     }
@@ -79,18 +97,38 @@ fn migrate(platform: &str, input: &str) -> (Value, Value) {
         valid["connectors"],
         report["migrated_connectors"].as_array().unwrap().len()
     );
+    load_manifest(&output.join("store-manifest.json")).unwrap();
+    let doctor = run(
+        &root,
+        &["doctor", "--manifest", "out/store-manifest.json"],
+        true,
+    );
+    assert_eq!(doctor["summary"]["fail"], 0);
     let env = fs::read_to_string(output.join(".env.example")).unwrap();
-    assert!(env.lines().all(|s| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-    }));
+    let keys: Vec<_> = env
+        .lines()
+        .map(|s| {
+            let (name, value) = s.split_once('=').unwrap();
+            assert!(matches!(value, "" | " # optional"));
+            assert!(
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            );
+            name
+        })
+        .collect();
+    assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
     let manifest: Value =
         serde_json::from_slice(&fs::read(output.join("store-manifest.json")).unwrap()).unwrap();
     for connector in manifest["connectors"].as_array().unwrap() {
         assert_eq!(connector["enabled"], false);
         for var in connector["required_env"].as_array().unwrap() {
-            assert!(env.lines().any(|s| s == var.as_str().unwrap()));
+            assert!(
+                env.lines()
+                    .any(|s| s == format!("{}=", var.as_str().unwrap()))
+            );
         }
         if let Some(file) = connector["spec_path"].as_str() {
             assert!(file.starts_with("sources/"));
@@ -110,6 +148,37 @@ fn migrate(platform: &str, input: &str) -> (Value, Value) {
                 );
             } else {
                 assert!(file.ends_with(".rest.json"));
+                let provider = connector["provider"].as_str().unwrap();
+                let name = connector["name"].as_str().unwrap();
+                let rest: RestSourceSpec = serde_json::from_value(spec.clone()).unwrap();
+                rest.validate().unwrap();
+                assert_eq!(connector["required_env"], json!(rest.required_env_names()));
+                for var in rest.all_env_names() {
+                    assert!(keys.contains(&var), "{var}");
+                }
+                if list_erd_packs().contains(&provider) {
+                    assert_eq!(file, format!("sources/{name}/source.rest.json"));
+                    let dir = output.join("sources").join(name);
+                    let sql = fs::read_to_string(dir.join("compat_views.sql")).unwrap();
+                    assert!(sql.contains(&format!("\"src_{name}\".")));
+                    let audit: Value =
+                        serde_json::from_slice(&fs::read(dir.join("erd-audit.json")).unwrap())
+                            .unwrap();
+                    assert!(!audit["entities"].as_array().unwrap().is_empty());
+                    if name == provider {
+                        let expected = generate_erd_pack(provider).unwrap();
+                        assert_eq!(sql, expected.compat_views_sql);
+                        assert_eq!(spec, json!(expected.spec));
+                    }
+                }
+                if provider == "google_ads" && name == provider {
+                    assert!(
+                        env.lines()
+                            .any(|s| s == "GOOGLE_ADS_LOGIN_CUSTOMER_ID= # optional")
+                    );
+                    assert!(env.lines().any(|s| s == "GOOGLE_ADS_CUSTOMER_ID="));
+                    assert!(env.lines().any(|s| s == "GOOGLE_ADS_DEVELOPER_TOKEN="));
+                }
                 if connector["provider"] == "github" {
                     assert_eq!(spec["base_url"], "https://api.github.com");
                 }
@@ -129,14 +198,14 @@ fn airbyte_json_uses_only_known_provider_data_and_counts_nested_secrets() {
         {"source":{"name":MARKER, "url":format!("https://example.org/{MARKER}")}}
     ]});
     let (r, m) = migrate("airbyte", &input.to_string());
-    assert_eq!(r["native_rust_count"], 2);
-    assert_eq!(r["dlt_adapter_count"], 1);
+    assert_eq!(r["native_rust_count"], 3);
+    assert_eq!(r["dlt_adapter_count"], 0);
     assert_eq!(r["stub_count"], 1);
     assert_eq!(r["scrubbed_secret_fields"], 6);
     assert!(!r["manual_followups"].as_array().unwrap().is_empty());
     assert_eq!(m["connectors"][0]["provider"], "github");
     assert_eq!(m["connectors"][1]["kind"], "sql_source");
-    assert_eq!(m["connectors"][2]["kind"], "archway_package");
+    assert_eq!(m["connectors"][2]["kind"], "rest_source");
     assert_eq!(m["connectors"][3]["kind"], "rest_source");
 }
 
@@ -194,8 +263,8 @@ sources:
 "#,
     );
     assert_eq!(r["scrubbed_secret_fields"], 2);
-    assert_eq!(r["native_rust_count"], 1);
-    assert_eq!(r["dlt_adapter_count"], 2);
+    assert_eq!(r["native_rust_count"], 3);
+    assert_eq!(r["dlt_adapter_count"], 0);
     assert_eq!(r["stub_count"], 1);
     assert_eq!(m["connectors"][1]["provider"], "meta_ads");
 }
@@ -217,6 +286,16 @@ fn fivetran_inventory_supports_all_packs_and_adapters() {
         "meta_ads",
         "google_ads",
         "recharge",
+        "shopify_bulk",
+        "ga4",
+        "braze",
+        "salesforce",
+        "zendesk",
+        "intercom",
+        "jira",
+        "asana",
+        "notion",
+        "gong",
         "gorgias",
         "okendo",
         "search_console",
@@ -226,12 +305,100 @@ fn fivetran_inventory_supports_all_packs_and_adapters() {
     ];
     let items = services.map(|service| json!({"service":service,"config":{"password":MARKER}}));
     let (r, m) = migrate("fivetran", &json!({"data":{"items":items}}).to_string());
-    assert_eq!(r["scrubbed_secret_fields"], 20);
-    assert_eq!(r["native_rust_count"], 8);
-    assert_eq!(r["dlt_adapter_count"], 12);
+    assert_eq!(r["scrubbed_secret_fields"], 30);
+    assert_eq!(r["native_rust_count"], 24);
+    assert_eq!(r["dlt_adapter_count"], 6);
     assert_eq!(r["stub_count"], 0);
     for (i, service) in services.iter().enumerate() {
-        assert_eq!(m["connectors"][i]["provider"], *service);
+        let connector = &m["connectors"][i];
+        assert_eq!(connector["provider"], *service);
+        assert_eq!(
+            connector["kind"],
+            match i {
+                5..=7 => "sql_source",
+                24.. => "archway_package",
+                _ => "rest_source",
+            }
+        );
+    }
+}
+
+#[test]
+fn commerce_exports_use_native_rest_packs_without_python() {
+    let services = [
+        "shopify",
+        "klaviyo",
+        "facebook_ads",
+        "google_ads",
+        "ga4",
+        "stripe",
+        "recharge",
+    ];
+    let fivetran = "version: 2\nsources:\n".to_owned()
+        + &services.map(|name| format!("  - name: {name}\n")).concat();
+    let airbyte = json!({"connections": services.map(|name| json!({
+        "source":{"sourceDefinition":{"dockerRepository":format!("airbyte/source-{}", name.replace('_', "-"))}}
+    }))}).to_string();
+    for (platform, input) in [("fivetran", fivetran), ("airbyte", airbyte)] {
+        let (report, manifest) = migrate(platform, &input);
+        assert_eq!(report["native_rust_count"], 7);
+        assert_eq!(report["dlt_adapter_count"], 0);
+        assert_eq!(report["stub_count"], 0);
+        assert!(manifest.get("default_venv_python").is_none());
+        for (i, name) in services.iter().enumerate() {
+            let connector = &manifest["connectors"][i];
+            assert_eq!(connector["kind"], "rest_source");
+            assert_eq!(
+                connector["provider"],
+                if *name == "facebook_ads" {
+                    "meta_ads"
+                } else {
+                    name
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn alternate_service_names_keep_account_settings_distinct() {
+    let (report, manifest) = migrate(
+        "airbyte",
+        &json!({"connections":[
+            "facebook", "facebook_marketing", "adwords", "google_adwords",
+            "google_analytics", "google_analytics_4", "google_analytics_data_api",
+            "jira", "jira"
+        ]})
+        .to_string(),
+    );
+    assert_eq!(report["native_rust_count"], 9);
+    let connectors = manifest["connectors"].as_array().unwrap();
+    for (index, provider) in [
+        "meta_ads",
+        "meta_ads",
+        "google_ads",
+        "google_ads",
+        "ga4",
+        "ga4",
+        "ga4",
+        "jira",
+        "jira",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(connectors[index]["provider"], *provider);
+        assert_eq!(connectors[index]["kind"], "rest_source");
+        if index > 0 && connectors[index - 1]["provider"] == *provider {
+            let previous = connectors[index - 1]["required_env"].as_array().unwrap();
+            assert!(
+                connectors[index]["required_env"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|key| !previous.contains(key))
+            );
+        }
     }
 }
 
@@ -263,6 +430,9 @@ fn force_preserves_unrelated_files_and_refuses_symlinks() {
     linked = args;
     linked[6] = "link/out";
     run(&root, &linked, false);
+    fs::rename(output.join("sources/github"), output.join("saved-github")).unwrap();
+    symlink(output.join("saved-github"), output.join("sources/github")).unwrap();
+    run(&root, &args, false);
     fs::rename(output.join("sources"), output.join("saved")).unwrap();
     symlink(output.join("saved"), output.join("sources")).unwrap();
     run(&root, &args, false);

@@ -7,6 +7,7 @@ use crate::spec::{
     AuthSpec, CursorFormat, CursorLocation, HttpMethod, IncrementalSpec, PaginationSpec,
     RestSourceSpec, RestStreamSpec, SOURCE_SCHEMA, WriteDisposition,
 };
+use crate::{generate_erd_pack, list_erd_packs};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PackSummary {
@@ -24,7 +25,7 @@ struct Pack {
     streams: fn() -> Vec<RestStreamSpec>,
 }
 
-const PACKS: &[Pack] = &[
+const V1_PACKS: &[Pack] = &[
     Pack {
         name: "hubspot",
         base_url: "https://api.hubapi.com",
@@ -62,20 +63,35 @@ const PACKS: &[Pack] = &[
     },
 ];
 
-pub fn list_builtin_packs() -> Vec<PackSummary> {
-    PACKS
+pub fn builtin_pack_names() -> impl Iterator<Item = &'static str> {
+    V1_PACKS
         .iter()
-        .map(|pack| PackSummary {
-            name: pack.name.into(),
-            base_url: pack.base_url.into(),
-            streams: (pack.streams)().into_iter().map(|s| s.name).collect(),
-            secret_env_names: vec![pack.env.into()],
+        .map(|pack| pack.name)
+        .chain(list_erd_packs().iter().copied())
+}
+
+pub fn list_builtin_packs() -> Vec<PackSummary> {
+    builtin_pack_names()
+        .map(|name| {
+            let spec = builtin_pack(name).expect("registered pack must generate");
+            PackSummary {
+                secret_env_names: spec
+                    .all_env_names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                name: spec.name,
+                base_url: spec.base_url,
+                streams: spec.streams.into_iter().map(|s| s.name).collect(),
+            }
         })
         .collect()
 }
 
 pub fn builtin_pack(name: &str) -> Option<RestSourceSpec> {
-    let pack = PACKS.iter().find(|pack| pack.name == name)?;
+    let Some(pack) = V1_PACKS.iter().find(|pack| pack.name == name) else {
+        return Some(generate_erd_pack(name).ok()?.spec);
+    };
     let env = pack.env.into();
     let auth = match pack.api_key_header {
         Some(header) => AuthSpec::ApiKeyHeader {
@@ -309,4 +325,33 @@ fn posthog() -> Vec<RestStreamSpec> {
             stream
         })
         .collect()
+}
+
+const BUNDLES: &[(&str, &[&str])] = &[
+    (
+        "shopify-growth",
+        &["shopify", "klaviyo", "meta_ads", "google_ads", "stripe"],
+    ),
+    (
+        "shopify-subs",
+        &[
+            "shopify",
+            "klaviyo",
+            "meta_ads",
+            "google_ads",
+            "stripe",
+            "recharge",
+        ],
+    ),
+];
+
+pub fn list_bundles() -> Vec<&'static str> {
+    BUNDLES.iter().map(|(name, _)| *name).collect()
+}
+
+pub fn resolve_bundle(name: &str) -> Option<&'static [&'static str]> {
+    BUNDLES
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, packs)| *packs)
 }

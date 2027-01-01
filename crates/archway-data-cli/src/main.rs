@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod commands;
+mod demo;
 mod leases;
 mod migrate;
 mod native;
@@ -35,7 +36,8 @@ use archway_data_ops::{
     connect_check, healthcheck_from_env, scaffold_new_source_with,
 };
 use archway_data_rest::{
-    init_project, scaffold_destination_plugin, scaffold_rest_source, test_rest_source_offline,
+    builtin_pack_names, init_project, list_bundles, resolve_bundle, scaffold_destination_plugin,
+    scaffold_rest_source, test_rest_source_offline,
 };
 use archway_data_worker::{WorkerExecutor, WorkerMode, WorkerPoolConfig};
 use clap::{ArgGroup, Args, Parser, Subcommand};
@@ -85,6 +87,8 @@ enum Command {
     Sources(commands::Commands),
     /// Convert a JSON or YAML inventory into a disabled, editable v2 project.
     Migrate(migrate::Args),
+    /// Sync 30 days of synthetic commerce data offline and report sales and ad spend.
+    Demo(demo::Args),
     /// Strictly validate an archway.sync-manifest/1 or /2 file.
     Validate {
         #[arg(long)]
@@ -190,8 +194,11 @@ enum Command {
         dir: PathBuf,
         #[arg(long, default_value = "demo")]
         merchant_id: String,
-        #[arg(long, default_value = "hubspot")]
+        /// Repeat to select multiple packs. Defaults to hubspot without a bundle.
+        #[arg(long, conflicts_with = "bundle", value_parser = clap::builder::PossibleValuesParser::new(builtin_pack_names()))]
         pack: Vec<String>,
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(list_bundles()))]
+        bundle: Option<String>,
         #[arg(long)]
         force: bool,
     },
@@ -220,7 +227,7 @@ enum Command {
         name: String,
         #[arg(long)]
         output_dir: PathBuf,
-        #[arg(long, default_value = "dlt", value_parser = ["dlt","rest","hubspot","github","linear","tiktok_ads","posthog"])]
+        #[arg(long, default_value = "dlt", value_parser = clap::builder::PossibleValuesParser::new(["dlt", "rest"].into_iter().chain(builtin_pack_names())))]
         template: String,
         /// Overwrite an existing scaffold.
         #[arg(long)]
@@ -376,6 +383,7 @@ fn run_exit(result: &Value) -> i32 {
 fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError> {
     match command {
         Command::Sources(cmd) => commands::run(cmd, env),
+        Command::Demo(args) => demo::run(args),
         Command::Migrate(args) => {
             print(&migrate::run(args).map_err(cli_error)?);
             Ok(0)
@@ -503,10 +511,18 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
             dir,
             merchant_id,
             pack,
+            bundle,
             force,
         } => {
-            let packs: Vec<_> = pack.iter().map(String::as_str).collect();
-            let report = init_project(&dir, &merchant_id, &packs, force).map_err(cli_error)?;
+            let selected: Vec<_> = pack.iter().map(String::as_str).collect();
+            let packs = match bundle {
+                Some(name) => {
+                    resolve_bundle(&name).ok_or_else(|| CliError::failure("unknown bundle"))?
+                }
+                None if selected.is_empty() => &["hubspot"],
+                None => &selected,
+            };
+            let report = init_project(&dir, &merchant_id, packs, force).map_err(cli_error)?;
             SyncLedger::open(dir.join("state")).map_err(cli_error)?;
             print(&json!(report));
             Ok(0)
@@ -547,8 +563,10 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
             let mut v = if template == "dlt" {
                 json!(scaffold_new_source_with(&name, &output_dir, force).map_err(cli_error)?)
             } else {
-                let pack = (template != "rest").then_some(template.as_str());
-                json!(scaffold_rest_source(&name, pack, &output_dir, force).map_err(cli_error)?)
+                json!(
+                    scaffold_rest_source(&name, Some(&template), &output_dir, force)
+                        .map_err(cli_error)?
+                )
             };
             v["command"] = json!("new-source");
             v["status"] = json!("ok");
@@ -666,15 +684,15 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
 }
 
 /// Build a runtime + executor, run `f` against a writable orchestrator, then stop warm workers.
-fn with_orchestrator<F>(
+fn with_orchestrator<F, T>(
     manifest: &StoreManifest,
     env: &HashMap<String, String>,
     engine: EngineArgs,
     skip_unchanged: bool,
     f: F,
-) -> Result<i32, CliError>
+) -> Result<T, CliError>
 where
-    F: FnOnce(&Orchestrator<'_>) -> Result<i32, CliError>,
+    F: FnOnce(&Orchestrator<'_>) -> Result<T, CliError>,
 {
     let rt = runtime()?;
     let exec = {
