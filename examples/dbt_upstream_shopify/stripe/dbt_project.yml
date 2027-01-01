@@ -4,16 +4,4 @@ profile: dbt_upstream_stripe
 
 vars:
   stripe_schema: stripe_fivetran
-  stripe__using_livemode: false
   stripe__using_subscription_history: true
-  stripe_charge_identifier: demo_charge
-  stripe_subscription_history_identifier: demo_subscription_history
-
-# The demo omits livemode. Stripe staging filters out NULL in both modes.
-on-run-start:
-  - |
-    create or replace view stripe_fivetran.demo_charge as
-    select *, false as livemode from stripe_fivetran.charge
-  - |
-    create or replace view stripe_fivetran.demo_subscription_history as
-    select *, false as livemode from stripe_fivetran.subscription_history
