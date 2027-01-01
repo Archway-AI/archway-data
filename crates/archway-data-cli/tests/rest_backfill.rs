@@ -365,9 +365,10 @@ fn wide_history_bisects_truncated_windows_and_loads_every_order_and_child() {
 
 #[test]
 fn a_single_day_that_still_overflows_fails_closed_without_looping() {
-    // 120 orders on one day against a 100-order window cap can never fit.
-    let day = EPOCH_START + 4 * 86_400;
-    let shop = Arc::new(Shop::at((0..120).map(|i| day + i * 60)));
+    // 120 orders in the same second against a 100-order window cap can never fit: the
+    // day bisects down to one-minute intervals (12h, 6h, 3h, 1h, 15m, 1m) and then fails.
+    let day = EPOCH_START + 4 * 86_400 + 3_600;
+    let shop = Arc::new(Shop::at((0..120).map(|_| day)));
     let url = shop.serve();
     let backfill = json!({"enabled": true, "start_date": "2024-01-01", "end_date": "2024-01-08",
                           "chunk_days": 8, "order": "oldest_first"});

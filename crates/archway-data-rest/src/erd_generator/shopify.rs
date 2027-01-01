@@ -973,6 +973,8 @@ pub(super) fn shopify_bulk() -> ErdBlueprint {
         poll_interval_ms: Some(1000),
         max_polls: Some(120),
         timeout_seconds: Some(3600),
+        object_count_path: None,
+        root_object_count_path: None,
     };
 
     let job_id = "gid://shopify/BulkOperation/1";

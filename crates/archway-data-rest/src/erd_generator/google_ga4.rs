@@ -186,6 +186,8 @@ fn report_window(partition_columns: Vec<String>) -> ReplaceWindowSpec {
         date_column: "date".into(),
         lookback_days: 28,
         partition_columns,
+        timezone: None,
+        exact_window_days: None,
     }
 }
 

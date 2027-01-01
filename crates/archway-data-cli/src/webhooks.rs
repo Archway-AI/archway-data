@@ -315,15 +315,18 @@ impl Receiver {
             .map_err(|_| "raw_database_unavailable")?;
         let schema = format!(r#""{}"."{}""#, catalog.replace('"', "\"\""), t.dataset);
         let tx = db.transaction().map_err(|_| "raw_database_unavailable")?;
-        setup(&tx, &schema).map_err(|_| "schema_incompatible")?;
+        let salt = setup(&tx, &schema, &t.dataset).map_err(|_| "schema_incompatible")?;
         tx.commit().map_err(|_| "schema_incompatible")?;
         let ctx = Ctx {
             schema: &schema,
             dataset: &t.dataset,
             key: &self.key,
+            salt: &salt,
         };
         self.merge_batches(&mut db, &ctx)
-            .map_err(|_| "merge_failed")
+            .map_err(|_| "merge_failed")?;
+        db.close().map_err(|_| "merge_failed")?;
+        record_generation(t).map_err(|_| "generation_record_failed")
     }
 
     fn open_raw(&self) -> Internal<(OperationLock, Connection)> {
@@ -571,14 +574,62 @@ const CUSTOMERS: &[(&str, &str)] = &[
     ("last_name", "VARCHAR"),
 ];
 
-fn setup(db: &Connection, schema: &str) -> Internal<()> {
+/// Record the merged raw database as the connector's current generation, so a standalone
+/// `publish` still verifies it after webhook writes.
+fn record_generation(t: &Destination) -> Internal<()> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(&t.db)?;
+    if !meta.file_type().is_file() {
+        return Err("raw database is not a regular file".into());
+    }
+    let mut hasher = Sha256::new();
+    let mut file = File::open(&t.db)?;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let ledger = archway_data_ledger::SyncLedger::open(&t.state_root)?;
+    ledger.record_raw_generation(&archway_data_ledger::RawGeneration {
+        connector_name: t.connector.clone(),
+        run_id: format!("webhook-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ")),
+        generation_sha256: format!("{:x}", hasher.finalize()),
+        fingerprint: format!(
+            "{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime() as i128 * 1_000_000_000 + i128::from(meta.mtime_nsec())
+        ),
+        db_bytes: i64::try_from(meta.len()).unwrap_or(i64::MAX),
+        source: "webhook".into(),
+        recorded_at_utc: archway_data_core::pyfmt::py_isoformat_utc(&chrono::Utc::now()),
+    })?;
+    Ok(())
+}
+
+/// Salted digest of an ID column, equal to `archway_data_rest::erasure_digest`.
+fn digest_sql(salt: &str, kind: &str, column: &str) -> String {
+    format!("sha256('{salt}:{kind}:' || CAST({column} AS VARCHAR))")
+}
+
+fn setup(db: &Connection, schema: &str, dataset: &str) -> Internal<String> {
     db.execute_batch(&format!(
         "CREATE SCHEMA IF NOT EXISTS {schema};
          CREATE TABLE IF NOT EXISTS {schema}._archway_webhook_batch(delivery_hash VARCHAR NOT NULL);
          CREATE TABLE IF NOT EXISTS {schema}._archway_erasure_log(
-            customer_id_hash VARCHAR PRIMARY KEY, erased_at TIMESTAMPTZ NOT NULL);
-         CREATE TABLE IF NOT EXISTS {schema}._archway_redacted_orders(order_id BIGINT PRIMARY KEY);"
+            customer_id_hash VARCHAR PRIMARY KEY, erased_at TIMESTAMPTZ NOT NULL);"
     ))?;
+    // The salted registry REST loads consult, so a replayed snapshot stays erased.
+    let salt = archway_data_rest::ensure_erasure_registry(db, dataset)
+        .map_err(|_| "cannot prepare erasure registry")?;
+    if !salt.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid erasure salt".into());
+    }
     for (table, columns) in [
         ("orders", ORDERS),
         ("refunds", REFUNDS),
@@ -614,7 +665,7 @@ fn setup(db: &Connection, schema: &str) -> Internal<()> {
             migrate_refund_ids(db, &target, existing.get("id").map(String::as_str))?;
         }
     }
-    Ok(())
+    Ok(salt)
 }
 
 /// Converts legacy numeric refund IDs (an integer column or bare digit strings) to GIDs.
@@ -813,33 +864,42 @@ impl Event {
                     ),
                     [erasure_receipt(ctx.key, *customer)],
                 )?;
+                let (owned, binds) = customer_match(db, ctx, "orders", *customer)?;
+                let mut linked: Vec<String> = db
+                    .prepare(&format!(
+                        "SELECT DISTINCT CAST(id AS VARCHAR) FROM {schema}.orders
+                        WHERE ({owned}) AND id IS NOT NULL"
+                    ))?
+                    .query_map(duckdb::params_from_iter(&binds), |r| r.get::<_, String>(0))?
+                    .collect::<duckdb::Result<_>>()?;
+                linked.extend(orders.iter().map(i64::to_string));
+                archway_data_rest::record_erasure(
+                    db,
+                    ctx.dataset,
+                    &[customer.to_string()],
+                    &linked,
+                )
+                .map_err(|_| "cannot record erasure")?;
+                let scrub = scrub_set(db, ctx, "orders", SCRUB)?;
                 db.execute(
                     &format!(
-                        "INSERT INTO {schema}._archway_redacted_orders
-                        SELECT DISTINCT order_id FROM (
-                            SELECT unnest(CAST(? AS BIGINT[])) AS order_id
-                            UNION ALL SELECT id FROM {schema}.orders WHERE customer_id=?)
-                        WHERE order_id IS NOT NULL
-                        ON CONFLICT DO NOTHING"
+                        "UPDATE {schema}.orders SET {scrub} WHERE ({owned})
+                        OR {} IN (SELECT order_id_hmac FROM {schema}.{REDACTED_ORDERS})",
+                        digest_sql(ctx.salt, "order", "id")
                     ),
-                    params![json!(orders).to_string(), customer],
-                )?;
-                db.execute(
-                    &format!(
-                        "UPDATE {schema}.orders SET {SCRUB} WHERE customer_id=?
-                        OR id IN (SELECT order_id FROM {schema}._archway_redacted_orders)"
-                    ),
-                    [customer],
+                    duckdb::params_from_iter(&binds),
                 )?;
                 scrub_order_children(db, ctx, None)?;
+                scrub_checkouts(db, ctx, *customer)?;
             }
             Self::Order(row) => {
                 upsert(db, &format!("{schema}.orders"), row, ORDERS)?;
                 // A delayed Shopify event must not restore a redacted customer's details.
                 let id = row["id"].as_i64().ok_or("missing order id")?;
                 if order_redacted(db, ctx, id)? {
+                    let scrub = scrub_set(db, ctx, "orders", SCRUB)?;
                     db.execute(
-                        &format!("UPDATE {schema}.orders SET {SCRUB} WHERE id=?"),
+                        &format!("UPDATE {schema}.orders SET {scrub} WHERE id=?"),
                         [id],
                     )?;
                     scrub_order_children(db, ctx, Some(id))?;
@@ -861,15 +921,108 @@ struct Ctx<'a> {
     schema: &'a str,
     dataset: &'a str,
     key: &'a [u8],
+    /// Hex salt of the erasure registry digests.
+    salt: &'a str,
+}
+
+const REDACTED_ORDERS: &str = "_archway_redacted_orders";
+
+/// Nullable PII columns REST loads may add to orders and checkouts beyond [`SCRUB`].
+const EXTRA_PII: &[&str] = &[
+    "shipping_address",
+    "billing_address",
+    "customer_email",
+    "contact_email",
+];
+
+fn columns_of(db: &Connection, ctx: &Ctx, table: &str) -> Internal<HashSet<String>> {
+    Ok(db
+        .prepare(
+            "SELECT column_name FROM information_schema.columns
+            WHERE table_catalog = current_database() AND table_schema = ? AND table_name = ?",
+        )?
+        .query_map([ctx.dataset, table], |r| r.get::<_, String>(0))?
+        .collect::<duckdb::Result<HashSet<_>>>()?)
+}
+
+/// `base` plus `col=NULL` for every extra PII column `table` has.
+fn scrub_set(db: &Connection, ctx: &Ctx, table: &str, base: &str) -> Internal<String> {
+    let columns = columns_of(db, ctx, table)?;
+    let mut set = base.to_owned();
+    for column in EXTRA_PII.iter().filter(|c| columns.contains(**c)) {
+        set.push_str(&format!(", {column}=NULL"));
+    }
+    Ok(set)
+}
+
+/// Clears PII on abandoned checkouts of an erased customer, when that table exists.
+/// A predicate (with its bind values) matching rows of `table` owned by `customer`, by a
+/// `customer_id` column or by the customer nested in the REST raw JSON (numeric id or GID).
+fn customer_match(
+    db: &Connection,
+    ctx: &Ctx,
+    table: &str,
+    customer: i64,
+) -> Internal<(String, Vec<String>)> {
+    let columns = columns_of(db, ctx, table)?;
+    let mut predicates = Vec::new();
+    if columns.contains("customer_id") {
+        predicates.push("CAST(customer_id AS VARCHAR) = ?");
+    }
+    if columns.contains("_archway_raw_json") {
+        predicates.push(
+            "regexp_extract(coalesce(json_extract_string(_archway_raw_json, '$.customer.id'), \
+             json_extract_string(_archway_raw_json, '$.customer_id'), ''), '([0-9]+)$', 1) = ?",
+        );
+    }
+    if predicates.is_empty() {
+        return Ok(("false".into(), Vec::new()));
+    }
+    let binds = vec![customer.to_string(); predicates.len()];
+    Ok((predicates.join(" OR "), binds))
+}
+
+fn scrub_checkouts(db: &Connection, ctx: &Ctx, customer: i64) -> Internal<()> {
+    let columns = columns_of(db, ctx, "abandoned_checkouts")?;
+    let (owned, binds) = customer_match(db, ctx, "abandoned_checkouts", customer)?;
+    if binds.is_empty() {
+        return Ok(());
+    }
+    let set = [
+        "email",
+        "phone",
+        "note",
+        "first_name",
+        "last_name",
+        "_archway_raw_json",
+    ]
+    .iter()
+    .chain(EXTRA_PII)
+    .filter(|c| columns.contains(**c))
+    .map(|c| format!("{c}=NULL"))
+    .collect::<Vec<_>>();
+    if set.is_empty() {
+        return Ok(());
+    }
+    db.execute(
+        &format!(
+            "UPDATE {}.abandoned_checkouts SET {} WHERE {owned}",
+            ctx.schema,
+            set.join(", ")
+        ),
+        duckdb::params_from_iter(&binds),
+    )?;
+    Ok(())
 }
 
 /// True when the order was redacted or belongs to an erased customer. Records the order so
 /// later child events are scrubbed even if the order row is reloaded.
 fn order_redacted(db: &Connection, ctx: &Ctx, order: i64) -> Internal<bool> {
     let schema = ctx.schema;
+    let digest = archway_data_rest::erasure_digest(ctx.salt, "order", &order.to_string());
     let known: i64 = db.query_row(
-        &format!("SELECT count(*) FROM {schema}._archway_redacted_orders WHERE order_id=?"),
-        [order],
+        &format!("SELECT count(*) FROM {schema}.{REDACTED_ORDERS} WHERE order_id_hmac=?"),
+        [&digest],
         |r| r.get(0),
     )?;
     if known > 0 {
@@ -891,10 +1044,19 @@ fn order_redacted(db: &Connection, ctx: &Ctx, order: i64) -> Internal<bool> {
                 Some(customer) => {
                     db.query_row(
                         &format!(
-                            "SELECT count(*) FROM {schema}._archway_erasure_log
-                            WHERE customer_id_hash=?"
+                            "SELECT (SELECT count(*) FROM {schema}._archway_erasure_log
+                                WHERE customer_id_hash=?)
+                              + (SELECT count(*) FROM {schema}._archway_redacted_customers
+                                WHERE customer_id_hmac=?)"
                         ),
-                        [erasure_receipt(ctx.key, customer)],
+                        params![
+                            erasure_receipt(ctx.key, customer),
+                            archway_data_rest::erasure_digest(
+                                ctx.salt,
+                                "customer",
+                                &customer.to_string()
+                            )
+                        ],
                         |r| r.get::<_, i64>(0),
                     )? > 0
                 }
@@ -902,12 +1064,8 @@ fn order_redacted(db: &Connection, ctx: &Ctx, order: i64) -> Internal<bool> {
             };
     }
     if redacted {
-        db.execute(
-            &format!(
-                "INSERT INTO {schema}._archway_redacted_orders VALUES (?) ON CONFLICT DO NOTHING"
-            ),
-            [order],
-        )?;
+        archway_data_rest::record_erasure(db, ctx.dataset, &[], &[order.to_string()])
+            .map_err(|_| "cannot record erasure")?;
     }
     Ok(redacted)
 }
@@ -931,13 +1089,7 @@ const CHILD_PII: &[(&str, &[&str])] = &[
 fn scrub_order_children(db: &Connection, ctx: &Ctx, order: Option<i64>) -> Internal<()> {
     let schema = ctx.schema;
     for &(table, pii) in CHILD_PII {
-        let columns = db
-            .prepare(
-                "SELECT column_name FROM information_schema.columns
-                WHERE table_catalog = current_database() AND table_schema = ? AND table_name = ?",
-            )?
-            .query_map([ctx.dataset, table], |r| r.get::<_, String>(0))?
-            .collect::<duckdb::Result<HashSet<_>>>()?;
+        let columns = columns_of(db, ctx, table)?;
         let set = pii
             .iter()
             .filter(|c| columns.contains(**c))
@@ -948,10 +1100,11 @@ fn scrub_order_children(db: &Connection, ctx: &Ctx, order: Option<i64>) -> Inter
         }
         db.execute(
             &format!(
-                "UPDATE {schema}.{table} SET {} WHERE order_id IN
-                (SELECT order_id FROM {schema}._archway_redacted_orders
-                 WHERE CAST(? AS BIGINT) IS NULL OR order_id = CAST(? AS BIGINT))",
-                set.join(", ")
+                "UPDATE {schema}.{table} SET {} WHERE
+                {} IN (SELECT order_id_hmac FROM {schema}.{REDACTED_ORDERS})
+                AND (CAST(? AS BIGINT) IS NULL OR order_id = CAST(? AS BIGINT))",
+                set.join(", "),
+                digest_sql(ctx.salt, "order", "order_id")
             ),
             params![order, order],
         )?;

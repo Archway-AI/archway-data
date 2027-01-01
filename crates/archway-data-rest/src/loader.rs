@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
+    io::Read,
     ops::ControlFlow,
     path::Path,
 };
@@ -21,8 +22,57 @@ pub(crate) enum Batch {
     /// Every parent key whose child pages were fetched to completion, sent before
     /// `Commit` only when a `replace_by_parent` stream finished untruncated.
     Refreshed(Vec<Value>),
+    /// The parent keys a fan-out child must visit, persisted in the durable worklist
+    /// ([`PENDING_PARENTS`]) before any of their child pages are fetched.
+    Pending(Vec<Value>),
+    /// One worklist parent whose child pages were all fetched. Its completion commits
+    /// together with its rows, in batches of [`WORKLIST_COMMIT_EVERY`] parents.
+    ParentDone(Value),
+    /// Every worklist parent finished untruncated: clear the stream's worklist.
+    Drained,
     Commit(Option<String>),
 }
+
+/// How complete one extraction is, carried from the loader and executor to whoever
+/// decides whether the written database may replace a production generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadOutcome {
+    /// Every stream finished without hitting a page, record or parent cap.
+    Complete,
+    /// At least one stream stopped at a cap: the data is partial.
+    Incomplete,
+    /// An explicitly requested preview, complete or not; never a production generation.
+    Preview,
+}
+
+/// Durable per-child-stream list of parent keys still to fan out (staging or state DB).
+pub(crate) const PENDING_PARENTS: &str = "_archway_pending_parents";
+
+/// Completed worklist parents commit with their rows after this many parents.
+pub(crate) const WORKLIST_COMMIT_EVERY: usize = 250;
+
+/// Salted digests of customer IDs erased by `customers/redact`.
+pub const REDACTED_CUSTOMERS: &str = "_archway_redacted_customers";
+/// Salted digests of order IDs erased by `customers/redact`.
+pub const REDACTED_ORDERS: &str = "_archway_redacted_orders";
+/// Holds the per-database random salt of the erasure digests.
+pub const ERASURE_META: &str = "_archway_erasure_meta";
+
+/// Fields cleared (at any depth) on order-linked records of an erased customer.
+const ERASED_FIELDS: &[&str] = &[
+    "email",
+    "phone",
+    "note",
+    "shipping_address",
+    "billing_address",
+    "customer_email",
+    "contact_email",
+    "first_name",
+    "last_name",
+    "default_address",
+    "addresses",
+];
 
 fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -83,6 +133,358 @@ pub(crate) fn set_cursor(
         params![cursor, stream],
     )?;
     Ok(())
+}
+
+fn table_exists(conn: &Connection, dataset: &str, table: &str) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() \
+         AND schema_name = ? AND table_name = ?",
+        params![dataset, table],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// A child stream's durable worklist: keys already completed and keys still pending,
+/// both in the order they were first queued. Empty when no worklist exists.
+pub(crate) fn worklist(
+    conn: &Connection,
+    dataset: &str,
+    stream: &str,
+) -> Result<(HashSet<Value>, Vec<Value>)> {
+    let mut completed = HashSet::new();
+    let mut pending = Vec::new();
+    if !table_exists(conn, dataset, PENDING_PARENTS)? {
+        return Ok((completed, pending));
+    }
+    let schema = schema(conn, dataset)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT parent_key, completed FROM {schema}.{PENDING_PARENTS} \
+         WHERE stream_name = ? ORDER BY seq"
+    ))?;
+    let rows = stmt.query_map([stream], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+    })?;
+    for row in rows {
+        let (key, done) = row?;
+        let key: Value = serde_json::from_str(&key)
+            .map_err(|_| RestError::Response("invalid pending parent key"))?;
+        if done {
+            completed.insert(key);
+        } else {
+            pending.push(key);
+        }
+    }
+    Ok((completed, pending))
+}
+
+fn queue_parents(conn: &Connection, dataset: &str, stream: &str, keys: &[Value]) -> Result<()> {
+    let schema = schema(conn, dataset)?;
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {schema}.{PENDING_PARENTS} (
+           stream_name VARCHAR, parent_key VARCHAR, completed BOOLEAN NOT NULL, seq BIGINT,
+           PRIMARY KEY (stream_name, parent_key)
+         )"
+    ))?;
+    let next: i64 = conn.query_row(
+        &format!("SELECT coalesce(max(seq), 0) FROM {schema}.{PENDING_PARENTS}"),
+        [],
+        |r| r.get(0),
+    )?;
+    let mut insert = conn.prepare(&format!(
+        "INSERT INTO {schema}.{PENDING_PARENTS} VALUES (?, ?, false, ?) \
+         ON CONFLICT (stream_name, parent_key) DO NOTHING"
+    ))?;
+    for (i, key) in keys.iter().enumerate() {
+        insert.execute(params![stream, key.to_string(), next + 1 + i as i64])?;
+    }
+    Ok(())
+}
+
+fn complete_parents(conn: &Connection, dataset: &str, stream: &str, keys: &[String]) -> Result<()> {
+    let schema = schema(conn, dataset)?;
+    let mut update = conn.prepare(&format!(
+        "UPDATE {schema}.{PENDING_PARENTS} SET completed = true \
+         WHERE stream_name = ? AND parent_key = ?"
+    ))?;
+    for key in keys {
+        update.execute(params![stream, key])?;
+    }
+    Ok(())
+}
+
+/// Delete worklists of streams outside `keep` (and of `drained`), dropping the table once
+/// empty so a complete generation never carries worklist bookkeeping.
+pub(crate) fn prune_worklists(conn: &Connection, dataset: &str, keep: &[&str]) -> Result<()> {
+    if !table_exists(conn, dataset, PENDING_PARENTS)? {
+        return Ok(());
+    }
+    let schema = schema(conn, dataset)?;
+    let names: Vec<String> = conn
+        .prepare(&format!(
+            "SELECT DISTINCT stream_name FROM {schema}.{PENDING_PARENTS}"
+        ))?
+        .query_map([], |r| r.get(0))?
+        .collect::<duckdb::Result<_>>()?;
+    for name in names.iter().filter(|n| !keep.contains(&n.as_str())) {
+        conn.execute(
+            &format!("DELETE FROM {schema}.{PENDING_PARENTS} WHERE stream_name = ?"),
+            [name],
+        )?;
+    }
+    drop_empty_worklist(conn, &schema)
+}
+
+fn drop_empty_worklist(conn: &Connection, schema: &str) -> Result<()> {
+    let left: i64 = conn.query_row(
+        &format!("SELECT count(*) FROM {schema}.{PENDING_PARENTS}"),
+        [],
+        |r| r.get(0),
+    )?;
+    if left == 0 {
+        conn.execute_batch(&format!("DROP TABLE {schema}.{PENDING_PARENTS}"))?;
+    }
+    Ok(())
+}
+
+/// Unfinished worklist parents in a database, across every child stream. Opens the
+/// database read-write only when it holds a worklist table; a missing file holds none.
+pub(crate) fn pending_parent_count(path: &Path, dataset: &str) -> Result<u64> {
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let conn = open(path, dataset)?;
+    let count = if table_exists(&conn, dataset, PENDING_PARENTS)? {
+        let schema = schema(&conn, dataset)?;
+        conn.query_row(
+            &format!("SELECT count(*) FROM {schema}.{PENDING_PARENTS} WHERE NOT completed"),
+            [],
+            |r| r.get::<_, i64>(0),
+        )? as u64
+    } else {
+        0
+    };
+    conn.execute_batch("CHECKPOINT;")?;
+    conn.close().map_err(|_| RestError::Database)?;
+    Ok(count)
+}
+
+/// The erasure registry of one dataset: a salt and the salted digests of erased IDs.
+pub(crate) struct Erasure {
+    salt: String,
+    customers: HashSet<String>,
+    orders: HashSet<String>,
+}
+
+/// Canonical text of a customer or order ID: a JSON integer or string, with Shopify
+/// GraphQL GIDs (`gid://shopify/Order/21`) reduced to their numeric tail.
+pub fn erasure_id(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => {
+            let tail = s.rsplit('/').next().unwrap_or(s);
+            tail.split('?').next().unwrap_or(tail).trim().to_owned()
+        }
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+/// The salted SHA-256 digest recorded for an erased ID. `kind` is `customer` or `order`.
+/// DuckDB computes the same value as `sha256('<salt>:<kind>:' || id)`.
+pub fn erasure_digest(salt: &str, kind: &str, id: &str) -> String {
+    sha256_hex(format!("{salt}:{kind}:{id}").as_bytes())
+}
+
+/// Create the erasure registry in `dataset` (inside an open transaction) and return its
+/// salt: 32 random bytes from the OS, hex-encoded, generated once per database. The
+/// registry stores only salted digests, never raw customer or order IDs.
+pub fn ensure_erasure_registry(conn: &Connection, dataset: &str) -> Result<String> {
+    let schema = schema(conn, dataset)?;
+    conn.execute_batch(&format!(
+        "CREATE SCHEMA IF NOT EXISTS {schema};
+         CREATE TABLE IF NOT EXISTS {schema}.{ERASURE_META} (
+           key VARCHAR PRIMARY KEY, value VARCHAR NOT NULL);
+         CREATE TABLE IF NOT EXISTS {schema}.{REDACTED_CUSTOMERS} (
+           customer_id_hmac VARCHAR PRIMARY KEY, redacted_at_utc VARCHAR)"
+    ))?;
+    let salt: Option<String> = conn
+        .query_row(
+            &format!("SELECT value FROM {schema}.{ERASURE_META} WHERE key = 'salt'"),
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let salt = match salt {
+        Some(salt) => salt,
+        None => {
+            let mut bytes = [0u8; 32];
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+            let salt: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            conn.execute(
+                &format!("INSERT INTO {schema}.{ERASURE_META} VALUES ('salt', ?)"),
+                [&salt],
+            )?;
+            salt
+        }
+    };
+    let legacy = conn
+        .prepare(
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_catalog = current_database() AND table_schema = ? AND table_name = ?",
+        )?
+        .query_map(params![dataset, REDACTED_ORDERS], |r| r.get::<_, String>(0))?
+        .collect::<duckdb::Result<HashSet<_>>>()?;
+    if legacy.contains("order_id") {
+        // Webhook registries before v0.4.1 kept raw order IDs: keep only their digests.
+        conn.execute_batch(&format!(
+            "CREATE TEMP TABLE _archway_legacy_redacted AS
+               SELECT DISTINCT sha256('{salt}:order:' || CAST(order_id AS VARCHAR)) AS h
+               FROM {schema}.{REDACTED_ORDERS} WHERE order_id IS NOT NULL;
+             DROP TABLE {schema}.{REDACTED_ORDERS};"
+        ))?;
+    }
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {schema}.{REDACTED_ORDERS} (
+           order_id_hmac VARCHAR PRIMARY KEY, redacted_at_utc VARCHAR)"
+    ))?;
+    if legacy.contains("order_id") {
+        conn.execute(
+            &format!(
+                "INSERT INTO {schema}.{REDACTED_ORDERS} SELECT h, ? FROM _archway_legacy_redacted
+                 ON CONFLICT DO NOTHING"
+            ),
+            [Utc::now().to_rfc3339()],
+        )?;
+        conn.execute_batch("DROP TABLE _archway_legacy_redacted")?;
+    }
+    Ok(salt)
+}
+
+/// Record erased customer and order IDs (raw IDs in, salted digests stored).
+pub fn record_erasure(
+    conn: &Connection,
+    dataset: &str,
+    customers: &[String],
+    orders: &[String],
+) -> Result<()> {
+    let salt = ensure_erasure_registry(conn, dataset)?;
+    let schema = schema(conn, dataset)?;
+    let now = Utc::now().to_rfc3339();
+    for (table, kind, ids) in [
+        (REDACTED_CUSTOMERS, "customer", customers),
+        (REDACTED_ORDERS, "order", orders),
+    ] {
+        let mut insert = conn.prepare(&format!(
+            "INSERT INTO {schema}.{table} VALUES (?, ?) ON CONFLICT DO NOTHING"
+        ))?;
+        for id in ids {
+            insert.execute(params![erasure_digest(&salt, kind, id), now])?;
+        }
+    }
+    Ok(())
+}
+
+/// Load the registry when either erasure table exists; `None` otherwise.
+pub(crate) fn erasure(conn: &Connection, dataset: &str) -> Result<Option<Erasure>> {
+    let customers = table_exists(conn, dataset, REDACTED_CUSTOMERS)?;
+    let orders = table_exists(conn, dataset, REDACTED_ORDERS)?;
+    if !customers && !orders {
+        return Ok(None);
+    }
+    let salt = ensure_erasure_registry(conn, dataset)?;
+    let schema = schema(conn, dataset)?;
+    let read = |table: &str, column: &str| -> Result<HashSet<String>> {
+        Ok(conn
+            .prepare(&format!("SELECT {column} FROM {schema}.{table}"))?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<duckdb::Result<_>>()?)
+    };
+    Ok(Some(Erasure {
+        customers: read(REDACTED_CUSTOMERS, "customer_id_hmac")?,
+        orders: read(REDACTED_ORDERS, "order_id_hmac")?,
+        salt,
+    }))
+}
+
+enum Erase {
+    Keep,
+    Drop,
+    /// Scrub PII; `Some(order)` also registers a newly linked order digest.
+    Scrub(Option<String>),
+}
+
+impl Erasure {
+    fn customer(&self, id: Option<&Value>) -> bool {
+        id.and_then(erasure_id).is_some_and(|id| {
+            self.customers
+                .contains(&erasure_digest(&self.salt, "customer", &id))
+        })
+    }
+
+    fn order(&self, id: Option<&Value>) -> Option<String> {
+        let digest = erasure_digest(&self.salt, "order", &erasure_id(id?)?);
+        Some(digest)
+    }
+
+    fn classify(&self, stream: &str, record: &Value) -> Erase {
+        fn customer_of(r: &Value) -> Option<&Value> {
+            r.get("customer_id")
+                .filter(|v| !v.is_null())
+                .or_else(|| r.get("customer").and_then(|c| c.get("id")))
+        }
+        match stream {
+            "customers" => {
+                if self.customer(record.get("id")) {
+                    Erase::Drop
+                } else {
+                    Erase::Keep
+                }
+            }
+            "orders" => {
+                let order = self.order(record.get("id"));
+                if order.as_ref().is_some_and(|o| self.orders.contains(o)) {
+                    Erase::Scrub(None)
+                } else if self.customer(customer_of(record)) {
+                    Erase::Scrub(order)
+                } else {
+                    Erase::Keep
+                }
+            }
+            "refunds" | "order_refunds" | "fulfillments" | "order_fulfillments" => {
+                let order = self.order(record.get("order_id"));
+                if order.is_some_and(|o| self.orders.contains(&o)) {
+                    Erase::Scrub(None)
+                } else {
+                    Erase::Keep
+                }
+            }
+            "abandoned_checkouts" | "checkouts" => {
+                if self.customer(customer_of(record)) {
+                    Erase::Scrub(None)
+                } else {
+                    Erase::Keep
+                }
+            }
+            _ => Erase::Keep,
+        }
+    }
+}
+
+fn scrub_erased(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (key, field) in fields.iter_mut() {
+                if ERASED_FIELDS.contains(&key.to_ascii_lowercase().as_str()) {
+                    *field = Value::Null;
+                } else {
+                    scrub_erased(field);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(scrub_erased),
+        _ => {}
+    }
 }
 
 impl ColumnType {
@@ -414,12 +816,25 @@ fn encode_key(parts: &[&Value]) -> Result<Option<String>> {
         .map_err(|_| RestError::Database)
 }
 
+/// Per-load state the stage loop hands back to [`load`] at each commit.
+#[derive(Default)]
+struct Progress {
+    refreshed: Option<Vec<Value>>,
+    /// Worklist parents completed since the last commit (JSON text keys).
+    done: Vec<String>,
+    drained: bool,
+    erasure: Option<Erasure>,
+    /// Order digests newly linked to an erased customer, registered at the next commit.
+    erased_orders: Vec<String>,
+}
+
 fn stage(
     conn: &Connection,
+    dataset: &str,
     stream: &RestStreamSpec,
     pages: &mut Receiver<Batch>,
     tables: &mut [Table<'_>],
-    refreshed: &mut Option<Vec<Value>>,
+    progress: &mut Progress,
     v2: bool,
 ) -> Result<ControlFlow<Option<String>>> {
     conn.execute_batch(
@@ -446,7 +861,23 @@ fn stage(
                 continue;
             }
             Batch::Refreshed(keys) => {
-                *refreshed = Some(keys);
+                progress.refreshed = Some(keys);
+                continue;
+            }
+            Batch::Pending(keys) => {
+                queue_parents(conn, dataset, &stream.name, &keys)?;
+                continue;
+            }
+            Batch::ParentDone(key) => {
+                progress.done.push(key.to_string());
+                if progress.done.len() >= WORKLIST_COMMIT_EVERY {
+                    appender.flush()?;
+                    return Ok(ControlFlow::Continue(()));
+                }
+                continue;
+            }
+            Batch::Drained => {
+                progress.drained = true;
                 continue;
             }
             Batch::Checkpoint => {
@@ -469,6 +900,16 @@ fn stage(
         let extracted = Utc::now().to_rfc3339();
         let history = stream.write_disposition == WriteDisposition::Scd2;
         for mut record in records {
+            if let Some(erasure) = &progress.erasure {
+                match erasure.classify(&stream.name, &record) {
+                    Erase::Keep => {}
+                    Erase::Drop => continue,
+                    Erase::Scrub(order) => {
+                        scrub_erased(&mut record);
+                        progress.erased_orders.extend(order);
+                    }
+                }
+            }
             if history {
                 // JSON columns can contain objects inside arrays, with arbitrary key order.
                 record.sort_all_objects();
@@ -775,10 +1216,7 @@ fn replace_window(
     stream: &RestStreamSpec,
     window: &crate::ReplaceWindowSpec,
 ) -> Result<()> {
-    let start = Utc::now()
-        .date_naive()
-        .checked_sub_days(chrono::Days::new(window.lookback_days.into()))
-        .ok_or(RestError::Invalid("window start date"))?;
+    let start = window.start_date(Utc::now())?;
     let date = quote(&window.date_column);
     let mut sql = format!("DELETE FROM {target} AS t WHERE t.{date} >= CAST(? AS DATE)");
     if let Some(customer) = stream.ads_report_customer() {
@@ -1005,9 +1443,20 @@ pub(crate) fn load(
         .chain(stream.child_tables.iter().map(Some))
         .map(|child| Table::new(&tx, dataset, stream, child))
         .collect::<Result<Vec<_>>>()?;
-    let mut refreshed = None;
+    let mut progress = Progress {
+        erasure: erasure(&tx, dataset)?,
+        ..Progress::default()
+    };
     loop {
-        let end = stage(&tx, stream, &mut pages, &mut tables, &mut refreshed, v2)?;
+        let end = stage(
+            &tx,
+            dataset,
+            stream,
+            &mut pages,
+            &mut tables,
+            &mut progress,
+            v2,
+        )?;
         for (id, table) in tables.iter_mut().enumerate() {
             // Project every mapped column, including columns missing from the first batch.
             if table.projected {
@@ -1029,9 +1478,22 @@ pub(crate) fn load(
                 id,
                 table,
                 stream,
-                refreshed.as_deref(),
+                progress.refreshed.as_deref(),
                 v2,
             )?;
+        }
+        if !progress.done.is_empty() {
+            complete_parents(&tx, dataset, &stream.name, &progress.done)?;
+            progress.done.clear();
+        }
+        if !progress.erased_orders.is_empty() {
+            let mut insert = tx.prepare(&format!(
+                "INSERT INTO {schema}.{REDACTED_ORDERS} VALUES (?, ?) ON CONFLICT DO NOTHING"
+            ))?;
+            let now = Utc::now().to_rfc3339();
+            for digest in progress.erased_orders.drain(..) {
+                insert.execute(params![digest, now])?;
+            }
         }
         let (rows, bytes): (u64, u64) = tx.query_row(
             "SELECT count(*),coalesce(sum(strlen(_archway_raw_json)),0)::BIGINT
@@ -1041,6 +1503,13 @@ pub(crate) fn load(
         )?;
         tx.execute_batch("DROP TABLE _archway_rest_stage")?;
         let finished = end.is_break();
+        if finished && progress.drained && table_exists(&tx, dataset, PENDING_PARENTS)? {
+            tx.execute(
+                &format!("DELETE FROM {schema}.{PENDING_PARENTS} WHERE stream_name = ?"),
+                [&stream.name],
+            )?;
+            drop_empty_worklist(&tx, &schema)?;
+        }
         tx.execute(
             &format!(
                 "INSERT INTO {schema}._archway_rest_state

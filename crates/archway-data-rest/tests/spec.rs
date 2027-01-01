@@ -43,7 +43,7 @@ fn closed_schema_rejects_invalid_streams_and_headers() {
         ("path", json!("//wrong.example.com")),
         ("path", json!("https://wrong.example.com")),
         ("max_pages", json!(0)),
-        ("max_pages", json!(10001)),
+        ("max_pages", json!(1_000_001)),
         ("max_records", json!(0)),
         ("headers", json!({"X-Test":"x\r\nother"})),
         ("write_disposition", json!("merge")),
@@ -140,7 +140,7 @@ fn parent_must_be_an_earlier_stream_with_an_unambiguous_placeholder() {
         ("placeholder", json!("missing")),
         ("placeholder", json!("bad-id")),
         ("max_parents", json!(0)),
-        ("max_parents", json!(10001)),
+        ("max_parents", json!(1_000_001)),
         ("inject_field", json!("_archway_id")),
         ("unknown", json!(1)),
     ] {
@@ -705,4 +705,75 @@ fn replace_by_parent_requires_a_typed_v2_merge_child() {
         .unwrap()
         .remove("inject_field");
     assert!(rejected(no_fk), "missing parent key column");
+}
+
+#[test]
+fn fan_out_limits_reach_a_million_parents_and_pages() {
+    let source = json!({"schema":"archway.rest-source/2","name":"source_1","base_url":"https://api.example.com","streams":[
+        {"name":"projects", "path":"/projects"},
+        {"name":"tasks", "path":"/projects/{project_id}/tasks", "max_pages": 1_000_000,
+         "parent_stream":{"stream":"projects", "parent_key":"id", "placeholder":"project_id",
+                          "max_parents": 1_000_000}}
+    ]});
+    assert!(!rejected(source.clone()));
+    let mut unlimited = source.clone();
+    unlimited["streams"][1]["parent_stream"]
+        .as_object_mut()
+        .unwrap()
+        .remove("max_parents");
+    assert!(!rejected(unlimited));
+    let mut pages = source;
+    pages["streams"][1]["max_pages"] = json!(1_000_001);
+    assert!(rejected(pages));
+}
+
+#[test]
+fn async_job_count_paths_and_window_timezone_round_trip_and_validate() {
+    use archway_data_rest::ReplaceWindowSpec;
+    let window: ReplaceWindowSpec = serde_json::from_value(json!({
+        "date_column":"date", "lookback_days":28, "timezone":"America/New_York",
+        "exact_window_days":28
+    }))
+    .unwrap();
+    // 02:00 UTC on Jan 2 is still Jan 1 in New York: 28 days ending Jan 1 start Dec 5.
+    let now = chrono::DateTime::parse_from_rfc3339("2027-01-02T02:00:00Z")
+        .unwrap()
+        .to_utc();
+    assert_eq!(
+        window.start_date(now).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap()
+    );
+    let utc: ReplaceWindowSpec =
+        serde_json::from_value(json!({"date_column":"date", "lookback_days":28})).unwrap();
+    assert_eq!(
+        utc.start_date(now).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap()
+    );
+    assert!(
+        serde_json::to_value(&utc)
+            .unwrap()
+            .get("timezone")
+            .is_none()
+    );
+    let bad: ReplaceWindowSpec = serde_json::from_value(
+        json!({"date_column":"date", "lookback_days":28, "timezone":"Mars/Olympus"}),
+    )
+    .unwrap();
+    assert!(bad.start_date(now).is_err());
+
+    let job: archway_data_rest::AsyncJobSpec = serde_json::from_value(json!({
+        "submit_path":"/bulk", "submit_method":"post", "job_id_path":"id", "poll_path":"/bulk",
+        "status_path":"status", "done_values":["COMPLETED"], "failed_values":["FAILED"],
+        "format":"ndjson", "object_count_path":"data.node.objectCount",
+        "root_object_count_path":"data.node.rootObjectCount"
+    }))
+    .unwrap();
+    assert_eq!(
+        job.object_count_path.as_deref(),
+        Some("data.node.objectCount")
+    );
+    assert_eq!(
+        job.root_object_count_path.as_deref(),
+        Some("data.node.rootObjectCount")
+    );
 }

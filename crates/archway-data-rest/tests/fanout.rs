@@ -62,7 +62,8 @@ async fn tasks(
 }
 
 #[tokio::test]
-async fn paginates_each_parent_and_only_advances_after_a_complete_window() {
+async fn paginates_each_parent_resumes_unfinished_parents_and_only_advances_after_a_complete_window()
+ {
     let router = Router::new()
         .route(
             "/api/projects",
@@ -72,11 +73,14 @@ async fn paginates_each_parent_and_only_advances_after_a_complete_window() {
     let mut spec = source(router).await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("tasks.duckdb");
+    // A truncated run leaves a durable worklist: the next run fetches only the parents it
+    // did not finish, and keeps the child cursor until a run covers every parent.
     for (parents, pages, records, fetched, cursor, truncated) in [
         (2, 4, None, 4, "2", false),
         (1, 4, None, 2, "2", true),
-        (2, 3, None, 3, "2", true),
+        (2, 3, None, 2, "2", false),
         (2, 4, Some(2), 2, "2", true),
+        (2, 4, Some(4), 2, "2", false),
         (2, 4, Some(4), 4, "4", false),
     ] {
         let stream = &mut spec.streams[1];

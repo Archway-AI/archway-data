@@ -51,6 +51,8 @@ pub struct PublishArgs {
     /// Attach the network transports for remote destinations.
     pub live: bool,
     pub apply_compat_views: bool,
+    /// Publish a `rest_source` raw database that differs from its recorded generation.
+    pub allow_unverified_generation: bool,
 }
 
 /// Test-only endpoint overrides so the live paths can run against loopback mock servers.
@@ -206,6 +208,40 @@ fn explicit_source(path: PathBuf) -> Result<PathBuf, CliError> {
     }
 }
 
+/// Refuse to publish a `rest_source` raw database unless it is byte-identical to the last
+/// complete generation the ledger recorded. A database with no recorded generation
+/// (written before generations existed) still publishes; so do analytics databases and
+/// other connector kinds, whose writers do not stage.
+fn unverified_generation(
+    manifest: &StoreManifest,
+    connector: &ConnectorSpec,
+    source: &Path,
+) -> Result<Option<String>, CliError> {
+    if connector.kind != ConnectorKind::RestSource || source != source_paths(manifest, connector).0
+    {
+        return Ok(None);
+    }
+    let ledger = archway_data_ledger::SyncLedger::open_read_only(&manifest.state_root)
+        .map_err(|e| CliError::failure(format!("ledger error: {e}")))?;
+    let _reader = archway_data_core::OperationLock::acquire_shared_readonly(
+        source,
+        std::time::Duration::from_secs(120),
+    )
+    .map_err(|_| CliError::failure("cannot lock raw DuckDB for reading"))?;
+    match crate::native::check_generation(&ledger, &connector.name, source)
+        .map_err(CliError::failure)?
+    {
+        crate::native::GenerationCheck::Verified | crate::native::GenerationCheck::Unrecorded => {
+            Ok(None)
+        }
+        crate::native::GenerationCheck::Mismatch => Ok(Some(format!(
+            "raw database of connector {} is not the last complete generation recorded in the \
+             ledger; run a complete sync, or pass --allow-unverified-generation",
+            connector.name
+        ))),
+    }
+}
+
 /// What `publish` prints: the receipt on stdout or the error document on stderr.
 pub(crate) struct PublishOutcome {
     pub code: i32,
@@ -327,6 +363,22 @@ fn run_publish(
         Some(path) => explicit_source(path)?,
         None => default_source(manifest, connector)?,
     };
+    if !args.allow_unverified_generation
+        && let Some(error) = unverified_generation(manifest, connector, &source)?
+    {
+        return Ok(PublishOutcome {
+            code: 1,
+            receipt: None,
+            error: Some(json!({
+                "status": "error",
+                "command": "publish",
+                "connector": connector.name,
+                "destination_kind": spec.kind(),
+                "diagnostic_code": "unverified_raw_generation",
+                "error": scrub_str(&error, &secrets),
+            })),
+        });
+    }
     let mut request = DestinationPublishRequest::new(&connector.name, source);
     if let Some(id) = args.publish_id {
         request = request.with_publish_id(id);
@@ -837,6 +889,7 @@ mod tests {
             publish_id: Some("m3-live-0001".into()),
             live: true,
             apply_compat_views: false,
+            allow_unverified_generation: false,
         }
     }
 

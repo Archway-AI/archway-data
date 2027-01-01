@@ -120,6 +120,64 @@ pub const V2_COLUMNS: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
+/// Additive tables outside the Python schema (created with `IF NOT EXISTS`, so older
+/// readers ignore them and `user_version` stays 2).
+pub const EXTENSION_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS raw_generations (
+    connector_name TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    generation_sha256 TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    db_bytes INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    recorded_at_utc TEXT NOT NULL
+);
+";
+
+/// Create the extension table and binding columns on first use, inside a write
+/// transaction, so a freshly opened ledger keeps the exact Python `sqlite_master`.
+fn ensure_extensions(con: &Connection) -> Result<(), LedgerError> {
+    con.execute_batch(EXTENSION_SCHEMA_SQL)?;
+    let columns = table_columns(con, "backfill_chunks")?;
+    for (column, definition) in BACKFILL_BINDING_COLUMNS {
+        if !columns.contains(*column) {
+            con.execute_batch(&format!(
+                "ALTER TABLE backfill_chunks ADD COLUMN {column} {definition}"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// Additive `backfill_chunks` columns binding each chunk to the extraction that planned
+/// it. `NULL` marks a chunk written before binding existed.
+pub const BACKFILL_BINDING_COLUMNS: &[(&str, &str)] =
+    &[("spec_sha256", "TEXT"), ("account_id", "TEXT")];
+
+/// What a backfill chunk was extracted with: the source spec digest and the account.
+/// Completion rows from a different binding never count for the current extraction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillBinding {
+    pub spec_sha256: String,
+    pub account_id: String,
+}
+
+/// The raw DuckDB generation a connector's production readers should see: the file a
+/// complete sync (or another verified writer) last promoted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RawGeneration {
+    pub connector_name: String,
+    pub run_id: String,
+    /// SHA-256 of the promoted database file.
+    pub generation_sha256: String,
+    /// Cheap identity of the promoted file (`dev:ino:len:mtime_ns`).
+    pub fingerprint: String,
+    pub db_bytes: i64,
+    /// `sync`, `backfill`, `backfill_promotion` or `webhook`.
+    pub source: String,
+    pub recorded_at_utc: String,
+}
+
 /// Backfills `last_sync_ok_utc` for rows written before the column existed: their last
 /// `ok` completion is still verified freshness evidence.
 pub const BACKFILL_LAST_SYNC_OK_SQL: &str = "UPDATE connector_state SET last_sync_ok_utc = last_sync_completed_utc \
@@ -1083,6 +1141,112 @@ impl SyncLedger {
             }
             Ok(())
         })
+    }
+
+    /// Bind `phase` chunks of `connector_name` to `binding`. Chunks recorded under another
+    /// spec digest or account are deleted (with their `split` tombstones), so a changed
+    /// `source.rest.json` or `account_id` never inherits stale completions; chunks from
+    /// before binding existed (`NULL`) are adopted. Call before and after seeding: the
+    /// second call stamps the newly seeded rows. Returns the number of deleted chunks.
+    pub fn bind_backfill_chunks(
+        &self,
+        connector_name: &str,
+        phase: &str,
+        binding: &BackfillBinding,
+    ) -> Result<usize, LedgerError> {
+        let now = now_iso();
+        self.write_txn(|con| {
+            ensure_extensions(con)?;
+            let deleted = con.execute(
+                "DELETE FROM backfill_chunks WHERE connector_name = ? AND phase = ? \
+                 AND spec_sha256 IS NOT NULL AND account_id IS NOT NULL \
+                 AND (spec_sha256 != ? OR account_id != ?)",
+                params![
+                    connector_name,
+                    phase,
+                    binding.spec_sha256,
+                    binding.account_id
+                ],
+            )?;
+            con.execute(
+                "UPDATE backfill_chunks SET spec_sha256 = ?, account_id = ?, updated_at_utc = ? \
+                 WHERE connector_name = ? AND phase = ? \
+                 AND (spec_sha256 IS NULL OR account_id IS NULL)",
+                params![
+                    binding.spec_sha256,
+                    binding.account_id,
+                    now,
+                    connector_name,
+                    phase
+                ],
+            )?;
+            Ok(deleted)
+        })
+    }
+
+    /// Record the raw generation a verified writer just promoted.
+    pub fn record_raw_generation(&self, generation: &RawGeneration) -> Result<(), LedgerError> {
+        self.write_txn(|con| {
+            ensure_extensions(con)?;
+            con.execute(
+                "INSERT INTO raw_generations (connector_name, run_id, generation_sha256, \
+                 fingerprint, db_bytes, source, recorded_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(connector_name) DO UPDATE SET run_id = excluded.run_id, \
+                 generation_sha256 = excluded.generation_sha256, \
+                 fingerprint = excluded.fingerprint, db_bytes = excluded.db_bytes, \
+                 source = excluded.source, recorded_at_utc = excluded.recorded_at_utc",
+                params![
+                    generation.connector_name,
+                    generation.run_id,
+                    generation.generation_sha256,
+                    generation.fingerprint,
+                    generation.db_bytes,
+                    generation.source,
+                    generation.recorded_at_utc
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The last recorded raw generation of a connector, if any (an older ledger without
+    /// the table records none).
+    pub fn raw_generation(
+        &self,
+        connector_name: &str,
+    ) -> Result<Option<RawGeneration>, LedgerError> {
+        Ok(self
+            .read(|con| {
+                let exists: i64 = con.query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' \
+                     AND name = 'raw_generations'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if exists == 0 {
+                    return Ok(None);
+                }
+                Ok(con
+                    .query_row(
+                        "SELECT connector_name, run_id, generation_sha256, fingerprint, \
+                         db_bytes, source, recorded_at_utc FROM raw_generations \
+                         WHERE connector_name = ?",
+                        params![connector_name],
+                        |r| {
+                            Ok(RawGeneration {
+                                connector_name: r.get(0)?,
+                                run_id: r.get(1)?,
+                                generation_sha256: r.get(2)?,
+                                fingerprint: r.get(3)?,
+                                db_bytes: r.get(4)?,
+                                source: r.get(5)?,
+                                recorded_at_utc: r.get(6)?,
+                            })
+                        },
+                    )
+                    .optional()?)
+            })?
+            .flatten())
     }
 
     /// Replace a claimed multi-day chunk whose window was truncated with two contiguous

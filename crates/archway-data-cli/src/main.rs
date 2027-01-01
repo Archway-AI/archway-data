@@ -155,12 +155,17 @@ enum Command {
         /// Rebuild compiled-DAG transforms even when their inputs are provably unchanged.
         #[arg(long)]
         no_skip_unchanged: bool,
-        /// Accept a load cut short by max_pages, max_records or max_parents as a preview;
-        /// transforms and publishing then run on the partial data.
-        /// Without it a truncated sync is `incomplete`: it exits 1 and skips transforms and
-        /// publishing so partial data never replaces complete targets.
+        /// Run native connectors as an isolated preview that may be cut short by
+        /// max_pages, max_records or max_parents: each loads a copy of its raw database
+        /// under `<work_root>/preview/<connector>/` (or `--preview-dir`) and reports
+        /// `preview`. Production data, freshness, failure counts and publish targets are
+        /// never touched. Without it a truncated sync is `incomplete`: it exits 1, keeps
+        /// the previous complete raw generation and skips transforms and publishing.
         #[arg(long)]
         allow_truncated: bool,
+        /// Preview root for `--allow-truncated` (each connector writes `<dir>/<connector>/`).
+        #[arg(long, requires = "allow_truncated")]
+        preview_dir: Option<PathBuf>,
         #[command(flatten)]
         engine: EngineArgs,
     },
@@ -328,6 +333,10 @@ enum Command {
         /// Apply enabled Fivetran views for raw REST packs on PostgreSQL, BigQuery or Snowflake.
         #[arg(long)]
         apply_compat_views: bool,
+        /// Publish a `rest_source` raw database even when it differs from the last
+        /// complete generation recorded in the ledger.
+        #[arg(long)]
+        allow_unverified_generation: bool,
     },
     /// Run only the native compiled-DAG transform for one connector (no ledger writes).
     #[command(hide = true)]
@@ -512,12 +521,15 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
             force,
             no_skip_unchanged,
             allow_truncated,
+            preview_dir,
             engine,
         } => {
             let m = load(&manifest)?;
             ensure_destinations(&m, &connector)?;
             let skip = !no_skip_unchanged;
-            with_sync_orchestrator(&m, env, engine, skip, allow_truncated, |orch| {
+            let preview =
+                allow_truncated.then(|| preview_dir.unwrap_or_else(|| m.work_root.join("preview")));
+            with_sync_orchestrator(&m, env, engine, skip, preview, |orch| {
                 let result = orch.run_sync(&connector, force, false)?;
                 print(&result);
                 Ok(run_exit(&result))
@@ -698,6 +710,7 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
             publish_id,
             live,
             apply_compat_views,
+            allow_unverified_generation,
         } => publish::publish(
             &load(&manifest)?,
             env,
@@ -707,6 +720,7 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
                 publish_id,
                 live,
                 apply_compat_views,
+                allow_unverified_generation,
             },
         ),
         Command::Transform {
@@ -783,16 +797,17 @@ fn with_orchestrator<F, T>(
 where
     F: FnOnce(&Orchestrator<'_>) -> Result<T, CliError>,
 {
-    with_sync_orchestrator(manifest, env, engine, skip_unchanged, false, f)
+    with_sync_orchestrator(manifest, env, engine, skip_unchanged, None, f)
 }
 
-/// [`with_orchestrator`], optionally accepting truncated native loads as previews.
+/// [`with_orchestrator`], optionally running native loads as isolated previews under
+/// the `preview` root.
 fn with_sync_orchestrator<F, T>(
     manifest: &StoreManifest,
     env: &HashMap<String, String>,
     engine: EngineArgs,
     skip_unchanged: bool,
-    allow_truncated: bool,
+    preview: Option<PathBuf>,
     f: F,
 ) -> Result<T, CliError>
 where
@@ -813,7 +828,8 @@ where
             },
         )?
         .with_dag_skip_unchanged(skip_unchanged)
-        .with_allow_truncated(allow_truncated);
+        .with_allow_truncated(preview.is_some())
+        .with_preview_dir(preview);
         f(&orch)
     };
     rt.block_on(exec.shutdown());

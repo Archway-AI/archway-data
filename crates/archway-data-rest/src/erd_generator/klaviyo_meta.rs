@@ -392,6 +392,8 @@ fn meta_insights() -> StreamBlueprint {
             poll_interval_ms: Some(1000),
             max_polls: Some(60),
             timeout_seconds: Some(900),
+            object_count_path: None,
+            root_object_count_path: None,
         },
         json!({"report_run_id":"51"}),
         json!({"id":"51","async_status":"Job Completed","async_percent_completion":100}),
