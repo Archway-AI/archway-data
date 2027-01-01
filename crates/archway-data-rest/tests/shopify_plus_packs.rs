@@ -3,12 +3,14 @@
 use std::collections::BTreeMap;
 
 use archway_data_rest::{
-    AuthSpec, ExecutionOptions, HttpMethod, PaginationSpec, RestSourceExecutor, SOURCE_SCHEMA_V2,
-    SqlDialect, erd_blueprint, generate_erd_pack, generate_erd_pack_from_blueprint, init_project,
-    render_compat_views_sql, resolve_bundle, verify_erd_pack_offline,
+    AuthSpec, ExecutionOptions, HttpMethod, PaginationSpec, RestError, RestSourceExecutor,
+    RestSourceSpec, RestSyncReceipt, SOURCE_SCHEMA_V2, SqlDialect, erd_blueprint,
+    generate_erd_pack, generate_erd_pack_from_blueprint, init_project, render_compat_views_sql,
+    resolve_bundle, verify_erd_pack_offline,
 };
 use axum::{
     Json, Router,
+    extract::Query,
     http::Uri,
     routing::{get, post},
 };
@@ -93,8 +95,16 @@ fn preview_packs_replay_every_table_and_render_every_view() {
         assert_eq!(probe.path, probe_path);
         assert!(probe.body.is_none());
         assert!(pack.fixtures.contains_key("probe.json"));
-        if matches!(provider, "gorgias" | "loop_returns") {
+        if provider == "gorgias" {
             assert_eq!(probe.query_params["limit"], "1");
+        } else if provider == "loop_returns" {
+            assert_eq!(probe.query_params["paginate"], "true");
+            assert_eq!(probe.query_params["pageSize"], "1");
+            assert_eq!(probe.records_path, "returns");
+            assert_eq!(
+                pack.fixtures["probe.json"],
+                json!({"returns":[{"id":"101"}],"nextPageUrl":null})
+            );
         }
 
         let audit = &pack.erd_audit;
@@ -110,6 +120,11 @@ fn preview_packs_replay_every_table_and_render_every_view() {
         for sync in [&offline.first_sync, &offline.second_sync] {
             assert_eq!(sync.compat_views_applied, audit.entities.len());
             assert!(sync.streams.iter().all(|s| !s.truncated));
+            if provider == "postscript" {
+                for stream in &sync.streams {
+                    assert_eq!(stream.pages_fetched, 2, "{}", stream.stream_name);
+                }
+            }
         }
         for name in tables.split_whitespace() {
             assert!(report.table_rows[name] > 0, "{provider}.{name}");
@@ -253,10 +268,32 @@ async fn search_console_probes_sites_and_paginates_only_the_report_post() {
         ("GSC_START_DATE".into(), "2026-01-01".into()),
         ("GSC_END_DATE".into(), "2026-01-31".into()),
     ]);
-    let probe = RestSourceExecutor::probe(&spec, &env, loopback())
-        .await
-        .unwrap();
-    assert_eq!(probe.records_found, 1);
+    for site in ["sc-domain%3Aexample.com", "https%3A%2F%2Fexample.com%2F"] {
+        let mut settings = env.clone();
+        settings.insert("GSC_SITE_URL".into(), site.into());
+        let probe = RestSourceExecutor::probe(&spec, &settings, loopback())
+            .await
+            .unwrap();
+        assert_eq!(probe.records_found, 1);
+    }
+    for site in [
+        "https://shop.example/",
+        "sc-domain:example.com",
+        " sc-domain%3Aexample.com",
+        "sc-domain%3Aexample.com ",
+        "foo%ZZ",
+        "..",
+    ] {
+        let mut settings = env.clone();
+        settings.insert("GSC_SITE_URL".into(), site.into());
+        assert!(
+            matches!(
+                RestSourceExecutor::probe(&spec, &settings, loopback()).await,
+                Err(RestError::Invalid("source variable value"))
+            ),
+            "{site}"
+        );
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("search.duckdb");
     let sync = RestSourceExecutor::sync(&spec, &env, &path, "raw", loopback())
@@ -277,6 +314,90 @@ async fn search_console_probes_sites_and_paginates_only_the_report_post() {
         [], |r| r.get(0),
     ).unwrap();
     assert_eq!(matches, 1);
+}
+
+type Params = BTreeMap<String, String>;
+
+async fn sync_preview(
+    mut spec: RestSourceSpec,
+    app: Router,
+    dir: &tempfile::TempDir,
+) -> (RestSyncReceipt, duckdb::Connection) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let env = spec
+        .secret_env_names()
+        .into_iter()
+        .map(|name| (name.to_owned(), "offline-placeholder".into()))
+        .collect();
+    let path = dir.path().canonicalize().unwrap().join("preview.duckdb");
+    let sync = RestSourceExecutor::sync(&spec, &env, &path, "raw", loopback())
+        .await
+        .unwrap();
+    server.abort();
+    (sync, duckdb::Connection::open(path).unwrap())
+}
+
+#[tokio::test]
+async fn loop_follows_next_page_url_after_a_short_page_and_loads_both_children() {
+    let spec = generate_erd_pack("loop_returns").unwrap().spec;
+    let app = Router::new().route(
+        "/api/v1/warehouse/return/list",
+        get(|Query(q): Query<Params>| async move {
+            assert_eq!(q["paginate"], "true");
+            assert_eq!(q["pageSize"], "100");
+            Json(match q.get("cursor").map(String::as_str) {
+                None => json!({"returns":[{"id":"101","line_items":[{"line_item_id":"201"}],
+                    "exchanges":[{"exchange_id":"301"}]}],
+                    "nextPageUrl":"/api/v1/warehouse/return/list?paginate=true&pageSize=100&cursor=c2"}),
+                Some("c2") => json!({"returns":[{"id":"102","line_items":[{"line_item_id":"202"}],
+                    "exchanges":[{"exchange_id":"302"}]}],"nextPageUrl":null}),
+                _ => panic!("unexpected Loop cursor"),
+            })
+        }),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (sync, db) = sync_preview(spec, app, &dir).await;
+    assert_eq!(sync.pages_fetched, 2);
+    let rows: String = db.query_row(
+        r#"SELECT string_agg(r.id || '/' || l.line_item_id || '/' || e.exchange_id, ',' ORDER BY r.id)
+           FROM loop_returns_fivetran."return" r
+           JOIN loop_returns_fivetran.return_line_item l ON l.return_id = r.id
+           JOIN loop_returns_fivetran.return_exchange e ON e.return_id = r.id"#,
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(rows, "101/201/301,102/202/302");
+}
+
+#[tokio::test]
+async fn postscript_fetches_short_pages_until_an_empty_page() {
+    let mut spec = generate_erd_pack("postscript").unwrap().spec;
+    spec.streams.retain(|s| s.name == "subscribers");
+    let app = Router::new().route(
+        "/api/v2/subscribers",
+        get(|Query(q): Query<Params>| async move {
+            assert_eq!(q.len(), 2);
+            assert_eq!(q["subscription_type"], "all");
+            Json(match q["page"].as_str() {
+                "1" => json!({"subscribers":[{"id":"101"}]}),
+                "2" => json!({"subscribers":[{"id":"102"}]}),
+                "3" => json!({"subscribers":[]}),
+                _ => panic!("unexpected Postscript page"),
+            })
+        }),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (sync, db) = sync_preview(spec, app, &dir).await;
+    assert_eq!(sync.pages_fetched, 3);
+    let ids: String = db
+        .query_row(
+            "SELECT string_agg(id, ',' ORDER BY id) FROM postscript_fivetran.subscriber",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ids, "101,102");
 }
 
 #[tokio::test]
@@ -306,27 +427,27 @@ async fn fulfillment_returns_and_campaign_views_preserve_exact_money() {
         ("postscript", &[("campaign", "revenue", "1234.5678")][..]),
     ] {
         let pack = generate_erd_pack(provider).unwrap();
-        let mut spec = pack.spec;
+        let spec = pack.spec;
         let mut app = Router::new();
         for stream in &spec.streams {
-            let page = pack.fixtures[&format!("{}_page1.json", stream.name)].clone();
-            app = app.route(&stream.path, get(move || async move { Json(page) }));
+            let page1 = pack.fixtures[&format!("{}_page1.json", stream.name)].clone();
+            let page2 = pack
+                .fixtures
+                .get(&format!("{}_page2.json", stream.name))
+                .cloned();
+            app = app.route(
+                &stream.path,
+                get(move |Query(q): Query<Params>| async move {
+                    Json(match q.get("page").map(String::as_str) {
+                        None | Some("1") => page1,
+                        Some("2") => page2.unwrap(),
+                        _ => panic!("unexpected fixture page"),
+                    })
+                }),
+            );
         }
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        spec.base_url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let env = spec
-            .secret_env_names()
-            .into_iter()
-            .map(|name| (name.to_owned(), "offline-placeholder".into()))
-            .collect();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().canonicalize().unwrap().join("money.duckdb");
-        RestSourceExecutor::sync(&spec, &env, &path, "raw", loopback())
-            .await
-            .unwrap();
-        server.abort();
-        let db = duckdb::Connection::open(path).unwrap();
+        let (_, db) = sync_preview(spec, app, &dir).await;
         for (view, column, expected) in amounts {
             let sql = format!(
                 r#"SELECT typeof("{column}"), "{column}"::VARCHAR FROM {provider}_fivetran."{view}""#

@@ -435,7 +435,21 @@ fn list_packs_reports_builtin_packs_bundles_and_compat_views() {
     names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), packs.len());
-    let pack = |name: &str| packs.iter().find(|p| p["name"] == name).unwrap().clone();
+    let pack = |name: &str| packs.iter().find(|p| p["name"] == name).unwrap();
+    for (name, certification) in [
+        ("shopify", "upstream_dbt_ci"),
+        ("stripe", "upstream_dbt_ci"),
+        ("klaviyo", "upstream_dbt_ci"),
+        ("meta_ads", "offline_typed"),
+        ("hubspot", "offline_raw"),
+        ("gorgias", "preview"),
+        ("shipbob", "preview"),
+        ("loop_returns", "preview"),
+        ("google_search_console", "preview"),
+        ("postscript", "preview"),
+    ] {
+        assert_eq!(pack(name)["certification"], certification, "{name}");
+    }
     let stripe = pack("stripe");
     assert_eq!(stripe["erd_generated"], true);
     assert_eq!(stripe["compat_views"], true);
