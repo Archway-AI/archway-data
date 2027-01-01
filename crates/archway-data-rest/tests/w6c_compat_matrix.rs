@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, fs, path::PathBuf};
 use archway_data_rest::{
     COMPATIBILITY_MATRIX_SCHEMA, CompatibilityMatrix, GeneratedPack, PackCompatibility,
     TableCompatibility, WriteDisposition, builtin_pack_names, compatibility_matrix,
-    generate_erd_pack, generate_erd_pack_from_blueprint, klaviyo_omnichannel_blueprint,
-    list_erd_packs, materialize_erd_pack_offline, pack_compatibility, pack_table_mapping,
+    generate_erd_pack, list_erd_packs, materialize_erd_pack_offline, pack_compatibility,
+    pack_table_mapping,
 };
 use serde_json::Value;
 
@@ -159,13 +159,15 @@ fn shopify_mapping_names_supported_and_missing_fivetran_tables() {
     assert_eq!(index.unwrap().column_type, "bigint");
 
     let klaviyo = entry("klaviyo");
-    let opt_in: Vec<_> = klaviyo
-        .opt_in_tables
-        .iter()
-        .map(|t| t.table.as_str())
-        .collect();
-    assert_eq!(opt_in, ["campaign_messages", "campaign_audiences"]);
-    assert!(!klaviyo.supports("campaign_message"));
+    assert!(klaviyo.opt_in_tables.is_empty());
+    for table in [
+        "campaign_messages",
+        "campaign_message",
+        "campaign_audiences",
+        "campaign_audience",
+    ] {
+        assert!(klaviyo.supports(table), "{table}");
+    }
 
     let stripe = pack_compatibility("stripe").unwrap();
     assert_eq!(
@@ -181,13 +183,18 @@ fn shopify_mapping_names_supported_and_missing_fivetran_tables() {
         stripe.table("charge").unwrap().history_mode,
         "current_state_only"
     );
-    let ads = entry("google_ads");
-    assert!(
-        ads.table("campaign_stats")
-            .unwrap()
-            .refresh
-            .contains("29 days ago")
-    );
+    for (pack, table) in [
+        ("google_ads", "campaign_stats"),
+        ("ga4", "property_daily_metrics"),
+    ] {
+        assert!(
+            entry(pack)
+                .table(table)
+                .unwrap()
+                .refresh
+                .contains("[local_today - 30d, local_today)")
+        );
+    }
 }
 
 /// `(name, lowercased type)` of every column DuckDB's `DESCRIBE` reports, in order.
@@ -221,25 +228,12 @@ fn view(table: &TableCompatibility) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Every pack with compatibility views, and the opt-in Klaviyo blueprint, with the matrix
-/// tables each one generates.
 fn typed_packs(matrix: &[PackCompatibility]) -> Vec<(GeneratedPack, Vec<TableCompatibility>)> {
     let entry = |name: &str| matrix.iter().find(|p| p.provider == name).unwrap();
-    let mut packs: Vec<_> = list_erd_packs()
+    list_erd_packs()
         .iter()
         .map(|name| (generate_erd_pack(name).unwrap(), entry(name).tables.clone()))
-        .collect();
-    let klaviyo = entry("klaviyo");
-    packs.push((
-        generate_erd_pack_from_blueprint(&klaviyo_omnichannel_blueprint()).unwrap(),
-        klaviyo
-            .tables
-            .iter()
-            .chain(&klaviyo.opt_in_tables)
-            .cloned()
-            .collect(),
-    ));
-    packs
+        .collect()
 }
 
 /// Replay every typed pack into a real DuckDB database and compare DESCRIBE output for each

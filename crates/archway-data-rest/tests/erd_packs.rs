@@ -23,7 +23,7 @@ const PACKS: &[(&str, &str)] = &[
     ("shopify_bulk", "orders order_line_items"),
     (
         "klaviyo",
-        "metrics profiles campaigns flows lists segments events",
+        "metrics profiles campaigns campaign_messages campaign_audiences flows lists segments events",
     ),
     ("salesforce", "accounts contacts opportunities leads"),
     ("zendesk", "tickets ticket_tags users organizations"),
@@ -1107,8 +1107,11 @@ async fn reports_keep_both_item_categories_and_clear_an_empty_ads_account() {
         for stream in &spec.streams {
             let daily = provider == "ga4" || stream.name.ends_with("_stats");
             assert_eq!(
-                stream.replace_window.as_ref().map(|w| w.lookback_days),
-                daily.then_some(29)
+                stream
+                    .replace_window
+                    .as_ref()
+                    .and_then(|w| w.exact_window_days),
+                daily.then_some(30)
             );
         }
         spec.streams.retain(|s| s.name == name);
@@ -1224,15 +1227,13 @@ async fn stripe_replays_old_refunds_and_credit_notes_after_status_changes() {
     }
 }
 
-// Google reports by the account or property's local date; the loader replaces by UTC date.
-// Model a local "today" one day behind UTC (UTC-8 before 08:00 UTC), equal to UTC, or one day
-// ahead (UTC+12 after 12:00 UTC) and check each window against the rows it deletes.
 async fn sync_report(
     provider: &str,
     spec: &RestSourceSpec,
     path: &std::path::Path,
     dates: Vec<chrono::NaiveDate>,
     value: u32,
+    zone: Option<&str>,
 ) {
     use axum::{Json, Router, routing::post};
     let ga4 = provider == "ga4";
@@ -1258,16 +1259,26 @@ async fn sync_report(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut spec = spec.clone();
     spec.base_url = format!("http://{}", listener.local_addr().unwrap());
-    let app = Router::new().fallback(post(move || async move { Json(page) }));
+    let app = Router::new().fallback(post(move |uri: axum::http::Uri| async move {
+        assert!(
+            uri.query().is_none(),
+            "local settings must stay off the wire"
+        );
+        Json(page)
+    }));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let (var, id) = if ga4 {
         ("GA4_PROPERTY_ID", "456")
     } else {
         ("GOOGLE_ADS_CUSTOMER_ID", "123")
     };
+    let mut env = std::collections::BTreeMap::from([(var.to_owned(), id.to_owned())]);
+    if let Some(zone) = zone {
+        env.insert(spec.vars["timezone"].env.clone(), zone.to_owned());
+    }
     RestSourceExecutor::sync(
         &spec,
-        &std::collections::BTreeMap::from([(var.to_owned(), id.to_owned())]),
+        &env,
         path,
         provider,
         ExecutionOptions {
@@ -1281,140 +1292,99 @@ async fn sync_report(
 }
 
 #[tokio::test]
-async fn report_windows_never_delete_an_unrequested_day_before_the_window_in_any_time_zone() {
-    use chrono::{Days, NaiveDate, Utc};
-    let utc = Utc::now().date_naive();
-    let ago = |n: u64| utc - Days::new(n);
-    // (zone, local today minus UTC today)
-    let zones = [
-        ("UTC", 0i64),
-        ("UTC-12", -1),
-        ("UTC-8", -1),
-        ("UTC-8", 0),
-        ("UTC+12", 0),
-        ("UTC+14", 1),
-    ];
-    for (provider, stream, metric, requested_days, lookback) in [
-        ("google_ads", "campaign_stats", "clicks", 30u64, 29u64),
-        ("ga4", "property_daily_metrics", "sessions", 30, 29),
+async fn report_windows_clear_only_the_previous_thirty_local_days() {
+    use chrono::{Days, Utc};
+    for (provider, stream, metric, zone_env) in [
+        (
+            "google_ads",
+            "campaign_stats",
+            "clicks",
+            "GOOGLE_ADS_TIMEZONE",
+        ),
+        ("ga4", "property_daily_metrics", "sessions", "GA4_TIMEZONE"),
     ] {
-        let pack = generate_erd_pack(provider).unwrap();
-        let mut spec = pack.spec;
+        let mut spec = generate_erd_pack(provider).unwrap().spec;
         spec.auth = AuthSpec::None;
         spec.streams.retain(|s| s.name == stream);
         let window = spec.streams[0].replace_window.as_ref().unwrap();
-        assert_eq!(u64::from(window.lookback_days), lookback);
+        assert_eq!(window.timezone.as_deref(), Some("{{var.timezone}}"));
+        assert_eq!(window.exact_window_days, Some(30));
+        assert_eq!(
+            serde_json::to_value(window).unwrap()["include_today"],
+            false
+        );
+        let zone = &spec.vars["timezone"];
+        assert_eq!(zone.env, zone_env);
+        assert!(!zone.required);
+        assert_eq!(zone.default.as_deref(), Some("UTC"));
         let body = spec.streams[0].body.as_ref().unwrap().to_string();
         assert!(
             body.contains(if provider == "ga4" {
-                "\"startDate\":\"30daysAgo\",\"endDate\":\"yesterday\""
+                r#""startDate":"30daysAgo","endDate":"yesterday""#
             } else {
                 "segments.date DURING LAST_30_DAYS"
             }),
             "{body}"
         );
-        for (zone, shift) in zones {
-            let local = if shift < 0 {
-                utc - Days::new(1)
-            } else {
-                utc + Days::new(shift as u64)
-            };
-            let requested: Vec<NaiveDate> =
-                (1..=requested_days).map(|n| local - Days::new(n)).collect();
-            // Local days 29 and 30 return zero metrics, so the provider omits them.
-            let omitted = [local - Days::new(29), local - Days::new(30)];
+        for zone in [
+            None,
+            Some("UTC"),
+            Some("America/Los_Angeles"),
+            Some("Pacific/Auckland"),
+            Some("Etc/GMT+12"),
+            Some("Pacific/Kiritimati"),
+        ] {
+            let tz = archway_data_core::parse_iana_timezone(zone.unwrap_or("UTC")).unwrap();
+            let today = Utc::now().with_timezone(&tz).date_naive();
+            let ago = |n| today - Days::new(n);
+            let tomorrow = today + Days::new(1);
             let tmp = tempfile::tempdir().unwrap();
             let path = tmp.path().canonicalize().unwrap().join("window.duckdb");
-            // Earlier syncs left a row on every date from 40 UTC days ago through today.
-            let history: Vec<NaiveDate> = (0..=40).map(ago).collect();
-            sync_report(provider, &spec, &path, history.clone(), 1).await;
-            let returned: Vec<NaiveDate> = requested
-                .iter()
-                .copied()
-                .filter(|d| !omitted.contains(d))
-                .collect();
-            sync_report(provider, &spec, &path, returned.clone(), 2).await;
-            let db = duckdb::Connection::open(&path).unwrap();
-            let mut stmt = db
-                .prepare(&format!(
-                    "SELECT date::VARCHAR, {metric} FROM {provider}.{stream} ORDER BY date"
-                ))
-                .unwrap();
-            let rows: std::collections::BTreeMap<NaiveDate, i64> = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))
-                .unwrap()
-                .map(|row| row.map(|(d, v)| (d.parse().unwrap(), v)))
-                .collect::<duckdb::Result<_>>()
-                .unwrap();
-            let cutoff = ago(lookback);
-            for date in &history {
-                let expected = if returned.contains(date) {
-                    Some(2)
-                } else if *date >= cutoff {
-                    // Lower bound: a deleted day before the local today was requested.
-                    // Upper bound: the delete is `date >= cutoff` without an end date, so
-                    // the local today and later dates are deleted although not requested.
-                    assert!(
-                        *date < local && requested.contains(date) || *date >= local,
-                        "{provider} {zone}{shift:+}: deleted unrequested {date}"
-                    );
-                    None
-                } else {
-                    Some(1)
-                };
-                assert_eq!(
-                    rows.get(date).copied(),
-                    expected,
-                    "{provider} {zone}{shift:+} {date}"
-                );
-            }
-            // Every historical day older than the requested range survives.
-            for n in 31..=39 {
-                let day = local - Days::new(n);
-                assert_eq!(rows.get(&day), Some(&1), "{provider} {zone}{shift:+} {day}");
-            }
-            // Rows on the local today or later are outside the request yet deleted.
-            for day in history.iter().filter(|d| **d >= local) {
-                assert!(!rows.contains_key(day), "{provider} {zone}{shift:+} {day}");
-            }
-            // (local day 29 removed, local day 30 removed)
-            let expected = match shift {
-                1 => (true, true),
-                0 => (true, false),
-                _ => (false, false),
+            let history = (0..=31).map(ago).chain([tomorrow]).collect();
+            sync_report(provider, &spec, &path, history, 1, zone).await;
+            let read = || {
+                duckdb::Connection::open(&path)
+                    .unwrap()
+                    .prepare(&format!(
+                        "SELECT date::VARCHAR, {metric} FROM {provider}.{stream} ORDER BY date"
+                    ))
+                    .unwrap()
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                    .unwrap()
+                    .collect::<duckdb::Result<Vec<_>>>()
+                    .unwrap()
             };
-            let removed = omitted.map(|d| !rows.contains_key(&d));
+            assert_eq!(read().len(), 33);
+            // Omitted rows include the oldest day, yesterday and every intervening day.
+            sync_report(provider, &spec, &path, vec![], 2, zone).await;
+            let outside = [
+                (ago(31).to_string(), 1),
+                (today.to_string(), 1),
+                (tomorrow.to_string(), 1),
+            ];
+            assert_eq!(read(), outside, "{provider} {zone:?}");
+            sync_report(
+                provider,
+                &spec,
+                &path,
+                vec![ago(30), ago(15), ago(1)],
+                2,
+                zone,
+            )
+            .await;
+            sync_report(provider, &spec, &path, vec![ago(15)], 3, zone).await;
             assert_eq!(
-                (removed[0], removed[1]),
-                expected,
-                "{provider} {zone}{shift:+}"
+                read(),
+                [
+                    outside[0].clone(),
+                    (ago(15).to_string(), 3),
+                    outside[1].clone(),
+                    outside[2].clone()
+                ],
+                "{provider} {zone:?}"
             );
         }
     }
-}
-
-#[tokio::test]
-async fn an_empty_ga4_report_clears_the_window_and_keeps_the_unreplaced_oldest_day() {
-    use chrono::{Days, Utc};
-    let utc = Utc::now().date_naive();
-    let mut spec = generate_erd_pack("ga4").unwrap().spec;
-    spec.auth = AuthSpec::None;
-    spec.streams.retain(|s| s.name == "property_daily_metrics");
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().canonicalize().unwrap().join("empty.duckdb");
-    let dates = (1..=30).map(|n| utc - Days::new(n)).collect();
-    sync_report("ga4", &spec, &path, dates, 1).await;
-    sync_report("ga4", &spec, &path, Vec::new(), 1).await;
-    let db = duckdb::Connection::open(&path).unwrap();
-    let left: Vec<String> = db
-        .prepare("SELECT date::VARCHAR FROM ga4.property_daily_metrics ORDER BY date")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<duckdb::Result<_>>()
-        .unwrap();
-    // The oldest requested day (30daysAgo) lies before the UTC cutoff and merges.
-    assert_eq!(left, [(utc - Days::new(30)).to_string()]);
 }
 
 // Each object changes state on a later sync, including changes long after creation.

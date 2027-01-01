@@ -71,8 +71,8 @@ fn offline_demo_syncs_publishes_and_reconciles_real_databases() {
     assert_eq!(k["attributed_ad_revenue"], 1350.75);
     assert_eq!(k["blended_roas"], 3.86);
     assert_eq!(k["blended_mer"], 4.68);
-    assert_eq!(k["total_rows"], 557);
-    assert_eq!(k["parquet_files"], 55);
+    assert_eq!(k["total_rows"], 564);
+    assert_eq!(k["parquet_files"], 57);
     assert!(k["sync_wall_ms"].as_f64().unwrap() > 0.0);
     assert_eq!(k["connectors_ok"], 5);
     assert_eq!(k["reconcile_checks_passed"], 4);
@@ -132,7 +132,22 @@ fn offline_demo_syncs_publishes_and_reconciles_real_databases() {
                 );
                 assert_eq!(query(&db, "SELECT count(*) FROM src_shopify.customers"), 12);
             }
-            "klaviyo" => assert_eq!(query(&db, "SELECT count(*) FROM src_klaviyo.profiles"), 12),
+            "klaviyo" => {
+                assert_eq!(query(&db, "SELECT count(*) FROM src_klaviyo.profiles"), 12);
+                assert_eq!(
+                    query(
+                        &db,
+                        "SELECT count(*) FROM klaviyo_fivetran.campaign c
+                        JOIN klaviyo_fivetran.campaign_message m ON m.campaign_id = c.id
+                        JOIN klaviyo_fivetran.campaign_audience a
+                          ON a.campaign_id = c.id AND a.id = m.audience_id
+                        WHERE m.id = (c.message_ids->>'$[0].id')
+                          AND a.id = (c.audience_ids->>'$[0].id')
+                          AND m.status = 'sent' AND m.send_time IS NOT NULL"
+                    ),
+                    2
+                );
+            }
             "meta_ads" => assert_eq!(
                 query(
                     &db,
