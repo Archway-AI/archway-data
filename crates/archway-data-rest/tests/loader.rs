@@ -863,3 +863,20 @@ async fn legacy_insert_only_replays_fractional_records_with_stable_keys() {
         .unwrap();
     assert_eq!(rows, (1, "[1.0]".to_owned()));
 }
+
+#[tokio::test]
+async fn sync_checkpoints_a_standalone_duckdb_1_4_file() {
+    use std::io::Read;
+    let endpoint = serve(|_| json!({"results":[row("shop", "one", 123)]})).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("orders.duckdb");
+    sync(&source(&endpoint, "merge"), &path).await.unwrap();
+    assert!(!path.with_extension("duckdb.wal").exists());
+    let mut header = [0; 20];
+    fs::File::open(&path)
+        .unwrap()
+        .read_exact(&mut header)
+        .unwrap();
+    assert_eq!(&header[8..12], b"DUCK");
+    assert_eq!(u64::from_le_bytes(header[12..20].try_into().unwrap()), 67);
+}

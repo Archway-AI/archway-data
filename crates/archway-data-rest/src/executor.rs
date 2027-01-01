@@ -302,8 +302,9 @@ impl<'a> Session<'a> {
         &mut self,
         stream: &RestStreamSpec,
         saved: Option<String>,
+        defer_cursor: bool,
         tx: mpsc::Sender<Batch>,
-    ) -> Result<(u64, bool)> {
+    ) -> Result<(u64, bool, Option<String>)> {
         let mut window = Window::new(stream, saved.as_deref())?;
         let start = stream
             .incremental
@@ -399,15 +400,16 @@ impl<'a> Session<'a> {
             output.truncated |= truncated;
             self.parents.insert(child, output);
         }
-        let cursor = if truncated {
-            saved
+        let candidate = if truncated { None } else { window.high };
+        let (cursor, deferred) = if defer_cursor {
+            (saved, candidate)
         } else {
-            window.high.or(saved)
+            (candidate.or(saved), None)
         };
         tx.send(Batch::Commit(cursor))
             .await
             .map_err(|_| RestError::Database)?;
-        Ok((window.pages.into(), truncated))
+        Ok((window.pages.into(), truncated, deferred))
     }
 }
 
@@ -467,7 +469,12 @@ impl RestSourceExecutor {
             .await
             .map_err(|_| RestError::Database)??;
         let mut streams = Vec::new();
-        let mut saved_cursors = BTreeMap::new();
+        let has_descendants: HashSet<&str> = spec
+            .streams
+            .iter()
+            .filter_map(|s| s.parent_stream.as_ref().map(|p| p.stream.as_str()))
+            .collect();
+        let mut deferred = BTreeMap::new();
         for stream in &spec.streams {
             let requests = session.http.requests_made;
             let (tx, rx) = mpsc::channel(1);
@@ -482,10 +489,10 @@ impl RestSourceExecutor {
                 Ok::<_, RestError>((db, stats))
             });
             let saved = cursor.await.map_err(|_| RestError::Database)?;
-            saved_cursors.insert(stream.name.clone(), saved.clone());
-            let result = session.stream(stream, saved, tx).await;
+            let defer_cursor = has_descendants.contains(stream.name.as_str());
+            let result = session.stream(stream, saved, defer_cursor, tx).await;
             let loaded = writer.await.map_err(|_| RestError::Database)?;
-            let (pages_fetched, truncated) = match result {
+            let (pages_fetched, truncated, candidate) = match result {
                 Err(RestError::Database) => {
                     return Err(loaded.err().unwrap_or(RestError::Database));
                 }
@@ -493,6 +500,9 @@ impl RestSourceExecutor {
             };
             let (conn, (rows_loaded, bytes_written)) = loaded?;
             db = conn;
+            if let Some(cursor) = candidate {
+                deferred.insert(stream.name.clone(), cursor);
+            }
             streams.push(StreamSyncReceipt {
                 stream_name: stream.name.clone(),
                 rows_loaded,
@@ -504,12 +514,13 @@ impl RestSourceExecutor {
         }
         // Parents precede their children, so one reverse pass reaches every ancestor
         // whose keys must be replayed for a truncated descendant.
-        let mut restore = HashSet::new();
+        let mut truncated_ancestors = HashSet::new();
         for (stream, receipt) in spec.streams.iter().zip(&streams).rev() {
             if let Some(parent) = &stream.parent_stream
-                && (receipt.truncated || restore.contains(&stream.name))
+                && (receipt.truncated || truncated_ancestors.contains(stream.name.as_str()))
             {
-                restore.insert(parent.stream.clone());
+                truncated_ancestors.insert(parent.stream.as_str());
+                deferred.remove(&parent.stream);
             }
         }
         for stream in &mut streams {
@@ -521,14 +532,15 @@ impl RestSourceExecutor {
         drop(session);
         let dataset = dataset_name.to_owned();
         let compat_views_applied = tokio::task::spawn_blocking(move || {
-            if !restore.is_empty() {
-                let tx = db.transaction()?;
-                for name in restore {
-                    loader::set_cursor(&tx, &dataset, &name, saved_cursors[&name].as_deref())?;
-                }
-                tx.commit()?;
+            let tx = db.transaction()?;
+            for (name, cursor) in deferred {
+                loader::set_cursor(&tx, &dataset, &name, &cursor)?;
             }
-            apply_compat_views(db, &source.spec, dataset)
+            let count = apply_compat_views(&tx, &source.spec, dataset)?;
+            tx.commit()?;
+            db.execute_batch("CHECKPOINT;")?;
+            db.close().map_err(|_| RestError::Database)?;
+            Ok::<_, RestError>(count)
         })
         .await
         .map_err(|_| RestError::Database)??;
@@ -548,7 +560,7 @@ impl RestSourceExecutor {
 }
 
 fn apply_compat_views(
-    mut db: duckdb::Connection,
+    db: &duckdb::Connection,
     spec: &RestSourceSpec,
     dataset: String,
 ) -> Result<usize> {
@@ -562,8 +574,6 @@ fn apply_compat_views(
         catalog: Some(db.query_row("SELECT current_database()", [], |r| r.get(0))?),
     };
     let (sql, count) = crate::erd_generator::render_source_compat_views(spec, &options)?;
-    let tx = db.transaction()?;
-    tx.execute_batch(&sql)?;
-    tx.commit()?;
+    db.execute_batch(&sql)?;
     Ok(count)
 }

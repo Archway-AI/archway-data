@@ -72,7 +72,7 @@ pub(crate) fn set_cursor(
     conn: &Connection,
     dataset: &str,
     stream: &str,
-    cursor: Option<&str>,
+    cursor: &str,
 ) -> Result<()> {
     let schema = schema(conn, dataset)?;
     conn.execute(
