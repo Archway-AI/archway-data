@@ -40,9 +40,10 @@ pub use outcome::SyncOutcome;
 use outcome::{Observation, PublishGate, is_load_success};
 
 use crate::leases::{DaemonLeases, LeaseWatch};
+use crate::native::SpecSnapshots;
 use crate::transform::run_native_transform;
 use crate::util::{
-    CliError, collect_secrets, head_chars, new_run_id, round_to, scrub_tail, sort_keys,
+    CliError, collect_secret_values, head_chars, new_run_id, round_to, scrub_tail, sort_keys,
 };
 
 const CONNECTOR_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -110,6 +111,11 @@ struct Invocation {
 pub struct Orchestrator<'a> {
     manifest: &'a StoreManifest,
     env: &'a HashMap<String, String>,
+    /// Every native source spec, read once for this orchestrator's lifetime: secret
+    /// discovery, preflight checks and execution all use these snapshots, so editing a
+    /// spec file cannot split what is scrubbed from what runs. (The daemon picks up a
+    /// spec edit on restart, like a manifest edit.)
+    specs: SpecSnapshots,
     secrets: Vec<String>,
     pub ledger: SyncLedger,
     workers: Option<Workers<'a>>,
@@ -138,6 +144,17 @@ fn i64_of(v: Option<u64>) -> Option<i64> {
     v.and_then(|n| i64::try_from(n).ok())
 }
 
+/// Every secret value to scrub, discovered from exactly the spec snapshots the
+/// orchestrator executes (never from a second read of a spec file).
+fn spec_secrets(
+    manifest: &StoreManifest,
+    env: &HashMap<String, String>,
+    specs: &SpecSnapshots,
+) -> Vec<String> {
+    let names = archway_data_ops::NativeSpec::manifest_secrets_from(manifest, |c| specs.source(c));
+    collect_secret_values(names, env)
+}
+
 impl<'a> Orchestrator<'a> {
     /// A read-only orchestrator (status, plan): never creates or writes any file.
     pub fn read_only(
@@ -145,7 +162,8 @@ impl<'a> Orchestrator<'a> {
         env: &'a HashMap<String, String>,
     ) -> Result<Self, CliError> {
         let ledger = SyncLedger::open_read_only(&manifest.state_root).map_err(ledger_err)?;
-        Ok(Self::build(manifest, env, ledger, None))
+        let specs = SpecSnapshots::load(manifest);
+        Ok(Self::build(manifest, env, ledger, None, specs))
     }
 
     /// A writable orchestrator that runs worker jobs through `workers`.
@@ -154,20 +172,32 @@ impl<'a> Orchestrator<'a> {
         env: &'a HashMap<String, String>,
         workers: Workers<'a>,
     ) -> Result<Self, CliError> {
+        Self::writable_with_specs(manifest, env, workers, SpecSnapshots::load(manifest))
+    }
+
+    /// [`Self::writable`] over spec snapshots the invocation already loaded (and
+    /// preflighted).
+    pub(crate) fn writable_with_specs(
+        manifest: &'a StoreManifest,
+        env: &'a HashMap<String, String>,
+        workers: Workers<'a>,
+        specs: SpecSnapshots,
+    ) -> Result<Self, CliError> {
         let ledger = SyncLedger::open(&manifest.state_root).map_err(ledger_err)?;
-        Ok(Self::build(manifest, env, ledger, Some(workers)))
+        Ok(Self::build(manifest, env, ledger, Some(workers), specs))
     }
 
     /// A preview orchestrator (`sync --allow-truncated`): runs native loads through
     /// `workers` into the preview root, with a read-only ledger it never writes.
-    pub fn preview(
+    pub(crate) fn preview(
         manifest: &'a StoreManifest,
         env: &'a HashMap<String, String>,
         workers: Workers<'a>,
         preview_dir: PathBuf,
+        specs: SpecSnapshots,
     ) -> Result<Self, CliError> {
         let ledger = SyncLedger::open_read_only(&manifest.state_root).map_err(ledger_err)?;
-        Ok(Self::build(manifest, env, ledger, Some(workers))
+        Ok(Self::build(manifest, env, ledger, Some(workers), specs)
             .with_allow_truncated(true)
             .with_preview_dir(Some(preview_dir)))
     }
@@ -177,11 +207,14 @@ impl<'a> Orchestrator<'a> {
         env: &'a HashMap<String, String>,
         ledger: SyncLedger,
         workers: Option<Workers<'a>>,
+        specs: SpecSnapshots,
     ) -> Self {
+        let secrets = spec_secrets(manifest, env, &specs);
         Orchestrator {
             manifest,
             env,
-            secrets: collect_secrets(manifest, env),
+            specs,
+            secrets,
             ledger,
             workers,
             cfg_dir: manifest.work_root.join("runtime-configs"),
@@ -228,17 +261,20 @@ impl<'a> Orchestrator<'a> {
             .as_ref()
             .ok_or_else(|| CliError::failure("sync needs a writable orchestrator"))?;
         let root = self.preview_root();
-        let loaded = crate::native::sync(
-            self.manifest,
-            connector,
-            self.env,
-            &workers.handle,
-            DB_WRITE_LOCK_TIMEOUT,
-            &self.ledger,
-            run_id,
-            crate::native::Target::Preview(&root),
-            &mut |_| Ok(()),
-        );
+        let loaded = self.specs.get(connector).and_then(|spec| {
+            crate::native::sync(
+                self.manifest,
+                connector,
+                self.env,
+                &workers.handle,
+                DB_WRITE_LOCK_TIMEOUT,
+                &self.ledger,
+                run_id,
+                crate::native::Target::Preview(&root),
+                &mut |_| Ok(()),
+                spec,
+            )
+        });
         let mut row = json!({
             "name": connector.name,
             "provider": connector.provider,
@@ -736,17 +772,21 @@ impl<'a> Orchestrator<'a> {
                 staged_observation = Some(observation);
                 refused.map_or(Ok(()), Err)
             };
-            match crate::native::sync(
-                self.manifest,
-                connector,
-                self.env,
-                &workers.handle,
-                DB_WRITE_LOCK_TIMEOUT,
-                &self.ledger,
-                run_id,
-                crate::native::Target::Production,
-                &mut gate,
-            ) {
+            let loaded = self.specs.get(connector).and_then(|spec| {
+                crate::native::sync(
+                    self.manifest,
+                    connector,
+                    self.env,
+                    &workers.handle,
+                    DB_WRITE_LOCK_TIMEOUT,
+                    &self.ledger,
+                    run_id,
+                    crate::native::Target::Production,
+                    &mut gate,
+                    spec,
+                )
+            });
+            match loaded {
                 Ok(load) => {
                     engine = Some(json!({
                         "engine_used": connector.kind.as_str(),
@@ -1411,7 +1451,10 @@ impl<'a> Orchestrator<'a> {
             // A changed spec or account must re-run the backfill (which invalidates the
             // stale chunks) even when the old binding's chunks are all completed.
             if c.kind == ConnectorKind::RestSource {
-                let stale = crate::native::backfill_binding(c)
+                let stale = self
+                    .specs
+                    .get(c)
+                    .map(|spec| spec.binding(c))
                     .map_err(CliError::failure)
                     .and_then(|binding| {
                         self.ledger

@@ -408,14 +408,22 @@ fn ensure_destinations(manifest: &StoreManifest, names: &[String]) -> Result<(),
 }
 
 /// Refuse a backfill-enabled `rest_source` whose spec cannot be backfilled by date window
-/// before the writable ledger is opened or any credential is read.
-fn ensure_backfill_specs(manifest: &StoreManifest, names: &[String]) -> Result<(), CliError> {
+/// before the writable ledger is opened or any credential is read. Checks the
+/// invocation's spec snapshots, the same ones the run executes.
+fn ensure_backfill_specs(
+    manifest: &StoreManifest,
+    specs: &native::SpecSnapshots,
+    names: &[String],
+) -> Result<(), CliError> {
     for c in select_connectors(manifest, names)? {
         let enabled = c.backfill.enabled && c.backfill.start_date.is_some();
         if enabled && c.kind == ConnectorKind::RestSource {
-            native::validate_backfill_spec(c).map_err(|e| {
-                CliError::failure(format!("{}: backfill_spec_invalid: {e}", c.name))
-            })?;
+            specs
+                .get(c)
+                .and_then(native::validate_backfill_spec)
+                .map_err(|e| {
+                    CliError::failure(format!("{}: backfill_spec_invalid: {e}", c.name))
+                })?;
         }
     }
     Ok(())
@@ -533,7 +541,10 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
             if let Some(root) = &preview {
                 orchestrator::check_preview_receipts(root, &m.receipt_dir)?;
             }
-            with_sync_orchestrator(&m, env, engine, skip, preview, |orch| {
+            // The one read of every source spec this invocation validates, scrubs with
+            // and executes.
+            let specs = native::SpecSnapshots::load(&m);
+            with_sync_orchestrator(&m, env, engine, skip, preview, specs, |orch| {
                 let result = orch.run_sync(&connector, force, false)?;
                 print(&result);
                 Ok(run_exit(&result))
@@ -549,9 +560,10 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
                 return Err(CliError::failure("--max-chunks must be >= 1"));
             }
             let m = load(&manifest)?;
-            ensure_backfill_specs(&m, &connector)?;
+            let specs = native::SpecSnapshots::load(&m);
+            ensure_backfill_specs(&m, &specs, &connector)?;
             ensure_destinations(&m, &connector)?;
-            with_orchestrator(&m, env, engine, true, |orch| {
+            with_sync_orchestrator(&m, env, engine, true, None, specs, |orch| {
                 let result = orch.run_backfill(&connector, max_chunks, None, true)?;
                 print(&result);
                 Ok(run_exit(&result))
@@ -801,17 +813,19 @@ fn with_orchestrator<F, T>(
 where
     F: FnOnce(&Orchestrator<'_>) -> Result<T, CliError>,
 {
-    with_sync_orchestrator(manifest, env, engine, skip_unchanged, None, f)
+    let specs = native::SpecSnapshots::load(manifest);
+    with_sync_orchestrator(manifest, env, engine, skip_unchanged, None, specs, f)
 }
 
-/// [`with_orchestrator`], optionally running native loads as isolated previews under
-/// the `preview` root.
+/// [`with_orchestrator`] over the invocation's spec snapshots, optionally running native
+/// loads as isolated previews under the `preview` root.
 fn with_sync_orchestrator<F, T>(
     manifest: &StoreManifest,
     env: &HashMap<String, String>,
     engine: EngineArgs,
     skip_unchanged: bool,
     preview: Option<PathBuf>,
+    specs: native::SpecSnapshots,
     f: F,
 ) -> Result<T, CliError>
 where
@@ -829,8 +843,8 @@ where
         };
         // A preview never opens the production ledger for writing.
         let orch = match preview {
-            Some(dir) => Orchestrator::preview(manifest, env, workers, dir)?,
-            None => Orchestrator::writable(manifest, env, workers)?,
+            Some(dir) => Orchestrator::preview(manifest, env, workers, dir, specs)?,
+            None => Orchestrator::writable_with_specs(manifest, env, workers, specs)?,
         }
         .with_dag_skip_unchanged(skip_unchanged);
         f(&orch)

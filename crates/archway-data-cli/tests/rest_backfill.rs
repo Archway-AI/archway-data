@@ -1498,3 +1498,134 @@ fn a_sync_for_another_account_invalidates_the_first_accounts_backfill() {
     assert_eq!(order_windows(&shop.take_requests()).len(), 3);
     assert!(chunks(&root).iter().all(|c| c.2 == "completed"));
 }
+
+// ---------------------------------------------------------------------------------------
+// Wave 6A round 5.
+
+/// One order at noon on each of Jan 2, 3 and 4 2024; a one-day-chunk backfill of them
+/// with no production generation yet, so production holds only what a backfill promotes.
+fn three_days() -> (Arc<Shop>, TempDir, PathBuf) {
+    let noon = |day: i64| EPOCH_START + day * 86_400 + 43_200;
+    let shop = Arc::new(Shop::at((1..4).map(noon)));
+    let url = shop.serve();
+    let range = json!({"enabled": true, "start_date": "2024-01-02", "end_date": "2024-01-04",
+                       "chunk_days": 1, "order": "newest_first"});
+    let (tmp, root) = project(&url, 250, 10, range);
+    (shop, tmp, root)
+}
+
+/// Chunk A (Jan 4) completes in the staging database only.
+fn stage_one_chunk(root: &Path) {
+    let bounded = cli(
+        root,
+        &["backfill", "--manifest", MANIFEST, "--max-chunks", "1"],
+        0,
+    );
+    assert_eq!(bounded["connectors"][0]["chunks_completed_this_run"], 1);
+    let statuses: Vec<String> = chunks(root).into_iter().map(|c| c.2).collect();
+    assert_eq!(statuses, ["pending", "pending", "completed"]);
+    assert!(!root.join("work/duckdb/shop.duckdb").exists());
+    assert!(root.join("work/duckdb/shop.backfill.duckdb").is_file());
+}
+
+#[test]
+fn an_untrusted_staging_token_never_lets_a_staged_only_chunk_survive_its_discard() {
+    type Corrupt = fn(&Path);
+    let corruptions: [(&str, Corrupt); 3] = [
+        ("malformed", |token| fs::write(token, b"{not json").unwrap()),
+        ("not a token", |token| {
+            fs::write(token, b"[1, 2, 3]").unwrap()
+        }),
+        ("absent", |token| fs::remove_file(token).unwrap()),
+    ];
+    for (label, corrupt) in corruptions {
+        let (_shop, _tmp, root) = three_days();
+        // 1. Chunk A completes in staging.
+        stage_one_chunk(&root);
+        // 2. Its staging token is corrupted (or lost) while the staging database stays.
+        corrupt(&root.join("work/duckdb/shop.backfill.json"));
+        // 3. The next run cannot trust the staging database, so it must not trust the
+        //    ledger's staged-only completion of chunk A either.
+        let done = cli(&root, &["backfill", "--manifest", MANIFEST], 0);
+        assert_eq!(done["connectors"][0]["status"], "ok", "{label}: {done}");
+        // 4. Production is promoted with chunk A's rows, never without them.
+        assert_eq!(
+            scalar(&db(&root), "SELECT count(DISTINCT id) FROM src_shop.orders"),
+            3,
+            "{label}: production was promoted missing chunk A"
+        );
+        assert!(chunks(&root).iter().all(|c| c.2 == "completed"), "{label}");
+        assert_eq!(generation(&root).source, "backfill", "{label}");
+    }
+}
+
+#[test]
+fn an_unreadable_staging_token_fails_closed_and_keeps_the_staging_database() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_shop, _tmp, root) = three_days();
+    stage_one_chunk(&root);
+    let dir = root.join("work/duckdb");
+    let (staged, token) = (
+        dir.join("shop.backfill.duckdb"),
+        dir.join("shop.backfill.json"),
+    );
+    let (staged_bytes, token_bytes) = (sha256(&staged), fs::read(&token).unwrap());
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&token).is_ok() {
+        // Permissions are not enforced for this user (root): nothing to prove.
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        return;
+    }
+    let refused = cli(&root, &["backfill", "--manifest", MANIFEST], 1);
+    let row = &refused["connectors"][0];
+    assert_eq!(row["status"], "failed", "{row}");
+    assert!(
+        row["error"]
+            .as_str()
+            .unwrap()
+            .contains("backfill staging token"),
+        "{row}"
+    );
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    // Nothing was discarded, reset or promoted.
+    assert_eq!(fs::read(&token).unwrap(), token_bytes);
+    assert_eq!(sha256(&staged), staged_bytes);
+    let statuses: Vec<String> = chunks(&root).into_iter().map(|c| c.2).collect();
+    assert_eq!(statuses, ["pending", "pending", "completed"]);
+    assert!(!dir.join("shop.duckdb").exists());
+    // Once readable again, the staged chunk is reused and the range promotes once.
+    let done = cli(&root, &["backfill", "--manifest", MANIFEST], 0);
+    assert_eq!(done["connectors"][0]["chunks_completed_this_run"], 2);
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(DISTINCT id) FROM src_shop.orders"),
+        3
+    );
+}
+
+#[test]
+fn a_backfill_keeps_an_unreadable_or_malformed_promotion_intent_and_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_shop, _tmp, root) = three_days();
+    stage_one_chunk(&root);
+    let intent = root.join("work/duckdb/shop.promote-intent.json");
+    let backfill = ["backfill", "--manifest", MANIFEST];
+    for bytes in [
+        &b"{\"connector\": \"shop\", \"source\": \"backf"[..],
+        &b"{\"connector\": \"shop\"}"[..],
+    ] {
+        fs::write(&intent, bytes).unwrap();
+        let refused = cli(&root, &backfill, 1);
+        assert_eq!(refused["connectors"][0]["status"], "failed", "{refused}");
+        assert_eq!(fs::read(&intent).unwrap(), bytes, "the intent was dropped");
+    }
+    fs::set_permissions(&intent, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&intent).is_err() {
+        let refused = cli(&root, &backfill, 1);
+        assert_eq!(refused["connectors"][0]["status"], "failed", "{refused}");
+    }
+    fs::set_permissions(&intent, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(intent.exists(), "the unreadable intent was dropped");
+    // The staged chunk was never discarded meanwhile.
+    let statuses: Vec<String> = chunks(&root).into_iter().map(|c| c.2).collect();
+    assert_eq!(statuses, ["pending", "pending", "completed"]);
+}

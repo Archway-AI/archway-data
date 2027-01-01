@@ -85,7 +85,14 @@ pub fn head_chars(s: &str, max: usize) -> String {
 /// Every configured secret value and its encodings (Python `collect_secret_values`),
 /// including URL passwords and query strings, longest first.
 pub fn collect_secrets(manifest: &StoreManifest, env: &HashMap<String, String>) -> Vec<String> {
-    let names = archway_data_ops::source_and_manifest_secrets(manifest);
+    collect_secret_values(archway_data_ops::source_and_manifest_secrets(manifest), env)
+}
+
+/// [`collect_secrets`] for an already discovered set of secret variable names.
+pub fn collect_secret_values(
+    names: impl IntoIterator<Item = String>,
+    env: &HashMap<String, String>,
+) -> Vec<String> {
     let mut found = BTreeSet::new();
     for name in names {
         let Some(value) = env.get(&name).filter(|v| !v.is_empty()) else {

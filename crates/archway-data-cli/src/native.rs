@@ -12,10 +12,11 @@
 //! progress and the production generation, spec and account are unchanged; otherwise it
 //! is discarded.
 //!
-//! Every run reads its source spec exactly once: the executed spec and its SHA-256 come
-//! from the same bytes, and that one digest binds the working copy, the stamp inside the
-//! promoted database and the generation recorded in the ledger. A spec edited mid-run
-//! never changes what the run records.
+//! Every invocation reads each source spec exactly once ([`SpecSnapshots`]): preflight
+//! checks, secret discovery and execution all use that one snapshot, the executed spec
+//! and its SHA-256 come from the same bytes, and that one digest binds the working copy,
+//! the stamp inside the promoted database and the generation recorded in the ledger. A
+//! spec edited mid-run never changes what the run scrubs, executes or records.
 //!
 //! Tokens bind working copies to production's complete on-disk state: the main file's
 //! identity plus its `.wal` (presence, length, SHA-256), so a commit that lands only in
@@ -25,11 +26,13 @@
 //! with `FORCE CHECKPOINT`; if that fails, promotion aborts with production intact. No
 //! WAL is ever set aside, renamed or deleted. Syncs and backfills then promote the same
 //! way: a durable `<stem>.promote-intent.json` (staged digest, connector, account, spec,
-//! verification) is written and fsynced, the stage is renamed over production and the
-//! directory fsynced, the generation is recorded in the ledger, and only then are the
-//! intent and the run's token removed. A run (sync, backfill) or standalone `publish`
-//! that finds an intent whose digest is production's records that generation first; an
-//! intent production does not match (a crash before the rename) is dropped.
+//! verification) is written and fsynced and its directory fsynced (strictly: a failure
+//! aborts), the stage is renamed over production and the directory fsynced, the
+//! generation is recorded in the ledger, and only then are the intent and the run's token
+//! removed. A run (sync, backfill) or standalone `publish` that finds an intent whose
+//! digest is production's records that generation first; an intent production does not
+//! match (a crash before the rename) is dropped. An intent that cannot be read or is not
+//! a well-formed intent is kept on disk untouched and fails the run.
 //!
 //! A backfill run accumulates every completed chunk (and sub-day interval) in one durable
 //! `<stem>.backfill.duckdb`, bound by `<stem>.backfill.json` to the production state it
@@ -38,7 +41,10 @@
 //! finishes the whole planned range: no failed chunk, no pending chunk, gap-free coverage
 //! and promoted cursors. A bounded, yielded, gapped or failed run leaves production
 //! byte-for-byte untouched and the next run resumes from the staging database. If the
-//! staging database goes stale, the chunks it alone held are returned to `pending`.
+//! staging database goes stale, the chunks it alone held are returned to `pending`. An
+//! unreadable staging token fails the run with staging kept; a malformed one (or a
+//! missing one beside a staging database) returns every chunk to `pending` before the
+//! untrusted staging database is discarded.
 //!
 //! When production was written for another account (by its own `meta:account_id` stamp,
 //! or the ledger's record for an unstamped file), syncs and backfills share one rebind
@@ -111,20 +117,64 @@ pub(crate) fn spec_sha256(connector: &ConnectorSpec) -> Result<String, String> {
     Ok(format!("{:x}", Sha256::digest(&bytes)))
 }
 
-/// The binding backfill chunk completions are recorded under, from the spec file as it is
-/// now (for planning; a run binds to [`LoadedRest::binding`]).
-pub(crate) fn backfill_binding(connector: &ConnectorSpec) -> Result<BackfillBinding, String> {
-    Ok(BackfillBinding {
-        spec_sha256: spec_sha256(connector)?,
-        account_id: connector.account_id.clone(),
-    })
+/// A native connector's source spec read once, with the SHA-256 of exactly those bytes:
+/// the one snapshot an invocation validates, discovers secrets from, executes, stamps
+/// and records.
+pub(crate) struct LoadedSpec {
+    source: NativeSpec,
+    sha256: String,
+}
+
+impl LoadedSpec {
+    /// The binding backfill chunk completions are recorded under.
+    pub(crate) fn binding(&self, connector: &ConnectorSpec) -> BackfillBinding {
+        BackfillBinding {
+            spec_sha256: self.sha256.clone(),
+            account_id: connector.account_id.clone(),
+        }
+    }
+}
+
+/// Every native connector's [`LoadedSpec`] of one invocation, read once up front. A spec
+/// that failed to load keeps its (content-free) error for the run that needs it.
+#[derive(Default)]
+pub(crate) struct SpecSnapshots(HashMap<String, Result<LoadedSpec, String>>);
+
+impl SpecSnapshots {
+    pub(crate) fn load(manifest: &StoreManifest) -> Self {
+        Self(
+            manifest
+                .connectors
+                .iter()
+                .filter(|c| c.kind.is_native())
+                .map(|c| (c.name.clone(), load_source(c)))
+                .collect(),
+        )
+    }
+
+    /// The snapshot of a native `connector`.
+    pub(crate) fn get(&self, connector: &ConnectorSpec) -> Result<&LoadedSpec, String> {
+        match self.0.get(&connector.name) {
+            Some(Ok(loaded)) => Ok(loaded),
+            Some(Err(e)) => Err(e.clone()),
+            None => Err(format!("invalid source spec for {}", connector.name)),
+        }
+    }
+
+    /// The parsed spec secret discovery uses: the same snapshot execution runs.
+    pub(crate) fn source(&self, connector: &ConnectorSpec) -> Option<&NativeSpec> {
+        match self.0.get(&connector.name) {
+            Some(Ok(loaded)) => Some(&loaded.source),
+            _ => None,
+        }
+    }
 }
 
 /// Read a native connector's source spec once and parse it from exactly those bytes,
 /// returning the spec with their SHA-256: the one immutable `(spec, spec_sha256)` a run
 /// executes, stamps and records. Validation matches `NativeSpec::load`; a diagnostic
 /// never echoes spec contents.
-fn load_source(connector: &ConnectorSpec) -> Result<(NativeSpec, String), String> {
+fn load_source(connector: &ConnectorSpec) -> Result<LoadedSpec, String> {
     let invalid = || format!("invalid source spec for {}", connector.name);
     if !connector.kind.is_native() {
         return Err("expected a native source".into());
@@ -152,34 +202,34 @@ fn load_source(connector: &ConnectorSpec) -> Result<(NativeSpec, String), String
         }
         _ => return Err(invalid()),
     };
-    Ok((source, sha))
+    Ok(LoadedSpec {
+        source,
+        sha256: sha,
+    })
 }
 
-/// A `rest_source` spec loaded once for a backfill run, with the digest of its bytes.
+/// The `rest_source` spec of a backfill run, from the invocation's snapshot.
 pub(crate) struct LoadedRest {
     spec: Box<RestSourceSpec>,
     sha256: String,
 }
 
-impl LoadedRest {
-    /// The binding this run's chunk completions are recorded under.
-    pub(crate) fn binding(&self, connector: &ConnectorSpec) -> BackfillBinding {
-        BackfillBinding {
-            spec_sha256: self.sha256.clone(),
-            account_id: connector.account_id.clone(),
-        }
-    }
+/// Take a backfill run's `rest_source` spec from its snapshot, refusing one whose streams
+/// cannot be backfilled by date window.
+pub(crate) fn load_rest(loaded: &LoadedSpec) -> Result<LoadedRest, String> {
+    let spec = backfill_spec(loaded)?;
+    Ok(LoadedRest {
+        spec: Box::new(spec.clone()),
+        sha256: loaded.sha256.clone(),
+    })
 }
 
-/// Load a `rest_source` spec once for a backfill run and refuse one whose streams cannot
-/// be backfilled by date window.
-pub(crate) fn load_rest(connector: &ConnectorSpec) -> Result<LoadedRest, String> {
-    let (source, sha256) = load_source(connector)?;
-    let NativeSpec::Rest(spec) = source else {
+fn backfill_spec(loaded: &LoadedSpec) -> Result<&RestSourceSpec, String> {
+    let NativeSpec::Rest(spec) = &loaded.source else {
         return Err("only rest_source connectors support date-window backfill".into());
     };
-    RestSourceExecutor::validate_backfill_spec(&spec).map_err(|e| e.to_string())?;
-    Ok(LoadedRest { spec, sha256 })
+    RestSourceExecutor::validate_backfill_spec(spec).map_err(|e| e.to_string())?;
+    Ok(spec)
 }
 
 fn sibling(path: &Path, tag: &str) -> Result<PathBuf, String> {
@@ -379,6 +429,12 @@ fn install(staged: &Path, prod: &Path, intent: &Intent<'_>, sha: &str) -> Result
     });
     archway_data_core::atomic_write_0600(&path, doc.to_string().as_bytes())
         .map_err(|_| "cannot write the promotion intent")?;
+    // The intent's directory entry must be durable before production is replaced, or a
+    // crash could leave a renamed generation with no intent to reconcile it.
+    if let Err(e) = sync_parent_dir(&path) {
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
     if fs::rename(staged, prod).is_err() {
         let _ = fs::remove_file(&path);
         return Err("cannot promote staged raw database".into());
@@ -425,47 +481,64 @@ fn promote(staged: &Path, prod: &Path, intent: &Intent<'_>) -> Result<String, St
 
 /// Finish a promotion a crash interrupted between its rename and its ledger write: when
 /// `prod` is exactly the digest its intent names (and carries no WAL), record that
-/// generation with the intent's provenance and drop the run's now-promoted token. An
-/// intent production does not match (a crash before the rename, or a later writer) is
-/// dropped without recording anything. Callers hold the production write lock.
+/// generation with the intent's provenance, then drop the run's now-promoted token and
+/// the intent. An intent production does not match (a crash before the rename) is
+/// dropped without recording anything. An intent that exists but cannot be read, is not
+/// a well-formed intent, or names another connector is kept untouched on disk and fails
+/// the caller: it is the only provenance of a possibly installed generation. Callers hold
+/// the production write lock.
 fn reconcile_promotion(ledger: &SyncLedger, connector: &str, prod: &Path) -> Result<(), String> {
     let path = intent_path(prod)?;
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err("cannot inspect the promotion intent".into()),
-        Ok(_) => {}
-    }
-    if let Some(doc) = read_token(&path) {
-        let text = |key: &str| doc.get(key).and_then(|v| v.as_str()).map(str::to_owned);
-        let token = match text("source").as_deref() {
-            Some("sync") => Some(resume_paths(prod)?.1),
-            Some("backfill") => Some(backfill_paths(prod)?.1),
-            _ => None,
-        };
-        if let (Some(token), Some(sha)) = (token, text("sha256"))
-            && text("connector").as_deref() == Some(connector)
-            && fingerprint(prod)?.is_some()
-            && !has_wal(prod)
-            && file_sha256(prod)? == sha
-        {
-            let provenance = Provenance {
-                verified: doc.get("complete_sync_verified").and_then(|v| v.as_bool()) == Some(true),
-                account_id: text("account_id"),
-                spec_sha256: text("spec_sha256"),
-            };
-            let source = text("source").unwrap_or_default();
-            let run_id = text("run_id").unwrap_or_else(|| "reconciled".into());
-            let intent = Intent {
-                connector,
-                source: &source,
-                run_id: &run_id,
-                provenance: &provenance,
-            };
-            return record_promotion(ledger, prod, &intent, sha, &token);
+    let doc = match read_token(&path) {
+        TokenRead::Absent => return Ok(()),
+        TokenRead::Unreadable(e) => {
+            return Err(format!(
+                "cannot read the promotion intent ({}); it was kept for recovery",
+                e.kind()
+            ));
         }
+        TokenRead::Malformed(why) => return Err(format!("{MALFORMED_INTENT} ({why})")),
+        TokenRead::Valid(doc) => doc,
+    };
+    let text = |key: &str| doc.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+    let token = match text("source").as_deref() {
+        Some("sync") => resume_paths(prod)?.1,
+        Some("backfill") => backfill_paths(prod)?.1,
+        _ => return Err(MALFORMED_INTENT.into()),
+    };
+    let (Some(sha), Some(named)) = (text("sha256"), text("connector")) else {
+        return Err(MALFORMED_INTENT.into());
+    };
+    let verified = match doc.get("complete_sync_verified") {
+        Some(serde_json::Value::Bool(verified)) => *verified,
+        _ => return Err(MALFORMED_INTENT.into()),
+    };
+    if named != connector {
+        return Err(
+            "the promotion intent names another connector; it was kept for recovery".into(),
+        );
     }
+    if fingerprint(prod)?.is_some() && !has_wal(prod) && file_sha256(prod)? == sha {
+        let provenance = Provenance {
+            verified,
+            account_id: text("account_id"),
+            spec_sha256: text("spec_sha256"),
+        };
+        let source = text("source").unwrap_or_default();
+        let run_id = text("run_id").unwrap_or_else(|| "reconciled".into());
+        let intent = Intent {
+            connector,
+            source: &source,
+            run_id: &run_id,
+            provenance: &provenance,
+        };
+        return record_promotion(ledger, prod, &intent, sha, &token);
+    }
+    // Production is not the generation the intent names: its rename never happened.
     fs::remove_file(&path).map_err(|_| "cannot clear the promotion intent".into())
 }
+
+const MALFORMED_INTENT: &str = "the promotion intent is malformed; it was kept for recovery";
 
 /// Reconcile an interrupted promotion of `connector`'s raw database `prod` before a
 /// standalone `publish` verifies its generation. Touches nothing (no ledger write, no
@@ -476,10 +549,13 @@ pub(crate) fn reconcile_pending_promotion(
     prod: &Path,
     lock_timeout: Duration,
 ) -> Result<(), String> {
-    if connector.kind != ConnectorKind::RestSource
-        || fs::symlink_metadata(intent_path(prod)?).is_err()
-    {
+    if connector.kind != ConnectorKind::RestSource {
         return Ok(());
+    }
+    match fs::symlink_metadata(intent_path(prod)?) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("cannot inspect the promotion intent".into()),
+        Ok(_) => {}
     }
     refuse_symlink_components(prod).map_err(|_| "unsafe raw database path")?;
     let ledger =
@@ -545,21 +621,22 @@ fn rebind_account(
         return Ok(false);
     }
     let base = state_fingerprint(prod)?;
-    // A copy seeded fresh for this account from this very production state.
-    let rebuilding = |token: &Path| {
-        read_token(token).is_some_and(|t| {
-            t.get("fresh") == Some(&json!(true))
-                && t.get("account_id") == Some(&json!(connector.account_id))
-                && t.get("base_fingerprint") == Some(&json!(base))
-        })
+    // A copy seeded fresh for this account from this very production state. Everything
+    // below is discarded and reset unless proven to be one; an unreadable token fails.
+    let rebuilding = |token: &Path| match read_token(token) {
+        TokenRead::Valid(t) => Ok(t.get("fresh") == Some(&json!(true))
+            && t.get("account_id") == Some(&json!(connector.account_id))
+            && t.get("base_fingerprint") == Some(&json!(base))),
+        TokenRead::Absent | TokenRead::Malformed(_) => Ok(false),
+        TokenRead::Unreadable(e) => Err(format!("cannot read a staging token ({})", e.kind())),
     };
     let (resume_db, resume_token) = resume_paths(prod)?;
-    if !rebuilding(&resume_token) {
+    if !rebuilding(&resume_token)? {
         let _ = fs::remove_file(&resume_token);
         remove_db(&resume_db);
     }
     let (staged, token) = backfill_paths(prod)?;
-    if !rebuilding(&token) {
+    if !rebuilding(&token)? {
         ledger
             .reset_backfill_chunks(&connector.name, "primary", None)
             .map_err(|e| format!("cannot reset backfill chunks: {e}"))?;
@@ -664,14 +741,15 @@ pub(crate) fn sync(
     run_id: &str,
     target: Target<'_>,
     gate: Gate<'_>,
+    loaded: &LoadedSpec,
 ) -> Result<NativeLoad, String> {
-    // The one read of the spec this run executes, stamps and records.
-    let (source, spec_sha) = load_source(connector)?;
-    check_credentials(&source, connector, env)?;
+    // The invocation's one read of the spec: this run executes, stamps and records it.
+    let (source, spec_sha) = (&loaded.source, loaded.sha256.clone());
+    check_credentials(source, connector, env)?;
     let prod = connector_db_path(manifest, connector).map_err(|e| e.to_string())?;
     if let Target::Preview(root) = target {
         let path = preview_path(manifest, connector, root, &prod)?;
-        return preview(connector, env, handle, lock_timeout, &source, &prod, &path);
+        return preview(connector, env, handle, lock_timeout, source, &prod, &path);
     }
     private_parent(&prod)?;
     let _lock = OperationLock::acquire_exclusive(&prod, lock_timeout)
@@ -679,18 +757,18 @@ pub(crate) fn sync(
     let spec = match source {
         NativeSpec::Rest(spec) => spec,
         // SQL snapshots replace whole tables atomically and never stop at a cap.
-        NativeSpec::Sql(spec) => return sync_sql(connector, env, handle, &spec, &prod),
+        NativeSpec::Sql(spec) => return sync_sql(connector, env, handle, spec, &prod),
     };
     clean_orphans(&prod)?;
     reconcile_promotion(ledger, &connector.name, &prod)?;
-    let scoped = NativeSpec::Rest(spec.clone()).scoped_env(env);
+    let scoped = source.scoped_env(env);
     let options = rest_options(env)?;
     // Another account's production generation is never the base of this one.
     let rebind = rebind_account(ledger, connector, &prod)?;
     let resume = Resume::new(&prod, connector, &spec_sha, rebind)?;
     let work = resume.open(&prod)?;
     let result = handle.block_on(RestSourceExecutor::sync(
-        &spec,
+        spec,
         &scoped,
         &work,
         &connector.dataset_name,
@@ -1079,10 +1157,66 @@ pub(crate) struct BackfillStage {
     _lock: OperationLock,
 }
 
-fn read_token(path: &Path) -> Option<serde_json::Value> {
-    read_regular_file_bounded(path, 1 << 20)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+/// What reading a durable token (staging token, promotion intent) found. Only `Absent`
+/// means "no token"; a token that exists but cannot be read or parsed is never mistaken
+/// for a missing one.
+#[derive(Debug)]
+enum TokenRead<T> {
+    /// No file (`NotFound`).
+    Absent,
+    /// The file exists (or could not even be inspected) but cannot be read: permissions,
+    /// I/O error, a symlink or a non-regular file, or an oversized token.
+    Unreadable(std::io::Error),
+    /// Read, but not the expected JSON document.
+    Malformed(String),
+    Valid(T),
+}
+
+/// Read a JSON object token without ever conflating "unreadable" or "malformed" with
+/// "absent". Diagnostics carry an error kind or a parse position, never token contents.
+fn read_token(path: &Path) -> TokenRead<serde_json::Map<String, serde_json::Value>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TokenRead::Absent,
+        Err(e) => return TokenRead::Unreadable(e),
+        Ok(_) => {}
+    }
+    let bytes = match read_regular_file_bounded(path, 1 << 20) {
+        Ok(bytes) => bytes,
+        Err(archway_data_core::CoreError::Io { source, .. }) => {
+            return TokenRead::Unreadable(source);
+        }
+        // A symlink, a non-regular file or an oversized token: refused, never read.
+        Err(_) => {
+            return TokenRead::Unreadable(std::io::Error::from(std::io::ErrorKind::InvalidData));
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(serde_json::Value::Object(doc)) => TokenRead::Valid(doc),
+        Ok(_) => TokenRead::Malformed("not a JSON object".into()),
+        Err(e) => TokenRead::Malformed(format!("line {} column {}", e.line(), e.column())),
+    }
+}
+
+/// Open `path`'s parent directory and `fsync(2)` it, propagating every failure (unlike
+/// the best-effort directory sync of `atomic_write_0600`), so a newly created entry is
+/// durable before anything depends on it.
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|_| "cannot flush the promotion intent's directory".into())
+}
+
+/// The chunk ids a staging token lists, or `None` when it has no well-formed list.
+fn staged_chunks(doc: &serde_json::Map<String, serde_json::Value>) -> Option<Vec<i64>> {
+    doc.get("chunks")?
+        .as_array()?
+        .iter()
+        .map(serde_json::Value::as_i64)
+        .collect()
 }
 
 impl BackfillStage {
@@ -1116,17 +1250,34 @@ impl BackfillStage {
         let scratch = sibling(&prod, &format!("staging.{run_id}"))?;
         let spec = sha256;
         let account = connector.account_id.clone();
-        let doc = read_token(&token);
         let base = state_fingerprint(&prod)?;
+        // Anything but a definite `NotFound` counts as an existing staging database.
+        let staged_exists = !matches!(
+            fs::symlink_metadata(&staged),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        // Which chunks only the staging database holds. `None`: unknown (the token is
+        // malformed, or missing beside an existing staging database), so none of the
+        // ledger's completions can be trusted once the staging database is discarded.
+        let (doc, listed) = match read_token(&token) {
+            // Fail closed: the token may list chunks whose rows exist only in staging.
+            TokenRead::Unreadable(e) => {
+                return Err(format!(
+                    "cannot read the backfill staging token ({}); staging was kept",
+                    e.kind()
+                ));
+            }
+            TokenRead::Absent if staged_exists => (None, None),
+            TokenRead::Absent => (None, Some(Vec::new())),
+            TokenRead::Malformed(_) => (None, None),
+            TokenRead::Valid(doc) => match staged_chunks(&doc) {
+                Some(ids) => (Some(doc), Some(ids)),
+                None => (None, None),
+            },
+        };
         // Verified only when production is a complete sync of this account *and* spec.
         let provenance =
             inherited_provenance_bound(ledger, &connector.name, &prod, &account, &spec)?;
-        let listed: Vec<i64> = doc
-            .as_ref()
-            .and_then(|d| d.get("chunks"))
-            .and_then(|c| c.as_array())
-            .map(|ids| ids.iter().filter_map(serde_json::Value::as_i64).collect())
-            .unwrap_or_default();
         let valid = doc.as_ref().is_some_and(|d| {
             d.get("base_fingerprint") == Some(&json!(base))
                 && d.get("spec_sha256") == Some(&json!(spec))
@@ -1150,7 +1301,7 @@ impl BackfillStage {
             provenance,
             _lock: lock,
         };
-        if valid {
+        if valid && let Some(listed) = listed {
             stage.dirty = !listed.is_empty()
                 || doc
                     .as_ref()
@@ -1160,9 +1311,13 @@ impl BackfillStage {
             stage.chunks = listed;
             return Ok(stage);
         }
-        // Stale or missing. Chunks only the discarded database held are reloaded; after
-        // an account change nothing of production counts, so every chunk is.
-        let reset = if fresh { None } else { Some(listed.as_slice()) };
+        // Stale, missing or untrusted. Chunks only the discarded database held are
+        // reloaded (the ledger first); when they are unknown, or after an account change
+        // (nothing of production counts), every chunk is.
+        let reset = match (&listed, fresh) {
+            (Some(ids), false) => Some(ids.as_slice()),
+            _ => None,
+        };
         if reset.is_none_or(|ids| !ids.is_empty()) {
             ledger
                 .reset_backfill_chunks(&stage.connector, "primary", reset)
@@ -1357,13 +1512,9 @@ impl Drop for BackfillStage {
 }
 
 /// Refuse a `rest_source` whose streams cannot be backfilled by date window. Reads only
-/// the spec file: no credentials, no raw database.
-pub(crate) fn validate_backfill_spec(connector: &ConnectorSpec) -> Result<(), String> {
-    let Some(NativeSpec::Rest(spec)) = NativeSpec::load(connector).map_err(|e| e.to_string())?
-    else {
-        return Err("only rest_source connectors support date-window backfill".into());
-    };
-    RestSourceExecutor::validate_backfill_spec(&spec).map_err(|e| e.to_string())
+/// the invocation's spec snapshot: no spec file, no credentials, no raw database.
+pub(crate) fn validate_backfill_spec(loaded: &LoadedSpec) -> Result<(), String> {
+    backfill_spec(loaded).map(|_| ())
 }
 
 /// Whether a promotion error is the refusal to move a held cursor past completed coverage.
@@ -1516,7 +1667,9 @@ mod tests {
         let sha = promote(&stage, &prod, &intent(&provenance)).unwrap();
         assert_eq!(sha, file_sha256(&prod).unwrap());
         // The intent outlives the rename until the generation is recorded.
-        let written = read_token(&intent_path(&prod).unwrap()).unwrap();
+        let TokenRead::Valid(written) = read_token(&intent_path(&prod).unwrap()) else {
+            panic!("the intent was not written");
+        };
         assert_eq!(written["sha256"], json!(sha));
         assert!(!wal(&prod).exists());
         assert!(!stage.exists());
@@ -1681,5 +1834,131 @@ mod tests {
         fs::create_dir_all(dir.join("work/raw/sales")).unwrap();
         std::os::unix::fs::symlink(dir.join("work/raw"), dir.join("alias")).unwrap();
         assert!(collides(&dir.join("alias/sales/sales.duckdb"), &production));
+    }
+
+    #[test]
+    fn token_reads_never_conflate_unreadable_or_malformed_with_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(dir.path()).unwrap();
+        let token = dir.join("raw.backfill.json");
+        assert!(matches!(read_token(&token), TokenRead::Absent));
+        fs::write(&token, b"{not json").unwrap();
+        assert!(matches!(read_token(&token), TokenRead::Malformed(_)));
+        fs::write(&token, b"[1]").unwrap();
+        assert!(matches!(read_token(&token), TokenRead::Malformed(_)));
+        fs::write(&token, br#"{"chunks": [1, 2]}"#).unwrap();
+        let TokenRead::Valid(doc) = read_token(&token) else {
+            panic!("a valid token");
+        };
+        assert_eq!(staged_chunks(&doc), Some(vec![1, 2]));
+        // A list that is not all chunk ids is not a trustworthy list.
+        fs::write(&token, br#"{"chunks": [1, "x"]}"#).unwrap();
+        let TokenRead::Valid(doc) = read_token(&token) else {
+            panic!("a valid token");
+        };
+        assert_eq!(staged_chunks(&doc), None);
+        // A symlinked token is refused, never followed and never "absent".
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&token, &link).unwrap();
+        assert!(matches!(read_token(&link), TokenRead::Unreadable(_)));
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&token).is_err() {
+            let TokenRead::Unreadable(e) = read_token(&token) else {
+                panic!("an unreadable token");
+            };
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn the_strict_intent_directory_sync_propagates_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(dir.path()).unwrap();
+        assert!(sync_parent_dir(&dir.join("raw.promote-intent.json")).is_ok());
+        // A directory that cannot be opened is an error, never silently skipped.
+        let missing = dir.join("gone").join("raw.promote-intent.json");
+        assert!(sync_parent_dir(&missing).is_err());
+        let locked = dir.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&locked).is_err() {
+            assert!(sync_parent_dir(&locked.join("raw.promote-intent.json")).is_err());
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_failed_intent_directory_sync_aborts_before_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(dir.path()).unwrap();
+        // Production sits in a directory whose entries can be written but not listed
+        // (opened for the fsync): the strict sync fails, so nothing is renamed.
+        let raw = dir.join("raw");
+        fs::create_dir(&raw).unwrap();
+        let prod = raw.join("sales.duckdb");
+        fs::write(&prod, b"production").unwrap();
+        let staged = dir.join("staged.duckdb");
+        fs::write(&staged, b"stage").unwrap();
+        fs::set_permissions(&raw, fs::Permissions::from_mode(0o300)).unwrap();
+        let unsyncable = File::open(&raw).is_err();
+        let provenance = Provenance::default();
+        let result = install(&staged, &prod, &intent(&provenance), "sha");
+        fs::set_permissions(&raw, fs::Permissions::from_mode(0o700)).unwrap();
+        if unsyncable {
+            assert!(result.is_err());
+            assert_eq!(fs::read(&prod).unwrap(), b"production");
+            assert!(staged.exists(), "the stage was renamed");
+            assert!(!intent_path(&prod).unwrap().exists());
+        }
+    }
+
+    #[test]
+    fn secret_discovery_and_execution_share_one_spec_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let spec_path = root.join("source.json");
+        let spec = |env: &str| {
+            json!({"schema": "archway.rest-source/1", "name": "sales",
+                   "base_url": "https://api.example.com", "auth": {"type": "bearer", "env": env},
+                   "streams": [{"name": "orders", "path": "/orders"}]})
+            .to_string()
+        };
+        fs::write(&spec_path, spec("LOADED_TOKEN")).unwrap();
+        let loaded_bytes = fs::read(&spec_path).unwrap();
+        let doc = json!({
+            "schema": "archway.sync-manifest/2", "merchant_id": "m", "store_timezone": "UTC",
+            "work_root": root.join("work"), "state_root": root.join("state"),
+            "receipt_dir": root.join("receipts"),
+            "destination": {"kind": "duckdb", "raw_subdir": "duckdb"},
+            "connectors": [{"name": "sales", "kind": "rest_source", "spec_path": spec_path,
+                            "dataset_name": "source", "database_filename": "sales.duckdb",
+                            "schedule": {"interval_seconds": 600}}],
+        });
+        let path = root.join("store-manifest.json");
+        fs::write(&path, doc.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let manifest = archway_data_manifest::load_manifest(&path).unwrap();
+        let snapshots = SpecSnapshots::load(&manifest);
+        // The file changes after the invocation loaded it.
+        fs::write(&spec_path, spec("EDITED_TOKEN")).unwrap();
+        let connector = &manifest.connectors[0];
+        let names = NativeSpec::manifest_secrets_from(&manifest, |c| snapshots.source(c));
+        assert!(names.contains("LOADED_TOKEN"), "{names:?}");
+        assert!(!names.contains("EDITED_TOKEN"), "{names:?}");
+        // Execution gets that same snapshot: its credentials and its digest.
+        let loaded = snapshots.get(connector).unwrap();
+        assert_eq!(loaded.source.required_env_names(), ["LOADED_TOKEN"]);
+        assert_eq!(
+            loaded.sha256,
+            format!("{:x}", Sha256::digest(&loaded_bytes))
+        );
+        assert_eq!(loaded.binding(connector).spec_sha256, loaded.sha256);
+        // A spec that failed to load reports a content-free error at the point of use.
+        fs::write(&spec_path, b"{\"secret\": \"do-not-echo\"").unwrap();
+        let broken = SpecSnapshots::load(&manifest);
+        let err = broken.get(connector).err().unwrap();
+        assert!(!err.contains("do-not-echo"), "{err}");
+        assert!(broken.source(connector).is_none());
     }
 }

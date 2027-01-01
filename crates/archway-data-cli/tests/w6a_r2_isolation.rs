@@ -842,3 +842,131 @@ fn a_crash_after_the_promotion_rename_is_reconciled_by_publish_and_sync() {
     assert_eq!(raw_generation(&root), before);
     assert!(!intent.exists());
 }
+
+// ---------------------------------------------------------------------------------------
+// Wave 6A round 5.
+
+#[test]
+fn sync_and_publish_keep_an_unreadable_or_malformed_promotion_intent_and_fail() {
+    use std::os::unix::fs::PermissionsExt;
+    let api = Api::new(30);
+    let url = api.serve();
+    let (_tmp, root) = project(&url, "duckdb");
+    cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    let before = raw_generation(&root);
+    let prod = root.join("work/duckdb/sales.duckdb");
+    let generation = sha256(&prod);
+    let intent = root.join("work/duckdb/sales.promote-intent.json");
+    let sync = ["sync", "--manifest", MANIFEST, "--force"];
+    let refused = |label: &str| {
+        let failed = cli(&root, &sync, 1);
+        assert_eq!(
+            failed["connectors"][0]["status"], "failed",
+            "{label}: {failed}"
+        );
+        set_destination(&root, lake(&root));
+        let refused = publish(&root, &[], 2);
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("kept for recovery"),
+            "{label}: {refused}"
+        );
+        set_destination(&root, json!({"kind": "duckdb", "raw_subdir": "duckdb"}));
+        // Nothing was promoted or recorded while the intent could not be read.
+        assert_eq!(sha256(&prod), generation, "{label}");
+        assert_eq!(raw_generation(&root), before, "{label}");
+    };
+    for bytes in [
+        &b"{\"connector\": \"sales\", \"source\": \"sy"[..],
+        &b"[\"sales\"]"[..],
+        &b"{\"connector\": \"sales\", \"source\": \"sync\"}"[..],
+    ] {
+        fs::write(&intent, bytes).unwrap();
+        refused("malformed");
+        assert_eq!(
+            fs::read(&intent).unwrap(),
+            bytes,
+            "a malformed intent was dropped"
+        );
+    }
+    let bytes = fs::read(&intent).unwrap();
+    fs::set_permissions(&intent, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&intent).is_err() {
+        refused("unreadable");
+    }
+    fs::set_permissions(&intent, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        fs::read(&intent).unwrap(),
+        bytes,
+        "an unreadable intent was dropped"
+    );
+    // Once the operator removes it, syncs run again.
+    fs::remove_file(&intent).unwrap();
+    cli(&root, &sync, 0);
+}
+
+fn write_authed_spec(root: &Path, url: &str, token_env: &str) {
+    write_spec(root, url);
+    let path = root.join("source.json");
+    let mut spec: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    spec["auth"] = json!({"type": "bearer", "env": token_env});
+    fs::write(&path, spec.to_string()).unwrap();
+}
+
+#[test]
+fn a_spec_edited_after_it_was_loaded_never_splits_secret_discovery_from_execution() {
+    let api = Api::new(40);
+    let url = api.serve();
+    let (_tmp, root) = project(&url, "duckdb");
+    write_authed_spec(&root, &url, "SALES_TOKEN");
+    let spec_path = root.join("source.json");
+    let loaded = fs::read(&spec_path).unwrap();
+    let authed = |args: &[&str]| {
+        let mut cmd = command(&root, args);
+        cmd.env("SALES_TOKEN", "tok-original-0123456789");
+        cmd
+    };
+    let sync = ["sync", "--manifest", MANIFEST, "--force"];
+    // A first sync holds the connector lock, blocked in its fan-out.
+    api.hang_from.store(20, Ordering::SeqCst);
+    let mut first = authed(&sync)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !api.children_seen.lock().unwrap().contains(&20) {
+        assert!(
+            Instant::now() < deadline,
+            "the first sync never reached its fan-out"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    // A second sync loads the spec, discovers its secrets, then waits for the lock.
+    let second = authed(&sync)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_secs(3));
+    // The spec file now names another (absent) credential. The second sync must execute
+    // the snapshot it loaded (and scrubbed with), not these bytes.
+    write_authed_spec(&root, &url, "OTHER_TOKEN");
+    api.hang_from.store(u64::MAX, Ordering::SeqCst);
+    assert!(first.wait().unwrap().success());
+    let output = second.wait_with_output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{stdout}");
+    let result: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(result["connectors"][0]["status"], "ok", "{result}");
+    assert!(!stdout.contains("tok-original-0123456789"));
+    let recorded = raw_generation(&root);
+    assert_eq!(recorded.run_id, result["run_id"]);
+    assert_eq!(
+        recorded.spec_sha256.as_deref(),
+        Some(format!("{:x}", Sha256::digest(&loaded)).as_str()),
+        "the second sync executed bytes other than the snapshot it loaded"
+    );
+}

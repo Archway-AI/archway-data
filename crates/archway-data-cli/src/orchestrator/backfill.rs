@@ -94,7 +94,10 @@ impl<'a> Orchestrator<'a> {
         // Refuse a spec that cannot be backfilled by window before touching the ledger,
         // the raw database or the credentials.
         if connector.kind == ConnectorKind::RestSource
-            && let Err(e) = crate::native::validate_backfill_spec(connector)
+            && let Err(e) = self
+                .specs
+                .get(connector)
+                .and_then(crate::native::validate_backfill_spec)
         {
             let err = scrub_tail(&format!("backfill_spec_invalid: {e}"), &self.secrets, 300);
             return Ok(Self::backfill_skip(connector, "failed", "error", &err));
@@ -454,16 +457,23 @@ impl<'a> Orchestrator<'a> {
             t.failed += 1;
             t.error = Some(scrub_tail(&format!("{code}: {e}"), &self.secrets, 300));
         };
-        // The spec is read once: this run executes, binds its chunks to, stamps and records
-        // exactly these bytes, whatever happens to the file meanwhile.
-        let loaded = match crate::native::load_rest(connector) {
+        // The invocation's one snapshot of the spec: this run executes, binds its chunks to,
+        // stamps and records exactly these bytes, whatever happens to the file meanwhile.
+        let snapshot = match self.specs.get(connector) {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                fail(&mut t, "backfill_spec_invalid", &e);
+                return Ok(t);
+            }
+        };
+        let binding = snapshot.binding(connector);
+        let loaded = match crate::native::load_rest(snapshot) {
             Ok(loaded) => loaded,
             Err(e) => {
                 fail(&mut t, "backfill_spec_invalid", &e);
                 return Ok(t);
             }
         };
-        let binding = loaded.binding(connector);
         // Chunks of another spec or account, or of unknown provenance, never count.
         let invalidated = self
             .ledger
