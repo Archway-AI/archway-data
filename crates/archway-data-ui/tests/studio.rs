@@ -231,13 +231,17 @@ fn studio_page_is_self_contained_and_hash_pinned() {
     }
     assert!(STUDIO_HTML.contains("addEventListener"));
     assert!(STUDIO_HTML.contains("href=\"/\""));
-    for preset in [
-        "Daily net sales",
-        "Top products",
-        "Channel performance",
-        "shopify_fivetran.order",
+    // The page hard-codes no preset: every one comes from /api/studio/kpis.
+    for banned in [
+        "\"Daily net sales\"",
+        "\"Top products\"",
+        "\"Channel performance\"",
+        "label: \"",
+        "src_shopify",
+        "src_google_ads",
+        "shopify_fivetran",
     ] {
-        assert!(STUDIO_HTML.contains(preset), "{preset}");
+        assert!(!STUDIO_HTML.contains(banned), "page hard-codes {banned}");
     }
 }
 
@@ -562,38 +566,20 @@ fn studio_page_surfaces_partial_data_currency_estimates_and_exact_integers() {
         assert!(STUDIO_HTML.contains(needle), "page lacks {needle}");
     }
     assert!(!STUDIO_HTML.contains("in an unknown currency"));
-    // Every money preset groups by currency.
+    // Presets start empty, come solely from the server's manifest-derived data.presets,
+    // and are cleared again if the KPI request fails.
     for needle in [
-        "GROUP BY l.title, o.currency",
-        "NOT coalesce(o.test, false)",
-        "NOT coalesce(l.gift_card, false)",
-        "GROUP BY s.ad_network_type, a.currency_code",
-    ] {
-        assert!(STUDIO_HTML.contains(needle), "page lacks {needle}");
-    }
-    // The Channel performance fallback joins only accounts whose every row has one valid
-    // three-letter currency: unmatched, blank, malformed, conflicting or partly NULL accounts
-    // are never grouped under NULL and never duplicate spend.
-    for needle in [
-        "SELECT id, min(upper(trim(currency_code))) AS currency_code\\n  FROM src_google_ads.accounts\\n  GROUP BY id\\n  HAVING count(*) = count(currency_code)\\n     AND count(DISTINCT upper(trim(currency_code))) = 1\\n     AND regexp_matches(min(upper(trim(currency_code))), '^[A-Z]{3}$')",
-        "INNER JOIN accounts AS a ON s.customer_id = a.id",
-    ] {
-        assert!(STUDIO_HTML.contains(needle), "page lacks {needle}");
-    }
-    assert!(!STUDIO_HTML.contains("LEFT JOIN (SELECT DISTINCT id, currency_code"));
-    assert!(!STUDIO_HTML.contains("<> ''"));
-    // Server presets, built from the manifest's connector names and datasets, replace every
-    // fallback; the fallbacks carry the same ids.
-    for needle in [
-        "PRESETS = data.presets.filter(",
-        "renderPresets();",
-        "id: \"daily_net_sales\"",
-        "id: \"top_products\"",
-        "id: \"channel_performance\"",
-        "id: \"fivetran_orders\"",
+        "var PRESETS = [];",
+        "PRESETS = (Array.isArray(data.presets) ? data.presets : []).filter(",
+        ".catch(function () { PRESETS = []; renderPresets();",
         "p.id === \"fivetran_orders\"",
     ] {
         assert!(STUDIO_HTML.contains(needle), "page lacks {needle}");
+    }
+    assert_eq!(STUDIO_HTML.matches("PRESETS = ").count(), 3);
+    assert_eq!(STUDIO_HTML.matches("renderPresets();").count(), 2);
+    for banned in ["id: \"", "sql: \"", "GROUP BY", "currency_code"] {
+        assert!(!STUDIO_HTML.contains(banned), "page hard-codes {banned}");
     }
     // No client-side copy of an order-dated net sales query remains.
     assert!(!STUDIO_HTML.contains("sum(current_subtotal_price)"));

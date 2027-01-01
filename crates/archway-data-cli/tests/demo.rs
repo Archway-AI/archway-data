@@ -763,7 +763,7 @@ fn demo_open_serves_the_studio_cockpit_read_only() {
         400
     );
 
-    // Query: a valid SELECT, the four presets and the row cap.
+    // Query: a valid SELECT, the four server presets and the row cap.
     let count = studio_query(
         &addr,
         "shopify",
@@ -778,21 +778,21 @@ fn demo_open_serves_the_studio_cockpit_read_only() {
     );
     assert_eq!(count["truncated"], false);
     assert!(count["elapsed_ms"].is_u64());
-    for (connector, sql) in [
-        (
-            "shopify",
-            "SELECT CAST(left(CAST(created_at AS VARCHAR), 10) AS DATE) AS day, count(*) AS orders, sum(current_subtotal_price) AS net_sales FROM src_shopify.orders WHERE currency = 'USD' GROUP BY 1 ORDER BY 1",
-        ),
-        (
-            "shopify",
-            "SELECT l.title AS product_title, o.currency, sum(l.quantity) AS units, sum(l.price * l.quantity) AS gross_revenue FROM src_shopify.order_line_items AS l JOIN src_shopify.orders AS o ON o.id = l.order_id WHERE NOT coalesce(l.gift_card, false) AND NOT coalesce(o.test, false) GROUP BY l.title, o.currency ORDER BY o.currency, gross_revenue DESC LIMIT 10",
-        ),
-        ("google_ads", channel_performance_preset().as_str()),
-        (
-            "shopify",
-            "SELECT id, name, created_at, currency, subtotal_price, current_subtotal_price, financial_status FROM shopify_fivetran.\"order\" ORDER BY created_at LIMIT 25 -- preview",
-        ),
-    ] {
+    let presets: Vec<(String, String)> = kpis["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            let field = |k: &str| p[k].as_str().unwrap().to_owned();
+            (field("connector"), field("sql"))
+        })
+        .collect();
+    assert_eq!(presets.len(), 4, "{}", kpis["presets"]);
+    let preview = (
+        "shopify".to_owned(),
+        "SELECT id, name, created_at, currency, subtotal_price, current_subtotal_price, financial_status FROM shopify_fivetran.\"order\" ORDER BY created_at LIMIT 25 -- preview".to_owned(),
+    );
+    for (connector, sql) in presets.iter().chain([&preview]) {
         let reply = studio_query(&addr, connector, sql);
         assert_eq!(reply.code, 200, "{sql}: {}", reply.body);
         assert!(reply.json()["row_count"].as_u64().unwrap() > 0, "{sql}");
@@ -1193,37 +1193,6 @@ fn studio_kpis_use_event_dated_accounting_per_currency() {
     stop(ui);
 }
 
-/// The page's fallback preset `id`, unescaped from its JavaScript string literal.
-fn fallback_preset(id: &str) -> String {
-    let page = archway_data_ui::studio::STUDIO_HTML;
-    let literal = page
-        .split_once(&format!("{{ id: \"{id}\", label: "))
-        .unwrap()
-        .1
-        .split_once(" sql:")
-        .unwrap()
-        .1
-        .trim_start()
-        .strip_prefix('"')
-        .unwrap()
-        .split_once("\" }")
-        .unwrap()
-        .0;
-    assert!(
-        !literal
-            .replace("\\n", "")
-            .replace("\\\"", "")
-            .contains('\\'),
-        "unexpected escape"
-    );
-    literal.replace("\\n", "\n").replace("\\\"", "\"")
-}
-
-/// The page's own Channel performance fallback preset.
-fn channel_performance_preset() -> String {
-    fallback_preset("channel_performance")
-}
-
 /// The server's preset `id` from a KPI document.
 fn server_preset<'a>(k: &'a Value, id: &str) -> &'a Value {
     k["presets"]
@@ -1528,19 +1497,38 @@ fn rename_connector(root: &Path, from: &str, name: &str, dataset: &str) {
 #[test]
 fn studio_presets_follow_custom_connector_names_and_datasets() {
     let (_tmp, root) = demo_project();
-    // The default demo names first: every server preset matches the page's fallback.
+    // The page hard-codes no preset: all of them come from /api/studio/kpis.
+    let page = archway_data_ui::studio::STUDIO_HTML;
+    for banned in ["src_shopify", "src_google_ads", "shopify_fivetran"] {
+        assert!(!page.contains(banned), "page hard-codes {banned}");
+    }
+    assert!(page.contains("var PRESETS = [];"));
+    // The default demo names first: the server's presets read the default datasets.
     let (ui, addr) = serve_ui(&root, &root.join(MANIFEST));
     let k = kpis(&addr);
-    stop(ui);
-    for (id, dataset) in [
-        ("top_products", "src_shopify"),
-        ("channel_performance", "src_google_ads"),
-        ("fivetran_orders", "shopify_fivetran"),
+    for (id, connector, dataset) in [
+        ("daily_net_sales", "shopify", "\"src_shopify\"."),
+        ("top_products", "shopify", "\"src_shopify\"."),
+        ("channel_performance", "google_ads", "\"src_google_ads\"."),
+        (
+            "fivetran_orders",
+            "shopify",
+            "\"shopify_fivetran\".\"order\"",
+        ),
     ] {
-        let sql = server_preset(&k, id)["sql"].as_str().unwrap();
-        let unquoted = sql.replace(&format!("\"{dataset}\""), dataset);
-        assert_eq!(unquoted, fallback_preset(id), "{id}");
+        let preset = server_preset(&k, id);
+        let sql = preset["sql"].as_str().unwrap();
+        assert_eq!(preset["connector"], connector, "{id}");
+        assert!(sql.contains(dataset), "{id}: {sql}");
+        let reply = studio_query(&addr, connector, sql);
+        assert_eq!(reply.code, 200, "{id}: {}", reply.body);
+        assert!(reply.json()["row_count"].as_u64().unwrap() > 0, "{id}");
     }
+    stop(ui);
+    let default_top_products = server_preset(&k, "top_products")["sql"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     rename_connector(&root, "shopify", "custom_shopify", "custom_shop");
     rename_connector(&root, "google_ads", "custom_google_ads", "custom_gads");
@@ -1583,9 +1571,9 @@ fn studio_presets_follow_custom_connector_names_and_datasets() {
         server_preset(&k, "fivetran_orders")["label"],
         "custom_fivetran.order"
     );
-    // The page's hard-coded fallbacks would not run here: only the server's presets work.
-    let fallback = studio_query(&addr, "custom_shopify", &fallback_preset("top_products"));
-    assert_ne!(fallback.code, 200, "{}", fallback.body);
+    // The default demo's presets would not run here: only the server's current presets work.
+    let stale = studio_query(&addr, "custom_shopify", &default_top_products);
+    assert_ne!(stale.code, 200, "{}", stale.body);
     stop(ui);
 }
 
@@ -1629,16 +1617,12 @@ fn channel_performance_preset_joins_only_single_currency_accounts() {
     let gbp = expected("customer_id = 4");
     let excluded = expected("customer_id IN (5, 6)");
     let (ui, addr) = serve_ui(&root, &root.join(MANIFEST));
-    let reply = studio_query(&addr, "google_ads", &channel_performance_preset());
-    // The server's preset enforces the very same rule and returns the very same rows.
     let server = server_preset(&kpis(&addr), "channel_performance").clone();
-    let server_reply = studio_query(&addr, "google_ads", server["sql"].as_str().unwrap());
+    let reply = studio_query(&addr, "google_ads", server["sql"].as_str().unwrap());
     stop(ui);
     assert_eq!(reply.code, 200, "{}", reply.body);
-    assert_eq!(server_reply.code, 200, "{}", server_reply.body);
     assert_eq!(server["connector"], "google_ads");
     let rows = reply.json()["rows"].as_array().unwrap().clone();
-    assert_eq!(server_reply.json()["rows"].as_array().unwrap(), &rows);
     assert!(!rows.is_empty());
     // Never a NULL currency group, never the conflicting account's EUR or duplicated spend,
     // never 'EURO', and never the partly NULL account 6's spend under USD.
