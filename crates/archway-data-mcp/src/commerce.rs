@@ -553,12 +553,37 @@ fn currency_sql(schema: &str, column: &str) -> String {
     )
 }
 
-/// The ISO 4217 code of a raw account currency: three ASCII letters once all surrounding
-/// Unicode whitespace is trimmed, upper-cased. `None` for null, blank or anything else.
+/// The ISO 4217 codes of money an account can be billed in, sorted for binary search:
+/// every active currency and fund code, plus `ANG` and `BGN`, which were withdrawn in
+/// 2025-2026 and are still reported by accounts opened before. The codes that name no
+/// currency (`XXX`, `XTS`, precious metals, bond and settlement units) are left out.
+#[rustfmt::skip]
+const ISO_4217_CODES: &[&str] = &[
+    "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM", "BBD",
+    "BDT", "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BOV", "BRL", "BSD", "BTN", "BWP",
+    "BYN", "BZD", "CAD", "CDF", "CHE", "CHF", "CHW", "CLF", "CLP", "CNY", "COP", "COU",
+    "CRC", "CUP", "CVE", "CZK", "DJF", "DKK", "DOP", "DZD", "EGP", "ERN", "ETB", "EUR",
+    "FJD", "FKP", "GBP", "GEL", "GHS", "GIP", "GMD", "GNF", "GTQ", "GYD", "HKD", "HNL",
+    "HTG", "HUF", "IDR", "ILS", "INR", "IQD", "IRR", "ISK", "JMD", "JOD", "JPY", "KES",
+    "KGS", "KHR", "KMF", "KPW", "KRW", "KWD", "KYD", "KZT", "LAK", "LBP", "LKR", "LRD",
+    "LSL", "LYD", "MAD", "MDL", "MGA", "MKD", "MMK", "MNT", "MOP", "MRU", "MUR", "MVR",
+    "MWK", "MXN", "MXV", "MYR", "MZN", "NAD", "NGN", "NIO", "NOK", "NPR", "NZD", "OMR",
+    "PAB", "PEN", "PGK", "PHP", "PKR", "PLN", "PYG", "QAR", "RON", "RSD", "RUB", "RWF",
+    "SAR", "SBD", "SCR", "SDG", "SEK", "SGD", "SHP", "SLE", "SOS", "SRD", "SSP", "STN",
+    "SVC", "SYP", "SZL", "THB", "TJS", "TMT", "TND", "TOP", "TRY", "TTD", "TWD", "TZS",
+    "UAH", "UGX", "USD", "USN", "UYI", "UYU", "UYW", "UZS", "VED", "VES", "VND", "VUV",
+    "WST", "XAF", "XCD", "XCG", "XOF", "XPF", "YER", "ZAR", "ZMW", "ZWG",
+];
+
+/// The ISO 4217 code of a raw account currency: an assigned currency code once all
+/// surrounding Unicode whitespace is trimmed, upper-cased. `None` for null, blank, an
+/// unassigned three-letter string or anything else.
 fn iso_currency(raw: Option<&str>) -> Option<String> {
-    let code = raw?.trim();
-    (code.len() == 3 && code.bytes().all(|b| b.is_ascii_alphabetic()))
-        .then(|| code.to_ascii_uppercase())
+    let code = raw?.trim().to_ascii_uppercase();
+    ISO_4217_CODES
+        .binary_search(&code.as_str())
+        .is_ok()
+        .then_some(code)
 }
 
 /// The one currency every account reports, or the reason the source cannot be blended.
@@ -968,7 +993,7 @@ fn blending_formula(sources: &[AdSource]) -> Value {
         "blended_sources": sources.iter().filter_map(|s| s.blended_currency().map(|currency| json!({
             "provider": s.provider, "connector": s.connector, "currency": currency,
         }))).collect::<Vec<_>>(),
-        "eligibility": "An ad source is blended only when every row of its currency_sql is a three-letter ASCII ISO 4217 code once surrounding whitespace (tabs and line breaks included) is trimmed, all rows are the same code ignoring letter case, and that code passes the currency filter. A null, blank or non-ISO account currency refuses the whole source (currency_incomplete); two codes, or more than 64 distinct raw values, refuse it as currency_ambiguous. Its daily sql runs only then.",
+        "eligibility": "An ad source is blended only when every row of its currency_sql is an assigned three-letter ISO 4217 currency code once surrounding whitespace (tabs and line breaks included) is trimmed, all rows are the same code ignoring letter case, and that code passes the currency filter. A null, blank or non-ISO account currency refuses the whole source (currency_incomplete); two codes, or more than 64 distinct raw values, refuse it as currency_ambiguous. Its daily sql runs only then.",
         "row_keys": "FULL OUTER union of (event_date, currency) over the shopify_sql rows and every blended source's sql rows taken in that source's currency; granularity \"summary\" unions by currency and widens first_event_date/last_event_date to the ad days. A key without a shopify_sql row has zero Shopify amounts and counts and has_shopify_events false. Ad days are the ad platform's own reporting dates, not converted to store_timezone.",
         "ad_spend": "Sum of spend over the blended sources' sql rows of the row's currency on its event_date (every date for a summary); 0.0000 when none; null when no blended source reports the row's currency.",
         "attributed_ad_revenue": "Sum of revenue over the same rows, with the same nulls.",
@@ -1263,6 +1288,18 @@ mod tests {
             );
         }
         assert_eq!(judge(&[None, Some("USD")]), Err("currency_incomplete"));
+        // Three letters that ISO 4217 assigns to no currency are no currency either.
+        assert!(ISO_4217_CODES.windows(2).all(|w| w[0] < w[1]));
+        for unassigned in ["ZZZ", "zzz", "XXX", "XTS", "XAU", "AAA", "USX"] {
+            assert_eq!(
+                judge(&[Some(unassigned)]),
+                Err("currency_incomplete"),
+                "{unassigned}"
+            );
+        }
+        for code in ["USD", "EUR", "GBP", "CAD", "AUD", "JPY", " jpy\n"] {
+            assert_eq!(judge(&[Some(code)]), Ok(code.trim().to_ascii_uppercase()));
+        }
         assert_eq!(
             judge(&[Some("USD"), Some("EUR")]),
             Err("currency_ambiguous")

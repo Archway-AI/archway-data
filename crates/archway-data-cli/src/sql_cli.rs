@@ -711,6 +711,26 @@ fn relations(
     })
 }
 
+/// What `tables` does with a connector once the open of its database has returned: list
+/// it, skip it for a reason (`Err(Ok)`), or fail the command (`Err(Err)`). `expired` is
+/// the deadline read after the open, and it wins over the failure of a connector asked
+/// for by name: that run timed out, whatever the open returned.
+fn after_open<C>(
+    opened: Result<C, Unavailable>,
+    expired: bool,
+    named: bool,
+) -> Result<C, Result<&'static str, Unavailable>> {
+    match opened {
+        Ok(_) if expired => Err(Ok("timed_out")),
+        Ok(con) => Ok(con),
+        Err(_) if named && expired => Err(Ok("timed_out")),
+        // A connector asked for by name must be inspectable; only the default
+        // every-connector listing skips.
+        Err(u) if named => Err(Err(u)),
+        Err(u) => Err(Ok(u.reason)),
+    }
+}
+
 /// `archway-data tables`.
 pub(crate) fn tables(args: TablesArgs, env: &HashMap<String, String>) -> Result<i32, CliError> {
     let manifest = load(&args.manifest)?;
@@ -735,15 +755,13 @@ pub(crate) fn tables(args: TablesArgs, env: &HashMap<String, String>) -> Result<
         // is read again as soon as it returns.
         let expired = Instant::now() >= deadline;
         timed_out |= expired;
-        let con = match opened {
-            Ok(_) if expired => {
-                skipped.push(json!({"connector": spec.name, "reason": "timed_out"}));
+        let con = match after_open(opened, expired, args.connector.is_some()) {
+            Ok(con) => con,
+            Err(Ok(reason)) => {
+                skipped.push(json!({"connector": spec.name, "reason": reason}));
                 continue;
             }
-            Ok(con) => con,
-            // A connector asked for by name must be inspectable; only the default
-            // every-connector listing skips.
-            Err(u) if args.connector.is_some() => {
+            Err(Err(u)) => {
                 return Err(CliError::failure(scrub_str(
                     &format!(
                         "connector {} cannot be inspected ({}): {}",
@@ -751,10 +769,6 @@ pub(crate) fn tables(args: TablesArgs, env: &HashMap<String, String>) -> Result<
                     ),
                     &secrets,
                 )));
-            }
-            Err(u) => {
-                skipped.push(json!({"connector": spec.name, "reason": u.reason}));
-                continue;
             }
         };
         let found =
@@ -925,6 +939,29 @@ pub(crate) fn generations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deadline_that_passed_during_the_open_outranks_the_open_failure() {
+        let missing =
+            || open_readonly(Path::new("/nonexistent-archway-data/raw.duckdb")).map(|_| ());
+        assert!(missing().is_err());
+        let reason = |outcome: Result<(), Result<&'static str, Unavailable>>| match outcome {
+            Ok(()) => "listed",
+            Err(Ok(reason)) => reason,
+            Err(Err(_)) => "failed",
+        };
+        // Asked for by name: the failed open is the error, unless the deadline passed.
+        assert_eq!(reason(after_open(missing(), false, true)), "failed");
+        assert_eq!(reason(after_open(missing(), true, true)), "timed_out");
+        // The every-connector listing keeps the reason the database was skipped for.
+        let skipped = missing().unwrap_err().reason;
+        assert_eq!(reason(after_open(missing(), false, false)), skipped);
+        assert_eq!(reason(after_open(missing(), true, false)), skipped);
+        // An open that succeeded too late is not listed either.
+        assert_eq!(reason(after_open(Ok(()), true, true)), "timed_out");
+        assert_eq!(reason(after_open(Ok(()), true, false)), "timed_out");
+        assert_eq!(reason(after_open(Ok(()), false, true)), "listed");
+    }
 
     #[test]
     fn tables_are_aligned_by_character_count() {

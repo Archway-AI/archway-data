@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use archway_data_ledger::SyncLedger;
@@ -653,7 +652,8 @@ fn assert_provenance_reproduces(fx: &Fx, doc: &Value) -> usize {
             let (_, accounts) =
                 replay_sql(&con, &entry["currency_sql"], &entry["currency_parameters"]);
             // Blended only when every row is an ISO code after trimming, all rows agree,
-            // and that code is inside the currency filter.
+            // and that code is inside the currency filter. Of the three-letter strings
+            // these tests use, ISO 4217 assigns no currency to "ZZZ" and "XXX".
             let codes: Option<BTreeSet<String>> = accounts
                 .iter()
                 .map(|row| {
@@ -662,6 +662,7 @@ fn assert_provenance_reproduces(fx: &Fx, doc: &Value) -> usize {
                         .map(str::trim)
                         .filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_alphabetic()))
                         .map(str::to_ascii_uppercase)
+                        .filter(|c| c != "ZZZ" && c != "XXX")
                 })
                 .collect();
             let currency = codes
@@ -1361,6 +1362,10 @@ fn account_currencies_are_trimmed_and_validated_as_iso_codes_before_blending() {
         &["'U$D'"],
         &["'US1'"],
         &["'U' || chr(9) || 'D'"],
+        &["'ZZZ'"],
+        &["'zzz'", "' ZZZ '"],
+        &["'XXX'"],
+        &["'USD'", "'ZZZ'"],
         &["'USD'", "'dollars'"],
         &["'USD'", "'EUR'", "''"],
     ] {
@@ -1403,6 +1408,12 @@ fn account_currencies_are_trimmed_and_validated_as_iso_codes_before_blending() {
                 .any(|r| r["currency"] == "USD" && r["ad_spend"].is_string()),
             "{accounts:?}: {doc}"
         );
+    }
+
+    // Assigned codes are accepted as the source's currency; "ZZZ" above is not one.
+    for code in ["USD", "EUR", "GBP", "CAD", "AUD", "JPY"] {
+        let (source, _) = meta_source(&[&format!("'{code}'")]);
+        assert_eq!(source, format!("meta|{code}|ok|false"));
     }
 
     // Two real currencies stay ambiguous.
@@ -1506,28 +1517,11 @@ fn openapi_fixture() -> Fx {
 fn openapi_dry_run_previews_and_verifies_offline_without_writing() {
     let fx = openapi_fixture();
     let before = tree(&fx.root);
-    // While the replay runs, its DuckDB sits inside the one private staging directory,
-    // so removing that directory removes the database with it.
-    let done = AtomicBool::new(false);
-    let (doc, replay_database_seen) = std::thread::scope(|scope| {
-        let watcher = scope.spawn(|| {
-            let mut seen = false;
-            while !seen && !done.load(Ordering::SeqCst) {
-                seen = staging_dirs()
-                    .iter()
-                    .any(|dir| dir.join("replay/offline.duckdb").is_file());
-            }
-            seen
-        });
-        let doc = ok(
-            &fx.server(),
-            "data_generate_from_openapi",
-            json!({"openapi_path": "specs/catalog.json"}),
-        );
-        done.store(true, Ordering::SeqCst);
-        (doc, watcher.join().unwrap())
-    });
-    assert!(replay_database_seen, "the replay database was not staged");
+    let doc = ok(
+        &fx.server(),
+        "data_generate_from_openapi",
+        json!({"openapi_path": "specs/catalog.json"}),
+    );
     assert_eq!(doc["tool"], "data_generate_from_openapi");
     assert_eq!(doc["status"], "preview");
     assert_eq!(doc["dry_run"], true);
@@ -1561,6 +1555,42 @@ fn openapi_dry_run_previews_and_verifies_offline_without_writing() {
     assert_eq!(named["dialect"], "snowflake");
     assert_eq!(named["verification"], Value::Null);
     assert_eq!(tree(&fx.root), before);
+}
+
+/// The replay writes its DuckDB inside the directory it is handed and nowhere else, so
+/// removing that one directory leaves nothing of the replay behind.
+#[test]
+fn openapi_replay_database_lives_and_dies_with_the_supplied_directory() {
+    let fx = openapi_fixture();
+    let pack = archway_data_rest::generate_openapi_pack(&fx.root.join("specs/catalog.json"), None)
+        .unwrap();
+    // Canonical, as the replay refuses a path through a symlinked temp directory.
+    let staging = tempfile::tempdir_in(fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+    let root = staging.path().join("pack");
+    archway_data_rest::write_generated_pack(&pack, &root, false).unwrap();
+    let replay = staging.path().join("replay");
+    fs::create_dir(&replay).unwrap();
+    let outside = (tree(&fx.root), tree(&root));
+
+    let report = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(archway_data_rest::test_rest_source_offline_in_dir(
+            &root.join("source.rest.json"),
+            &root.join("fixtures"),
+            &replay,
+        ))
+        .unwrap();
+    assert!(report.passed);
+    assert!(replay.join("offline.duckdb").is_file());
+    // Nothing was written next to the supplied directory.
+    assert_eq!((tree(&fx.root), tree(&root)), outside);
+    assert_eq!(staging_dirs(), Vec::<PathBuf>::new());
+
+    let dir = staging.path().to_path_buf();
+    staging.close().unwrap();
+    assert!(!dir.exists());
 }
 
 #[test]

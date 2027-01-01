@@ -746,11 +746,10 @@ pub async fn test_rest_source_offline(
 ) -> Result<OfflineTestReport> {
     let temp = tempfile::tempdir()?;
     let report = test_rest_source_offline_in_dir(spec_path, fixtures_dir, temp.path()).await;
-    // Closed here, not dropped, so a directory that cannot be removed is an error.
-    let removed = temp.close();
-    let report = report?;
-    removed.map_err(|_| RestError::Io)?;
-    Ok(report)
+    // Closed here, not dropped, and checked before the report, so a directory that
+    // cannot be removed is an error even when the replay itself failed.
+    temp.close().map_err(|_| RestError::Io)?;
+    report
 }
 
 /// [`test_rest_source_offline`] with its DuckDB created inside the existing directory
