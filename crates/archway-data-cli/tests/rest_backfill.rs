@@ -883,12 +883,28 @@ fn an_incremental_child_is_refused_before_credentials_or_the_raw_database() {
         listing(),
     );
 
-    let out = cli(&root, &["backfill", "--manifest", MANIFEST], 1);
-    let row = &out["connectors"][0];
-    assert_eq!(row["status"], "failed", "{out}");
-    let error = row["error"].as_str().unwrap();
+    let state = root.join("state");
+    let ledger = state.join(archway_data_ledger::LEDGER_FILENAME);
+    assert!(ledger.is_file(), "init created the ledger");
+    let state_files = || {
+        let mut files: Vec<(std::ffi::OsString, Vec<u8>)> = match fs::read_dir(&state) {
+            Ok(dir) => dir
+                .map(|e| e.unwrap())
+                .filter(|e| e.file_type().unwrap().is_file())
+                .map(|e| (e.file_name(), fs::read(e.path()).unwrap()))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        files.sort();
+        files
+    };
+    let before = state_files();
+
+    let out = cli(&root, &["backfill", "--manifest", MANIFEST], 2);
+    assert_eq!(out["status"], "error", "{out}");
+    let error = out["error"].as_str().unwrap();
     assert!(
-        error.starts_with("backfill_spec_invalid")
+        error.starts_with("shop: backfill_spec_invalid")
             && error.contains("child stream with its own incremental cursor"),
         "{error}"
     );
@@ -900,5 +916,9 @@ fn an_incremental_child_is_refused_before_credentials_or_the_raw_database() {
     assert_eq!(fs::read(&raw).unwrap(), bytes);
     assert_eq!(fs::metadata(&raw).unwrap().modified().unwrap(), modified);
     assert_eq!(listing(), files, "no WAL or lock file was created");
-    assert!(chunks(&root).is_empty(), "nothing was seeded");
+    assert_eq!(
+        state_files(),
+        before,
+        "ledger, WAL and lock bytes are unchanged"
+    );
 }

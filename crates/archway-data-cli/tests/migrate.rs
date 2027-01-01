@@ -869,7 +869,7 @@ fn async_probe_history_and_cutover_guidance_follow_each_pack() {
     let report = assess("export", &json!({"data": {"items": items}}).to_string());
     let c = |i: usize| report["connectors"][i].clone();
 
-    // meta_ads' async insights job has no GET probe, so a live probe would be refused.
+    // meta_ads' async insights job has no explicit probe, so a live probe would be refused.
     let meta = c(0)["live_probe_recommendation"]
         .as_str()
         .unwrap()
@@ -877,7 +877,7 @@ fn async_probe_history_and_cutover_guidance_follow_each_pack() {
     assert!(meta.contains("async_job_probe_unsafe"), "{meta}");
     assert!(!meta.starts_with("connect --live-probe (without"), "{meta}");
     assert!(!meta.contains("--require-readonly"), "{meta}");
-    // shopify_bulk has an explicit GET probe, so the plain probe stays recommended.
+    // shopify_bulk has an explicit probe (a GraphQL POST), so the plain probe stays recommended.
     let bulk = c(1)["live_probe_recommendation"]
         .as_str()
         .unwrap()

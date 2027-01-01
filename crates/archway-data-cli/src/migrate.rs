@@ -809,7 +809,7 @@ mod assess {
     fn live_probe(source: Source) -> Value {
         const STRICT: &str = "connect --live-probe --require-readonly";
         const SCOPES: &str = "connect --live-probe (without --require-readonly, which refuses this source's POST/GraphQL requests before sending them), then confirm the credential has only read-only scopes in the provider's admin console";
-        const ASYNC: &str = "connect --live-probe refuses this source with async_job_probe_unsafe: its async export job has no explicit GET probe, and probing would start a real export. Add a GET probe to the spec before probing, and meanwhile confirm the credential has only read-only scopes in the provider's admin console";
+        const ASYNC: &str = "connect --live-probe refuses this source with async_job_probe_unsafe: its async export job has no explicit probe, and probing would start a real export. Add an explicit probe to the spec before probing, and meanwhile confirm the credential has only read-only scopes in the provider's admin console";
         match source {
             Source::Sql(_) => json!(STRICT),
             Source::Rest(_) => {
@@ -931,7 +931,7 @@ mod assess {
         };
         let checklist = [
             "Generate the project: archway-data migrate --from <platform> --input <export> --output-dir <dir>. Connectors start disabled.",
-            "Set credentials and enable each connector (generated connectors start disabled, and connect --live-probe skips disabled ones), then run doctor and each connector's live_probe_recommendation: --require-readonly for GET-only REST and SQL sources, for GraphQL or POST sources (shopify, shopify_bulk, google_ads, ga4) a plain --live-probe plus a read-only scope check in the provider's admin console, and for async-job sources without a GET probe (meta_ads) no live probe until one is configured, since connect --live-probe refuses them with async_job_probe_unsafe.",
+            "Set credentials and enable each connector (generated connectors start disabled, and connect --live-probe skips disabled ones), then run doctor and each connector's live_probe_recommendation: --require-readonly for GET-only REST and SQL sources, for GraphQL or POST sources (shopify, shopify_bulk, google_ads, ga4) a plain --live-probe plus a read-only scope check in the provider's admin console, and for async-job sources without an explicit probe (meta_ads) no live probe until one is configured, since connect --live-probe refuses them with async_job_probe_unsafe.",
             "Add the recommended backfill block where one is given and rerun backfill until it exits 0 with status \"ok\" (no backfill_coverage_gap or other error) and progress.completed equals progress.total. Equal counts alone are not enough: a run can report every retained chunk completed and still fail on a coverage gap. Providers without an incremental root stream get no chunked backfill.",
             "Dual-run for at least 7 days: keep the Fivetran connector active and schedule archway-data sync into a separate schema.",
             "Gate cutover on reconcile: exact decimal parity for revenue tables on 3 consecutive days, excluding _fivetran_deleted rows.",

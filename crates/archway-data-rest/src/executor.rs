@@ -678,14 +678,16 @@ impl RestSourceExecutor {
     }
 
     /// Call once completed backfill chunks cover every day up to `covered_through`
-    /// (inclusive, UTC) without a gap. Each stream's live cursor becomes
-    /// `max(live, highest backfill cursor)` and the held backfill cursors are cleared, in one
-    /// transaction. Returns the number of streams whose cursor moved.
+    /// (inclusive, UTC) without a gap. Each incremental stream's live cursor becomes
+    /// `max(live, highest backfill cursor)` and every held `backfill:*` cursor is cleared,
+    /// in one transaction. Returns the number of streams whose cursor moved.
     ///
     /// A held cursor at or after `covered_through + 1 day 00:00:00Z` came from a chunk the
     /// ledger no longer counts (for example one that committed to DuckDB, then failed and
     /// was pruned when the range shrank). Promoting it would skip the days in between, so
-    /// the call refuses with [`RestError::CoverageGap`] and changes nothing.
+    /// the call refuses with [`RestError::CoverageGap`] and changes nothing. Every held row
+    /// is checked, including rows for streams since removed from the spec or no longer
+    /// incremental; an unparseable held cursor also refuses.
     pub fn promote_backfill_cursors(
         spec: &RestSourceSpec,
         db_path: &Path,
@@ -700,33 +702,51 @@ impl RestSourceExecutor {
         let mut db = loader::open(db_path, dataset_name)?;
         let tx = db.transaction()?;
         let state = state_table(&tx, dataset_name)?;
-        let mut promoted = 0;
-        for stream in &spec.streams {
-            let Some(inc) = &stream.incremental else {
-                continue;
-            };
-            let key = format!("{BACKFILL_STATE_PREFIX}{}", stream.name);
-            let Some(held) = loader::cursor(&tx, dataset_name, &key)? else {
-                continue;
-            };
-            let (_, limit) = coverage.bounds(inc.cursor_format)?;
-            if inc.parse(&held)? >= inc.parse(&limit)? {
-                return Err(RestError::CoverageGap);
+        let held: Vec<(String, Option<String>)> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT stream_name, cursor_value FROM {state} \
+                 WHERE starts_with(stream_name, ?) ORDER BY stream_name"
+            ))?;
+            stmt.query_map([BACKFILL_STATE_PREFIX], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        let mut promotions = Vec::new();
+        for (key, value) in &held {
+            let name = &key[BACKFILL_STATE_PREFIX.len()..];
+            let value = value.as_deref().ok_or(RestError::CoverageGap)?;
+            let inc = spec
+                .streams
+                .iter()
+                .find(|s| s.name == name)
+                .and_then(|s| s.incremental.as_ref());
+            match inc {
+                Some(inc) => {
+                    let (_, limit) = coverage.bounds(inc.cursor_format)?;
+                    let cursor = inc.parse(value).map_err(|_| RestError::CoverageGap)?;
+                    if cursor >= inc.parse(&limit)? {
+                        return Err(RestError::CoverageGap);
+                    }
+                    promotions.push((name, inc, value));
+                }
+                None if orphan_cursor_within(value, covered_through)? => {}
+                None => return Err(RestError::CoverageGap),
             }
-            let live = loader::cursor(&tx, dataset_name, &stream.name)?;
-            let ahead = match &live {
-                Some(live) => inc.parse(&held)? > inc.parse(live)?,
+        }
+        let mut promoted = 0;
+        for (name, inc, held) in promotions {
+            let ahead = match loader::cursor(&tx, dataset_name, name)? {
+                Some(live) => inc.parse(held)? > inc.parse(&live)?,
                 None => true,
             };
             if ahead {
-                upsert_cursor(&tx, &state, &stream.name, &held)?;
+                upsert_cursor(&tx, &state, name, held)?;
                 promoted += 1;
             }
-            tx.execute(
-                &format!("DELETE FROM {state} WHERE stream_name = ?"),
-                [&key],
-            )?;
         }
+        tx.execute(
+            &format!("DELETE FROM {state} WHERE starts_with(stream_name, ?)"),
+            [BACKFILL_STATE_PREFIX],
+        )?;
         tx.commit()?;
         db.execute_batch("CHECKPOINT;")?;
         db.close().map_err(|_| RestError::Database)?;
@@ -768,6 +788,27 @@ impl RestSourceExecutor {
         )?;
         Ok(held > 0)
     }
+}
+
+/// Whether a held cursor whose stream is no longer incremental in the spec lies before
+/// `covered_through + 1 day 00:00:00Z`. Without a declared format, an RFC 3339 value is a
+/// timestamp and an integer is epoch seconds, or epoch milliseconds from `1e11` (year
+/// 5138 in seconds) up. Anything else is unparseable and refuses.
+fn orphan_cursor_within(value: &str, covered_through: chrono::NaiveDate) -> Result<bool> {
+    let bound = covered_through
+        .succ_opt()
+        .ok_or(RestError::Invalid("backfill window end out of range"))?
+        .and_time(chrono::NaiveTime::MIN)
+        .and_utc();
+    if let Ok(time) = crate::spec::parse_iso_timestamp(value) {
+        return Ok(time < bound);
+    }
+    let n: i64 = value.parse().map_err(|_| RestError::CoverageGap)?;
+    Ok(if n >= 100_000_000_000 {
+        n < bound.timestamp_millis()
+    } else {
+        n < bound.timestamp()
+    })
 }
 
 fn state_table(db: &duckdb::Connection, dataset: &str) -> Result<String> {

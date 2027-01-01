@@ -972,9 +972,11 @@ impl SyncLedger {
     ///
     /// Sub-chunks created by [`Self::split_backfill_chunk`] survive reseeding while their
     /// `split` ancestor still lies inside a planned chunk, and inherit its `order_index`.
-    /// A planned chunk that is not already a row only queues the days no `completed`,
-    /// `running` or surviving split chunk covers, so replanning never reloads a day. A
-    /// `pending` or `failed` row overlapping such days is replaced by its uncovered days.
+    /// A planned chunk that is not already a non-`split` row only queues the days no
+    /// surviving `completed`, `running`, `pending` or `failed` row covers, so replanning
+    /// never reloads a day. A `pending` or `failed` row overlapping loaded days is replaced
+    /// by its uncovered days. `split` tombstones never count as covered: a split whose
+    /// children were pruned queues the missing days again instead of hiding them.
     pub fn seed_backfill_chunks(
         &self,
         connector_name: &str,
@@ -1018,14 +1020,13 @@ impl SyncLedger {
                 .filter(|r| matches!(r.3.as_str(), "completed" | "running"))
                 .map(|r| (r.1.clone(), r.2.clone()))
                 .collect();
-            // Days already loaded, being loaded, or queued under a surviving split.
-            let mut covered = splits.clone();
+            // Days held by a surviving real row. A `split` tombstone covers nothing itself:
+            // its live days are exactly its surviving children, so a pruned child's days
+            // stay uncovered and are queued again below.
+            let mut covered = Vec::new();
             let mut rows = HashSet::new();
             for (id, cs, ce, status) in existing {
                 if status == "split" {
-                    if splits.contains(&(cs.clone(), ce.clone())) {
-                        rows.insert((cs, ce));
-                    }
                     continue;
                 }
                 // An unstarted row that overlaps loaded days, or straddles a split it is not
@@ -1043,9 +1044,7 @@ impl SyncLedger {
                     con.execute("DELETE FROM backfill_chunks WHERE id = ?", params![id])?;
                     continue;
                 }
-                if status != "pending" && status != "failed" {
-                    covered.push((cs.clone(), ce.clone()));
-                }
+                covered.push((cs.clone(), ce.clone()));
                 rows.insert((cs, ce));
             }
             for (idx, (s, e)) in planned.iter().enumerate() {
@@ -1067,7 +1066,11 @@ impl SyncLedger {
                             status, attempts, updated_at_utc
                         ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)
                         ON CONFLICT(connector_name, phase, chunk_start, chunk_end) DO UPDATE SET
-                            order_index = excluded.order_index
+                            order_index = excluded.order_index,
+                            status = CASE WHEN backfill_chunks.status = 'split'
+                                THEN 'pending' ELSE backfill_chunks.status END,
+                            attempts = CASE WHEN backfill_chunks.status = 'split'
+                                THEN 0 ELSE backfill_chunks.attempts END
                         ",
                         params![connector_name, phase, ps, pe, idx as i64, now],
                     )?;

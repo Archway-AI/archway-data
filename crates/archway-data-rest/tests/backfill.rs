@@ -382,6 +382,95 @@ async fn a_held_cursor_past_the_completed_coverage_is_never_promoted() {
     assert_eq!(cursor(&path, "backfill:items"), None);
 }
 
+/// `items` holds a Jan 2 backfill cursor over a Jan 1 live cursor; `held` adds more held
+/// rows for streams that are no longer incremental in the spec (`plain`) or were removed.
+async fn held_beside_orphans(
+    held: &[(&str, &str)],
+) -> (RestSourceSpec, tempfile::TempDir, PathBuf) {
+    let rows = json!([{"id": 1, "updated": "2026-01-02T08:00:00Z"}]);
+    let (base, _) = serve(BTreeMap::from([("items", rows)]), BTreeMap::new()).await;
+    let mut plain = stream("plain", "since", "merge");
+    plain.as_object_mut().unwrap().remove("incremental");
+    let spec = source(&base, vec![stream("items", "since", "merge"), plain]);
+    let (temp, path) = database();
+    sync(&spec, &path, Some((2, 2))).await.unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO raw._archway_rest_state VALUES ('items', '2026-01-01T00:00:00Z', 'seed', 0)",
+        [],
+    )
+    .unwrap();
+    for (key, value) in held {
+        db.execute(
+            "INSERT OR REPLACE INTO raw._archway_rest_state VALUES (?, ?, 'seed', 0)",
+            [key, value],
+        )
+        .unwrap();
+    }
+    (spec, temp, path)
+}
+
+fn held_rows(path: &Path) -> Vec<(String, Option<String>)> {
+    let db = Connection::open(path).unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT stream_name, cursor_value FROM raw._archway_rest_state \
+             WHERE starts_with(stream_name, 'backfill:') ORDER BY stream_name",
+        )
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_held_cursor_outside_the_spec_past_coverage_blocks_every_promotion() {
+    for (key, value) in [
+        ("backfill:removed", "2026-01-04T08:00:00Z"),
+        ("backfill:plain", "2026-01-04T08:00:00Z"),
+        ("backfill:removed", "1767513600"),
+        ("backfill:removed", "1767513600000"),
+        ("backfill:removed", "not a cursor"),
+    ] {
+        let (spec, _temp, path) = held_beside_orphans(&[(key, value)]).await;
+        let before = held_rows(&path);
+        let err =
+            RestSourceExecutor::promote_backfill_cursors(&spec, &path, "raw", jan(2)).unwrap_err();
+        assert!(matches!(err, RestError::CoverageGap), "{value}: {err:?}");
+        assert_eq!(
+            cursor(&path, "items").as_deref(),
+            Some("2026-01-01T00:00:00Z"),
+            "{value}"
+        );
+        assert_eq!(held_rows(&path), before, "{value}");
+        assert!(RestSourceExecutor::has_held_backfill_cursors(&path, "raw").unwrap());
+    }
+}
+
+#[tokio::test]
+async fn held_cursors_outside_the_spec_inside_coverage_are_cleared_on_promotion() {
+    let (spec, _temp, path) = held_beside_orphans(&[
+        ("backfill:removed", "2026-01-02T23:59:59Z"),
+        ("backfill:plain", "1767312000"),
+        ("backfill:gone_millis", "1767398399999"),
+    ])
+    .await;
+    assert_eq!(held_rows(&path).len(), 4);
+    assert_eq!(
+        RestSourceExecutor::promote_backfill_cursors(&spec, &path, "raw", jan(2)).unwrap(),
+        1
+    );
+    assert_eq!(
+        cursor(&path, "items").as_deref(),
+        Some("2026-01-02T08:00:00Z")
+    );
+    assert_eq!(cursor(&path, "removed"), None);
+    assert_eq!(cursor(&path, "plain"), None);
+    assert!(held_rows(&path).is_empty());
+    assert!(!RestSourceExecutor::has_held_backfill_cursors(&path, "raw").unwrap());
+}
+
 #[tokio::test]
 async fn a_fresh_generated_pack_backfills_without_compat_views_over_missing_tables() {
     let pack = generate_erd_pack("stripe").unwrap();

@@ -30,7 +30,7 @@ use archway_data_core::scrub_str;
 use archway_data_engine::{EngineError, run_reconcile};
 use archway_data_ledger::SyncLedger;
 use archway_data_manifest::{
-    InvocationParams, StoreManifest, ensure_destination_enabled, load_manifest,
+    ConnectorKind, InvocationParams, StoreManifest, ensure_destination_enabled, load_manifest,
 };
 use archway_data_ops::{
     ConnectOptions, DEFAULT_METRICS_ADDR, HealthOptions, MetricsServer, MetricsState,
@@ -391,6 +391,20 @@ fn ensure_destinations(manifest: &StoreManifest, names: &[String]) -> Result<(),
     Ok(())
 }
 
+/// Refuse a backfill-enabled `rest_source` whose spec cannot be backfilled by date window
+/// before the writable ledger is opened or any credential is read.
+fn ensure_backfill_specs(manifest: &StoreManifest, names: &[String]) -> Result<(), CliError> {
+    for c in select_connectors(manifest, names)? {
+        let enabled = c.backfill.enabled && c.backfill.start_date.is_some();
+        if enabled && c.kind == ConnectorKind::RestSource {
+            native::validate_backfill_spec(c).map_err(|e| {
+                CliError::failure(format!("{}: backfill_spec_invalid: {e}", c.name))
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn executor(engine: EngineArgs, manifest: &StoreManifest) -> Result<WorkerExecutor, CliError> {
     let config = WorkerPoolConfig {
         replenish_on_recycle: manifest.worker_pool.replenish_on_recycle.unwrap_or(true),
@@ -504,6 +518,7 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
                 return Err(CliError::failure("--max-chunks must be >= 1"));
             }
             let m = load(&manifest)?;
+            ensure_backfill_specs(&m, &connector)?;
             ensure_destinations(&m, &connector)?;
             with_orchestrator(&m, env, engine, true, |orch| {
                 let result = orch.run_backfill(&connector, max_chunks, None, true)?;
