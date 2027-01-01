@@ -172,12 +172,13 @@ The loader stages all pages. On completion it deletes the rows dated in the half
 
 - `end` is the day after the window's local today, so the local today is replaced.
 - `start` is the local today minus `lookback_days`. The window covers `lookback_days + 1` days. Set `exact_window_days` to replace exactly that many days ending on the local today. In that case `start` is the local today minus `exact_window_days - 1`. `lookback_days` must still be positive.
+- `include_today` is a boolean that defaults to `true`. Set it to `false` to end the window before the local today: `end` is the local today, so rows dated today are never deleted. With `exact_window_days`, `start` is then the local today minus `exact_window_days`, and the window is exactly that many days before today.
 - The local today comes from `timezone`, an IANA name such as `America/New_York`. Without `timezone`, dates are UTC. An unknown name fails validation.
-- Rows dated before `start` or after the local today are not deleted. They survive until a later sync returns them.
+- Rows dated before `start` or on or after `end` are not deleted. They survive until a later sync returns them.
 
-For example, at 03:00 UTC on 10 March 2026, `America/New_York` is still 9 March. With `exact_window_days: 3`, the loader deletes `[2026-03-07, 2026-03-10)` and keeps earlier and later dates.
+For example, at 03:00 UTC on 10 March 2026, `America/New_York` is still 9 March. With `exact_window_days: 3`, the loader deletes `[2026-03-07, 2026-03-10)` and keeps earlier and later dates. With `include_today: false` as well, it deletes `[2026-03-06, 2026-03-09)` and keeps 9 March.
 
-Choose a window inside the provider's query range and set `timezone` to the zone that the provider uses for report dates. Google Ads and GA4 request 30 days in the account or property time zone, and the built-in packs use 29 lookback days with UTC dates. East of UTC, the first requested date can be only 29 days before today in UTC, so that cutoff preserves the unrequested date 30 days ago. Older rows still merge by primary key when the provider returns them. The [compatibility matrix](compatibility-matrix.md) lists the window behavior of the built-in reporting packs.
+Choose a window inside the provider's query range and set `timezone` to the zone that the provider uses for report dates. Google Ads and GA4 request the 30 days before today in the account or property time zone. Their built-in packs set `exact_window_days: 30`, `include_today: false`, and `timezone: "{{var.timezone}}"`, which defaults to `"UTC"`, so each sync replaces exactly the half-open local calendar range `[local_today - 30 days, local_today)`. Set the `timezone` variable to the account or property time zone. Older rows still merge by primary key when the provider returns them. The [compatibility matrix](compatibility-matrix.md) lists the window behavior of the built-in reporting packs.
 
 Declare a `date` column, a positive lookback, and types for all partition columns. Each returned row needs a date and every partition value. Only partition tuples present in the report are replaced. Google Ads supplies its customer ID in the request path even when the report is empty. Omit `partition_columns` to replace the whole window, including on an empty response.
 

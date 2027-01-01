@@ -73,7 +73,7 @@ and [Semantic Versioning](https://semver.org/).
   data, and records the new raw generation. It prints neither the secret
   nor the customer ID. A wrong secret exits 1 and leaves the database
   unchanged. Later syncs with the secret set migrate the legacy receipts
-  into the salted registry. (#39)
+  into the salted registry. (#40)
 - While a backfill-enabled `rest_source` has pending backfill work (never
   seeded, chunks outstanding, or a staged backfill awaiting promotion),
   scheduled `sync` and daemon ticks skip its live sync with
@@ -86,13 +86,19 @@ and [Semantic Versioning](https://semver.org/).
   `"reason":"backfill_staging_unreadable"` with a recovery hint instead.
   Daemon tick summaries list skipped connectors with their reasons.
   `sync --force` still runs at once, and invalidates staged-only backfill
-  chunks. (#39)
+  chunks. (#40)
 - `erasure verify-legacy-key` succeeds for an already recorded key only when
   the named customer's legacy receipt also verifies. It installs the
   verifier through a staged copy and a durable `<stem>.promote-intent.json`,
   so a crash before the ledger write is recovered by the next
   `verify-legacy-key`, sync, backfill or `publish`, and a complete-sync
-  verified generation stays verified. (#39)
+  verified generation stays verified. (#40)
+- Klaviyo enables its campaign messages and audiences streams by default.
+  Google Ads and GA4 replace exactly `[local_today - 30 days, local_today)`
+  in `{{var.timezone}}` (default `"UTC"`) through `exact_window_days: 30`
+  and the new `replace_window.include_today: false`. `AsyncJobSpec` verifies
+  the object count a job reports against the rows it downloads. A Shopify
+  exchange certification covers EUR tax-inclusive prices. (#39)
 - Klaviyo adds `campaign_messages` and `campaign_audiences`. Stripe
   `charges` and `subscriptions` project `livemode`, and balance
   transactions are revisited for 90 days to converge late settlements.
@@ -139,8 +145,7 @@ and [Semantic Versioning](https://semver.org/).
   Linux and macOS archives and Homebrew include the Archway Data skill. (#34)
 - Report-window replacement deletes only `[start, local today + 1)` in the
   window's IANA `timezone` (UTC by default), so later dates survive.
-  `exact_window_days` sets the window length. The Google Ads and GA4 packs
-  keep a 29-day lookback on UTC dates inside the 30 days they request. (#38)
+  `exact_window_days` sets the window length. (#38)
 - A truncated sync keeps the previous complete raw database instead of
   leaving partial rows in it. (#38)
 

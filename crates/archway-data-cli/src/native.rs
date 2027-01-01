@@ -31,7 +31,9 @@
 //! generation is recorded in the ledger, and only then are the intent and the run's token
 //! removed. A run (sync, backfill) or standalone `publish` that finds an intent whose
 //! digest is production's records that generation first; an intent production does not
-//! match (a crash before the rename) is dropped. An intent that cannot be read or is not
+//! match (a crash before the rename) is dropped, an `erasure` one only after its
+//! `<stem>.erasure-stage.duckdb` and WAL are removed (a failed unlink keeps the intent
+//! and fails the run). An intent that cannot be read or is not
 //! a complete, exactly typed intent (every key present, no unknown key, 64-digit
 //! lowercase hex digests, a non-empty run id) is kept on disk untouched and fails the run.
 //!
@@ -268,6 +270,22 @@ fn remove_db(path: &Path) {
     for file in [path.to_path_buf(), wal(path)] {
         let _ = fs::remove_file(file);
     }
+}
+
+/// Remove `<stem>.erasure-stage.duckdb` and its WAL, tolerating only absence. A symlink
+/// is unlinked, never followed. Any other failure is returned, so whoever removes the
+/// stage before clearing the state that names it keeps that state on failure.
+fn remove_erasure_stage_strict(prod: &Path) -> Result<(), String> {
+    let stage = erasure_stage(prod)?;
+    for file in [wal(&stage), stage] {
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("cannot remove the erasure stage ({})", e.kind()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn private_parent(path: &Path) -> Result<(), String> {
@@ -539,10 +557,12 @@ fn reconcile_promotion(ledger: &SyncLedger, connector: &str, prod: &Path) -> Res
     }
     // Production is not the generation the intent names: its rename never happened. An
     // erasure's stage is a full private copy of the raw data: never leave it behind.
-    fs::remove_file(&path).map_err(|_| "cannot clear the promotion intent")?;
+    // Drop the stage first: if it cannot be removed, the intent stays and every later
+    // `publish`, `sync` and `backfill` fails closed here instead of leaving it behind.
     if doc.source == "erasure" {
-        remove_db(&erasure_stage(prod)?);
+        remove_erasure_stage_strict(prod)?;
     }
+    fs::remove_file(&path).map_err(|_| "cannot clear the promotion intent")?;
     Ok(())
 }
 
@@ -959,9 +979,9 @@ fn sync_sql(
 /// database owns one, and no recovery ever reads an erasure stage (an installed one was
 /// renamed onto production). Production's own WAL is never touched, and neither are the
 /// durable resume checkpoint and backfill staging database: their tokens keep or discard
-/// them.
+/// them. Failing to remove the erasure stage (other than its absence) fails the run.
 fn clean_orphans(prod: &Path) -> Result<(), String> {
-    remove_db(&erasure_stage(prod)?);
+    remove_erasure_stage_strict(prod)?;
     let name = prod
         .file_name()
         .and_then(|n| n.to_str())

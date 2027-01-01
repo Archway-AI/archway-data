@@ -1758,3 +1758,122 @@ fn an_erasure_stage_left_before_its_rename_is_removed_by_sync_and_publish() {
     assert_eq!(code, 0, "{stdout} {stderr}");
     assert_no_erasure_leftovers(&shop, "publish with a stale intent");
 }
+
+// ---------------------------------------------------------------------------------------
+// Integration lane 39B round 4.
+
+/// A sync whose erasure stage cannot be removed fails and keeps the stale intent.
+fn sync_keeps_the_intent(shop: &Shop, label: &str) {
+    let (code, stdout, stderr) = run_archway(&shop.args.manifest, &["sync", "--force"], &[]);
+    assert_ne!(code, 0, "{label}: {stdout} {stderr}");
+    let result: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        result["connectors"][0]["status"], "failed",
+        "{label}: {result}"
+    );
+    assert!(
+        intent_path(shop).exists(),
+        "{label}: the stale intent was cleared"
+    );
+}
+
+/// Replace `path` with a non-empty directory, which no file unlink can remove.
+fn make_unremovable(path: &std::path::Path) {
+    let _ = fs::remove_file(path);
+    fs::create_dir(path).unwrap();
+    fs::write(path.join("keep"), b"keep").unwrap();
+}
+
+#[test]
+fn an_unremovable_erasure_stage_keeps_the_stale_intent_and_fails_closed() {
+    let shop = legacy_shop();
+    fs::remove_file(&shop.db).unwrap();
+    let synced = archway(&shop.args.manifest, &["sync", "--force"]);
+    assert_eq!(synced["connectors"][0]["status"], "ok", "{synced}");
+    let stage = erasure_stage(&shop);
+    let stage_wal = stage.with_extension("duckdb.wal");
+
+    // 1. The stage itself cannot be unlinked: sync fails, the intent stays.
+    crash_before_erasure_rename(&shop, true);
+    make_unremovable(&stage);
+    sync_keeps_the_intent(&shop, "sync, unremovable stage");
+    fs::remove_dir_all(&stage).unwrap();
+
+    // 2. Only its WAL cannot be unlinked: sync still fails and keeps the intent.
+    crash_before_erasure_rename(&shop, true);
+    make_unremovable(&stage_wal);
+    sync_keeps_the_intent(&shop, "sync, unremovable WAL");
+    fs::remove_dir_all(&stage_wal).unwrap();
+
+    // 3. A standalone publish reconciling the stale intent fails the same way, for the
+    //    stage and for its WAL.
+    for blocked in [&stage, &stage_wal] {
+        crash_before_erasure_rename(&shop, true);
+        make_unremovable(blocked);
+        let (code, stdout, stderr) = publish_verified(&shop);
+        assert_ne!(code, 0, "{stdout} {stderr}");
+        assert!(
+            intent_path(&shop).exists(),
+            "publish cleared the stale intent before removing {}",
+            blocked.display()
+        );
+        fs::remove_dir_all(blocked).unwrap();
+    }
+
+    // 4. Once the stage is removable, the next publish drops it and then the intent.
+    let (code, stdout, stderr) = publish_verified(&shop);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_no_erasure_leftovers(&shop, "publish after the stage became removable");
+}
+
+#[test]
+fn a_symlinked_erasure_stage_is_unlinked_without_touching_its_target() {
+    let shop = legacy_shop();
+    fs::remove_file(&shop.db).unwrap();
+    let synced = archway(&shop.args.manifest, &["sync", "--force"]);
+    assert_eq!(synced["connectors"][0]["status"], "ok", "{synced}");
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("sentinel.duckdb");
+    let target_wal = outside.path().join("sentinel.duckdb.wal");
+    let stage = erasure_stage(&shop);
+    let stage_wal = stage.with_extension("duckdb.wal");
+    let plant = |with_intent: bool| {
+        crash_before_erasure_rename(&shop, with_intent);
+        fs::remove_file(&stage).unwrap();
+        fs::remove_file(&stage_wal).unwrap();
+        fs::write(&target, b"external sentinel").unwrap();
+        fs::write(&target_wal, b"external sentinel wal").unwrap();
+        symlink(&target, &stage).unwrap();
+        symlink(&target_wal, &stage_wal).unwrap();
+    };
+    let assert_targets_untouched = |label: &str| {
+        assert!(
+            fs::symlink_metadata(&stage).is_err(),
+            "{label}: the stage symlink survived"
+        );
+        assert!(
+            fs::symlink_metadata(&stage_wal).is_err(),
+            "{label}: the WAL symlink survived"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"external sentinel", "{label}");
+        assert_eq!(
+            fs::read(&target_wal).unwrap(),
+            b"external sentinel wal",
+            "{label}"
+        );
+    };
+
+    // 1. The orphan sweep of a sync (no intent).
+    plant(false);
+    let synced = archway(&shop.args.manifest, &["sync", "--force"]);
+    assert_eq!(synced["connectors"][0]["status"], "ok", "{synced}");
+    assert_targets_untouched("sync");
+    assert_no_erasure_leftovers(&shop, "sync");
+
+    // 2. A standalone publish reconciling a stale erasure intent.
+    plant(true);
+    let (code, stdout, stderr) = publish_verified(&shop);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_targets_untouched("publish");
+    assert_no_erasure_leftovers(&shop, "publish");
+}
