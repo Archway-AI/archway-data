@@ -1,8 +1,8 @@
 //! A loopback PostgreSQL v3 peer exercises the driver. The ignored compatibility
 //! test uses a real local server to check view dependencies across table swaps.
 use archway_data_destinations::{
-    CompatViewsPlan, DestinationBackend, DestinationPublishRequest, PostgresDestination,
-    PostgresTransport, RowBatch, TransportErrorCode as Code,
+    CompatViewsPlan, DestinationBackend, DestinationError, DestinationPublishRequest,
+    PostgresDestination, PostgresTransport, RowBatch, TransportErrorCode as Code, TransportFailure,
 };
 use archway_data_manifest::DestinationSpec;
 use archway_data_transports::{LivePostgresTransport, PostgresLiveConfig};
@@ -359,22 +359,61 @@ async fn postgres_compat_views_survive_replacement() {
     };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("source.duckdb");
-    for id in [1_i64, 2] {
+    let prepare = |id: i64| {
         duckdb::Connection::open(&path).unwrap().execute_batch(&format!(
             "CREATE OR REPLACE TABLE orders AS SELECT {id}::BIGINT AS id, 'batch' AS _archway_extracted_at"
         )).unwrap();
-        let req =
-            DestinationPublishRequest::new(&provider, &path).with_compat_views(Some(plan.clone()));
-        let receipt = dest.publish(&req).unwrap();
-        assert_eq!(receipt.compat_views_applied, 1);
-        assert_eq!(receipt.tables_published, ["orders"]);
+        DestinationPublishRequest::new(&provider, &path)
+    };
+    let check_view = async |id: i64| {
         let row = client
             .query_one(&format!("SELECT id, _fivetran_synced FROM {view}"), &[])
             .await
             .unwrap();
         assert_eq!(row.get::<_, i64>(0), id);
         assert_eq!(row.get::<_, &str>(1), "batch");
-    }
+    };
+    let first = prepare(1);
+    let tables = dest.publish(&first).unwrap();
+    assert_eq!(tables.compat_views_applied, 0);
+    assert_eq!(tables.tables_published, ["orders"]);
+    let healed = dest
+        .publish(&first.with_compat_views(Some(plan.clone())))
+        .unwrap();
+    assert!(healed.replayed);
+    assert_eq!(healed.compat_views_applied, 1);
+    assert_eq!(healed.tables_published, tables.tables_published);
+    assert_eq!(healed.rows_exported, tables.rows_exported);
+    assert_eq!(healed.bytes_written, tables.bytes_written);
+    assert_eq!(healed.checksums, tables.checksums);
+    check_view(1).await;
+
+    let replace = prepare(2);
+    let mut broken = plan.clone();
+    broken.statements[1] = format!("CREATE VIEW {view} AS SELECT * FROM {source}.missing");
+    let error = dest
+        .publish(&replace.clone().with_compat_views(Some(broken)))
+        .unwrap_err();
+    assert_eq!(
+        error,
+        DestinationError::Transport(TransportFailure {
+            operation: "apply_compat_views",
+            code: Code::TableNotFound,
+        })
+    );
+    let old = client
+        .query_one(&format!("SELECT id FROM {source}.orders"), &[])
+        .await
+        .unwrap();
+    assert_eq!(old.get::<_, i64>(0), 1);
+    check_view(1).await;
+
+    let receipt = dest
+        .publish(&replace.with_compat_views(Some(plan)))
+        .unwrap();
+    assert!(!receipt.replayed);
+    assert_eq!(receipt.compat_views_applied, 1);
+    check_view(2).await;
     client.batch_execute(&format!(
         "DROP VIEW {view}; DROP SCHEMA {schema}; DROP TABLE {source}.orders, {source}._archway_publish_journal; DROP SCHEMA {source}"
     )).await.unwrap();
