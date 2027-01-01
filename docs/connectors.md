@@ -4,17 +4,18 @@ Archway Data ships 21 REST and GraphQL packs. Each runs in Rust and writes to Du
 
 ## Connector certification matrix
 
-A live probe checks access to a provider API. The upstream dbt checks run separately in hosted CI against DuckDB compatibility views. Passing those checks does not establish that every optional entity has data.
+Offline tests load each pack's fixtures twice. The [typed pack tests](../crates/archway-data-rest/tests/erd_packs.rs) query every DuckDB compatibility view. The [raw pack tests](../crates/archway-data-rest/tests/packs.rs) check that repeated loads merge rows without duplicates.
 
-| Verification | Packs | What passed |
+| Verification | Packs | What the tests check |
 | --- | --- | --- |
-| Live-probed and upstream dbt-tested | `shopify` | Live API probe. Unmodified `fivetran/shopify` 1.12.0 built 103/103 models and passed 104/104 tests. |
-| Live-probed and upstream dbt-tested | `stripe` | Live API probe. Unmodified `fivetran/stripe` 1.12.0 built 63/63 models and passed 48/48 tests. |
-| Live-probed native REST | `klaviyo`, `meta_ads`, `google_ads`, `recharge` | Live API probes, typed DuckDB tables, and compatibility views. |
-| Offline-replayed preview | `ga4`, `shopify_bulk`, `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `jira`, `asana`, `notion` | Two fixture replays with typed tables and compatibility views. |
-| Offline-replayed preview | `hubspot`, `github`, `linear`, `tiktok_ads`, `posthog` | Two fixture replays with raw tables under `archway.rest-source/1`. |
+| Upstream dbt in hosted CI (2) | `shopify`, `stripe` | `fivetran/shopify` 1.12.0 (103 models, 104 tests) and `fivetran/stripe` 1.12.0 (63 models, 48 tests). |
+| Offline commerce packs (4) | `klaviyo`, `meta_ads`, `google_ads`, `recharge` | Typed DuckDB tables and compatibility views after two fixture loads. |
+| Other offline typed packs (10) | `ga4`, `shopify_bulk`, `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `jira`, `asana`, `notion` | Typed DuckDB tables and compatibility views after two fixture loads. |
+| Offline raw packs (5) | `hubspot`, `github`, `linear`, `tiktok_ads`, `posthog` | Raw DuckDB tables under `archway.rest-source/1` after two fixture loads. |
 
-Live merchant verification is in progress for the 15 preview packs. A replay loads the same fixtures twice to check repeat loads without provider credentials. See the [typed pack tests](../crates/archway-data-rest/tests/erd_packs.rs), [raw pack tests](../crates/archway-data-rest/tests/packs.rs), and [Shopify dbt setup](shopify-guide.md#run-the-upstream-shopify-dbt-package).
+[Hosted CI](../.github/workflows/ci.yml) builds both unmodified upstream packages against the demo views and [checks the model and test counts](../examples/dbt_upstream_shopify/check_results.py). Optional entities can be empty. See the [Shopify dbt setup](shopify-guide.md#run-the-upstream-shopify-dbt-package).
+
+Each operator verifies live merchant credentials with [`connect --live-probe`](#verify-access).
 
 ## Native REST and GraphQL packs
 
@@ -22,7 +23,7 @@ Live merchant verification is in progress for the 15 preview packs. A replay loa
 | --- | --- | --- |
 | Shopify | `shopify`, `shopify_bulk` | The incremental pack loads 17 tables. The bulk pack exports historical orders and line items. |
 | Payments and subscriptions | `stripe`, `recharge` | Stripe loads 15 tables, including invoice lines and balance transaction fees. Recharge loads 9 tables, including subscriptions and charge lines. |
-| Marketing and attribution | `klaviyo`, `meta_ads`, `google_ads`, `ga4` | Klaviyo has 8 streams, Meta Ads has 6 streams, Google Ads loads 9 tables, and GA4 reads 4 reports. |
+| Marketing and attribution | `klaviyo`, `meta_ads`, `google_ads`, `ga4` | Klaviyo has 7 streams, Meta Ads has 6 streams, Google Ads loads 9 tables, and GA4 reads 4 reports. |
 | Customer engagement and sales | `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `hubspot` | Campaigns, CRM records, support conversations, and sales calls. |
 | Projects and development | `jira`, `asana`, `notion`, `github`, `linear` | Issues, tasks, pages, repositories, and projects. |
 | Ads and product analytics | `tiktok_ads`, `posthog` | Ad reports, events, people, and cohorts. |

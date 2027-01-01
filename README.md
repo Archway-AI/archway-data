@@ -36,7 +36,7 @@ All $162.00 in refunds in this sample are merchandise returns. Net sales subtrac
 
 Meta spent $191.25 and Google spent $159.06. Attributed ad revenue of $1,350.75 divided by combined spend gives blended return on ad spend (ROAS). Net sales divided by the same spend gives the marketing efficiency ratio (MER).
 
-**Overview** reports five healthy connectors. **Connectors & Schema Drift** lists their Parquet targets and drift counts. **Publish Receipts** shows five successful exports, and **Doctor Preflight** reports 14 checks OK. The sync loaded 503 rows and wrote 55 Parquet files. Three exact-decimal money checks and one row count check passed.
+**Overview** reports five healthy connectors. **Connectors & Schema Drift** lists their Parquet targets and drift counts. **Publish Receipts** shows five successful exports, and **Doctor Preflight** reports 14 checks OK. The sync loaded 502 rows and wrote 54 Parquet files. Three exact-decimal money checks and one row count check passed.
 
 ## Connect a Shopify store
 
@@ -85,7 +85,7 @@ Pick Fivetran when a fully managed service or a supported enterprise connector m
 
 The Rust command `archway-data transform` executes compiled dbt `table` and `view` models directly in DuckDB. CI compared all four [Shopify commerce models](examples/dbt_commerce_smoke/check_parity.py) with `dbt run`. For each model, `EXCEPT ALL` returned zero rows in both directions.
 
-Use `dbt-duckdb` for the full upstream `dbt_shopify` package. Its two incremental models, `shopify__orders` and `shopify__order_lines`, require dbt's incremental materialization. Hosted CI built 103/103 models and passed 104/104 tests against Archway's `shopify_fivetran` views. Optional staging models can be empty. [Shopify setup and versions](docs/shopify-guide.md#run-the-upstream-shopify-dbt-package)
+Use `dbt-duckdb` for the full upstream `dbt_shopify` package. Its two incremental models, `shopify__orders` and `shopify__order_lines`, require dbt's incremental materialization. The [hosted CI check](examples/dbt_upstream_shopify/check_results.py) requires 103 successful models and 104 passing tests against Archway's `shopify_fivetran` views. Optional staging models can be empty. [Shopify setup and versions](docs/shopify-guide.md#run-the-upstream-shopify-dbt-package)
 
 ## Benchmarks and integration checks
 
@@ -100,18 +100,20 @@ The [benchmark report](docs/benchmarks.md) gives the host, workloads, sample cou
 
 ## Built-in connectors
 
-All 21 REST and GraphQL packs run without Python. The [connector certification matrix](docs/connectors.md#connector-certification-matrix) separates three levels of verification.
+All 21 REST and GraphQL packs run without Python. The [connector certification matrix](docs/connectors.md#connector-certification-matrix) lists the checks for each pack.
 
-- **Live API probes and upstream dbt tests.** Hosted CI ran unmodified `fivetran/shopify` 1.12.0 (103 models, 104 tests) and `fivetran/stripe` 1.12.0 (63 models, 48 tests).
-- **Live API probes.** `klaviyo`, `meta_ads`, `google_ads`, and `recharge` load typed DuckDB tables and compatibility views.
-- **Offline preview.** `ga4` and the other 14 preview packs have fixture replay coverage. Live merchant verification is in progress.
+- **Upstream dbt in hosted CI (2).** [CI](.github/workflows/ci.yml) builds unmodified `fivetran/shopify` 1.12.0 (103 models, 104 tests) and `fivetran/stripe` 1.12.0 (63 models, 48 tests) against demo data.
+- **Offline typed packs (14).** Tests replay fixtures twice and query the DuckDB compatibility views for `klaviyo`, `meta_ads`, `google_ads`, `recharge`, and 10 other packs including `ga4`.
+- **Offline raw packs (5).** Tests load fixtures twice and check the merged rows for `hubspot`, `github`, `linear`, `tiktok_ads`, and `posthog`.
+
+Use [`connect --live-probe`](docs/connectors.md#verify-access) to verify each merchant's credentials against the provider API.
 
 Stream counts describe requests the pack makes. Table counts include child tables produced by those requests.
 
 | Source family | Pack names and coverage |
 | --- | --- |
 | Commerce | `shopify` (17 tables), `shopify_bulk` (historical orders and lines), `stripe` (15 tables), `recharge` (9 tables) |
-| Marketing and measurement | `klaviyo` (8 streams), `meta_ads` (6 streams), `google_ads` (9 tables), `ga4` (4 reports) |
+| Marketing and measurement | `klaviyo` (7 streams), `meta_ads` (6 streams), `google_ads` (9 tables), `ga4` (4 reports) |
 | Sales, support, and marketing | `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `hubspot`, `tiktok_ads`, `posthog` |
 | Development and project management | `jira`, `asana`, `notion`, `github`, `linear` |
 

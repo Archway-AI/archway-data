@@ -9,13 +9,15 @@ Sync creates the local DuckDB tables and views. Publishers export base tables. F
 | Destination | Data and reader coverage | Configuration and transport |
 | --- | --- | --- |
 | DuckDB | Full local tables and compatibility views. Verified with a local DuckDB reader. | `raw_subdir`, `analytics_subdir` |
-| PostgreSQL | Live publishes on PostgreSQL 17 and 18. Compatibility view SQL uses `--dialect postgres`. | `dsn_env`, `schema_prefix`, `with_postgres_transport` |
+| PostgreSQL | [Loopback protocol tests](../crates/archway-data-transports/tests/postgres_live.rs) verify publishing, replay, and rollback. Compatibility view SQL uses `--dialect postgres`. | `dsn_env`, `schema_prefix`, `with_postgres_transport` |
 | BigQuery | Parquet load and copy jobs. Compatibility view SQL uses `--dialect bigquery`. | `project`, `location`, `credential_env`, `with_bigquery_transport` |
 | Snowflake | SQL API statements and staged tables. Compatibility view SQL uses `--dialect snowflake`. | `SnowflakeConfig`, `with_snowflake_transport` |
 | ClickHouse | HTTP Parquet inserts into tables. No generated compatibility views. | `ClickHouseConfig`, `with_clickhouse_transport` |
 | Apache Iceberg | Local Iceberg v2 tables with Parquet data and Avro manifests. Remote catalogs use the CLI lakehouse publisher with `--live`. | `catalog_uri`, `warehouse`, `credential_env` |
 | Parquet Lake | Local, S3, R2, or GCS files. Read the committed `archway.parquet-manifest/1` before reading parts. | `ParquetLakeConfig`, `with_parquet_lake_transport` for object storage |
 | Archway Parquet snapshot catalog (`ducklake`) | Versioned Parquet on a shared filesystem. Read snapshots through Archway's catalog API. Upstream DuckLake attachment is unsupported. | `catalog_dsn_env`, `data_path`, SQLite locally or `with_ducklake_catalog_transport` for PostgreSQL |
+
+[Hosted CI](../.github/workflows/ci.yml) tests [ledger lease coordination](../crates/archway-data-ledger/tests/leases.rs) on live PostgreSQL 17. Cargo ignores this test by default. To run it locally against a disposable instance, set `ARCHWAY_LEASE_TEST_PORT` and run `cargo test --locked -p archway-data-ledger --test leases -- --ignored`.
 
 The BigQuery and Snowflake entries describe the transports and generated SQL. Live warehouse execution of those views remains unverified.
 

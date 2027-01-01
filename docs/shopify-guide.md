@@ -62,7 +62,7 @@ The demo writes its query to `archway-demo/sources/shopify/sales.sql`. Run it ag
 | `refunds`, `total_refunded` | Sum of `refunds.total_refunded` across all refund types. |
 | `merchandise_returns` | Sum of `order_line_refunds.subtotal` plus signed adjustments for merchandise. A restocking fee reduces the return. |
 | `shipping_refunds` | Adjustment amounts with a shipping reason, excluding tax. |
-| `tax_refunds` | Refunded line tax, adjustment tax, and adjustment amounts with a tax reason. |
+| `tax_refunds` | Refunded line tax plus each adjustment's `tax_amount`. For a tax reason, use `amount` when `tax_amount` is zero or null. |
 | `net_sales` | Gross line sales minus discounts minus merchandise returns. A discounted return uses the refunded line subtotal as recorded. |
 
 The demo classifies `order_adjustments.reason` by looking for `tax` first, then `shipping`, ignoring case. It treats other adjustments as merchandise. A credit recorded only in the refund total has no line or adjustment to classify. It increases both `refunds` and `total_refunded` but leaves the three components unchanged.
@@ -121,9 +121,9 @@ dbt deps --profiles-dir .
 dbt build --profiles-dir .
 ```
 
-Hosted CI built **103/103 models** (80 views, 21 tables, and two incremental models) and passed **104/104 data tests** with the unmodified package. [Upstream package setup](https://github.com/fivetran/dbt_shopify) and [Shopify pack verification](https://github.com/Archway-AI/archway-data/pull/17)
+[PR #22](https://github.com/Archway-AI/archway-data/pull/22) added the upstream dbt builds to [hosted CI](../.github/workflows/ci.yml). The [Shopify build check](../examples/dbt_upstream_shopify/check_results.py) requires 103 successful models and 104 passing data tests from the unmodified package.
 
-Some staging models can be empty when the source omits an optional table. For restock counts, check the casing of `restock_type`. The view passes through Shopify values such as `RETURN`, while the upstream model checks for `return`. [Upstream refund calculation](https://github.com/fivetran/dbt_shopify/blob/e67c95872197fac89d26efbacdd58e593059cf1a/models/rest/shopify__refunds.sql#L37-L38)
+Some staging models can be empty when the source omits an optional table. The [`shopify_fivetran.order_line_refund` view](../crates/archway-data-rest/src/erd_generator/shopify.rs) converts `restock_type` to lowercase for the upstream refund model.
 
 ## Combine shop sales and marketing spend
 

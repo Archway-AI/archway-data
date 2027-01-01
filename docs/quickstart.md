@@ -52,7 +52,7 @@ For Docker, start the same demo from the repository root.
 docker compose -f docker-compose.quickstart.yml up
 ```
 
-The demo reads 30 days of synthetic responses over loopback. It needs no provider credentials or internet connection after installation. Five connectors load 503 rows. Four parity checks pass and the Parquet Lake export writes 55 files.
+The demo reads 30 days of synthetic responses over loopback. It needs no provider credentials or internet connection after installation. Five connectors load 502 rows. Four parity checks pass and the Parquet Lake export writes 54 files.
 
 Check the four tabs in [the dashboard](http://127.0.0.1:4120).
 
