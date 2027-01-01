@@ -5,8 +5,28 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
 ### Added
 
+- The REST loader writes typed DuckDB columns, binds tenant variables, and
+  applies compatibility views after sync. Native source files use the
+  DuckDB v1.4.0 storage format so dbt-duckdb can read them.
+- Eight commerce packs cover Shopify orders and bulk history, Stripe,
+  Recharge, Klaviyo, Meta Ads, Google Ads, and GA4. The Shopify pack
+  paginates lines separately and restores ancestor cursors when a child
+  stream reaches a configured limit.
+- `demo --serve` syncs five synthetic sources, exports Parquet, reconciles
+  sales and ad spend, and serves a local dashboard. Docker Compose runs the
+  same demo. The quickstart and Shopify guide cover live setup and accounting.
+- `init` creates the `shopify-growth` and `shopify-subs` bundles.
+  `init`, `new-source`, `generate-source`, and `migrate` share a registry
+  of 21 native packs. Fivetran and Airbyte imports create disabled sources.
+- Shopify compatibility views map the 17 canonical tables to the inputs
+  for upstream `fivetran/dbt_shopify`. The [Shopify verification](https://github.com/Archway-AI/archway-data/pull/17)
+  built 103 models and passed 104 data tests. The [quickstart](docs/quickstart.md)
+  shows how to run dbt against the synced file. The [dbt compatibility example](examples/dbt_commerce_smoke/)
+  compares dbt results with native execution of compiled SQL.
 - REST and GraphQL connectors retry throttled requests, stream bulk exports in
   bounded JSONL batches with cross-origin download isolation, and accept custom
   OAuth headers and optional credentials scrubbed from output. (#11)

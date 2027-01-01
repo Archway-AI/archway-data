@@ -1,134 +1,95 @@
 # Configure and test a connector
 
-Use native connectors to load DuckDB without Python.
+Archway Data ships 21 REST and GraphQL packs. Each runs in Rust and writes to DuckDB without Python. A pack defines the requests, pagination, and keys for one provider. Choose a pack for a supported API, `sql_source` for a database snapshot, or `dlt_source` for a Python connector you maintain.
 
-- For REST or GraphQL, use `rest_source`. Start with a built-in pack using
-  `init` or use `generate-source` for a pack based on a published
-  [Fivetran entity relationship diagram](fivetran-erd-packs.md). Each
-  generated pack includes optional Fivetran-compatible views.
-- For PostgreSQL, MySQL, or MariaDB snapshots, use `sql_source`. For
-  PostgreSQL change data capture (CDC), run [`cdc`](#run-a-postgresql-cdc-cycle).
+## Native REST and GraphQL packs
 
-## Try the Shopify starter offline
+| Sources | Pack names | What they load |
+| --- | --- | --- |
+| Shopify | `shopify`, `shopify_bulk` | The incremental pack loads 17 tables. The bulk pack exports historical orders and line items. |
+| Payments and subscriptions | `stripe`, `recharge` | Stripe loads 15 tables, including invoice lines and balance transaction fees. Recharge loads 9 tables, including subscriptions and charge lines. |
+| Marketing and attribution | `klaviyo`, `meta_ads`, `google_ads`, `ga4` | Klaviyo has 8 streams, Meta Ads has 6 streams, Google Ads loads 9 tables, and GA4 reads 4 reports. |
+| Customer engagement and sales | `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `hubspot` | Campaigns, CRM records, support conversations, and sales calls. |
+| Projects and development | `jira`, `asana`, `notion`, `github`, `linear` | Issues, tasks, pages, repositories, and projects. |
+| Ads and product analytics | `tiktok_ads`, `posthog` | Ad reports, events, people, and cohorts. |
 
-Run these commands from the repository root. They need no credentials.
-
-```sh
-archway-data validate --manifest fixtures/shopify-starter-manifest.example.json
-archway-data test-connector --spec fixtures/sources/shopify.rest.json --fixtures fixtures/shopify
-```
-
-The first command validates the manifest and the GraphQL spec. The second
-loads a synthetic order twice into a temporary DuckDB database. The
-`orders` stream merges on `id`, so both runs should report one row.
-
-For live use, copy the [manifest](../fixtures/shopify-starter-manifest.example.json)
-and its [source spec](../fixtures/sources/shopify.rest.json) together. Keep
-the relative `sources/` path. Replace the entire `.invalid` origin with
-your shop's HTTPS origin and supply `SHOPIFY_ACCESS_TOKEN` through the
-environment. Use read-only access to orders. The starter pages through orders on each
-run, up to the [stream limit](declarative-rest-sources.md#stream-limits-and-recovery).
-It stores data under `~/archway-shopify/`.
+`archway-data generate-source --list` reports stream and entity counts for each pack. One stream can produce several tables. Of the 21 packs, 16 use `archway.rest-source/2`. Each includes a Fivetran entity relationship diagram (ERD) audit and compatibility views. The other five use `archway.rest-source/1` and load raw tables. See the [REST spec](declarative-rest-sources.md) and [ERD pack reference](fivetran-erd-packs.md).
 
 ## Create a native project
 
+Repeat `--pack` to select individual sources. With no selection, `init` uses `hubspot`. The default merchant ID is `demo`.
+
 ```sh
-archway-data init --dir shop --merchant-id shop --pack hubspot
+archway-data init --dir shop --merchant-id shop --pack shopify --pack stripe
 cd shop
 archway-data validate --manifest store-manifest.json
-archway-data doctor --manifest store-manifest.json
 ```
 
-The default merchant is `demo` and the default pack is `hubspot`. Repeat `--pack`
-to select any combination of the 21 packs shown by `generate-source --list`.
-To select a bundle, use `--bundle` in place of `--pack`.
+To select a bundle, use one of these commands in the parent directory.
 
 ```sh
 archway-data init --dir growth --bundle shopify-growth
 archway-data init --dir subscriptions --bundle shopify-subs
 ```
 
-Both bundles include Shopify, Klaviyo, Meta Ads, Google Ads and Stripe.
-The subscriptions bundle also includes Recharge. Each source has its own
-`sources/<name>/source.rest.json`. Review the compatibility views and ERD
-audit in the same directory for v2 packs.
+`shopify-growth` selects `shopify`, `klaviyo`, `meta_ads`, `google_ads`, and `stripe`. `shopify-subs` adds `recharge`. Each source has a spec at `sources/<name>/source.rest.json`. For ERD packs the same directory contains `compat_views.sql` and `erd-audit.json`.
 
-Edit the placeholders in
-[the REST specs](declarative-rest-sources.md). Provide the variables listed in
-`.env.example` through your process environment. The CLI does not load that file.
-Run `doctor` again. It exits 0 for success or warnings, 1 for failed checks
-and 2 for an invalid manifest.
+Export the settings listed in `.env.example` to the process environment. The CLI reads the environment directly. Check tenant hosts, account IDs, and stream paths. For example, the GitHub pack needs `OWNER/REPO` in its repository paths. Use a credential with the minimum read permissions for each source. See the [quickstart](quickstart.md) for the first sync and the [Shopify guide](shopify-guide.md) for app scopes and historical orders.
 
-Use Connector Studio to exercise a template without contacting the provider.
+## Generate and verify a REST pack
+
+To inspect a provider before setting up an account, generate a pack and replay its fixtures. For an ERD pack the verification result includes row counts for physical tables and compatibility views.
+
+```sh
+archway-data generate-source --provider stripe --output-dir sources/stripe --verify
+```
+
+The generator writes `source.rest.json` and `fixtures/`. ERD packs also include the audit and view SQL. Use `--force` to replace generated files. For a native connector, `spec_path` points to its spec relative to the manifest. Use a regular JSON file up to 256 KiB. The loader rejects symlinks and parent traversal. Set `kind` to `rest_source` and `dataset_name` to the target schema, such as `src_stripe`.
+
+Use `new-source --template` to give a pack a connector name of your choice. `--template rest` creates a generic HTTP example. The default template is `dlt`.
 
 ```sh
 archway-data new-source sales --template hubspot --output-dir connectors
 archway-data test-connector --spec connectors/sales/source.rest.json --fixtures connectors/sales/fixtures
-archway-data new-destination warehouse --output-dir plugins
 ```
 
-Use `--template rest` for a generic source. The default is `dlt`.
-The destination scaffold gives you a checklist, a config and a manifest snippet.
-Register the backend before using the snippet.
-
-For native sources, `spec_path` resolves relative to the manifest. Use regular
-JSON files up to 256 KiB without symlinks or parent traversal. Both `rest_source`
-(alias `rest_api`) and `sql_source` run without `venv_python`. Use source cursors
-for incremental reads. Native sources do not accept chunked backfills.
-
-## Generate and verify a REST pack
+To test a single GraphQL stream from the checkout, run these commands at the repository root.
 
 ```sh
-archway-data generate-source --list
-archway-data generate-source --provider stripe --output-dir sources/stripe --verify
+archway-data validate --manifest fixtures/shopify-starter-manifest.example.json
+archway-data test-connector --spec fixtures/sources/shopify.rest.json --fixtures fixtures/shopify
 ```
 
-The list shows stream, entity and improvement counts for all registered providers.
-Generation writes `source.rest.json` and `fixtures/`. The 16 ERD packs also
-include `erd-audit.json` and `compat_views.sql`. Use `--force` to replace files. The optional offline verification
-reports row counts for the generated tables and compatibility views.
-
-To use the generated pack, set `spec_path` to the generated
-`sources/stripe/source.rest.json` and `dataset_name` to `src_stripe` in a
-`rest_source` connector. Review its environment variable names and replace
-any account placeholders before a live run.
+This [starter spec](../fixtures/sources/shopify.rest.json) has one `orders` stream. Fixture replay loads the same synthetic order twice into a temporary DuckDB file. The stream merges on `id`, so each run leaves one order. For the full Shopify pack, select `--pack shopify` when creating the project.
 
 ## Migrate a connector inventory
 
-Choose one command for your export.
+Choose the command for your export.
 
 ```sh
-archway-data migrate --from fivetran --input sources.yml --output-dir migrated
-archway-data migrate --from airbyte --input connections.json --output-dir migrated
+archway-data migrate --from fivetran --input sources.yml --output-dir ./project
+archway-data migrate --from airbyte --input connections.json --output-dir ./project
 ```
 
-Migration reads provider names and generates fresh settings. It leaves the
-connectors disabled. Review `migrated/README.md` and supply the variables in
-`migrated/.env.example`. Lines marked `# optional` can stay unset. Check the
-source specs and account settings before enabling connectors in the manifest.
-Native REST and SQL connectors run in Rust. The report lists providers that
-need an external runtime or a custom `dlt_source`.
+Migration imports provider types. It creates fresh source settings and leaves every connector disabled. It selects a native pack or SQL spec when one exists. An unknown provider gets a REST stub. The report identifies stubs and integrations that need an external runtime. Review `project/README.md`, set the variables in `project/.env.example`, and edit the generated account and stream settings before you enable a connector.
 
-## Check the offline demo totals
+## Verify access
 
-`archway-data demo` runs four parity checks against the synced tables.
-It compares the orders to the distinct order IDs on lines, the line total to
-the order subtotal plus discounts, and the subtotal less refunds to the
-current subtotal. The fourth check compares Meta Ads spend to a monthly
-control total.
+From the project directory, check the manifest, schedule, and local configuration for the connector. The example uses the `shopify` connector in the growth bundle.
 
-Shopify subtotals already include discounts. Net sales subtract refunds
-once. Average order value divides net sales by the number of orders.
-Blended ROAS divides the two ad platforms' attributed revenue by total ad
-spend. Blended MER uses net sales over the same spend.
+```sh
+archway-data doctor --manifest store-manifest.json
+archway-data plan --manifest store-manifest.json --connector shopify
+archway-data connect --manifest store-manifest.json --connector shopify --live-probe
+```
+
+`doctor` runs locally. `connect --live-probe` contacts the provider, or runs a probe for a custom Python source. For native REST, `--require-readonly` accepts read-only evidence at the HTTP method level when the probe and all streams use GET. It refuses a POST probe before transmission, including an Admin GraphQL read. Check read scopes in your provider account for those queries. For native SQL, the probe checks database permissions.
 
 ## Configure a SQL snapshot
 
-This v2 connector uses the [SQL spec](sql-sources.md) for PostgreSQL `COPY`
-or MySQL and MariaDB snapshots. Set `dsn_env` in that spec and keep
-`require_readonly` enabled. Both live probes and extraction check session
-settings and grants. Scheduled sync runs snapshots. Use the separate
-`cdc` command below to consume PostgreSQL changes.
+Use `sql_source` to read PostgreSQL, MySQL, or MariaDB without Python. In the [SQL source spec](sql-sources.md), set `dsn_env` to a credential variable name and list the tables to read. The CLI requires `require_readonly`. PostgreSQL uses `COPY` and MySQL streams rows over its native protocol. Scheduled sync runs snapshots. Use source cursors for incremental loads where the spec supports them. Native sources do not accept the manifest's chunked backfill settings.
+
+This connector loads a snapshot and publishes its `orders` table to local Parquet files.
 
 ```json
 {
@@ -151,75 +112,39 @@ settings and grants. Scheduled sync runs snapshots. Use the separate
 
 ## Run a PostgreSQL CDC cycle
 
-Save the [logical replication spec](sql-sources.md#postgresql-logical-replication)
-as `orders.cdc.json`. Set the environment variable named by `dsn_env`.
-Run one consumer per replication slot.
+Set up logical WAL, a publication, and a replication role as described in the [PostgreSQL logical replication guide](sql-sources.md#postgresql-logical-replication). Save the replication spec as `orders.cdc.json` and export the variable named by `dsn_env`. Run one consumer per slot.
 
 ```sh
 archway-data cdc --spec orders.cdc.json --duckdb orders.duckdb --dataset src_orders \
   --snapshot-mode auto --max-transactions 250 --idle-timeout-ms 5000
 ```
 
-The command locks the DuckDB file for one cycle and prints a receipt.
-Flags override the spec for that cycle. `auto` takes a snapshot when there is
-no local checkpoint. Use `always` to rebuild the snapshot or `never` to resume
-with existing tables and a slot. Set `--max-wal-lag-bytes` to limit WAL lag.
+`cdc` locks the DuckDB file for one cycle and consumes PostgreSQL `pgoutput` messages. It commits each source transaction and its log sequence number together before acknowledging progress. The receipt includes the last committed position. `auto` takes a snapshot when there is no local checkpoint. Use `always` to rebuild the snapshot or `never` with an existing slot and prepared tables. Set `--max-wal-lag-bytes` to bound the gap between the publisher and the consumer. A stopped consumer leaves WAL on the publisher.
 
 ## Coordinate workers and check fleet health
 
-`sync`, `backfill` and `daemon` lock each connector at
-`state_root/locks/<connector>.lock`. A busy lock fails that connector
-immediately. Other connectors can run in parallel.
+`sync`, `backfill`, and `daemon` lock each connector at `state_root/locks/<connector>.lock`. Other connectors can run in parallel. Use a SQLite lease to coordinate local daemon instances or a PostgreSQL lease to coordinate across hosts.
 
 ```sh
 archway-data daemon --manifest store-manifest.json --lease-owner worker-1 --lease-ttl-seconds 300
+```
+
+For PostgreSQL leases, set `ledger_dsn_env` in the manifest to the name of the environment variable holding the PostgreSQL DSN. TLS verifies the server certificate and hostname. Use `sslrootcert` in the DSN query to select a trusted PEM file. Each daemon needs a distinct owner ID. With PostgreSQL the default combines the hostname and process ID. Without `ledger_dsn_env`, `--lease-owner` enables SQLite leases.
+
+The daemon renews a lease every third of its lifetime and releases it after the job. The default lifetime is 300 seconds. A contended lease skips the job. Lease checks protect the recorded sync result and backfill progress. If ownership expires after a destination write, a new worker can replay that write. Use stable primary keys with a supported merge mode for replay. An append can duplicate rows.
+
+Supply one manifest per merchant to check fleet health.
+
+```sh
 archway-data fleet --manifest first/store-manifest.json --manifest second/store-manifest.json \
   --max-failures 3 --max-lag-seconds 3600
 ```
 
-To coordinate daemons across hosts, set `ledger_dsn_env` to the name of an
-environment variable containing the PostgreSQL control-plane DSN. Startup
-fails with exit 2 if the daemon cannot open the store. Use `sslrootcert`
-in the DSN query to select a trusted PEM bundle. The file must be a regular
-file without symlinks. TLS verifies the certificate chain and hostname.
+Use distinct merchant IDs. Exit 0 means every tenant is healthy, exit 1 means at least one misses a health check, and exit 2 means invalid input.
 
-Use a unique `--lease-owner` for each daemon instance. The PostgreSQL lease
-owner defaults to `<hostname>-<pid>`. If the daemon loses the reply to an
-acquire request, recovery requires both the same owner and the original
-request's nonce.
+## Write a custom Python source
 
-Without `ledger_dsn_env`, passing `--lease-owner` enables SQLite
-leases. The lifetime must be positive and defaults to 300 seconds. The daemon
-renews every third of that interval and releases the lease after each job.
-It logs `lease_contended` and skips busy leases without counting a failure.
-
-The daemon checks the lease before it records a sync result or marks a
-backfill chunk complete. If the lease expires after the destination write,
-another worker can replay the chunk. For multi-worker backfills, use stable
-primary keys and the `merge` or `insert_only` write disposition where supported.
-With `append`, a replay can duplicate rows.
-
-Use a distinct merchant ID per fleet manifest. The command exits 0 when
-all tenants are healthy, 1 for degraded or unhealthy tenants and 2 for
-invalid input. Fractional lag limits round up to whole seconds.
-
-## Custom Python & external packages
-
-Use `dlt_source` for a Python module or script you maintain. Set
-`venv_python` on the connector or `default_venv_python` on the manifest
-to an interpreter with the required dependencies. In `required_env`,
-list credential variable names only. Supply their values through the
-process environment.
-
-The Python pool uses the schedule to set its idle lifetime. Use the top-level
-`worker_pool` settings `idle_ttl_seconds`, `prewarm_on_start` and
-`replenish_on_recycle` to override pool behavior. The daemon exposes reuse
-and cold spawn counts on `/metrics`.
-
-### Scaffold a custom Python source
-
-With the [CLI built](../CONTRIBUTING.md) and on your path, run these
-commands in a disposable directory.
+A `dlt_source` connector runs a Python module or script you supply. Set `venv_python` on the connector or `default_venv_python` on the manifest to an interpreter with its dependencies. Use `required_env` to list the names of credential variables. The warm worker pool reuses interpreters across jobs. Its `idle_ttl_seconds`, `prewarm_on_start`, and `replenish_on_recycle` settings live under `worker_pool`. The daemon exposes reuse and cold spawn counts on `/metrics`.
 
 ```sh
 archway-data new-source orders_feed --template dlt --output-dir "$PWD/sources"
@@ -227,167 +152,27 @@ cd sources/orders_feed
 python3 -I -B -m unittest discover -s . -p 'test_*.py'
 ```
 
-The scaffold refuses an existing directory unless you pass `--force`.
-It creates three files.
+Replace the synthetic row in `source.py`, preserve a stable merge key, and extend `test_source.py` with offline fixtures. Add `manifest-snippet.json` to the manifest's `connectors` array as an object. Review the entrypoint, schedule, and credential names. Script entrypoints need an absolute path to a regular Python file. A module entrypoint names an installed Python module. The generated probe checks credential presence. Implement a provider permission check before relying on `readonly_verified`. A one-shot script writes its result atomically to a `0600` file with schema `archway.worker-result/1`. Keep diagnostics and credentials out of that file.
 
-1. Replace the synthetic row in `source.py` with a bounded read in
-   `fetch_records`. Preserve a stable primary key for merge loads. Keep
-   `dlt` imports lazy so the probe and offline tests can run independently.
-2. Extend `test_source.py`. Mock the HTTP client, fix the dates, and supply
-   two pages with a repeated ID. Check page boundaries, an empty response,
-   and repeat execution. Test missing credentials and a failed probe.
-   Confirm the worker result is atomic, has mode `0600`, and conforms to
-   `archway.worker-result/1`. Never use real rows or credentials.
-3. Add the object in `manifest-snippet.json` to the `connectors` array of
-   an `archway.sync-manifest/2` document. Set the account and consumer IDs,
-   review the schedule and lookback, and check the absolute entrypoint
-   path after moving the script. The snippet alone is incomplete.
-
-For a packaged Python module, use entrypoint mode `module` with its installed
-module name. Script mode requires an absolute, non-symlink Python file.
-Keep the argument template in sync with the parser, including the result
-path. Write diagnostics without credentials and reserve the result file
-for the structured outcome.
-
-### Use an external package
-
-The optional `archway_package` integration requires an external Python
-runtime package. Archway Data does not bundle it or publish it on PyPI.
-As the operator, you must supply and install that runtime in the configured
-Python environment. The two multi-connector manifests in `fixtures/` exercise
-these bindings in tests. They require local Python environments to validate
-outside those tests.
-
-Use the exact provider spelling below. Each adapter validates its own
-incremental fields and builds the worker arguments. The last column describes
-the live check, which can be narrower than the data a sync reads.
-
-| Provider | Source | Live check |
-| --- | --- | --- |
-| `shopify` | Shopify Admin | Inspect granted access scopes for write access |
-| `klaviyo` | Klaviyo | Request account metrics |
-| `meta_ads` | Meta ad account | Read account ID, status, and currency |
-| `stripe` | Stripe | Request one balance transaction |
-| `google_ads` | Google Ads | Check OAuth refresh |
-| `postgres` | PostgreSQL replica | Connect over TLS, enforce read-only session settings, check recovery mode, role write grants, and per-table SELECT/write privileges |
-| `recharge` | Recharge | Request one customer |
-| `gorgias` | Gorgias | Request one ticket |
-| `okendo` | Okendo | Read store reviews, with public access only when enabled |
-| `search_console` | Google Search Console | List sites |
-| `bigquery_export` | BigQuery export dataset | List tables in the configured project and dataset |
-| `judgeme` | Judge.me | Request shop reviews |
-| `richpanel` | Richpanel | Request one ticket |
-
-Check [provider bindings](../crates/archway-data-manifest/src/providers.rs)
-for allowed fields and [probe implementations](../crates/archway-data-ops/src/probes.rs)
-for credential requirements. Keep each account's pipeline, dataset, and
-database names distinct. Validate before scheduling a backfill.
-
-## Verify access
-
-From the manifest directory, run the local checks first. Replace
-`orders_feed` with the connector's name, which can differ from its provider.
-
-```sh
-archway-data validate --manifest store-manifest.json
-archway-data plan --manifest store-manifest.json --connector orders_feed
-archway-data connect --manifest store-manifest.json --connector orders_feed
-```
-
-Only run a live check against an authorized account. It can contact the
-provider or execute the configured probe script.
-
-```sh
-archway-data connect --manifest store-manifest.json --connector orders_feed \
-  --live-probe --require-readonly
-```
-
-`--require-readonly` requires `--live-probe`. For packaged Shopify and
-Postgres connectors and custom `dlt_source` jobs, a successful probe must report
-`readonly_verified: true`. A failed probe or missing proof on these paths
-returns exit 2. Missing credentials return exit 3. The other providers
-test access only. Review their grants separately even when the command
-exits zero.
-
-For REST, a GET probe and GET-only streams prove read-only use at the HTTP method level.
-Strict mode refuses POST probes, including the Shopify starter's GraphQL query,
-before sending them. Use HTTPS. Only enable
-`ARCHWAY_ALLOW_LOOPBACK_HTTP=1` for a local test server.
-
-The generated Python `--probe` checks credential presence and returns
-`readonly_verified: false`. Replace it with a metadata check that can
-establish the absence of write grants. Print a JSON object with boolean
-`ok` and `readonly_verified` fields and exit zero on success. With empty
-`probe_args`, the runtime uses the manifest's `readonly_asserted` value.
-That is an operator assertion. Keep it false when access is unknown.
+For an operator-supplied integration, the manifest accepts `archway_package`. Install the corresponding runtime in the configured interpreter. The [provider bindings](../crates/archway-data-manifest/src/providers.rs) list the accepted provider names and incremental fields.
 
 ## Publish after sync
 
-Keep the primary destination as DuckDB. Add one or more uniquely named
-`publish_targets` as shown above. Each target needs a destination and
-`write_mode` of `replace` or `append`. Omit `tables` for all user tables.
-Auto-publish reads raw tables from `dataset_name` or transformed tables
-from `main`. If a configured transform cannot run, it skips publishing.
+Keep DuckDB as the ingestion destination. Add one or more `publish_targets` to send tables to a warehouse or lakehouse. Each target needs a unique name and accepts `replace` or `append`. Use `tables` to limit the export. A native connector publishes raw tables from `dataset_name`, or tables from `main` after its configured transform succeeds.
 
-Set `live: true` on each remote target you want to enable.
-Set `required: true` to fail the connector if that target fails.
-Both flags default to false. Each target commits independently. Check
-`auto_publish.results` in the receipt before retrying an append.
-The raw DuckDB survives a publish failure.
+Set `live` to `true` on a network target to enable remote writes. Set `required` to `true` to fail the connector if that target fails. Each target commits independently. Check `auto_publish.results` in the receipt before retrying an append. The raw DuckDB file survives a publish failure.
 
-The ledger records net row growth and file size separately from the source's
-reported row count. The first observed schema becomes the baseline.
-`schema_drift_policy` defaults to `evolve`. Both `evolve` and `warn` accept
-changes and record them in `schema_drift`. With `freeze`, a change fails the
-run with `schema_drift_frozen` and leaves the accepted baseline unchanged.
-Transforms and automatic publishing stop before they can propagate the change.
-The raw load remains available for inspection.
+The ledger records row growth and file size separately from the source's row count. The first observed schema becomes the baseline. With `schema_drift_policy` set to `evolve` (the default) or `warn`, the runtime records changes in `schema_drift` and accepts the new baseline. With `freeze`, the runtime records `schema_drift_frozen` and stops transforms and publishing. The raw load remains available for inspection.
 
 ## Publish to a remote destination
 
-For a separate, manual publish, select the destination in a publish manifest. `sync`,
-`backfill` and `daemon` load only into local DuckDB, so the ingesting
-connector sets `destination.kind: "duckdb"`. A manifest whose connector names
-a Postgres, BigQuery or REST Iceberg destination is rejected by `sync` with
-exit 3 (`destination_not_yet_enabled`).
-
-To publish, write a publish manifest whose connector targets the remote
-destination and run `archway-data publish --live`, with `--source-db` pointing
-at the DuckDB file the ingesting connector already produced. Without `--live`,
-remote destinations stop at preflight and exit 3.
-
-| Destination | Credential variable holds | Notes |
-| --- | --- | --- |
-| `clickhouse` | `password_env` and optional `username_env` | Set `endpoint_url` and `database`. |
-| `snowflake` | `user_env` and exactly one of `private_key_pem_env` or `oauth_token_env` | Set `account`, `warehouse`, `database` and `schema`. |
-| `parquet_lake` | S3 or R2 key pair, or GCS service account | Use `file://`, `s3://`, `r2://` or `gs://` in `base_uri`. Local files need no credentials. |
-| `ducklake` | PostgreSQL DSN in `catalog_dsn_env` | Keep `data_path` on shared local storage. |
-| `postgres` | A `postgres://` DSN in `dsn_env` | TLS with certificate and hostname checks. Plaintext (`sslmode=disable`) only to loopback. Tables land in `{schema_prefix}_{connector}`. |
-| `bigquery` | A Google credential JSON document in `credential_env` | Service account, authorized user, workload identity federation, or impersonated service account. The dataset is the connector name. |
-| `iceberg` (`https://` catalog, `s3://` or `gs://` warehouse) | A JSON document in `credential_env` | Keys: `catalog_token`, `catalog_warehouse`, `s3_access_key_id`, `s3_secret_access_key`, `s3_session_token`, `s3_region`, `s3_endpoint`, `s3_addressing` (`path` or `virtual`), `gcs_token`, `gcs_endpoint`. Unknown keys are refused. |
-
-A remote Iceberg document for Cloudflare R2 looks like this (placeholders
-only):
-
-```json
-{"catalog_token": "<catalog bearer token>",
- "s3_access_key_id": "<access key id>", "s3_secret_access_key": "<secret>",
- "s3_region": "auto", "s3_endpoint": "https://<account>.r2.cloudflarestorage.com",
- "s3_addressing": "path"}
-```
-
-Publish with an idempotency key so a retry never appends twice:
+For a manual publish, select a destination in a separate manifest and point `--source-db` at the existing local file. This example uses the `sales` connector from the SQL snapshot above with the default `work/duckdb` project layout.
 
 ```sh
-archway-data publish --manifest store-manifest.json --connector orders_feed \
-  --live --publish-id orders-2026-12-29
+archway-data publish --manifest publish-manifest.json --connector sales \
+  --source-db work/duckdb/sales_raw.duckdb --live --publish-id sales-snapshot-01
 ```
 
-Exit 0 prints an `archway.destination-publish/1` receipt. Exit 1 with
-`destination_commit_uncertain` means the commit may have landed: rerun with
-the same `--publish-id`, which the destination's journal (Postgres journal
-table, BigQuery job history, or the remote Iceberg journal in
-`state_root/publish-journals/`) turns into a replay. Exit 2 is a malformed
-credential document, an insecure endpoint or unsupported input. Exit 3 is a
-missing credential or a destination with no transport, such as a
-REST catalog over a local warehouse. See [destination settings](destinations.md).
+To develop another destination, run `archway-data new-destination warehouse --output-dir plugins`. The command creates a configuration example, a manifest snippet, and a checklist in `plugins/warehouse/`. Register the backend before using its snippet.
+
+A successful publish prints an `archway.destination-publish/1` receipt. If the remote commit outcome is uncertain, inspect the destination journal and reuse the same ID and input when retrying. Recovery depends on the destination and write mode. See [destination settings and recovery](destinations.md) for PostgreSQL, BigQuery, ClickHouse, Snowflake, Iceberg, DuckLake, and Parquet Lake.

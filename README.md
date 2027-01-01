@@ -1,209 +1,161 @@
-# Archway Data (`archway-data`)
+# Archway Data
 
-[![CI](https://github.com/Archway-AI/archway-data/actions/workflows/ci.yml/badge.svg)](https://github.com/Archway-AI/archway-data/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Release v0.2.1](https://img.shields.io/badge/Release-v0.2.1-0f766e.svg)](https://github.com/Archway-AI/archway-data/releases/tag/v0.2.1)
-[![Rust + DuckDB](https://img.shields.io/badge/Engine-Rust%20%2B%20DuckDB-dea584.svg)](Cargo.toml)
+Archway Data syncs Shopify orders, payments, and ad spend into DuckDB and reconciles sales to the cent in one Apache-2.0 Rust binary (`#![forbid(unsafe_code)]`). Commerce teams and analytics engineers can run it on their own host without Fivetran's monthly active row fees or Airbyte's multi-container deployment.
 
-> **The `uv` of Airbyte:** A single-binary Apache-2.0 Rust ELT engine + warm `dlt` Python worker pool + embedded DuckDB compiled-DAG executor and reconciliation engine. Zero Docker-per-connector overhead, zero JVM/Temporal/Kubernetes sprawl, zero MAR tax.
+## Try it in five seconds
 
-```mermaid
-flowchart LR
-  REST["Native REST and GraphQL (rest_source)"] --> BIN["archway-data (Rust binary)"]
-  SQL["Native SQL and CDC (sql_source)"] --> BIN
-  DLT["Warm dlt Python Pool (worker-rpc/1)"] --> BIN
-  BIN <--> LEDGER["SQLite WAL Ledger and Locks"]
-  BIN --> DUCK["Embedded DuckDB (compiled-dag/1 and reconcile)"]
-  DUCK --> DEST["Destinations (DuckDB, Iceberg, DuckLake, Postgres, BigQuery, ClickHouse, Snowflake, Parquet)"]
-  BIN --> OPS["Read-Only UI and MCP Server (2024-11-05)"]
-```
-
-## Install
-
-### Prebuilt binaries (`v0.2.1`)
-
-Download a verified [v0.2.1 release archive](https://github.com/Archway-AI/archway-data/releases/tag/v0.2.1) and place `archway-data` on your `PATH`. Linux binaries require glibc 2.36 or newer (Debian 12+, Ubuntu 24.04+).
-
-macOS (Apple Silicon, `aarch64-apple-darwin`):
-
-```sh
-curl -fsSLO https://github.com/Archway-AI/archway-data/releases/download/v0.2.1/archway-data-v0.2.1-aarch64-apple-darwin.tar.gz
-tar -xzf archway-data-v0.2.1-aarch64-apple-darwin.tar.gz
-./archway-data --help
-```
-
-Linux x86_64 (`x86_64-unknown-linux-gnu`):
-
-```sh
-curl -fsSLO https://github.com/Archway-AI/archway-data/releases/download/v0.2.1/archway-data-v0.2.1-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf archway-data-v0.2.1-x86_64-unknown-linux-gnu.tar.gz
-./archway-data --help
-```
-
-Linux arm64 (`aarch64-unknown-linux-gnu`):
-
-```sh
-curl -fsSLO https://github.com/Archway-AI/archway-data/releases/download/v0.2.1/archway-data-v0.2.1-aarch64-unknown-linux-gnu.tar.gz
-tar -xzf archway-data-v0.2.1-aarch64-unknown-linux-gnu.tar.gz
-./archway-data --help
-```
-
-Verify archive checksums against [SHA256SUMS.txt](https://github.com/Archway-AI/archway-data/releases/download/v0.2.1/SHA256SUMS.txt). On macOS or Linux with Homebrew, download [archway-data.rb](https://github.com/Archway-AI/archway-data/releases/download/v0.2.1/archway-data.rb) and run `brew install --formula ./archway-data.rb`.
-
-### Build with Cargo
-
-Requires Rust stable (edition 2024) and a C++ compiler for bundled DuckDB.
-
-```sh
-cargo install --git https://github.com/Archway-AI/archway-data --tag v0.2.1 --locked archway-data-cli
-```
-
-From a local clone:
-
-```sh
-cargo install --path crates/archway-data-cli --locked
-```
-
-## Quickstart
-
-Run the offline demo with the CLI built from this checkout.
+Start the demo from the directory where you want to keep the sample.
 
 ```sh
 archway-data demo --serve
 ```
 
-Open [the dashboard](http://127.0.0.1:4120) to inspect connector health, schema changes, publish receipts and doctor checks. Press Ctrl+C to stop the server. Omit `--serve` to print the results and exit.
+Open [the dashboard](http://127.0.0.1:4120). The demo uses 30 days of synthetic data and loopback APIs. It runs the real sync, DuckDB writes, Parquet Lake export, and reconciliation without credentials, internet access, or Python. Five release runs on an eight-core Linux host took 2.145 to 2.425 seconds. [Demo measurements](https://github.com/Archway-AI/archway-data/pull/18)
 
-The demo syncs 30 days of synthetic orders, email and SMS activity, ads and payments for Northwind Goods. It uses the native Shopify, Klaviyo, Meta Ads, Google Ads and Stripe packs. Only the upstream APIs run on a temporary loopback server. No credentials or internet access are needed.
-
-The CLI writes DuckDB databases, a ledger, receipts and a Parquet lake to `./archway-demo`. Run these commands to check the saved data again.
-
-```sh
-archway-data reconcile --manifest archway-demo/store-manifest.json
-archway-data healthcheck --manifest archway-demo/store-manifest.json
-archway-data ui --manifest archway-demo/store-manifest.json
-```
-
-The saved source URLs end in `.demo.invalid` after the run. Use `archway-data demo --force` to rebuild the sample. Use `init` for live sources.
-
-### Run with Docker
-
-From a local clone, run the same demo and open [the dashboard](http://127.0.0.1:4120).
+With Docker, run this from the repository root and open the same URL. Allow time for the first image build. Compose keeps the sample in a temporary filesystem.
 
 ```sh
 docker compose -f docker-compose.quickstart.yml up
 ```
 
-The container stores the sample in memory. Stopping it clears the data.
+Omit `--serve` to print one JSON result to stdout and exit. The CLI keeps the sample in `./archway-demo`. To repeat the demo, choose a fresh directory with `--dir`, or use `--force` to reset the previous sample. The demo prints this summary to stderr.
 
-## Why Archway Data?
-
-- **Single binary (`< 20 ms` cold CLI startup):** Validates `archway.sync-manifest/2`, manages SQLite WAL checkpoints, schedules IANA-timezone cron + live-ahead-of-backfill syncs, serves `/healthz` + `/metrics`, and runs read-only healthchecks in milliseconds.
-- **Warm persistent `dlt` worker pool (`archway.worker-rpc/1`):** Eliminates cold Python + `dlt` import overhead across ticks and chunks while keeping full compatibility with every `dlt` source and all 13 Archway Commerce Packs (`shopify`, `klaviyo`, `meta_ads`, `stripe`, `google_ads`, `postgres`, `recharge`, `gorgias`, `okendo`, `search_console`, `bigquery_export`, `judgeme`, `richpanel`) plus arbitrary `dlt_source` connectors.
-- **Zero-Python warm transforms (`archway.compiled-dag/1`):** Executes pre-compiled dbt SQL DAGs natively in Rust + embedded DuckDB with `sql_sha256` and AST read-only verification (`SET enable_external_access = false`) and atomic `0600` swaps. Models build in one transaction, and a deterministic DAG whose raw inputs, DAG and published analytics database are byte-for-byte unchanged is skipped (`skip_if_unchanged`, on by default; `--no-skip-unchanged` forces a rebuild).
-- **Built-in accounting-grade parity (`archway-data reconcile`):** Read-only `row_count_parity`, exact `Decimal` `money_parity`, and `sql_equality` with secret-free receipts and stateful webhook alerting.
-- **Stable on-disk contracts:** Reads and writes versioned `archway.sync-manifest/2` manifests, SQLite WAL v2 ledgers, `compiled-dag.json` transform graphs, and JSON receipts.
-
-## Native connectors
-
-Use [Connector Studio](docs/connectors.md) to scaffold and replay a REST source offline.
-
-```sh
-archway-data new-source sales --template hubspot --output-dir sources
-archway-data test-connector --spec sources/sales/source.rest.json --fixtures sources/sales/fixtures
-archway-data init --dir shop --bundle shopify-growth
-archway-data generate-source --list
+```text
+Northwind Goods   30 days   24 orders   USD
+Gross sales       1844.00
+Discounts           43.00
+Refunds            162.00
+Net sales         1639.00
+Ad spend           350.31
+ROAS                 3.86
+MER                  4.68
+5 connectors synced, 4 parity checks passed, doctor ok
 ```
 
-All 21 native REST packs work with `init`, `new-source`, `generate-source` and `migrate`. The `shopify-growth` bundle selects the five demo providers. The `shopify-subs` bundle adds Recharge.
-The `sql_source` engine reads PostgreSQL via `COPY` and MySQL or MariaDB over protocol v10.
-The [SQL library](docs/sql-sources.md) also decodes and applies PostgreSQL `pgoutput` change events.
-Neither native source needs a Python interpreter.
+Meta spent $191.25 and Google spent $159.06. Attributed ad revenue of $1,350.75 divided by combined spend gives blended return on ad spend (ROAS). Net sales divided by the same spend gives the marketing efficiency ratio (MER).
 
-M4 qualification recorded 110,000 to 138,000 rows per second for PostgreSQL `COPY`
-and a 30+ hour shadow soak with two tenants (631,000+ committed rows, zero failures). Throughput depends on the row shape and host.
-The workspace suite includes a 100,000-row loopback COPY test.
+**Overview** reports five healthy connectors. **Connectors & Schema Drift** lists their Parquet targets and drift counts. **Publish Receipts** shows five successful exports, and **Doctor Preflight** reports 14 checks OK. The sync loaded 503 rows and wrote 55 Parquet files. Three exact-decimal money checks and one row count check passed.
 
-## CLI
+## Connect a real Shopify stack in two minutes
 
-One binary, `archway-data`. Results go to stdout as one sorted JSON line; errors go to stderr as `{"status": "error", ...}` with secrets scrubbed. Exit codes: `0` ok, `1` run/publish failure, `2` invalid input or operational error, `3` missing credentials, a disabled destination, or an unavailable transport.
+Start with read-only provider credentials and an installed binary. The two minutes cover project setup. Provider approval and the first historical sync take longer.
 
-| Command | What it does |
+- **Homebrew.** When the tap carries v0.3.0, use `brew install archway-ai/tap/archway-data`. The release workflow also builds a standalone Homebrew formula.
+- **macOS or Linux.** Choose the Apple Silicon, Linux x86_64, or Linux arm64 archive. Verify the archive against `SHA256SUMS.txt` before extraction. [GitHub releases](https://github.com/Archway-AI/archway-data/releases)
+- **Docker or Cargo.** Use Compose above for the demo. To install the CLI from this checkout, run `cargo install --locked --path crates/archway-data-cli`. [Installation instructions](docs/quickstart.md)
+
+```sh
+archway-data init --dir shop --bundle shopify-growth
+cd shop
+umask 077
+cp .env.example .env
+```
+
+The bundle writes a manifest and five source directories for `shopify`, `klaviyo`, `meta_ads`, `google_ads`, and `stripe`. Each has a `source.rest.json` and a `compat_views.sql`. Fill in the scoped credentials and tenant IDs in your local `.env`. Use shell quoting for values, then export them in the shell that will run the CLI.
+
+```sh
+set -a
+. ./.env
+set +a
+archway-data doctor --manifest store-manifest.json
+archway-data connect --manifest store-manifest.json --live-probe
+archway-data sync --manifest store-manifest.json
+archway-data reconcile --manifest store-manifest.json
+```
+
+Read the synced orders in `work/duckdb/shopify_raw.duckdb`. A fresh bundle has no parity checks and reports `skipped` until you configure them. The demo manifest contains four working examples. [Quickstart](docs/quickstart.md) · [Shopify guide](docs/shopify-guide.md)
+
+## How Archway Data compares
+
+| Decision | Fivetran SaaS | Airbyte OSS (self-hosted Core) | Archway Data |
+| --- | --- | --- | --- |
+| What you run | Fivetran runs ingestion. You provide a destination. | Kubernetes platform and connector jobs. Local installs use Docker and kind. | One binary, DuckDB files, and a SQLite ledger. |
+| Memory to budget | Managed connector compute. Budget for destination queries. | Platform services plus concurrent job containers. | Rust and DuckDB share a process. Only optional Python sources add workers. |
+| Monthly active rows (MAR) | Usage plans meter distinct active rows per connection and table each month. | No Core license fee per row. You operate the deployment. | No license fee per row. You pay for the host, storage, and operations. |
+| Upstream `dbt_shopify` | The Fivetran Shopify schema is the package's source contract. | Check the emitted schema and map source fields for the package. | DuckDB compatibility views. All 103 upstream models built in the Shopify pack verification. |
+| Exact-decimal reconciliation | Define business checks in the destination or dbt project. | Define business checks against the loaded tables. | Configure paired SQL queries, money tolerance, and a reconciliation receipt. |
+| Running without Python | The managed connector needs no local interpreter. | The runtime depends on the connector image. | All 21 REST packs, SQL snapshots, and PostgreSQL CDC run in Rust. |
+| Network access and SSRF | The SaaS runtime connects over the network path you authorize. | Set connector egress rules in your cluster. | The REST resolver filters nonpublic addresses at connection time. Local monitoring binds to loopback. |
+
+Pick Fivetran when a fully managed service or a supported enterprise connector matters more than running the pipeline yourself. Pick Airbyte when its catalog covers a source you need and you already operate its infrastructure. Archway Data fits teams whose sources match the packs below and who want local SQL access to every load. [Fivetran pricing](https://fivetran.com/docs/core-concepts/usage-based-pricing) · [Fivetran deployment](https://fivetran.com/docs/core-concepts/deployment-models) · [Airbyte Core pricing](https://airbyte.com/pricing) · [Airbyte installation](https://github.com/airbytehq/abctl)
+
+## Verified proof and benchmarks
+
+| Check | Result and scope |
 | --- | --- |
-| `demo` | Runs an offline commerce sync, publishes Parquet files and checks parity. Add `--serve` to open the dashboard. |
-| `migrate` | Converts a Fivetran or Airbyte inventory to a disabled project for review. |
-| `init` | Creates a project with a store manifest, source specs, private runtime directories and a ledger. |
-| `doctor` | Checks the host, ledger, specs and credential availability offline. |
-| `new-destination` | Generates a destination plugin contract. |
-| `test-connector` | Probes a REST source and runs two offline fixture replays. |
-| `validate` | Strictly validates an `archway.sync-manifest/1` or `/2` file. |
-| `plan` | Prints the schedule and backfill chunk plan (read-only). |
-| `status` | Freshness, backfill progress, parity and failure status (read-only). |
-| `healthcheck` | Native drop-in for `deploy/healthcheck.py`. |
-| `fleet` | Repeat `--manifest` to check multiple tenants. Override health thresholds with `--max-failures` and `--max-lag-seconds`. |
-| `cdc` | Applies one PostgreSQL logical replication cycle to DuckDB. Supply `--spec`, `--duckdb` and `--dataset`. |
-| `generate-source` | Use `--list` to compare the native REST packs. Write one with `--provider` and `--output-dir`. Add `--verify` for an offline replay. |
-| `connect` | Credential checks plus optional strictly read-only live probes. |
-| `sync` | Runs due connectors, then transforms, store views, receipts and alerts. `--no-skip-unchanged` rebuilds compiled DAGs even when their inputs are unchanged. |
-| `backfill` | Resumable chunked backfills. |
-| `reconcile` | Read-only parity checks (`row_count_parity`, `money_parity`, `sql_equality`). |
-| `daemon` | Scheduler loop with loopback `/healthz`, `/readyz`, `/metrics` and SIGTERM/SIGINT drain. The pool follows the schedule. By default the daemon prewarms workers before the first tick and replaces recycled workers. Set `worker_pool.prewarm_on_start` or `worker_pool.replenish_on_recycle` to `false` to disable either behavior. Accepts `--no-skip-unchanged`. |
-| `new-source` | Scaffolds `dlt` by default. Use `--template rest` or a pack name for REST. |
-| `ui` | Read-only tenant dashboard on `127.0.0.1:4120` (non-loopback needs `--allow-non-loopback`). |
-| `mcp` | MCP `2024-11-05` agent surface over `--stdio` (default; stdout carries JSON-RPC only) or loopback `--http <ADDR>`. Scaffolding is disabled unless `--allow-scaffold-root` is set. |
-| `publish` | Publishes one connector's local DuckDB to its manifest destination and prints an `archway.destination-publish/1` receipt. `--live` turns on the network transports for remote destinations. |
+| Upstream Shopify package | On a copy of the synced Shopify DuckDB file, `fivetran/dbt_shopify` 1.12.0 built 103/103 models and passed 104/104 dbt data tests through `shopify_fivetran`. Some uncollected entities produce empty staging models. [Shopify pack verification](https://github.com/Archway-AI/archway-data/pull/17) |
+| dbt and Rust row parity | The quickstart's `dbt build` and zero-Python `archway-data transform` each counted 24 orders. `EXCEPT ALL` returned zero rows in both directions. The [commerce CI smoke project](examples/dbt_commerce_smoke/) uses real `dbt-core` and `dbt-duckdb` for the row-by-row comparison. |
+| Manifest load | 12.1 ms median to read and validate 500 connectors across 50 local files. Five release trials, excluding backfill planning. |
+| Optional Python worker | Largest Linux `VmHWM` was 12,748 KiB (12.45 MiB) for one pooled synthetic worker. This excludes DuckDB and the supervisor. |
+| Cold CLI startup | Under 20 ms median across ten fresh processes per command. Help took 9.27 ms and healthcheck took 10.39 ms. The OS file cache stayed warm. |
+| PostgreSQL | CI tests lease ownership and `SKIP LOCKED` on PostgreSQL 17. The CDC suite exercises snapshots, `pgoutput`, checkpoints, and feedback against a replication protocol peer. [CI workflow](.github/workflows/ci.yml) · [CDC tests](crates/archway-data-sql-source/tests/replication.rs) |
 
-Sync and backfill lock each connector at `state_root/locks/<connector>.lock`.
-The daemon also uses PostgreSQL leases when the manifest names `ledger_dsn_env`.
-Set `--lease-owner` to choose an ID or enable local SQLite leases.
-`--lease-ttl-seconds` defaults to 300. See [connector coordination](docs/connectors.md#coordinate-workers-and-check-fleet-health).
+The [benchmark report](docs/benchmarks.md) gives the host, workloads, sample counts, and reproduction commands. It includes no head-to-head ingestion timings for Fivetran or Airbyte.
 
-## Destinations (`publish`)
+## Built-in connectors
 
-| Kind | Without `--live` | With `--live` |
-| --- | --- | --- |
-| `duckdb` | Active, local. | Same. |
-| `iceberg` with `catalog_uri: "file://<warehouse>"` and a local `warehouse` | Active, local: Iceberg v2 Parquet data, Avro manifests and manifest lists, filesystem catalog. | Same. |
-| `ducklake` with a `sqlite:` catalog DSN and a local `data_path` | Active, local: Parquet data plus SQLite catalog snapshots. | Same. |
-| `postgres` | Preflight only: exit `3`. | Active: TLS with certificate chain and hostname verification (plaintext only to loopback) and `COPY` into run-scoped staging tables, swapped in one transaction recorded in an idempotency journal. |
-| `bigquery` | Preflight only: exit `3`. | Active: OAuth2 (service account, authorized user, workload identity federation, impersonation) and REST v2 load and copy jobs; the job history is the replay journal. |
-| `iceberg` with an `https://` REST catalog and an `s3://` or `gs://` warehouse | Preflight only: exit `3`. | Active: S3 / Cloudflare R2 / MinIO (SigV4) or GCS (bearer) object storage plus Apache Iceberg REST Catalog v1 optimistic commits, with a durable `0600` publish journal per destination in `state_root/publish-journals/`. |
-| `iceberg` with an `https://` catalog and a local `warehouse` | Preflight only: exit `3`. | Still exit `3`: never falls back to a local commit. |
-| `clickhouse` or `snowflake` | Preflight only | Publish via the warehouse HTTP API. |
-| `parquet_lake` | Local `file://` writes. Remote preflight only. | Partitioned files and commit manifests on S3, R2 or GCS. |
-| `ducklake` with a PostgreSQL catalog and local `data_path` | Preflight only | Commit a snapshot in PostgreSQL. The files stay on shared storage. |
+All 21 REST and GraphQL packs run without Python. Stream counts describe requests the pack makes. Table counts include child tables produced by those requests.
 
-Supply credentials through the environment variables named by each destination. BigQuery reads a Google credential JSON document. Remote Iceberg reads a JSON document with `catalog_token`, `catalog_warehouse`, `s3_access_key_id`, `s3_secret_access_key`, `s3_session_token`, `s3_region`, `s3_endpoint`, `s3_addressing`, `gcs_token` and `gcs_endpoint` (unknown keys are refused). Every endpoint must be `https://`. `publish --live` exit codes: `0` published; `1` transport failure, unknown commit outcome (retry with the same `--publish-id`), conflict, parity or I/O failure; `2` invalid configuration or credential document, symlink or unsupported input; `3` missing credentials or no transport for this destination. Errors and receipts are scrubbed of every credential value.
-
-`sync`, `backfill`, and `daemon` load into local `duckdb` destinations. Use `publish` or `publish_targets` to write to remote warehouses and lakehouse catalogs.
-
-Add [`publish_targets`](docs/connectors.md#publish-after-sync) to a DuckDB connector to publish after a successful sync.
-DuckDB snapshots measure net row growth separately from the loaded row count.
-Set `schema_drift_policy` to `freeze` to block transforms and publishing when the schema changes.
-The repository hygiene test checks public files and filenames for private identifiers.
-
-## Workspace
-
-| Crate | Role |
+| Source family | Pack names and coverage |
 | --- | --- |
-| `archway-data-core` | Frozen schemas, secret scrubber, POSIX `OperationLock`, atomic `0600` I/O, IANA cron evaluator. |
-| `archway-data-manifest` | Fail-closed `archway.sync-manifest/1` and `/2` parser and validator. |
-| `archway-data-ledger` | Byte-compatible SQLite WAL v2 ledger and backfill chunk planner. |
-| `archway-data-worker` | Warm `dlt` worker pool (`archway.worker-rpc/1`) plus the legacy subprocess and `dlt_source` runner. |
-| `archway-data-engine` | Native DuckDB compiled-DAG executor, store views and exact `Decimal` reconciliation. |
-| `archway-data-rest` | Declarative REST ingestion, packs and Connector Studio. |
-| `archway-data-sql-source` | Native SQL snapshots and PostgreSQL change data capture. |
-| `archway-data-ops` | Healthcheck, read-only live probes, webhook alerting, loopback metrics server and the `dlt_source` scaffolder. |
-| `archway-data-destinations` | Destination router and [warehouse backends](docs/destinations.md). |
-| `archway-data-transports` | Live database, warehouse and object storage transports. |
-| `archway-data-lakehouse` | SigV4 S3 / R2 / MinIO and GCS object-store client, Iceberg REST Catalog v1 client and remote Iceberg publisher. |
-| `archway-data-ui` | Read-only tenant dashboard (axum, loopback by default). |
-| `archway-data-mcp` | Governed MCP server (`archway.agent-surface.v1`) over stdio and loopback HTTP. |
-| `archway-data-bench` | Release benchmark suite (`cargo run --release --locked -p archway-data-bench -- --json`) with value-level parity checks. See [benchmarks](docs/benchmarks.md). |
-| `archway-data-cli` | The `archway-data` binary. |
+| Commerce | `shopify` (17 tables), `shopify_bulk` (historical orders and lines), `stripe` (15 tables), `recharge` (9 tables) |
+| Marketing and measurement | `klaviyo` (8 streams), `meta_ads` (6 streams), `google_ads` (9 tables), `ga4` (4 reports) |
+| Sales, support, and marketing | `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `hubspot`, `tiktok_ads`, `posthog` |
+| Development and project management | `jira`, `asana`, `notion`, `github`, `linear` |
 
-`python/archway_data_worker` is the zero-dependency Python warm-worker stdio server (`python -I -B`).
+Native SQL sources support PostgreSQL, MySQL, and MariaDB snapshots. PostgreSQL also supports logical change data capture (CDC) with `pgoutput`. For a source outside the native catalog, `dlt_source` runs your Python adapter in an optional warm worker pool. [Connector reference](docs/connectors.md) · [SQL and CDC](docs/sql-sources.md)
+
+## Migrate from Fivetran or Airbyte
+
+Choose the command for your inventory. Use an empty output directory.
+
+```sh
+archway-data migrate --from fivetran --input sources.yml --output-dir ./project
+```
+
+```sh
+archway-data migrate --from airbyte --input connections.json --output-dir ./project
+```
+
+The importer maps source types to templates and writes disabled connectors. Supply fresh credentials, review the generated specs, and enable the sources you want. Historical data and replication checkpoints stay in the original system.
+
+## Destinations
+
+Sync writes to local DuckDB. The seven additional warehouse and lakehouse targets are PostgreSQL, BigQuery, ClickHouse, Snowflake, Apache Iceberg, DuckLake, and Parquet Lake. Use `publish_targets` to publish after a successful sync, or `archway-data publish` for a single connector. Remote writes through the standalone command require `--live`. [Destination configuration and retry semantics](docs/destinations.md)
+
+## Security model
+
+The Rust workspace forbids unsafe code in its own crates. The native REST client requires HTTPS for provider endpoints, disables redirects, and checks the DNS addresses it actually dials. It rejects private, loopback, and link-local addresses, including the cloud metadata address. The offline demo explicitly enables loopback for its fixtures.
+
+The runtime uses owner-only directories (`0700`), refuses symlinks on protected paths, and writes private files atomically with mode `0600`. It scrubs known secret values from logs, errors, and receipts. Receipts contain counts and checks, while the DuckDB and Parquet files hold source rows. Restrict access to those files.
+
+The dashboard and daemon metrics default to loopback. MCP defaults to stdio and accepts loopback HTTP. The dashboard and MCP HTTP require an explicit flag for a non-loopback bind. [Architecture](docs/architecture.md) · [Security policy](SECURITY.md)
+
+## CLI reference
+
+Run `archway-data --help` for the command list and `archway-data <command> --help` for flags.
+
+| Commands | Purpose |
+| --- | --- |
+| `demo`, `init`, `migrate` | Run the offline store, create a project, or import a connector inventory. |
+| `generate-source`, `new-source`, `test-connector` | List or export native packs, scaffold a source, or replay REST fixtures twice. |
+| `new-destination`, `publish` | Scaffold a destination contract or publish a connector's DuckDB tables. |
+| `validate`, `doctor`, `connect` | Validate a manifest, check the host offline, or probe source credentials. |
+| `plan`, `sync`, `backfill`, `cdc` | Inspect due work, sync sources, resume chunks, or apply a logical replication cycle. |
+| `reconcile`, `status`, `healthcheck`, `fleet` | Compare SQL results, inspect freshness, or check one or more manifests. |
+| `daemon`, `ui`, `mcp` | Run the scheduler, open the read-only dashboard, or serve MCP clients. |
+
+## Workspace crates
+
+All 15 crates live under [crates](crates/). Each name below has the prefix `archway-data-`.
+
+| Crates | Responsibility |
+| --- | --- |
+| `cli`, `core`, `manifest`, `ledger` | CLI and scheduler, file and secret handling, manifest validation, checkpoints and leases |
+| `rest`, `sql-source`, `worker` | REST and GraphQL packs, SQL snapshots and CDC, optional Python workers |
+| `engine`, `destinations`, `transports`, `lakehouse` | DuckDB transforms and reconciliation, publish routing, live warehouse clients, object storage and Iceberg catalogs |
+| `ops`, `ui`, `mcp`, `bench` | Probes and metrics, dashboard, MCP server, reproducible benchmarks |
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache License 2.0. [License](LICENSE) · [Notice](NOTICE)
