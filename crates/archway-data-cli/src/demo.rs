@@ -150,7 +150,7 @@ fn sync(root: &Path) -> Result<(StoreManifest, Value), CliError> {
             "spec_path": path, "required_env": [], "schedule": {"interval_seconds": 3600},
             "dataset_name": format!("src_{name}"), "database_filename": format!("{name}_raw.duckdb"),
             "publish_targets": [{"name": "lake", "required": true, "write_mode": "replace",
-                "destination": {"kind": "parquet_lake", "base_uri": uri}}]
+                "destination": {"kind": "parquet_lake", "base_uri": uri, "compression": "snappy"}}]
         }));
     }
     let manifest_path = root.join(MANIFEST);
@@ -221,33 +221,29 @@ fn count_parquet(dir: &Path) -> std::io::Result<usize> {
 
 fn commerce(manifest: &StoreManifest) -> Result<Value, CliError> {
     // Keep money in cents through the cross-connector arithmetic.
-    let [orders, gross, discounts, subtotal, refunds] = read_integer_totals(
-        manifest,
-        "shopify",
-        "SELECT count(*),
+    const SALES: &str = "SELECT count(*),
             (SELECT CAST(sum(price * quantity) * 100 AS BIGINT) FROM src_shopify.order_line_items),
             CAST(sum(total_discounts) * 100 AS BIGINT), CAST(sum(subtotal_price) * 100 AS BIGINT),
             (SELECT CAST(sum(total_refunded) * 100 AS BIGINT) FROM src_shopify.refunds)
-         FROM src_shopify.orders",
-    )
-    .map_err(cli_error)?;
-    let [meta, purchases] = read_integer_totals(
-        manifest,
-        "meta_ads",
+         FROM src_shopify.orders";
+    const META: &str =
         "SELECT (SELECT CAST(sum(spend) * 100 AS BIGINT) FROM src_meta_ads.insights),
             CAST(sum(CAST(json_extract_string(a.value, 'value') AS DECIMAL(18,2))) * 100 AS BIGINT)
          FROM src_meta_ads.insights i CROSS JOIN json_each(i.action_values) AS a
-         WHERE json_extract_string(a.value, 'action_type') = 'purchase'",
-    )
-    .map_err(cli_error)?;
-    let [google, conversions] = read_integer_totals(
-        manifest,
-        "google_ads",
-        "SELECT CAST(sum(cost_micros) / 10000 AS BIGINT),
+         WHERE json_extract_string(a.value, 'action_type') = 'purchase'";
+    const GOOGLE: &str = "SELECT CAST(sum(cost_micros) / 10000 AS BIGINT),
             CAST(sum(CAST(conversions_value AS DECIMAL(18,2))) * 100 AS BIGINT)
-         FROM src_google_ads.campaign_stats",
-    )
-    .map_err(cli_error)?;
+         FROM src_google_ads.campaign_stats";
+    let (sales, meta_ads, google_ads) = std::thread::scope(|scope| {
+        let meta = scope.spawn(|| read_integer_totals(manifest, "meta_ads", META));
+        let google = scope.spawn(|| read_integer_totals(manifest, "google_ads", GOOGLE));
+        let sales = read_integer_totals(manifest, "shopify", SALES);
+        (sales, meta.join(), google.join())
+    });
+    let [orders, gross, discounts, subtotal, refunds] = sales.map_err(cli_error)?;
+    let query_failed = |_| CliError::failure("ad spend query thread failed");
+    let [meta, purchases] = meta_ads.map_err(query_failed)?.map_err(cli_error)?;
+    let [google, conversions] = google_ads.map_err(query_failed)?.map_err(cli_error)?;
     let net = subtotal - refunds;
     let spend = meta + google;
     let attributed = purchases + conversions;
