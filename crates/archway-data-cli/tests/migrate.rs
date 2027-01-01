@@ -625,3 +625,119 @@ fn fivetran_assessment_is_read_only_and_classifies_every_provider() {
     assert_eq!(mixed.status.code(), Some(2));
     assert_eq!(tree(&root), before);
 }
+
+fn assess(input_name: &str, input: &str) -> Value {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::write(root.join(input_name), input).unwrap();
+    run(
+        &root,
+        &[
+            "migrate", "--from", "fivetran", "--input", input_name, "--assess",
+        ],
+        true,
+    )
+}
+
+#[test]
+fn recommended_backfill_snippet_passes_real_manifest_validation() {
+    let input = json!({"data": {"items": [{"service": "shopify"}]}}).to_string();
+    let report = assess("export", &input);
+    let shop = &report["connectors"][0];
+    let mut snippet = shop["recommended_backfill"].clone();
+    assert!(snippet.is_object());
+    assert!(snippet.get("note").is_none(), "{snippet}");
+    assert!(shop["recommended_backfill_note"].is_string());
+    snippet["start_date"] = json!("2024-01-01");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::write(root.join("export"), &input).unwrap();
+    run(
+        &root,
+        &[
+            "migrate",
+            "--from",
+            "fivetran",
+            "--input",
+            "export",
+            "--output-dir",
+            "out",
+        ],
+        true,
+    );
+    let path = root.join("out/store-manifest.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    doc["connectors"][0]["backfill"] = snippet;
+    fs::write(&path, doc.to_string()).unwrap();
+    let manifest = load_manifest(&path).unwrap();
+    assert!(manifest.connectors[0].backfill.enabled);
+}
+
+#[test]
+fn assessment_recommends_backfill_only_for_providers_with_incremental_roots() {
+    let items = ["shopify_bulk", "tiktok_ads", "stripe", "postgres", "mysql"]
+        .map(|service| json!({"service": service}));
+    let report = assess("export", &json!({"data": {"items": items}}).to_string());
+    let connectors = report["connectors"].as_array().unwrap();
+    for c in &connectors[..2] {
+        assert!(c["recommended_backfill"].is_null(), "{c}");
+        assert!(c["recommended_backfill_note"].is_null(), "{c}");
+    }
+    assert!(connectors[2]["recommended_backfill"].is_object());
+    // Generated SQL snapshots merge and keep keys that vanish from the source.
+    for c in &connectors[3..] {
+        let text = c["deletion_semantics"].as_str().unwrap();
+        assert!(text.contains("merge") && text.contains("retain"), "{text}");
+        assert!(!text.contains("replace"), "{text}");
+    }
+    // Checklist: no chunked backfill for providers without windows, enable before probing.
+    let steps = report["cutover_checklist"].as_array().unwrap();
+    let joined = steps
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("enable each connector"), "{joined}");
+    assert!(joined.contains("skips disabled"), "{joined}");
+    assert!(!joined.contains("--include-disabled"), "{joined}");
+}
+
+#[test]
+fn assessment_parses_yaml_booleans_and_dedupes_tables_by_schema() {
+    let yaml = r#"
+data:
+  items:
+    - service: shopify
+      paused: true
+      schemas:
+        shop_a:
+          enabled: false
+          tables:
+            order: {enabled: true}
+        shop_b:
+          enabled: true
+          tables:
+            order: {enabled: true, sync_mode: HISTORY}
+            customer: {enabled: false}
+        shop_c:
+          enabled: true
+          tables:
+            order: {enabled: true}
+"#;
+    let report = assess("export.yaml", yaml);
+    let shop = &report["connectors"][0];
+    assert_eq!(shop["paused"], true);
+    assert_eq!(report["summary"]["paused"], 1);
+    // `order` in shop_b and shop_c are two tables; shop_a's is excluded by its schema.
+    assert_eq!(report["summary"]["tables_enabled"], 2);
+    assert_eq!(report["summary"]["tables_excluded"], 2);
+    assert_eq!(shop["tables"]["enabled"], json!(["order"]));
+    assert_eq!(shop["tables"]["excluded"], json!(["customer", "order"]));
+    // History tables wait for the backfill: scd2 is not offered alongside chunked backfill.
+    let history = shop["history_mode_recommendation"].as_str().unwrap();
+    assert!(
+        history.contains("after the backfill completes"),
+        "{history}"
+    );
+}

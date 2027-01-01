@@ -1173,6 +1173,26 @@ impl<'a> Orchestrator<'a> {
                     break;
                 }
             }
+            // The live cursor moves only once the whole planned range is loaded.
+            let progress = self
+                .ledger
+                .backfill_progress(&connector.name, Some("primary"))
+                .map_err(ledger_err)?;
+            if failed == 0 && progress.total > 0 && progress.completed == progress.total {
+                lease.check()?;
+                if let Err(e) = crate::native::promote_backfill_cursors(
+                    self.manifest,
+                    connector,
+                    DB_WRITE_LOCK_TIMEOUT,
+                ) {
+                    failed += 1;
+                    last_error = Some(scrub_tail(
+                        &format!("backfill_cursor_promotion_failed: {e}"),
+                        &self.secrets,
+                        300,
+                    ));
+                }
+            }
         } else {
             let planned =
                 plan_backfill_chunks(start_date, end_d, i64::from(bf.chunk_days), bf.order)
@@ -1681,7 +1701,7 @@ impl<'a> Orchestrator<'a> {
             if let Some(start) = bf.start_date.filter(|_| bf.enabled) {
                 if start > effective_end {
                     backfill["error"] = json!("backfill_start_after_end");
-                } else if conn.provider == "klaviyo" {
+                } else if conn.kind == ConnectorKind::ArchwayPackage && conn.provider == "klaviyo" {
                     let chunk =
                         json!({"start": start.to_string(), "end": effective_end.to_string()});
                     backfill["phases"] = json!(["reference", "profiles", "events"]);

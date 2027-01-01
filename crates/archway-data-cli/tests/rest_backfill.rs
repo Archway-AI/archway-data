@@ -328,14 +328,16 @@ fn wide_history_bisects_truncated_windows_and_loads_every_order_and_child() {
         )
         .unwrap();
     assert_eq!(cursor, shop.orders.last().unwrap().1);
+    drop(conn);
 
-    // Every window was bounded above, no window ran twice, and no chunk was retried.
+    // Every window was a bounded half-open day range, no window ran twice, and no chunk
+    // was retried.
     let requests = shop.take_requests();
     let windows = order_windows(&requests);
     assert!(
         windows
             .iter()
-            .all(|(lo, hi)| lo.ends_with("T00:00:00Z") && hi.ends_with("T23:59:59Z"))
+            .all(|(lo, hi)| lo.ends_with("T00:00:00Z") && hi.ends_with("T00:00:00Z") && lo < hi)
     );
     let mut unique = windows.clone();
     unique.sort();
@@ -416,7 +418,7 @@ fn interrupted_backfill_resumes_without_rerunning_completed_chunks() {
     let first_windows = order_windows(&shop.take_requests());
     assert_eq!(
         first_windows,
-        [("2024-01-01T00:00:00Z".into(), "2024-01-30T23:59:59Z".into())]
+        [("2024-01-01T00:00:00Z".into(), "2024-01-31T00:00:00Z".into())]
     );
 
     // Crash inside the last chunk: its orders land but a child request fails.
@@ -447,8 +449,8 @@ fn interrupted_backfill_resumes_without_rerunning_completed_chunks() {
     assert_eq!(
         order_windows(&shop.take_requests()),
         [
-            ("2024-03-01T00:00:00Z".into(), "2024-03-30T23:59:59Z".into()),
-            ("2024-03-31T00:00:00Z".into(), "2024-03-31T23:59:59Z".into())
+            ("2024-03-01T00:00:00Z".into(), "2024-03-31T00:00:00Z".into()),
+            ("2024-03-31T00:00:00Z".into(), "2024-04-01T00:00:00Z".into())
         ]
     );
     // 30-day chunks over Q1 2024: Jan 1-30, Jan 31-Feb 29, Mar 1-30, Mar 31.
@@ -468,4 +470,152 @@ fn interrupted_backfill_resumes_without_rerunning_completed_chunks() {
         ORDERS + ORDERS * LINES_PER_ORDER + 2
     );
     assert_eq!(resumed_dump, clean_dump);
+}
+
+fn cursor(root: &Path, stream: &str) -> Option<String> {
+    db(root)
+        .query_row(
+            "SELECT cursor_value FROM src_shop._archway_rest_state WHERE stream_name = ?",
+            [stream],
+            |r| r.get(0),
+        )
+        .ok()
+}
+
+/// Seed the raw database with a live incremental cursor, as a regular sync would leave it.
+fn seed_live_cursor(root: &Path, value: &str) {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let dir = root.join("work/duckdb");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    let path = dir.join("shop.duckdb");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE SCHEMA src_shop;
+         CREATE TABLE src_shop._archway_rest_state (
+           stream_name VARCHAR PRIMARY KEY, cursor_value VARCHAR,
+           updated_at_utc VARCHAR, rows_total BIGINT
+         )",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO src_shop._archway_rest_state VALUES ('orders', ?, 'seed', 0)",
+        [value],
+    )
+    .unwrap();
+    drop(conn);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn a_partial_backfill_never_moves_the_live_cursor_past_an_unfinished_chunk() {
+    // One order at noon on each day of January 2024.
+    let noon = |day: i64| EPOCH_START + day * 86_400 + 43_200;
+    let shop = Arc::new(Shop::at((0..31).map(noon)));
+    let url = shop.serve();
+    let backfill = json!({"enabled": true, "start_date": "2024-01-01", "end_date": "2024-01-31",
+                          "chunk_days": 1, "order": "newest_first"});
+    let (_tmp, root) = project(&url, 250, 10, backfill);
+    seed_live_cursor(&root, "2024-01-01T00:00:00Z");
+    let backfill = ["backfill", "--manifest", MANIFEST];
+
+    // Newest first: Jan 31 completes while Jan 1..30 are still pending.
+    let first = cli(&root, &[&backfill[..], &["--max-chunks", "1"]].concat(), 0);
+    assert_eq!(first["connectors"][0]["chunks_completed_this_run"], 1);
+    assert_eq!(
+        order_windows(&shop.take_requests()),
+        [("2024-01-31T00:00:00Z".into(), "2024-02-01T00:00:00Z".into())]
+    );
+    // The live cursor must not jump to Jan 31, or incremental syncs would skip Jan 2..30.
+    assert_eq!(
+        cursor(&root, "orders").as_deref(),
+        Some("2024-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        cursor(&root, "backfill:orders"),
+        Some(iso(noon(30))),
+        "the chunk's high-water mark is held for promotion"
+    );
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        1
+    );
+
+    // A few more chunks still leave a gap (Jan 2..27), so the cursor stays put.
+    let more = cli(&root, &[&backfill[..], &["--max-chunks", "3"]].concat(), 0);
+    assert_eq!(more["connectors"][0]["chunks_completed_this_run"], 3);
+    assert_eq!(
+        cursor(&root, "orders").as_deref(),
+        Some("2024-01-01T00:00:00Z")
+    );
+
+    // Once Jan 1..30 finish too, the live cursor advances to the newest loaded order.
+    let rest = cli(&root, &backfill, 0);
+    let row = &rest["connectors"][0];
+    assert_eq!(row["chunks_completed_this_run"], 27, "{row}");
+    assert_eq!(row["progress"]["completed"], 31);
+    assert_eq!(cursor(&root, "orders"), Some(iso(noon(30))));
+    assert_eq!(cursor(&root, "backfill:orders"), None);
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        31
+    );
+}
+
+#[test]
+fn a_crash_between_the_duckdb_commit_and_the_ledger_update_converges() {
+    const ORDERS: i64 = 300;
+    let shop = Arc::new(Shop::evenly(ORDERS));
+    let url = shop.serve();
+    let (_tmp, root) = project(&url, 250, 10, q1(30, "oldest_first"));
+    let backfill = ["backfill", "--manifest", MANIFEST];
+    let first = cli(&root, &[&backfill[..], &["--max-chunks", "1"]].concat(), 0);
+    assert_eq!(first["connectors"][0]["chunks_completed_this_run"], 1);
+    let loaded = scalar(&db(&root), "SELECT count(*) FROM src_shop.orders");
+    assert!(loaded > 0);
+
+    // The chunk's rows are committed to DuckDB, but the process died before SQLite
+    // recorded the chunk as completed: it is still `running`.
+    let ledger = rusqlite::Connection::open(
+        root.join("state")
+            .join(archway_data_ledger::LEDGER_FILENAME),
+    )
+    .unwrap();
+    let reset = ledger
+        .execute(
+            "UPDATE backfill_chunks SET status = 'running' WHERE chunk_start = '2024-01-01'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(reset, 1);
+    drop(ledger);
+
+    // The rerun reclaims the interrupted chunk, reloads it idempotently and finishes.
+    let resumed = cli(&root, &backfill, 0);
+    let row = &resumed["connectors"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["chunks_completed_this_run"], 4);
+    let ledger = chunks(&root);
+    assert!(ledger.iter().all(|c| c.2 == "completed"));
+    assert_eq!(ledger.iter().map(|c| c.3).collect::<Vec<_>>(), [2, 1, 1, 1]);
+    let conn = db(&root);
+    assert_eq!(
+        scalar(&conn, "SELECT count(DISTINCT id) FROM src_shop.orders"),
+        ORDERS
+    );
+    assert_eq!(
+        scalar(&conn, "SELECT count(*) FROM src_shop.orders"),
+        ORDERS
+    );
+    drop(conn);
+
+    // Identical to a clean, uninterrupted backfill.
+    let clean_shop = Arc::new(Shop::evenly(ORDERS));
+    let clean_url = clean_shop.serve();
+    let (_clean_tmp, clean_root) = project(&clean_url, 250, 10, q1(30, "oldest_first"));
+    cli(&clean_root, &backfill, 0);
+    assert_eq!(dump(&root), dump(&clean_root));
 }

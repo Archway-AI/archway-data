@@ -320,7 +320,7 @@ async fn probe_native(
                     .map_or(s.method, |job| job.submit_method)
             };
             // Without an explicit probe, a connectivity check would start a real export job.
-            if spec.probe.is_none() && spec.streams.first().is_some_and(|s| s.async_job.is_some()) {
+            if spec.probe.is_none() && spec.streams.iter().any(|s| s.async_job.is_some()) {
                 return failed("async_job_probe_unsafe");
             }
             let method = spec

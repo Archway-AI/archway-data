@@ -785,3 +785,70 @@ fn truncated_chunks_split_atomically_and_survive_reseeding() {
         .unwrap();
     assert_eq!(splits, 0);
 }
+
+#[test]
+fn seeding_never_inserts_a_larger_window_over_existing_sub_chunks() {
+    let (_d, root) = state_root();
+    let ledger = SyncLedger::open(&root).unwrap();
+    let name = "orders";
+    let narrow = [
+        (d(2025, 1, 1), d(2025, 1, 4)),
+        (d(2025, 1, 5), d(2025, 1, 8)),
+    ];
+    ledger
+        .seed_backfill_chunks(name, &narrow, DEFAULT_PHASE)
+        .unwrap();
+    let before = ledger.backfill_progress(name, None).unwrap();
+    assert_eq!(before.total, 2);
+    // Split the first chunk, then reseed with one larger parent window covering the
+    // surviving sub-chunks: the parent must not be inserted on top of them.
+    let wide = (d(2025, 1, 1), d(2025, 1, 8));
+    let first = ledger
+        .claim_next_chunk(name, DEFAULT_PHASE)
+        .unwrap()
+        .unwrap();
+    ledger
+        .split_backfill_chunk(
+            first.id,
+            (d(2025, 1, 1), d(2025, 1, 2)),
+            (d(2025, 1, 3), d(2025, 1, 4)),
+        )
+        .unwrap();
+    ledger
+        .seed_backfill_chunks(name, &[wide], DEFAULT_PHASE)
+        .unwrap();
+    let conn = Connection::open(root.join(LEDGER_FILENAME)).unwrap();
+    let wide_rows: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM backfill_chunks WHERE chunk_start = '2025-01-01' AND chunk_end = '2025-01-08'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        wide_rows, 0,
+        "larger overlapping window must not be inserted"
+    );
+    // The days outside the split tombstone are still queued, so nothing is skipped.
+    let mut stmt = conn
+        .prepare(
+            "SELECT chunk_start, chunk_end, status FROM backfill_chunks ORDER BY chunk_start, chunk_end",
+        )
+        .unwrap();
+    let rows: Vec<(String, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let row = |a: &str, b: &str, s: &str| (a.to_owned(), b.to_owned(), s.to_owned());
+    assert_eq!(
+        rows,
+        [
+            row("2025-01-01", "2025-01-02", "pending"),
+            row("2025-01-01", "2025-01-04", "split"),
+            row("2025-01-03", "2025-01-04", "pending"),
+            row("2025-01-05", "2025-01-08", "pending"),
+        ]
+    );
+    assert_eq!(ledger.backfill_progress(name, None).unwrap().total, 3);
+}

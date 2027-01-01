@@ -432,6 +432,18 @@ fn shopify_bulk_manifest(
     archway_data_manifest::StoreManifest,
     std::collections::HashMap<String, String>,
 ) {
+    shopify_bulk_manifest_with(root, url, probe, |_| {})
+}
+
+fn shopify_bulk_manifest_with(
+    root: &std::path::Path,
+    url: &str,
+    probe: Option<Value>,
+    mutate: impl FnOnce(&mut Value),
+) -> (
+    archway_data_manifest::StoreManifest,
+    std::collections::HashMap<String, String>,
+) {
     let mut spec = serde_json::to_value(
         archway_data_rest::generate_erd_pack("shopify_bulk")
             .unwrap()
@@ -447,8 +459,8 @@ fn shopify_bulk_manifest(
             spec.as_object_mut().unwrap().remove("probe");
         }
     }
+    mutate(&mut spec);
     let parsed: archway_data_rest::RestSourceSpec = serde_json::from_value(spec.clone()).unwrap();
-    assert!(parsed.streams[0].async_job.is_some());
     std::fs::write(root.join("source.json"), spec.to_string()).unwrap();
     let connector = json!({
         "name":"shop", "kind":"rest_source", "spec_path":"source.json",
@@ -471,6 +483,14 @@ async fn async_job_source_without_a_probe_is_refused_before_any_request() {
     let server = MockServer::start(|_| Reply::json(200, json!({"data": {}}))).await;
     let (_tmp, root) = temp_root();
     let (manifest, credentials) = shopify_bulk_manifest(&root, &server.url(), None);
+    assert!(
+        archway_data_rest::generate_erd_pack("shopify_bulk")
+            .unwrap()
+            .spec
+            .streams[0]
+            .async_job
+            .is_some()
+    );
     for strict in [false, true] {
         let report = connect_check(&manifest, &credentials, &live(strict))
             .await
@@ -481,6 +501,31 @@ async fn async_job_source_without_a_probe_is_refused_before_any_request() {
         assert_eq!(probe["readonly_verified"], false);
     }
     // No bulk-operation mutation, or anything else, ever reached the shop.
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn async_job_on_a_later_stream_without_a_probe_is_refused_before_any_request() {
+    let server = MockServer::start(|_| Reply::json(200, json!({"data": {}}))).await;
+    let (_tmp, root) = temp_root();
+    let (manifest, credentials) = shopify_bulk_manifest_with(&root, &server.url(), None, |spec| {
+        // Stream 0 becomes an ordinary GET stream; the async job moves to stream 1.
+        let streams = spec["streams"].as_array_mut().unwrap();
+        let plain = json!({
+            "name": "plain_first", "path": "/admin/api/2026-10/shop.json",
+            "method": "get", "records_path": "", "primary_key": ["id"],
+            "write_disposition": "merge", "pagination": {"type": "none"}
+        });
+        streams.insert(0, plain);
+    });
+    for strict in [false, true] {
+        let report = connect_check(&manifest, &credentials, &live(strict))
+            .await
+            .unwrap();
+        assert_eq!(report.status, "probe_failed", "{:?}", report.to_value());
+        let probe = &report.connector("shop").unwrap()["probe"];
+        assert_eq!(probe["error"], "async_job_probe_unsafe");
+    }
     assert!(server.requests().is_empty());
 }
 

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use reqwest::header::{HeaderMap, LINK};
@@ -27,14 +27,24 @@ pub(crate) struct Bounds<'a> {
     pub end: Option<&'a str>,
 }
 
-/// Query parameter for the inclusive upper bound matching a lower-bound parameter.
+/// Query parameter for the exclusive upper bound matching a lower-bound parameter.
+/// `_max` parameters are inclusive, so the record filter drops the boundary instant.
 fn upper_param(lower: &str) -> Option<String> {
-    [("[gte]", "[lte]"), ("[gt]", "[lte]"), ("_min", "_max")]
+    [("[gte]", "[lt]"), ("[gt]", "[lt]"), ("_min", "_max")]
         .into_iter()
         .find_map(|(lo, hi)| Some(format!("{}{hi}", lower.strip_suffix(lo)?)))
 }
 
-/// Add `field:<=end` after each `field:>=since` search term (Shopify search syntax).
+/// A window starts at midnight inclusive, so a strict `[gt]` lower bound becomes `[gte]`.
+fn inclusive_param(lower: &str) -> Cow<'_, str> {
+    match lower.strip_suffix("[gt]") {
+        Some(head) => Cow::Owned(format!("{head}[gte]")),
+        None => Cow::Borrowed(lower),
+    }
+}
+
+/// Rewrite each `field:>since` search term to `field:>=since field:<end` (Shopify search
+/// syntax), so a window is the half-open interval `[start, end)`.
 fn bound_search(value: &mut Value, token: &str, end_token: &str) {
     match value {
         Value::Array(items) => items
@@ -51,16 +61,22 @@ fn bound_search(value: &mut Value, token: &str, end_token: &str) {
                 out.push_str(head);
                 rest = tail;
                 let term = &head[..at];
+                let strict = !term.ends_with(":>=") && term.ends_with(":>");
                 let Some(term) = term.strip_suffix(":>=").or_else(|| term.strip_suffix(":>"))
                 else {
                     continue;
                 };
+                if strict {
+                    out.truncate(out.len() - token.len() - 1);
+                    out.push_str(">=");
+                    out.push_str(token);
+                }
                 let field = term
                     .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '('))
                     .next()
                     .unwrap_or_default();
                 if !field.is_empty() && !rest.contains(&format!("{field}:<")) {
-                    out.push_str(&format!(" {field}:<={end_token}"));
+                    out.push_str(&format!(" {field}:<{end_token}"));
                 }
             }
             out.push_str(rest);
@@ -70,13 +86,16 @@ fn bound_search(value: &mut Value, token: &str, end_token: &str) {
     }
 }
 
-/// Close a Klaviyo-style `greater-or-equal(field,value)` filter with `less-or-equal`.
+/// Rewrite a Klaviyo-style `greater-than(field,value)` or `greater-or-equal(field,value)`
+/// filter to the half-open `and(greater-or-equal(field,start),less-than(field,end))`.
 fn bound_filter(filter: &str, end: &str) -> Option<String> {
     let args = filter
         .strip_prefix("greater-or-equal(")
         .or_else(|| filter.strip_prefix("greater-than("))?;
     let (field, _) = args.split_once(',')?;
-    Some(format!("and({filter},less-or-equal({field},{end}))"))
+    Some(format!(
+        "and(greater-or-equal({args},less-than({field},{end}))"
+    ))
 }
 
 pub(crate) fn endpoint(base: &str, path: &str) -> Result<Url> {
@@ -223,12 +242,16 @@ impl Page {
                     let closed = lower
                         .zip(i.cursor_template.as_ref())
                         .and_then(|(v, _)| bound_filter(v, end));
+                    let param = match closed {
+                        Some(_) => Cow::Borrowed(i.cursor_param.as_str()),
+                        None => inclusive_param(&i.cursor_param),
+                    };
                     bind(
                         stream,
                         &mut query,
                         &mut vars,
                         i.cursor_location,
-                        &i.cursor_param,
+                        &param,
                         closed.as_deref().or(lower),
                     )?;
                     if closed.is_none()
@@ -575,13 +598,19 @@ mod tests {
     #[test]
     fn backfill_windows_add_the_matching_upper_bound() {
         let q = CursorLocation::QueryParam;
-        for (lower, upper) in [
-            ("created[gte]", "created[lte]"),
-            ("last_edit.time[gt]", "last_edit.time[lte]"),
-            ("updated_at_min", "updated_at_max"),
+        for (lower, sent, upper) in [
+            ("created[gte]", "created[gte]", "created[lt]"),
+            // A strict lower bound would drop records at exactly midnight.
+            (
+                "last_edit.time[gt]",
+                "last_edit.time[gte]",
+                "last_edit.time[lt]",
+            ),
+            ("updated_at_min", "updated_at_min", "updated_at_max"),
         ] {
             let pairs = query(&stream(lower, q, None), WINDOW);
-            assert!(pairs.contains(&(lower.into(), "LO".into())), "{pairs:?}");
+            assert!(pairs.contains(&(sent.into(), "LO".into())), "{pairs:?}");
+            assert!(!pairs.iter().any(|(k, _)| k == lower && lower != sent));
             assert!(pairs.contains(&(upper.into(), "HI".into())), "{pairs:?}");
             // Regular syncs never add an upper bound.
             let open = query(
@@ -607,19 +636,22 @@ mod tests {
     }
 
     #[test]
-    fn klaviyo_filters_close_with_less_or_equal() {
-        let s = stream(
-            "filter",
-            CursorLocation::QueryParam,
-            Some("greater-or-equal(updated,{{cursor}})"),
-        );
-        assert_eq!(
-            query(&s, WINDOW),
-            [(
-                "filter".into(),
-                "and(greater-or-equal(updated,LO),less-or-equal(updated,HI))".into()
-            )]
-        );
+    fn klaviyo_filters_become_half_open() {
+        // `greater-than` would drop a profile updated at exactly midnight.
+        for op in ["greater-or-equal", "greater-than"] {
+            let s = stream(
+                "filter",
+                CursorLocation::QueryParam,
+                Some(&format!("{op}(updated,{{{{cursor}}}})")),
+            );
+            assert_eq!(
+                query(&s, WINDOW),
+                [(
+                    "filter".into(),
+                    "and(greater-or-equal(updated,LO),less-than(updated,HI))".into()
+                )]
+            );
+        }
     }
 
     #[test]
@@ -634,9 +666,16 @@ mod tests {
         let body = page.body.unwrap();
         assert_eq!(
             body["query"],
-            "{ orders(query: \"status:any updated_at:>=LO updated_at:<=HI\") { id } }"
+            "{ orders(query: \"status:any updated_at:>=LO updated_at:<HI\") { id } }"
         );
         assert_eq!(body["variables"], json!({"from": "LO", "to": "HI"}));
+        let mut strict = s.clone();
+        strict.body = Some(json!({"query": "{ orders(query: \"created_at:>{{since}}\") { id } }"}));
+        let page = Page::new("https://api.example.com", &strict, WINDOW, 0, None, None).unwrap();
+        assert_eq!(
+            page.body.unwrap()["query"],
+            "{ orders(query: \"created_at:>=LO created_at:<HI\") { id } }"
+        );
         let open = Page::new(
             "https://api.example.com",
             &s,

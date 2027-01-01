@@ -46,6 +46,26 @@ pub(crate) fn backfill_chunk(
     )
 }
 
+/// Once every backfill chunk of a `rest_source` completed, advance each stream's live
+/// cursor to the highest cursor the backfill loaded (never backwards). Individual chunks
+/// never move it, so an unfinished older chunk is never skipped by incremental syncs.
+pub(crate) fn promote_backfill_cursors(
+    manifest: &StoreManifest,
+    connector: &ConnectorSpec,
+    lock_timeout: Duration,
+) -> Result<usize, String> {
+    let Some(NativeSpec::Rest(spec)) = NativeSpec::load(connector).map_err(|e| e.to_string())?
+    else {
+        return Err("only rest_source connectors support date-window backfill".into());
+    };
+    let path = connector_db_path(manifest, connector).map_err(|e| e.to_string())?;
+    refuse_symlink_components(&path).map_err(|_| "unsafe raw database path")?;
+    let _lock = OperationLock::acquire_exclusive(&path, lock_timeout)
+        .map_err(|_| "cannot lock raw DuckDB for writing")?;
+    RestSourceExecutor::promote_backfill_cursors(&spec, &path, &connector.dataset_name)
+        .map_err(|e| e.to_string())
+}
+
 fn load(
     manifest: &StoreManifest,
     connector: &ConnectorSpec,

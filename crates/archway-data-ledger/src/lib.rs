@@ -1006,8 +1006,15 @@ impl SyncLedger {
                 }
             }
             for (idx, (s, e)) in planned.iter().enumerate() {
-                con.execute(
-                    "
+                // Split sub-chunks already cover their tombstone's range. A larger planned
+                // window around them only adds the days outside every tombstone, so the
+                // same range is never queued twice.
+                let pieces = uncovered((s, e), splits.iter().filter(|p| {
+                    within(&(s.clone(), e.clone()), &p.0, &p.1) && (&p.0, &p.1) != (s, e)
+                }))?;
+                for (ps, pe) in &pieces {
+                    con.execute(
+                        "
                         INSERT INTO backfill_chunks (
                             connector_name, phase, chunk_start, chunk_end, order_index,
                             status, attempts, updated_at_utc
@@ -1015,8 +1022,9 @@ impl SyncLedger {
                         ON CONFLICT(connector_name, phase, chunk_start, chunk_end) DO UPDATE SET
                             order_index = excluded.order_index
                         ",
-                    params![connector_name, phase, s, e, idx as i64, now],
-                )?;
+                        params![connector_name, phase, ps, pe, idx as i64, now],
+                    )?;
+                }
                 if splits.iter().any(|p| within(&(s.clone(), e.clone()), &p.0, &p.1)) {
                     con.execute(
                         "UPDATE backfill_chunks SET order_index = ? \
@@ -1673,6 +1681,37 @@ impl SyncLedger {
             Ok(())
         })
     }
+}
+
+/// The parts of the inclusive ISO-date window `(start, end)` outside every `covered` range.
+fn uncovered<'a>(
+    (start, end): (&String, &String),
+    covered: impl Iterator<Item = &'a (String, String)>,
+) -> Result<Vec<(String, String)>, LedgerError> {
+    let date = |s: &str| {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            .map_err(|_| LedgerError::Integrity(format!("invalid chunk date {s:?}")))
+    };
+    let mut ranges = covered
+        .map(|(a, b)| Ok((date(a)?, date(b)?)))
+        .collect::<Result<Vec<_>, LedgerError>>()?;
+    ranges.sort();
+    let (mut next, end) = (Some(date(start)?), date(end)?);
+    let mut pieces = Vec::new();
+    for (a, b) in ranges {
+        let Some(from) = next.filter(|from| *from <= end) else {
+            break;
+        };
+        if a > from {
+            let to = a.pred_opt().unwrap_or(a).min(end);
+            pieces.push((py_date_iso(&from), py_date_iso(&to)));
+        }
+        next = next.max(b.succ_opt());
+    }
+    if let Some(from) = next.filter(|from| *from <= end) {
+        pieces.push((py_date_iso(&from), py_date_iso(&end)));
+    }
+    Ok(pieces)
 }
 
 #[cfg(test)]

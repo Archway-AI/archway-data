@@ -240,7 +240,7 @@ async fn failure_on_later_page_rolls_back_data_and_cursor() {
 }
 
 #[tokio::test]
-async fn state_write_failure_rolls_back_replacement_and_schema_change() {
+async fn cursor_write_failure_fails_the_sync_and_keeps_the_saved_cursor() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let path = root.join("test.duckdb");
@@ -274,7 +274,9 @@ async fn state_write_failure_rolls_back_replacement_and_schema_change() {
          FROM warehouse.orders CROSS JOIN warehouse._archway_rest_state", [],
          |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
     ).unwrap();
-    assert_eq!(state, ("20".to_owned(), "b".to_owned(), 0));
+    // Stream data commits with the saved cursor. The new cursor is committed only after
+    // every stream finished, so a failed cursor write never advances it.
+    assert_eq!(state, ("20".to_owned(), "d".to_owned(), 1));
 }
 
 #[tokio::test]

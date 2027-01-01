@@ -600,7 +600,7 @@ fn install(input: &Path, root: &Path, dir: &Path, files: Vec<String>) -> Result<
 /// input file and reports identifier-shaped names; any other user text is counted, never
 /// echoed.
 mod assess {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use archway_data_rest::project_pack;
     use serde_json::{Value, json};
@@ -622,6 +622,9 @@ mod assess {
     struct Tables {
         enabled: Vec<String>,
         excluded: Vec<String>,
+        /// `(schema, table)` pairs; the same table name in two schemas is two tables.
+        enabled_pairs: BTreeSet<(String, String)>,
+        excluded_pairs: BTreeSet<(String, String)>,
         unnamed_enabled: usize,
         unnamed_excluded: usize,
         schemas_enabled: Vec<String>,
@@ -630,10 +633,22 @@ mod assess {
     }
 
     impl Tables {
-        fn add(&mut self, name: &str, enabled: bool, mode: Option<&str>) {
+        fn add(&mut self, schema: &str, name: &str, enabled: bool, mode: Option<&str>) {
             match (identifier(name), enabled) {
-                (Some(n), true) => self.enabled.push(n.to_owned()),
-                (Some(n), false) => self.excluded.push(n.to_owned()),
+                (Some(n), true) => {
+                    let key = (schema.to_owned(), n.to_owned());
+                    if !self.enabled_pairs.insert(key) {
+                        return;
+                    }
+                    self.enabled.push(n.to_owned());
+                }
+                (Some(n), false) => {
+                    let key = (schema.to_owned(), n.to_owned());
+                    if !self.excluded_pairs.insert(key) {
+                        return;
+                    }
+                    self.excluded.push(n.to_owned());
+                }
                 (None, true) => self.unnamed_enabled += 1,
                 (None, false) => self.unnamed_excluded += 1,
             }
@@ -678,7 +693,7 @@ mod assess {
                     .flatten()
                 {
                     let mode = spec.get("sync_mode").and_then(Value::as_str);
-                    out.add(table, enabled && Self::enabled_of(spec), mode);
+                    out.add(schema, table, enabled && Self::enabled_of(spec), mode);
                 }
             }
             for table in item
@@ -688,7 +703,7 @@ mod assess {
                 .flatten()
             {
                 if let Some(name) = table.get("name").and_then(Value::as_str) {
-                    out.add(name, Self::enabled_of(table), None);
+                    out.add("", name, Self::enabled_of(table), None);
                 }
             }
             for list in [
@@ -701,6 +716,14 @@ mod assess {
                 list.dedup();
             }
             out
+        }
+
+        fn enabled_count(&self) -> usize {
+            self.enabled_pairs.len() + self.unnamed_enabled
+        }
+
+        fn excluded_count(&self) -> usize {
+            self.excluded_pairs.len() + self.unnamed_excluded
         }
     }
 
@@ -716,10 +739,10 @@ mod assess {
                 "Streams merge by primary key. Rows deleted at the source stay until a full re-sync, where Fivetran soft-deletes them with _fivetran_deleted. Compare parity on _fivetran_deleted = false."
             }
             Source::Sql("postgres") => {
-                "PostgreSQL snapshots replace tables, and logical-replication CDC propagates hard deletes. Use CDC where Fivetran used soft deletes."
+                "PostgreSQL snapshots merge by key and retain keys absent from the snapshot, so hard deletes are not removed. Logical-replication CDC propagates hard deletes; use CDC where Fivetran used soft deletes."
             }
             Source::Sql(_) => {
-                "MySQL snapshots replace tables, so hard deletes disappear on the next snapshot instead of being soft-deleted."
+                "MySQL snapshots merge by key and retain keys absent from the snapshot, so hard deletes are not removed and are not soft-deleted either."
             }
             Source::Package(_) => {
                 "The dlt adapter decides delete handling per resource. Verify it against _fivetran_deleted before cutover."
@@ -735,7 +758,7 @@ mod assess {
         match (n, source) {
             (0, _) => "No Fivetran history-mode tables. Merge disposition matches.".to_owned(),
             (_, Source::Rest(_)) => format!(
-                "{n} history-mode table(s): set write_disposition \"scd2\" on the matching streams to keep row versions."
+                "{n} history-mode table(s): chunked backfill supports only merge and insert_only, so backfill first and set write_disposition \"scd2\" on the matching streams only after the backfill completes. Row versions start from that point."
             ),
             _ => format!(
                 "{n} history-mode table(s): this connector has no native SCD2 mode. Snapshot the raw tables or keep Fivetran for those tables."
@@ -743,18 +766,35 @@ mod assess {
         }
     }
 
+    /// Chunked backfill windows root streams by their incremental cursor, so a provider whose
+    /// built-in pack has no incremental root stream gets no recommendation.
+    fn has_incremental_root(provider: &str) -> bool {
+        project_pack(provider, "assess_probe").is_ok_and(|p| {
+            p.spec
+                .streams
+                .iter()
+                .any(|s| s.parent_stream.is_none() && s.incremental.is_some())
+        })
+    }
+
     fn backfill(source: Source) -> Value {
-        let chunk_days = match source {
-            Source::Rest("shopify" | "shopify_bulk" | "stripe" | "klaviyo" | "recharge") => 14,
-            Source::Rest(_) => 30,
-            _ => return Value::Null,
+        let Source::Rest(provider) = source else {
+            return Value::Null;
+        };
+        if !has_incremental_root(provider) {
+            return Value::Null;
+        }
+        let chunk_days = match provider {
+            "shopify" | "stripe" | "klaviyo" | "recharge" => 14,
+            _ => 30,
         };
         json!({
             "enabled": true, "order": "newest_first", "chunk_days": chunk_days,
             "start_date": "<first day of the Fivetran historical sync>",
-            "note": "Windows that hit page or record caps bisect automatically down to one day."
         })
     }
+
+    const BACKFILL_NOTE: &str = "Windows that hit page or record caps bisect automatically down to one day. Use merge or insert_only dispositions while backfill is enabled.";
 
     pub(super) fn report(args: &Args) -> Result<Value> {
         let (doc, scrubbed) = document(args)?;
@@ -788,10 +828,8 @@ mod assess {
             let paused = item.get("paused").and_then(Value::as_bool).unwrap_or(false);
             *totals.entry(classification).or_default() += 1;
             *totals.entry("paused").or_default() += usize::from(paused);
-            *totals.entry("tables_enabled").or_default() +=
-                tables.enabled.len() + tables.unnamed_enabled;
-            *totals.entry("tables_excluded").or_default() +=
-                tables.excluded.len() + tables.unnamed_excluded;
+            *totals.entry("tables_enabled").or_default() += tables.enabled_count();
+            *totals.entry("tables_excluded").or_default() += tables.excluded_count();
             *totals.entry("history_mode_tables").or_default() +=
                 tables.modes.get("history").copied().unwrap_or(0);
             connectors.push(json!({
@@ -808,6 +846,11 @@ mod assess {
                 "deletion_semantics": deletion_semantics(source),
                 "history_mode_recommendation": history(source, &tables),
                 "recommended_backfill": backfill(source),
+                "recommended_backfill_note": if backfill(source).is_null() {
+                    Value::Null
+                } else {
+                    json!(BACKFILL_NOTE)
+                },
             }));
         }
         let count = |key: &str| totals.get(key).copied().unwrap_or(0);
@@ -820,8 +863,8 @@ mod assess {
         };
         let checklist = [
             "Generate the project: archway-data migrate --from <platform> --input <export> --output-dir <dir>. Connectors start disabled.",
-            "Set credentials, then run doctor and connect --live-probe --require-readonly for every connector.",
-            "Enable each connector with the recommended backfill block and run backfill until progress.completed equals progress.total.",
+            "Set credentials and enable each connector (generated connectors start disabled, and connect --live-probe skips disabled ones), then run doctor and connect --live-probe --require-readonly for every connector.",
+            "Add the recommended backfill block where one is given and run backfill until progress.completed equals progress.total. Providers without an incremental root stream get no chunked backfill.",
             "Dual-run for at least 7 days: keep the Fivetran connector active and schedule archway-data sync into a separate schema.",
             "Gate cutover on reconcile: exact decimal parity for revenue tables on 3 consecutive days, excluding _fivetran_deleted rows.",
             "Repoint BI and dbt sources, pause (do not delete) the Fivetran connector, and keep it 14 days for rollback.",
@@ -1069,7 +1112,12 @@ mod yaml {
         }
         let object = text.starts_with('{');
         if !object && !text.starts_with('[') {
-            return scalar(text).map(Value::String);
+            let plain = scalar(text)?;
+            return Ok(match (text, plain.as_str()) {
+                ("true", _) => Value::Bool(true),
+                ("false", _) => Value::Bool(false),
+                _ => Value::String(plain),
+            });
         }
         let mut rest = text[1..]
             .strip_suffix(if object { '}' } else { ']' })

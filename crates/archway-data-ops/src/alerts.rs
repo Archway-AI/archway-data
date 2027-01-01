@@ -120,9 +120,10 @@ fn render_markdown(summary: &Value) -> String {
             py_str(get("total_wall_seconds"), "0")
         ),
         format!(
-            "- **Connectors:** `{}` ok / `{}` failed / `{}` skipped",
+            "- **Connectors:** `{}` ok / `{}` failed / `{}` incomplete / `{}` skipped",
             py_str(get("connectors_ok"), "0"),
             py_str(get("connectors_failed"), "0"),
+            py_str(get("connectors_incomplete"), "0"),
             py_str(get("connectors_skipped"), "0")
         ),
         String::new(),
@@ -601,6 +602,7 @@ impl AlertManager {
                 "mode": summary.get("mode").cloned().unwrap_or_else(|| json!("reconcile")),
                 "connectors_ok": summary.get("connectors_ok").cloned().unwrap_or_else(|| json!(0)),
                 "connectors_failed": summary.get("connectors_failed").cloned().unwrap_or_else(|| json!(0)),
+                "connectors_incomplete": summary.get("connectors_incomplete").cloned().unwrap_or_else(|| json!(0)),
                 "failed_connectors": failed,
             });
             scrub_protocol_json(&mut payload, &self.secrets);
