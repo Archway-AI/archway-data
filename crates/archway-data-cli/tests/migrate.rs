@@ -855,3 +855,62 @@ fn history_and_probe_guidance_match_each_native_pack() {
         "{steps}"
     );
 }
+
+#[test]
+fn async_probe_history_and_cutover_guidance_follow_each_pack() {
+    let history = |service: &str| {
+        json!({"service": service, "schemas": {"main": {"tables": {
+            "events": {"sync_mode": "HISTORY"}}}}})
+    };
+    let items: Vec<Value> = ["meta_ads", "shopify_bulk", "shopify"]
+        .iter()
+        .map(|s| history(s))
+        .collect();
+    let report = assess("export", &json!({"data": {"items": items}}).to_string());
+    let c = |i: usize| report["connectors"][i].clone();
+
+    // meta_ads' async insights job has no GET probe, so a live probe would be refused.
+    let meta = c(0)["live_probe_recommendation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(meta.contains("async_job_probe_unsafe"), "{meta}");
+    assert!(!meta.starts_with("connect --live-probe (without"), "{meta}");
+    assert!(!meta.contains("--require-readonly"), "{meta}");
+    // shopify_bulk has an explicit GET probe, so the plain probe stays recommended.
+    let bulk = c(1)["live_probe_recommendation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(bulk.starts_with("connect --live-probe (without"), "{bulk}");
+
+    // shopify_bulk has no incremental root: no backfill, so no "backfill first" advice.
+    assert!(c(1)["recommended_backfill"].is_null());
+    let bulk_history = c(1)["history_mode_recommendation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!bulk_history.contains("backfill first"), "{bulk_history}");
+    assert!(
+        !bulk_history.contains("after the backfill completes"),
+        "{bulk_history}"
+    );
+    assert!(
+        bulk_history.contains("write_disposition \"scd2\""),
+        "{bulk_history}"
+    );
+    let shop_history = c(2)["history_mode_recommendation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(shop_history.contains("backfill first"), "{shop_history}");
+
+    // Cutover needs a clean exit as well as equal progress counts.
+    let steps = report["cutover_checklist"].to_string();
+    assert!(steps.contains("exits 0 with status \\\"ok\\\""), "{steps}");
+    assert!(steps.contains("backfill_coverage_gap"), "{steps}");
+    assert!(
+        steps.contains("progress.completed equals progress.total"),
+        "{steps}"
+    );
+}

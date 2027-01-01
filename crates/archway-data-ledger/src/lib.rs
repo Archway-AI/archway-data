@@ -973,7 +973,8 @@ impl SyncLedger {
     /// Sub-chunks created by [`Self::split_backfill_chunk`] survive reseeding while their
     /// `split` ancestor still lies inside a planned chunk, and inherit its `order_index`.
     /// A planned chunk that is not already a row only queues the days no `completed`,
-    /// `running` or surviving split chunk covers, so replanning never reloads a day.
+    /// `running` or surviving split chunk covers, so replanning never reloads a day. A
+    /// `pending` or `failed` row overlapping such days is replaced by its uncovered days.
     pub fn seed_backfill_chunks(
         &self,
         connector_name: &str,
@@ -1011,6 +1012,12 @@ impl SyncLedger {
                     con.execute("DELETE FROM backfill_chunks WHERE id = ?", params![id])?;
                 }
             }
+            // Days already loaded or being loaded.
+            let loaded: Vec<(String, String)> = existing
+                .iter()
+                .filter(|r| matches!(r.3.as_str(), "completed" | "running"))
+                .map(|r| (r.1.clone(), r.2.clone()))
+                .collect();
             // Days already loaded, being loaded, or queued under a surviving split.
             let mut covered = splits.clone();
             let mut rows = HashSet::new();
@@ -1021,9 +1028,17 @@ impl SyncLedger {
                     }
                     continue;
                 }
-                let keep = matches!(status.as_str(), "completed" | "running")
-                    || desired.contains(&(cs.clone(), ce.clone()))
-                    || splits.iter().any(|p| within(p, &cs, &ce));
+                // An unstarted row that overlaps loaded days, or straddles a split it is not
+                // a half of (for example one inherited from an older planner), would reload
+                // them: drop it so only its uncovered days are queued again below.
+                let overlaps = |c: &(String, String)| c.0 <= ce && cs <= c.1;
+                let stale = matches!(status.as_str(), "pending" | "failed")
+                    && (loaded.iter().any(overlaps)
+                        || splits.iter().any(|p| overlaps(p) && !within(p, &cs, &ce)));
+                let keep = !stale
+                    && (matches!(status.as_str(), "completed" | "running")
+                        || desired.contains(&(cs.clone(), ce.clone()))
+                        || splits.iter().any(|p| within(p, &cs, &ce)));
                 if !keep {
                     con.execute("DELETE FROM backfill_chunks WHERE id = ?", params![id])?;
                     continue;

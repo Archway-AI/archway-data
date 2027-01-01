@@ -1027,3 +1027,61 @@ fn a_completed_chunk_past_a_missing_day_never_counts_as_coverage() {
         }
     );
 }
+
+#[test]
+fn an_inherited_pending_row_over_completed_days_is_replaced_by_its_uncovered_days() {
+    let (_d, root) = state_root();
+    let ledger = SyncLedger::open(&root).unwrap();
+    let name = "orders";
+    let plan = [(d(2025, 1, 1), d(2025, 1, 3))];
+    ledger
+        .seed_backfill_chunks(name, &[(d(2025, 1, 1), d(2025, 1, 2))], DEFAULT_PHASE)
+        .unwrap();
+    let done = ledger
+        .claim_next_chunk(name, DEFAULT_PHASE)
+        .unwrap()
+        .unwrap();
+    ledger.mark_chunk_completed::<&str>(done.id, &[]).unwrap();
+    // An older planner left a pending Jan 1..3 row (and a failed Jan 2..5 row) on top of
+    // completed Jan 1..2.
+    let conn = Connection::open(root.join(LEDGER_FILENAME)).unwrap();
+    for (start, end, status) in [
+        ("2025-01-01", "2025-01-03", "pending"),
+        ("2025-01-02", "2025-01-05", "failed"),
+    ] {
+        conn.execute(
+            "INSERT INTO backfill_chunks (connector_name, phase, chunk_start, chunk_end, \
+             order_index, status, attempts, updated_at_utc) \
+             VALUES (?, ?, ?, ?, 0, ?, 0, '2025-01-01T00:00:00+00:00')",
+            rusqlite::params![name, DEFAULT_PHASE, start, end, status],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    ledger
+        .seed_backfill_chunks(name, &plan, DEFAULT_PHASE)
+        .unwrap();
+    assert_eq!(
+        chunk_rows(&root),
+        [
+            row("2025-01-01", "2025-01-02", "completed"),
+            row("2025-01-03", "2025-01-03", "pending"),
+        ]
+    );
+    let mut claimed = Vec::new();
+    while let Some(chunk) = ledger.claim_next_chunk(name, DEFAULT_PHASE).unwrap() {
+        claimed.push(format!("{}..{}", chunk.chunk_start, chunk.chunk_end));
+        ledger.mark_chunk_completed::<&str>(chunk.id, &[]).unwrap();
+    }
+    assert_eq!(claimed, ["2025-01-03..2025-01-03"]);
+    assert_eq!(
+        ledger
+            .backfill_coverage(name, DEFAULT_PHASE, d(2025, 1, 1), d(2025, 1, 3))
+            .unwrap(),
+        BackfillCoverage::Complete {
+            start: d(2025, 1, 1),
+            end: d(2025, 1, 3)
+        }
+    );
+}

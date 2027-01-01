@@ -36,6 +36,10 @@ pub enum RestError {
     Response(&'static str),
     #[error("DuckDB operation failed")]
     Database,
+    #[error(
+        "backfill_coverage_gap: a held backfill cursor lies past the last gap-free completed day, so it is not promoted; widen backfill start_date/end_date to include the missing days"
+    )]
+    CoverageGap,
     #[error("File operation failed")]
     Io,
     #[error("Output exists. Use force to replace generated files.")]

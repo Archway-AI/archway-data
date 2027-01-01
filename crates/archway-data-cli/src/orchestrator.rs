@@ -938,6 +938,14 @@ impl<'a> Orchestrator<'a> {
             v["diagnostic_code"] = json!(e.diagnostic_code());
             return Ok(v);
         }
+        // Refuse a spec that cannot be backfilled by window before touching the ledger,
+        // the raw database or the credentials.
+        if connector.kind == ConnectorKind::RestSource
+            && let Err(e) = crate::native::validate_backfill_spec(connector)
+        {
+            let err = scrub_tail(&format!("backfill_spec_invalid: {e}"), &self.secrets, 300);
+            return Ok(Self::backfill_skip(connector, "failed", "error", &err));
+        }
         let end_d = self
             .ledger
             .get_or_set_backfill_anchor(&connector.name, now.date_naive(), bf.end_date)
@@ -1187,19 +1195,24 @@ impl<'a> Orchestrator<'a> {
                      these days"
                 ));
             }
-            if failed == 0 && matches!(coverage, BackfillCoverage::Complete { .. }) {
+            if let (0, BackfillCoverage::Complete { end, .. }) = (failed, coverage) {
                 lease.check()?;
                 if let Err(e) = crate::native::promote_backfill_cursors(
                     self.manifest,
                     connector,
                     DB_WRITE_LOCK_TIMEOUT,
+                    end,
                 ) {
                     failed += 1;
-                    last_error = Some(scrub_tail(
-                        &format!("backfill_cursor_promotion_failed: {e}"),
-                        &self.secrets,
-                        300,
-                    ));
+                    last_error = Some(if crate::native::is_coverage_gap(&e) {
+                        e
+                    } else {
+                        scrub_tail(
+                            &format!("backfill_cursor_promotion_failed: {e}"),
+                            &self.secrets,
+                            300,
+                        )
+                    });
                 }
             }
         } else {

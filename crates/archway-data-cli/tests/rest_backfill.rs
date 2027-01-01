@@ -772,3 +772,133 @@ fn the_daemon_finishes_an_interrupted_cursor_promotion() {
         "{idle}"
     );
 }
+
+#[test]
+fn a_held_cursor_from_a_pruned_failed_chunk_is_never_promoted() {
+    let noon = |day: i64| EPOCH_START + day * 86_400 + 43_200;
+    // One order at noon on each of Jan 2, 3 and 4 2024.
+    let shop = Arc::new(Shop::at((1..4).map(noon)));
+    let url = shop.serve();
+    let range = |end: &str| {
+        json!({"enabled": true, "start_date": "2024-01-02", "end_date": end,
+               "chunk_days": 1, "order": "newest_first"})
+    };
+    // 1. The live cursor is at Jan 1 and Jan 2..4 backfill newest first.
+    let (_tmp, root) = project(&url, 250, 10, range("2024-01-04"));
+    seed_live_cursor(&root, "2024-01-01T00:00:00Z");
+    let backfill = ["backfill", "--manifest", MANIFEST];
+
+    // 2. Jan 4 commits its held cursor to DuckDB...
+    let first = cli(&root, &[&backfill[..], &["--max-chunks", "1"]].concat(), 0);
+    assert_eq!(first["connectors"][0]["chunks_completed_this_run"], 1);
+    assert_eq!(cursor(&root, "backfill:orders"), Some(iso(noon(3))));
+    // 3. ...but SQLite never records it, and its reclaimed retry fails.
+    let ledger = rusqlite::Connection::open(
+        root.join("state")
+            .join(archway_data_ledger::LEDGER_FILENAME),
+    )
+    .unwrap();
+    let reset = ledger
+        .execute(
+            "UPDATE backfill_chunks SET status = 'failed' \
+             WHERE chunk_start = '2024-01-04'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(reset, 1);
+    drop(ledger);
+
+    // 4. The end date shrinks to Jan 2, pruning pending Jan 3 and failed Jan 4.
+    set_backfill(&root, range("2024-01-02"));
+    shop.take_requests();
+    // 5. Jan 2 completes, so the ledger alone reports complete coverage of Jan 2.
+    let shortened = cli(&root, &backfill, 1);
+    let row = &shortened["connectors"][0];
+    assert_eq!(
+        chunks(&root)
+            .into_iter()
+            .map(|c| (c.0, c.2))
+            .collect::<Vec<_>>(),
+        [("2024-01-02".to_owned(), "completed".to_owned())]
+    );
+    assert_eq!(
+        order_windows(&shop.take_requests()),
+        [("2024-01-02T00:00:00Z".into(), "2024-01-03T00:00:00Z".into())]
+    );
+    // 6. Promotion refuses: Jan 4's held cursor lies past Jan 2 and would skip Jan 3.
+    assert_eq!(row["status"], "failed", "{row}");
+    assert_eq!(row["chunks_completed_this_run"], 1);
+    let error = row["error"].as_str().unwrap();
+    assert!(error.starts_with("backfill_coverage_gap"), "{error}");
+    assert_eq!(
+        cursor(&root, "orders").as_deref(),
+        Some("2024-01-01T00:00:00Z")
+    );
+    assert_eq!(cursor(&root, "backfill:orders"), Some(iso(noon(3))));
+
+    // Widening the range back queues Jan 3 and Jan 4; then the held cursor is covered.
+    set_backfill(&root, range("2024-01-04"));
+    let restored = cli(&root, &backfill, 0);
+    let row = &restored["connectors"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["chunks_completed_this_run"], 2);
+    assert_eq!(cursor(&root, "orders"), Some(iso(noon(3))));
+    assert_eq!(cursor(&root, "backfill:orders"), None);
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        3
+    );
+}
+
+#[test]
+fn an_incremental_child_is_refused_before_credentials_or_the_raw_database() {
+    let shop = Arc::new(Shop::evenly(10));
+    let url = shop.serve();
+    let (_tmp, root) = project(&url, 250, 10, q1(30, "oldest_first"));
+    // The child stream gets its own incremental cursor, which windows cannot bound.
+    let spec_path = root.join("source.json");
+    let mut spec: Value = serde_json::from_slice(&fs::read(&spec_path).unwrap()).unwrap();
+    spec["streams"][1]["incremental"] = json!({"cursor_field": "updated_at",
+        "cursor_param": "updated_at_min", "cursor_format": "iso8601"});
+    fs::write(&spec_path, spec.to_string()).unwrap();
+    // The connector needs a credential the environment does not provide.
+    let mut doc: Value = serde_json::from_slice(&fs::read(root.join(MANIFEST)).unwrap()).unwrap();
+    doc["connectors"][0]["required_env"] = json!(["SHOP_TOKEN"]);
+    fs::write(root.join(MANIFEST), doc.to_string()).unwrap();
+    // An existing raw database.
+    seed_live_cursor(&root, "2024-01-01T00:00:00Z");
+    let raw_dir = root.join("work/duckdb");
+    let raw = raw_dir.join("shop.duckdb");
+    let listing = || {
+        let mut names: Vec<_> = fs::read_dir(&raw_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let (bytes, modified, files) = (
+        fs::read(&raw).unwrap(),
+        fs::metadata(&raw).unwrap().modified().unwrap(),
+        listing(),
+    );
+
+    let out = cli(&root, &["backfill", "--manifest", MANIFEST], 1);
+    let row = &out["connectors"][0];
+    assert_eq!(row["status"], "failed", "{out}");
+    let error = row["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("backfill_spec_invalid")
+            && error.contains("child stream with its own incremental cursor"),
+        "{error}"
+    );
+    assert!(
+        !out.to_string().contains("missing source credentials"),
+        "{out}"
+    );
+    assert!(shop.take_requests().is_empty());
+    assert_eq!(fs::read(&raw).unwrap(), bytes);
+    assert_eq!(fs::metadata(&raw).unwrap().modified().unwrap(), modified);
+    assert_eq!(listing(), files, "no WAL or lock file was created");
+    assert!(chunks(&root).is_empty(), "nothing was seeded");
+}

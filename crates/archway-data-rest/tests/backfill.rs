@@ -289,7 +289,7 @@ async fn backfill_chunks_hold_their_cursor_until_promotion() {
     let (_temp, path) = database();
     // A regular sync of nothing leaves no cursor; seed one at Jan 1.
     {
-        RestSourceExecutor::promote_backfill_cursors(&spec, &path, "raw").unwrap();
+        RestSourceExecutor::promote_backfill_cursors(&spec, &path, "raw", jan(31)).unwrap();
         let db = Connection::open(&path).unwrap();
         db.execute(
             "INSERT INTO raw._archway_rest_state VALUES ('items', '2026-01-01T00:00:00Z', 'seed', 0)",
@@ -318,7 +318,7 @@ async fn backfill_chunks_hold_their_cursor_until_promotion() {
     );
 
     assert_eq!(
-        RestSourceExecutor::promote_backfill_cursors(&spec, &path, "raw").unwrap(),
+        RestSourceExecutor::promote_backfill_cursors(&spec, &path, "raw", jan(31)).unwrap(),
         1
     );
     assert_eq!(
@@ -328,9 +328,58 @@ async fn backfill_chunks_hold_their_cursor_until_promotion() {
     assert_eq!(cursor(&path, "backfill:items"), None);
     // Promotion is idempotent and never moves a newer live cursor backwards.
     assert_eq!(
-        RestSourceExecutor::promote_backfill_cursors(&spec, &path, "raw").unwrap(),
+        RestSourceExecutor::promote_backfill_cursors(&spec, &path, "raw", jan(31)).unwrap(),
         0
     );
+}
+
+fn jan(day: u32) -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(2026, 1, day).unwrap()
+}
+
+#[tokio::test]
+async fn a_held_cursor_past_the_completed_coverage_is_never_promoted() {
+    let rows = json!([{"id": 1, "updated": "2026-01-04T08:00:00Z"}]);
+    let (base, _) = serve(BTreeMap::from([("items", rows)]), BTreeMap::new()).await;
+    let spec = source(&base, vec![stream("items", "since", "merge")]);
+    let (_temp, path) = database();
+    sync(&spec, &path, Some((4, 4))).await.unwrap();
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO raw._archway_rest_state VALUES ('items', '2026-01-01T00:00:00Z', 'seed', 0)",
+            [],
+        )
+        .unwrap();
+    }
+    // Coverage ends Jan 2 (exclusive bound Jan 3 00:00Z), Jan 3 included: both refuse.
+    for through in [jan(2), jan(3)] {
+        let err =
+            RestSourceExecutor::promote_backfill_cursors(&spec, &path, "raw", through).unwrap_err();
+        assert!(matches!(err, RestError::CoverageGap), "{err:?}");
+        assert!(
+            err.to_string().starts_with("backfill_coverage_gap"),
+            "{err}"
+        );
+    }
+    assert_eq!(
+        cursor(&path, "items").as_deref(),
+        Some("2026-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        cursor(&path, "backfill:items").as_deref(),
+        Some("2026-01-04T08:00:00Z")
+    );
+    // Once coverage reaches Jan 4, the held cursor lies inside it and is promoted.
+    assert_eq!(
+        RestSourceExecutor::promote_backfill_cursors(&spec, &path, "raw", jan(4)).unwrap(),
+        1
+    );
+    assert_eq!(
+        cursor(&path, "items").as_deref(),
+        Some("2026-01-04T08:00:00Z")
+    );
+    assert_eq!(cursor(&path, "backfill:items"), None);
 }
 
 #[tokio::test]
@@ -450,6 +499,8 @@ async fn an_independently_incremental_child_is_refused_before_any_request() {
         matches!(err, RestError::Invalid(reason) if reason.contains("child stream with its own incremental cursor")),
         "{err:?}"
     );
+    let preflight = RestSourceExecutor::validate_backfill_spec(&spec).unwrap_err();
+    assert_eq!(preflight.to_string(), err.to_string());
     assert!(log.lock().unwrap().is_empty());
     assert!(!path.exists(), "refused before the database is opened");
     // A regular sync of the same source is unaffected.

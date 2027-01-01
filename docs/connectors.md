@@ -110,7 +110,7 @@ A `rest_source` connector can set the manifest's `backfill` block (`enabled`, `s
 - A window that hits `max_pages`, `max_records`, or `max_parents` is split in half and retried. A one-day window that still truncates fails as `chunk_truncated`. Raise the stream's caps to finish it.
 - Chunks never move the live incremental cursor. Each chunk keeps its highest cursor in a held `backfill:<stream>` row. The cursor is promoted only when completed chunks cover every calendar day from `start_date` through the window end with no gap and no chunk left pending, running, or failed. If a shortened range leaves a completed chunk past a missing day, the run fails with `backfill_coverage_gap` and names the missing days. Widen the range to load them. The daemon finishes a promotion that was interrupted after the last chunk.
 
-A regular `sync` that hits a page, record, or parent cap is `incomplete`. It exits 1, skips transforms and publishing, and keeps `last_sync_ok_utc`. Pass `sync --allow-truncated` to accept the partial load as a preview. The daemon never sets it.
+A regular `sync` that hits a page, record, or parent cap is `incomplete`. It exits 1, skips transforms and publishing, and keeps `last_sync_ok_utc`. Pass `sync --allow-truncated` to accept the partial load as a preview: the run reports `ok` with a `truncated` warning, and downstream transforms and publishing then proceed on the partial data, replacing complete targets. The cursor still does not advance. The daemon never sets it.
 
 ## Configure a SQL snapshot
 

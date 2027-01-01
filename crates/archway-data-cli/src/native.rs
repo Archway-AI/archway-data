@@ -46,13 +46,31 @@ pub(crate) fn backfill_chunk(
     )
 }
 
-/// Once every backfill chunk of a `rest_source` completed, advance each stream's live
-/// cursor to the highest cursor the backfill loaded (never backwards). Individual chunks
-/// never move it, so an unfinished older chunk is never skipped by incremental syncs.
+/// Refuse a `rest_source` whose streams cannot be backfilled by date window. Reads only
+/// the spec file: no credentials, no raw database.
+pub(crate) fn validate_backfill_spec(connector: &ConnectorSpec) -> Result<(), String> {
+    let Some(NativeSpec::Rest(spec)) = NativeSpec::load(connector).map_err(|e| e.to_string())?
+    else {
+        return Err("only rest_source connectors support date-window backfill".into());
+    };
+    RestSourceExecutor::validate_backfill_spec(&spec).map_err(|e| e.to_string())
+}
+
+/// Whether a promotion error is the refusal to move a held cursor past completed coverage.
+pub(crate) fn is_coverage_gap(error: &str) -> bool {
+    error == archway_data_rest::RestError::CoverageGap.to_string()
+}
+
+/// Once completed chunks of a `rest_source` cover every day through `covered_through`
+/// without a gap, advance each stream's live cursor to the highest cursor the backfill
+/// loaded (never backwards). Individual chunks never move it, so an unfinished older chunk
+/// is never skipped by incremental syncs, and a held cursor past `covered_through` is
+/// refused rather than promoted.
 pub(crate) fn promote_backfill_cursors(
     manifest: &StoreManifest,
     connector: &ConnectorSpec,
     lock_timeout: Duration,
+    covered_through: NaiveDate,
 ) -> Result<usize, String> {
     let Some(NativeSpec::Rest(spec)) = NativeSpec::load(connector).map_err(|e| e.to_string())?
     else {
@@ -62,8 +80,13 @@ pub(crate) fn promote_backfill_cursors(
     refuse_symlink_components(&path).map_err(|_| "unsafe raw database path")?;
     let _lock = OperationLock::acquire_exclusive(&path, lock_timeout)
         .map_err(|_| "cannot lock raw DuckDB for writing")?;
-    RestSourceExecutor::promote_backfill_cursors(&spec, &path, &connector.dataset_name)
-        .map_err(|e| e.to_string())
+    RestSourceExecutor::promote_backfill_cursors(
+        &spec,
+        &path,
+        &connector.dataset_name,
+        covered_through,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Whether a `rest_source` raw database still holds backfill cursors awaiting promotion.

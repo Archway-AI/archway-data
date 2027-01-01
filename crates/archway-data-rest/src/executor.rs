@@ -565,7 +565,9 @@ impl RestSourceExecutor {
         let start = Instant::now();
         identifier(dataset_name)?;
         // Refuse an unsafe backfill before resolving credentials or sending any request.
-        selected_streams(spec, options.backfill_window)?;
+        if options.backfill_window.is_some() {
+            Self::validate_backfill_spec(spec)?;
+        }
         let source = ResolvedSource::new(spec, env, options)?;
         let spec = &source.spec;
         let mut session = Session::new(&source, options)?;
@@ -668,15 +670,33 @@ impl RestSourceExecutor {
 }
 
 impl RestSourceExecutor {
-    /// Call once every backfill chunk of the connector has completed. Each stream's live
-    /// cursor becomes `max(live, highest backfill cursor)` and the held backfill cursors are
-    /// cleared, in one transaction. Returns the number of streams whose cursor moved.
+    /// Refuse a spec whose streams cannot be backfilled by date window, without reading
+    /// credentials or touching any database: a non-idempotent write disposition, an opaque
+    /// string cursor, or a child stream with its own incremental cursor.
+    pub fn validate_backfill_spec(spec: &RestSourceSpec) -> Result<()> {
+        backfill_streams(spec).map(drop)
+    }
+
+    /// Call once completed backfill chunks cover every day up to `covered_through`
+    /// (inclusive, UTC) without a gap. Each stream's live cursor becomes
+    /// `max(live, highest backfill cursor)` and the held backfill cursors are cleared, in one
+    /// transaction. Returns the number of streams whose cursor moved.
+    ///
+    /// A held cursor at or after `covered_through + 1 day 00:00:00Z` came from a chunk the
+    /// ledger no longer counts (for example one that committed to DuckDB, then failed and
+    /// was pruned when the range shrank). Promoting it would skip the days in between, so
+    /// the call refuses with [`RestError::CoverageGap`] and changes nothing.
     pub fn promote_backfill_cursors(
         spec: &RestSourceSpec,
         db_path: &Path,
         dataset_name: &str,
+        covered_through: chrono::NaiveDate,
     ) -> Result<usize> {
         identifier(dataset_name)?;
+        let coverage = DateWindow {
+            start: covered_through,
+            end: covered_through,
+        };
         let mut db = loader::open(db_path, dataset_name)?;
         let tx = db.transaction()?;
         let state = state_table(&tx, dataset_name)?;
@@ -689,6 +709,10 @@ impl RestSourceExecutor {
             let Some(held) = loader::cursor(&tx, dataset_name, &key)? else {
                 continue;
             };
+            let (_, limit) = coverage.bounds(inc.cursor_format)?;
+            if inc.parse(&held)? >= inc.parse(&limit)? {
+                return Err(RestError::CoverageGap);
+            }
             let live = loader::cursor(&tx, dataset_name, &stream.name)?;
             let ahead = match &live {
                 Some(live) => inc.parse(&held)? > inc.parse(live)?,
@@ -803,6 +827,10 @@ fn selected_streams(
     if window.start > window.end {
         return Err(RestError::Invalid("backfill window start after end"));
     }
+    backfill_streams(spec)
+}
+
+fn backfill_streams(spec: &RestSourceSpec) -> Result<Vec<&RestStreamSpec>> {
     let mut included = HashSet::new();
     let mut selected = Vec::new();
     for stream in &spec.streams {

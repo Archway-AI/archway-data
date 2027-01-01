@@ -149,7 +149,8 @@ enum Command {
         /// Rebuild compiled-DAG transforms even when their inputs are provably unchanged.
         #[arg(long)]
         no_skip_unchanged: bool,
-        /// Accept a load cut short by max_pages, max_records or max_parents as a preview.
+        /// Accept a load cut short by max_pages, max_records or max_parents as a preview;
+        /// transforms and publishing then run on the partial data.
         /// Without it a truncated sync is `incomplete`: it exits 1 and skips transforms and
         /// publishing so partial data never replaces complete targets.
         #[arg(long)]
