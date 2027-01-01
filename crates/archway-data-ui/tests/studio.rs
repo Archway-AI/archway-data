@@ -231,6 +231,29 @@ fn studio_page_is_self_contained_and_hash_pinned() {
     }
     assert!(STUDIO_HTML.contains("addEventListener"));
     assert!(STUDIO_HTML.contains("href=\"/\""));
+    // Every studio GET (kpis, schema, savings) shares one helper that rejects
+    // non-2xx responses before parsing, so an HTTP error lands in `.catch`
+    // and never renders KPIs, presets, or an automatic preview query.
+    let fetch_guard = "if (!res.ok) { throw new Error(\"HTTP \" + res.status); }";
+    let (_, helper) = STUDIO_HTML.split_once("function getJson(path) {").unwrap();
+    let helper = helper.split_once("\n  }\n").unwrap().0;
+    let guard_at = helper.find(fetch_guard).expect("getJson checks res.ok");
+    assert!(
+        guard_at < helper.find("res.json()").unwrap(),
+        "res.ok before res.json()"
+    );
+    assert_eq!(
+        STUDIO_HTML.matches("fetch(").count(),
+        2,
+        "one GET helper, one POST"
+    );
+    for path in [
+        "/api/studio/kpis",
+        "/api/studio/schema",
+        "/api/studio/savings",
+    ] {
+        assert!(STUDIO_HTML.contains(&format!("getJson(\"{path}")), "{path}");
+    }
     // The page hard-codes no preset: every one comes from /api/studio/kpis.
     for banned in [
         "\"Daily net sales\"",

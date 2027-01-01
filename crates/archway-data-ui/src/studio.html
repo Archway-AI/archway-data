@@ -171,8 +171,9 @@ td.num{text-align:right}
   function ratio(v) { return num(v) === null ? "-" : v.toFixed(2) + "x"; }
   function badge(node, text, tone) { node.textContent = text; node.className = "badge" + (tone ? " " + tone : ""); }
   function getJson(path) {
-    return fetch(path, { credentials: "same-origin", cache: "no-store" }).then(function (r) {
-      return r.json().then(function (body) { return { ok: r.ok, status: r.status, body: body }; });
+    return fetch(path, { credentials: "same-origin", cache: "no-store" }).then(function (res) {
+      if (!res.ok) { throw new Error("HTTP " + res.status); }
+      return res.json().then(function (body) { return { ok: true, status: res.status, body: body }; });
     });
   }
 
@@ -302,11 +303,14 @@ td.num{text-align:right}
       var seq = ++marSeq;
       getJson("/api/studio/savings?mar=" + encodeURIComponent(String(mar))).then(function (res) {
         if (seq !== marSeq) { return; }
-        if (!res.ok) { $("savings").textContent = "-"; $("savings-detail").textContent = (res.body && res.body.error) || "Unavailable"; return; }
         var r = res.body;
         $("savings").textContent = usd0.format(r.savings.vs_fivetran_annual_usd);
         $("savings-detail").textContent = "Fivetran " + usd0.format(r.costs.fivetran.monthly_usd) + "/mo vs self-hosted " + usd0.format(r.costs.archway_self_hosted.monthly_usd) + "/mo";
-      }).catch(function () { $("savings-detail").textContent = "Savings request failed"; });
+      }).catch(function () {
+        if (seq !== marSeq) { return; }
+        $("savings").textContent = "-";
+        $("savings-detail").textContent = "Savings request failed";
+      });
     }, 120);
   }
 
