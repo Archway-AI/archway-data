@@ -553,9 +553,12 @@ fn fivetran_assessment_is_read_only_and_classifies_every_provider() {
     let shop = &connectors[0];
     assert_eq!(
         shop["tables"]["enabled"],
-        json!(["customer", "order", "order_line"])
+        json!(["shopify.customer", "shopify.order", "shopify.order_line"])
     );
-    assert_eq!(shop["tables"]["excluded"], json!(["abandoned_checkout"]));
+    assert_eq!(
+        shop["tables"]["excluded"],
+        json!(["shopify.abandoned_checkout"])
+    );
     assert_eq!(shop["tables"]["unnamed_enabled"], 1);
     assert_eq!(
         shop["fivetran_sync_modes"],
@@ -579,7 +582,10 @@ fn fivetran_assessment_is_read_only_and_classifies_every_provider() {
         stripe["schemas"],
         json!({"enabled": ["stripe"], "excluded": ["stripe_archive"]})
     );
-    assert_eq!(stripe["tables"]["excluded"], json!(["charge"]));
+    assert_eq!(
+        stripe["tables"]["excluded"],
+        json!(["stripe_archive.charge"])
+    );
     assert_eq!(connectors[2]["paused"], true);
     assert!(
         connectors[2]["deletion_semantics"]
@@ -732,12 +738,120 @@ data:
     // `order` in shop_b and shop_c are two tables; shop_a's is excluded by its schema.
     assert_eq!(report["summary"]["tables_enabled"], 2);
     assert_eq!(report["summary"]["tables_excluded"], 2);
-    assert_eq!(shop["tables"]["enabled"], json!(["order"]));
-    assert_eq!(shop["tables"]["excluded"], json!(["customer", "order"]));
+    // Listed names keep their schema, so the two enabled `order` tables stay distinct.
+    assert_eq!(
+        shop["tables"]["enabled"],
+        json!(["shop_b.order", "shop_c.order"])
+    );
+    assert_eq!(
+        shop["tables"]["excluded"],
+        json!(["shop_a.order", "shop_b.customer"])
+    );
     // History tables wait for the backfill: scd2 is not offered alongside chunked backfill.
     let history = shop["history_mode_recommendation"].as_str().unwrap();
     assert!(
         history.contains("after the backfill completes"),
         "{history}"
+    );
+}
+
+#[test]
+fn assessment_parses_capitalized_yaml_booleans() {
+    let yaml = r#"
+data:
+  items:
+    - service: stripe
+      paused: True
+      schemas:
+        billing:
+          enabled: TRUE
+          tables:
+            charge: {enabled: False}
+            invoice: {enabled: True}
+        legacy:
+          enabled: FALSE
+          tables:
+            charge: {enabled: true}
+"#;
+    let report = assess("export.yaml", yaml);
+    let stripe = &report["connectors"][0];
+    assert_eq!(stripe["paused"], true);
+    assert_eq!(stripe["tables"]["enabled"], json!(["billing.invoice"]));
+    assert_eq!(
+        stripe["tables"]["excluded"],
+        json!(["billing.charge", "legacy.charge"])
+    );
+    assert_eq!(stripe["schemas"]["excluded"], json!(["legacy"]));
+    assert_eq!(report["summary"]["tables_enabled"], 1);
+    assert_eq!(report["summary"]["tables_excluded"], 2);
+}
+
+#[test]
+fn history_and_probe_guidance_match_each_native_pack() {
+    let history = |service: &str| {
+        json!({"service": service, "schemas": {"main": {"tables": {
+            "events": {"sync_mode": "HISTORY"}}}}})
+    };
+    let services = [
+        "stripe",
+        "github",
+        "tiktok_ads",
+        "shopify",
+        "shopify_bulk",
+        "google_ads",
+        "ga4",
+        "postgres",
+        "klaviyo",
+    ];
+    let items: Vec<Value> = services.iter().map(|s| history(s)).collect();
+    let report = assess("export", &json!({"data": {"items": items}}).to_string());
+    let by_name = |name: &str| {
+        report["connectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    // SCD2 is recommended only for archway.rest-source/2 packs.
+    let stripe = by_name("stripe")["history_mode_recommendation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(stripe.contains("write_disposition \"scd2\""), "{stripe}");
+    assert!(stripe.contains("NULL history metadata"), "{stripe}");
+    for v1 in ["github", "tiktok_ads"] {
+        let text = by_name(v1)["history_mode_recommendation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(text.contains("archway.rest-source/1"), "{v1}: {text}");
+        assert!(
+            text.contains("archway.rest-source/2 before enabling scd2"),
+            "{v1}: {text}"
+        );
+        assert!(!text.contains("set write_disposition"), "{v1}: {text}");
+    }
+    // --require-readonly only where a strict probe can pass.
+    let strict = "connect --live-probe --require-readonly";
+    for name in ["stripe", "github", "postgres"] {
+        assert_eq!(by_name(name)["live_probe_recommendation"], strict, "{name}");
+    }
+    for name in ["shopify", "shopify_bulk", "google_ads", "ga4"] {
+        let probe = by_name(name)["live_probe_recommendation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            probe.starts_with("connect --live-probe (without --require-readonly"),
+            "{name}: {probe}"
+        );
+        assert!(probe.contains("read-only scopes"), "{name}: {probe}");
+    }
+    let steps = report["cutover_checklist"].to_string();
+    assert!(
+        !steps.contains("--require-readonly for every connector"),
+        "{steps}"
     );
 }

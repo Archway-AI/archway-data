@@ -602,7 +602,9 @@ fn install(input: &Path, root: &Path, dir: &Path, files: Vec<String>) -> Result<
 mod assess {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use archway_data_rest::project_pack;
+    use archway_data_rest::{
+        HttpMethod, ProjectPack, RestStreamSpec, SOURCE_SCHEMA_V2, project_pack,
+    };
     use serde_json::{Value, json};
 
     use super::{Args, Result, Source, classify, document, entries};
@@ -620,6 +622,7 @@ mod assess {
 
     #[derive(Default)]
     struct Tables {
+        /// `schema.table` (or `table` without a schema), so equal names never collapse.
         enabled: Vec<String>,
         excluded: Vec<String>,
         /// `(schema, table)` pairs; the same table name in two schemas is two tables.
@@ -634,20 +637,29 @@ mod assess {
 
     impl Tables {
         fn add(&mut self, schema: &str, name: &str, enabled: bool, mode: Option<&str>) {
-            match (identifier(name), enabled) {
-                (Some(n), true) => {
-                    let key = (schema.to_owned(), n.to_owned());
-                    if !self.enabled_pairs.insert(key) {
+            let qualified = match (schema, identifier(name)) {
+                (_, None) => None,
+                ("", Some(n)) => Some(n.to_owned()),
+                (schema, Some(n)) => identifier(schema).map(|s| format!("{s}.{n}")),
+            };
+            match (qualified, enabled) {
+                (Some(q), true) => {
+                    if !self
+                        .enabled_pairs
+                        .insert((schema.to_owned(), name.to_owned()))
+                    {
                         return;
                     }
-                    self.enabled.push(n.to_owned());
+                    self.enabled.push(q);
                 }
-                (Some(n), false) => {
-                    let key = (schema.to_owned(), n.to_owned());
-                    if !self.excluded_pairs.insert(key) {
+                (Some(q), false) => {
+                    if !self
+                        .excluded_pairs
+                        .insert((schema.to_owned(), name.to_owned()))
+                    {
                         return;
                     }
-                    self.excluded.push(n.to_owned());
+                    self.excluded.push(q);
                 }
                 (None, true) => self.unnamed_enabled += 1,
                 (None, false) => self.unnamed_excluded += 1,
@@ -753,12 +765,28 @@ mod assess {
         }
     }
 
+    /// The connector's built-in native pack, if it has one.
+    fn native_pack(source: Source) -> Option<ProjectPack> {
+        match source {
+            Source::Rest(provider) => project_pack(provider, "assess_probe").ok(),
+            _ => None,
+        }
+    }
+
+    const SCD2_INITIALIZATION: &str = "Switching an already-populated merge table to scd2 leaves its existing rows with NULL history metadata, so unchanged rows drop out of active-row views: backfill that metadata, or load scd2 streams into a fresh table (or re-sync) instead.";
+
     fn history(source: Source, tables: &Tables) -> String {
         let n = tables.modes.get("history").copied().unwrap_or(0);
+        let pack = native_pack(source);
         match (n, source) {
             (0, _) => "No Fivetran history-mode tables. Merge disposition matches.".to_owned(),
+            (_, Source::Rest(_)) if pack.is_some_and(|p| p.spec.schema == SOURCE_SCHEMA_V2) => {
+                format!(
+                    "{n} history-mode table(s): chunked backfill supports only merge and insert_only, so backfill first and set write_disposition \"scd2\" on the matching streams only after the backfill completes. Row versions start from that point. {SCD2_INITIALIZATION}"
+                )
+            }
             (_, Source::Rest(_)) => format!(
-                "{n} history-mode table(s): chunked backfill supports only merge and insert_only, so backfill first and set write_disposition \"scd2\" on the matching streams only after the backfill completes. Row versions start from that point."
+                "{n} history-mode table(s): this connector's native pack uses archway.rest-source/1, which rejects write_disposition \"scd2\". Port the source to archway.rest-source/2 before enabling scd2, snapshot the raw tables, or keep Fivetran for those tables. {SCD2_INITIALIZATION}"
             ),
             _ => format!(
                 "{n} history-mode table(s): this connector has no native SCD2 mode. Snapshot the raw tables or keep Fivetran for those tables."
@@ -766,24 +794,51 @@ mod assess {
         }
     }
 
+    /// How to run the live connectivity probe. `--require-readonly` refuses any source that
+    /// sends a non-GET request (GraphQL, bulk-export POSTs), so only GET-only REST sources
+    /// and SQL sources get it; the others must verify read-only scopes with the provider.
+    fn live_probe(source: Source) -> Value {
+        const STRICT: &str = "connect --live-probe --require-readonly";
+        const SCOPES: &str = "connect --live-probe (without --require-readonly, which refuses this source's POST/GraphQL requests before sending them), then confirm the credential has only read-only scopes in the provider's admin console";
+        match source {
+            Source::Sql(_) => json!(STRICT),
+            Source::Rest(_) => {
+                let get_only = native_pack(source).is_some_and(|p| {
+                    let effective = |s: &RestStreamSpec| {
+                        s.async_job
+                            .as_ref()
+                            .map_or(s.method, |job| job.submit_method)
+                    };
+                    p.spec
+                        .probe
+                        .as_ref()
+                        .is_none_or(|probe| probe.method == HttpMethod::Get)
+                        && p.spec
+                            .streams
+                            .iter()
+                            .all(|s| effective(s) == HttpMethod::Get)
+                });
+                json!(if get_only { STRICT } else { SCOPES })
+            }
+            Source::Package(_) => json!(
+                "connect --live-probe, then confirm the credential has only read-only scopes in the provider's admin console"
+            ),
+            Source::Stub => Value::Null,
+        }
+    }
+
     /// Chunked backfill windows root streams by their incremental cursor, so a provider whose
     /// built-in pack has no incremental root stream gets no recommendation.
-    fn has_incremental_root(provider: &str) -> bool {
-        project_pack(provider, "assess_probe").is_ok_and(|p| {
+    fn backfill(source: Source) -> Value {
+        let has_incremental_root = native_pack(source).is_some_and(|p| {
             p.spec
                 .streams
                 .iter()
                 .any(|s| s.parent_stream.is_none() && s.incremental.is_some())
-        })
-    }
-
-    fn backfill(source: Source) -> Value {
-        let Source::Rest(provider) = source else {
+        });
+        let (Source::Rest(provider), true) = (source, has_incremental_root) else {
             return Value::Null;
         };
-        if !has_incremental_root(provider) {
-            return Value::Null;
-        }
         let chunk_days = match provider {
             "shopify" | "stripe" | "klaviyo" | "recharge" => 14,
             _ => 30,
@@ -845,6 +900,7 @@ mod assess {
                 "fivetran_sync_modes": tables.modes,
                 "deletion_semantics": deletion_semantics(source),
                 "history_mode_recommendation": history(source, &tables),
+                "live_probe_recommendation": live_probe(source),
                 "recommended_backfill": backfill(source),
                 "recommended_backfill_note": if backfill(source).is_null() {
                     Value::Null
@@ -863,7 +919,7 @@ mod assess {
         };
         let checklist = [
             "Generate the project: archway-data migrate --from <platform> --input <export> --output-dir <dir>. Connectors start disabled.",
-            "Set credentials and enable each connector (generated connectors start disabled, and connect --live-probe skips disabled ones), then run doctor and connect --live-probe --require-readonly for every connector.",
+            "Set credentials and enable each connector (generated connectors start disabled, and connect --live-probe skips disabled ones), then run doctor and each connector's live_probe_recommendation: --require-readonly for GET-only REST and SQL sources, and for GraphQL or POST sources (shopify, shopify_bulk, google_ads, ga4) a plain --live-probe plus a read-only scope check in the provider's admin console.",
             "Add the recommended backfill block where one is given and run backfill until progress.completed equals progress.total. Providers without an incremental root stream get no chunked backfill.",
             "Dual-run for at least 7 days: keep the Fivetran connector active and schedule archway-data sync into a separate schema.",
             "Gate cutover on reconcile: exact decimal parity for revenue tables on 3 consecutive days, excluding _fivetran_deleted rows.",
@@ -952,6 +1008,9 @@ mod assess {
                 "  history: {}",
                 s(&c["history_mode_recommendation"])
             ));
+            if let Some(probe) = c["live_probe_recommendation"].as_str() {
+                out.push(format!("  live probe: {probe}"));
+            }
             if let Some(days) = c["recommended_backfill"]["chunk_days"].as_u64() {
                 out.push(format!("  backfill: newest_first, {days}-day chunks"));
             }
@@ -1114,8 +1173,8 @@ mod yaml {
         if !object && !text.starts_with('[') {
             let plain = scalar(text)?;
             return Ok(match (text, plain.as_str()) {
-                ("true", _) => Value::Bool(true),
-                ("false", _) => Value::Bool(false),
+                ("true" | "True" | "TRUE", _) => Value::Bool(true),
+                ("false" | "False" | "FALSE", _) => Value::Bool(false),
                 _ => Value::String(plain),
             });
         }

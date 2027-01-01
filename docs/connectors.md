@@ -100,9 +100,21 @@ archway-data connect --manifest store-manifest.json --connector shopify --live-p
 
 `doctor` runs locally. `connect --live-probe` contacts the provider, or runs a probe for a custom Python source. For native REST, `--require-readonly` accepts read-only evidence at the HTTP method level when the probe and all streams use GET. It refuses a POST probe before transmission, including an Admin GraphQL read. Check read scopes in your provider account for those queries. For native SQL, the probe checks database permissions.
 
+## Backfill a native REST source
+
+A `rest_source` connector can set the manifest's `backfill` block (`enabled`, `start_date`, optional `end_date`, `chunk_days`, `order`). `archway-data backfill` and the daemon then load the root streams that have an `incremental` cursor, with their child streams, one UTC date window at a time.
+
+- Windows are half-open: `[start 00:00:00Z, end + 1 day 00:00:00Z)`. The executor sends the upper bound where the API supports one and drops records outside the window.
+- The window filters only root streams. Each child stream loads the complete child history of every selected parent. A child stream with its own `incremental` spec is refused before any request, because a child updated outside its parent's window would be skipped.
+- Backfill accepts only `merge` and `insert_only` streams, so a retried or bisected chunk is idempotent. Opaque string cursors are refused.
+- A window that hits `max_pages`, `max_records`, or `max_parents` is split in half and retried. A one-day window that still truncates fails as `chunk_truncated`. Raise the stream's caps to finish it.
+- Chunks never move the live incremental cursor. Each chunk keeps its highest cursor in a held `backfill:<stream>` row. The cursor is promoted only when completed chunks cover every calendar day from `start_date` through the window end with no gap and no chunk left pending, running, or failed. If a shortened range leaves a completed chunk past a missing day, the run fails with `backfill_coverage_gap` and names the missing days. Widen the range to load them. The daemon finishes a promotion that was interrupted after the last chunk.
+
+A regular `sync` that hits a page, record, or parent cap is `incomplete`. It exits 1, skips transforms and publishing, and keeps `last_sync_ok_utc`. Pass `sync --allow-truncated` to accept the partial load as a preview. The daemon never sets it.
+
 ## Configure a SQL snapshot
 
-Use `sql_source` to read PostgreSQL, MySQL, or MariaDB without Python. In the [SQL source spec](sql-sources.md), set `dsn_env` to a credential variable name and list the tables to read. The CLI requires `require_readonly`. PostgreSQL uses `COPY` and MySQL streams rows over its native protocol. Scheduled sync runs snapshots. Use source cursors for incremental loads where the spec supports them. Native sources do not accept the manifest's chunked backfill settings.
+Use `sql_source` to read PostgreSQL, MySQL, or MariaDB without Python. In the [SQL source spec](sql-sources.md), set `dsn_env` to a credential variable name and list the tables to read. The CLI requires `require_readonly`. PostgreSQL uses `COPY` and MySQL streams rows over its native protocol. Scheduled sync runs snapshots. Use source cursors for incremental loads where the spec supports them. `sql_source` does not accept the manifest's chunked backfill settings. Native `rest_source` connectors do, as described in [Backfill a native REST source](#backfill-a-native-rest-source).
 
 This connector loads a snapshot and publishes its `orders` table to local Parquet files.
 

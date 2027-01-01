@@ -21,8 +21,8 @@ use archway_data_core::{
 };
 use archway_data_engine::refresh_store_views;
 use archway_data_ledger::{
-    MetadataUpdate, RunRecord, SchemaDriftOutcome, SyncLedger, SyncResult, detect_first_run,
-    plan_backfill_chunks,
+    BackfillCoverage, MetadataUpdate, RunRecord, SchemaDriftOutcome, SyncLedger, SyncResult,
+    detect_first_run, plan_backfill_chunks,
 };
 use archway_data_manifest::{
     ConnectorKind, ConnectorSpec, InvocationParams, SchemaDriftPolicy, StoreManifest,
@@ -1173,12 +1173,21 @@ impl<'a> Orchestrator<'a> {
                     break;
                 }
             }
-            // The live cursor moves only once the whole planned range is loaded.
-            let progress = self
+            // The live cursor moves only once completed chunks cover every day of the
+            // planned range, with no gap a held cursor could jump over.
+            let coverage = self
                 .ledger
-                .backfill_progress(&connector.name, Some("primary"))
+                .backfill_coverage(&connector.name, "primary", start_date, end_d)
                 .map_err(ledger_err)?;
-            if failed == 0 && progress.total > 0 && progress.completed == progress.total {
+            if let (0, BackfillCoverage::Gap { from, to }) = (failed, coverage) {
+                failed += 1;
+                last_error = Some(format!(
+                    "backfill_coverage_gap: no completed chunk covers {from}..{to}, so the held \
+                     cursor is not promoted; widen backfill start_date/end_date to include \
+                     these days"
+                ));
+            }
+            if failed == 0 && matches!(coverage, BackfillCoverage::Complete { .. }) {
                 lease.check()?;
                 if let Err(e) = crate::native::promote_backfill_cursors(
                     self.manifest,
@@ -1749,7 +1758,8 @@ impl<'a> Orchestrator<'a> {
     }
 
     /// Connectors the daemon should advance after live syncs: backfill enabled and not
-    /// complete (never seeded, or chunks outstanding), and not currently due for a sync.
+    /// complete (never seeded, chunks outstanding, or a `rest_source` whose held backfill
+    /// cursors were never promoted), and not currently due for a sync.
     pub fn backfill_candidates(&self) -> Result<Vec<String>, CliError> {
         let now = Utc::now();
         let mut out = Vec::new();
@@ -1757,12 +1767,24 @@ impl<'a> Orchestrator<'a> {
             if !c.backfill.enabled || c.backfill.start_date.is_none() {
                 continue;
             }
+            if self.ledger.is_due(&c.name, now).map_err(ledger_err)? {
+                continue;
+            }
             let p = self
                 .ledger
                 .backfill_progress(&c.name, None)
                 .map_err(ledger_err)?;
-            let incomplete = p.total == 0 || p.completed < p.total;
-            if incomplete && !self.ledger.is_due(&c.name, now).map_err(ledger_err)? {
+            let incomplete = p.total == 0
+                || p.completed < p.total
+                || (c.kind == ConnectorKind::RestSource
+                    && crate::native::has_held_backfill_cursors(
+                        self.manifest,
+                        c,
+                        DB_WRITE_LOCK_TIMEOUT,
+                    )
+                    // Unreadable state: let the backfill run itself report the error.
+                    .unwrap_or(true));
+            if incomplete {
                 out.push(c.name.clone());
             }
         }

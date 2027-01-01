@@ -380,3 +380,79 @@ async fn a_fresh_generated_pack_backfills_without_compat_views_over_missing_tabl
         .unwrap();
     assert!(receipt.compat_views_applied > 0);
 }
+
+fn lines(incremental: bool) -> Value {
+    let mut child = json!({
+        "name": "lines", "path": "lines_{item_id}", "primary_key": ["id"],
+        "write_disposition": "merge",
+        "parent_stream": {"stream": "items", "parent_key": "id", "placeholder": "item_id",
+                          "inject_field": "item_id"}
+    });
+    if incremental {
+        child["incremental"] =
+            json!({"cursor_field": "updated", "cursor_param": "since", "cursor_format": "iso8601"});
+    }
+    child
+}
+
+#[tokio::test]
+async fn a_windowed_parent_loads_its_children_complete_history() {
+    // The parent changed on Jan 2; one of its children last changed on Jan 1.
+    let (base, log) = serve(
+        BTreeMap::from([
+            (
+                "items",
+                json!([{"id": 1, "updated": "2026-01-02T09:00:00Z"}]),
+            ),
+            (
+                "lines_1",
+                json!([
+                    {"id": 10, "updated": "2026-01-01T09:00:00Z"},
+                    {"id": 11, "updated": "2026-01-02T09:00:00Z"},
+                    {"id": 12, "updated": "2026-01-03T09:00:00Z"},
+                ]),
+            ),
+        ]),
+        BTreeMap::new(),
+    )
+    .await;
+    let spec = source(&base, vec![stream("items", "since", "merge"), lines(false)]);
+    let (_temp, path) = database();
+
+    // Jan 1 excludes the parent, so none of its children are requested then.
+    sync(&spec, &path, Some((1, 1))).await.unwrap();
+    assert!(log.lock().unwrap().iter().all(|r| r.0 == "items"));
+    sync(&spec, &path, Some((2, 2))).await.unwrap();
+    assert_eq!(ids(&path, "items"), [1]);
+    // The Jan 2 window applies only to the parent: every child row is kept.
+    assert_eq!(ids(&path, "lines"), [10, 11, 12]);
+    let child_queries: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.0 == "lines_1")
+        .map(|r| r.1.clone())
+        .collect();
+    assert_eq!(
+        child_queries,
+        [""],
+        "children are requested without a window"
+    );
+}
+
+#[tokio::test]
+async fn an_independently_incremental_child_is_refused_before_any_request() {
+    let (base, log) = serve(BTreeMap::new(), BTreeMap::new()).await;
+    let spec = source(&base, vec![stream("items", "since", "merge"), lines(true)]);
+    let (_temp, path) = database();
+    let err = sync(&spec, &path, Some((1, 2))).await.unwrap_err();
+    assert!(
+        matches!(err, RestError::Invalid(reason) if reason.contains("child stream with its own incremental cursor")),
+        "{err:?}"
+    );
+    assert!(log.lock().unwrap().is_empty());
+    assert!(!path.exists(), "refused before the database is opened");
+    // A regular sync of the same source is unaffected.
+    sync(&spec, &path, None).await.unwrap();
+    assert_eq!(log.lock().unwrap().len(), 1);
+}

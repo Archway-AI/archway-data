@@ -226,6 +226,18 @@ pub struct BackfillProgress {
     pub running: i64,
 }
 
+/// How completely a connector's finished backfill chunks cover its planned range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackfillCoverage {
+    /// Completed chunks form one gap-free interval `[start, end]` covering the range.
+    Complete { start: NaiveDate, end: NaiveDate },
+    /// `chunks` are still `pending`, `running` or `failed`.
+    Outstanding { chunks: i64 },
+    /// No completed chunk covers the inclusive days `from..=to`, yet nothing is queued
+    /// for them (for example after the configured range shrank around a finished chunk).
+    Gap { from: NaiveDate, to: NaiveDate },
+}
+
 /// One `sync_runs` row.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SyncRun {
@@ -960,6 +972,8 @@ impl SyncLedger {
     ///
     /// Sub-chunks created by [`Self::split_backfill_chunk`] survive reseeding while their
     /// `split` ancestor still lies inside a planned chunk, and inherit its `order_index`.
+    /// A planned chunk that is not already a row only queues the days no `completed`,
+    /// `running` or surviving split chunk covers, so replanning never reloads a day.
     pub fn seed_backfill_chunks(
         &self,
         connector_name: &str,
@@ -979,7 +993,7 @@ impl SyncLedger {
             let existing: Vec<(i64, String, String, String)> = {
                 let mut stmt = con.prepare(
                     "SELECT id, chunk_start, chunk_end, status FROM backfill_chunks \
-                     WHERE connector_name = ? AND phase = ? AND status IN ('pending', 'failed', 'split')",
+                     WHERE connector_name = ? AND phase = ?",
                 )?;
                 stmt.query_map(params![connector_name, phase], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -997,21 +1011,39 @@ impl SyncLedger {
                     con.execute("DELETE FROM backfill_chunks WHERE id = ?", params![id])?;
                 }
             }
+            // Days already loaded, being loaded, or queued under a surviving split.
+            let mut covered = splits.clone();
+            let mut rows = HashSet::new();
             for (id, cs, ce, status) in existing {
-                if status == "split" || desired.contains(&(cs.clone(), ce.clone())) {
+                if status == "split" {
+                    if splits.contains(&(cs.clone(), ce.clone())) {
+                        rows.insert((cs, ce));
+                    }
                     continue;
                 }
-                if !splits.iter().any(|p| within(p, &cs, &ce)) {
+                let keep = matches!(status.as_str(), "completed" | "running")
+                    || desired.contains(&(cs.clone(), ce.clone()))
+                    || splits.iter().any(|p| within(p, &cs, &ce));
+                if !keep {
                     con.execute("DELETE FROM backfill_chunks WHERE id = ?", params![id])?;
+                    continue;
                 }
+                if status != "pending" && status != "failed" {
+                    covered.push((cs.clone(), ce.clone()));
+                }
+                rows.insert((cs, ce));
             }
             for (idx, (s, e)) in planned.iter().enumerate() {
-                // Split sub-chunks already cover their tombstone's range. A larger planned
-                // window around them only adds the days outside every tombstone, so the
-                // same range is never queued twice.
-                let pieces = uncovered((s, e), splits.iter().filter(|p| {
-                    within(&(s.clone(), e.clone()), &p.0, &p.1) && (&p.0, &p.1) != (s, e)
-                }))?;
+                let pieces = if rows.contains(&(s.clone(), e.clone())) {
+                    vec![(s.clone(), e.clone())]
+                } else {
+                    uncovered(
+                        (s, e),
+                        covered
+                            .iter()
+                            .filter(|c| c.0.as_str() <= e.as_str() && s.as_str() <= c.1.as_str()),
+                    )?
+                };
                 for (ps, pe) in &pieces {
                     con.execute(
                         "
@@ -1025,13 +1057,11 @@ impl SyncLedger {
                         params![connector_name, phase, ps, pe, idx as i64, now],
                     )?;
                 }
-                if splits.iter().any(|p| within(&(s.clone(), e.clone()), &p.0, &p.1)) {
-                    con.execute(
-                        "UPDATE backfill_chunks SET order_index = ? \
-                         WHERE connector_name = ? AND phase = ? AND chunk_start >= ? AND chunk_end <= ?",
-                        params![idx as i64, connector_name, phase, s, e],
-                    )?;
-                }
+                con.execute(
+                    "UPDATE backfill_chunks SET order_index = ? \
+                     WHERE connector_name = ? AND phase = ? AND chunk_start >= ? AND chunk_end <= ?",
+                    params![idx as i64, connector_name, phase, s, e],
+                )?;
             }
             Ok(())
         })
@@ -1300,6 +1330,77 @@ impl SyncLedger {
             }
         }
         Ok(progress)
+    }
+
+    /// Whether the connector's `completed` chunks of `phase` form one gap-free run of
+    /// calendar days that covers `[start, end]`, with no `pending`, `running` or `failed`
+    /// chunk left. Cursor promotion must wait for [`BackfillCoverage::Complete`]: a held
+    /// cursor from a chunk past a missing day would let incremental syncs skip that day.
+    pub fn backfill_coverage(
+        &self,
+        connector_name: &str,
+        phase: &str,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<BackfillCoverage, LedgerError> {
+        let rows: Vec<(String, String, String)> = self
+            .read(|con| {
+                let mut stmt = con.prepare(
+                    "SELECT chunk_start, chunk_end, status FROM backfill_chunks \
+                     WHERE connector_name = ? AND phase = ? AND status != 'split'",
+                )?;
+                let rows = stmt
+                    .query_map(params![connector_name, phase], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
+                    .collect::<Result<_, _>>()?;
+                Ok(rows)
+            })?
+            .unwrap_or_default();
+        let outstanding = rows.iter().filter(|r| r.2 != "completed").count();
+        if outstanding > 0 {
+            return Ok(BackfillCoverage::Outstanding {
+                chunks: outstanding as i64,
+            });
+        }
+        let date = |s: &str| {
+            NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .map_err(|_| LedgerError::Integrity(format!("invalid chunk date {s:?}")))
+        };
+        let mut done = rows
+            .iter()
+            .map(|(a, b, _)| Ok((date(a)?, date(b)?)))
+            .collect::<Result<Vec<_>, LedgerError>>()?;
+        done.sort();
+        let Some(&(lo, mut hi)) = done.first() else {
+            return Ok(BackfillCoverage::Gap {
+                from: start,
+                to: end,
+            });
+        };
+        for &(a, b) in &done[1..] {
+            let next = hi.succ_opt().unwrap_or(hi);
+            if a > next {
+                return Ok(BackfillCoverage::Gap {
+                    from: next,
+                    to: a.pred_opt().unwrap_or(a),
+                });
+            }
+            hi = hi.max(b);
+        }
+        if lo > start {
+            return Ok(BackfillCoverage::Gap {
+                from: start,
+                to: lo.pred_opt().unwrap_or(lo),
+            });
+        }
+        if hi < end {
+            return Ok(BackfillCoverage::Gap {
+                from: hi.succ_opt().unwrap_or(hi),
+                to: end,
+            });
+        }
+        Ok(BackfillCoverage::Complete { start: lo, end: hi })
     }
 
     /// One connector's state, if recorded.

@@ -564,6 +564,8 @@ impl RestSourceExecutor {
     ) -> Result<RestSyncReceipt> {
         let start = Instant::now();
         identifier(dataset_name)?;
+        // Refuse an unsafe backfill before resolving credentials or sending any request.
+        selected_streams(spec, options.backfill_window)?;
         let source = ResolvedSource::new(spec, env, options)?;
         let spec = &source.spec;
         let mut session = Session::new(&source, options)?;
@@ -706,6 +708,42 @@ impl RestSourceExecutor {
         db.close().map_err(|_| RestError::Database)?;
         Ok(promoted)
     }
+
+    /// Whether a backfill left held `backfill:<stream>` cursors that were never promoted,
+    /// for example when the process stopped between the last chunk and promotion. Opens
+    /// the database read-only; a missing database or state table holds nothing.
+    pub fn has_held_backfill_cursors(db_path: &Path, dataset_name: &str) -> Result<bool> {
+        identifier(dataset_name)?;
+        if !db_path.is_file() {
+            return Ok(false);
+        }
+        let config = duckdb::Config::default()
+            .access_mode(duckdb::AccessMode::ReadOnly)?
+            .threads(1)?
+            .enable_external_access(false)?
+            .with("allow_persistent_secrets", "false")?
+            .with("autoinstall_known_extensions", "false")?
+            .with("autoload_known_extensions", "false")?;
+        let db = duckdb::Connection::open_with_flags(db_path, config)?;
+        let exists: i64 = db.query_row(
+            "SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() \
+             AND schema_name = ? AND table_name = '_archway_rest_state'",
+            [dataset_name],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            return Ok(false);
+        }
+        let held: i64 = db.query_row(
+            &format!(
+                "SELECT count(*) FROM {} WHERE starts_with(stream_name, ?)",
+                state_table(&db, dataset_name)?
+            ),
+            [BACKFILL_STATE_PREFIX],
+            |r| r.get(0),
+        )?;
+        Ok(held > 0)
+    }
 }
 
 fn state_table(db: &duckdb::Connection, dataset: &str) -> Result<String> {
@@ -751,8 +789,10 @@ fn upsert_cursor(db: &duckdb::Connection, state: &str, stream: &str, cursor: &st
 }
 
 /// Every stream for a regular sync. A backfill window loads root incremental streams and
-/// the child streams that fan out from them. Only `merge` and `insert_only` streams are
-/// idempotent when a chunk is retried or bisected, so any other disposition is refused.
+/// the child streams that fan out from them. The window filters only roots: each child
+/// loads its parent's complete history, so a child with its own incremental cursor is
+/// refused. Only `merge` and `insert_only` streams are idempotent when a chunk is retried
+/// or bisected, so any other disposition is refused.
 fn selected_streams(
     spec: &RestSourceSpec,
     window: Option<DateWindow>,
@@ -772,6 +812,11 @@ fn selected_streams(
         };
         if !keep {
             continue;
+        }
+        if stream.parent_stream.is_some() && stream.incremental.is_some() {
+            return Err(RestError::Invalid(
+                "backfill windows cannot load a child stream with its own incremental cursor: a child updated outside its parent's window would be skipped, so remove the child's incremental spec to load every selected parent's full child history",
+            ));
         }
         if !matches!(
             stream.write_disposition,

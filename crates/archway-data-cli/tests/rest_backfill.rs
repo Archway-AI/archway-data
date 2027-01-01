@@ -619,3 +619,156 @@ fn a_crash_between_the_duckdb_commit_and_the_ledger_update_converges() {
     cli(&clean_root, &backfill, 0);
     assert_eq!(dump(&root), dump(&clean_root));
 }
+
+fn set_backfill(root: &Path, backfill: Value) {
+    let mut doc: Value = serde_json::from_slice(&fs::read(root.join(MANIFEST)).unwrap()).unwrap();
+    doc["connectors"][0]["backfill"] = backfill;
+    fs::write(root.join(MANIFEST), doc.to_string()).unwrap();
+}
+
+#[test]
+fn a_shortened_range_never_promotes_a_cursor_across_a_missing_day() {
+    let noon = |day: i64| EPOCH_START + day * 86_400 + 43_200;
+    // One order at noon on each of Jan 2, 3 and 4 2024.
+    let shop = Arc::new(Shop::at((1..4).map(noon)));
+    let url = shop.serve();
+    let range = |end: &str| {
+        json!({"enabled": true, "start_date": "2024-01-02", "end_date": end,
+               "chunk_days": 1, "order": "newest_first"})
+    };
+    let (_tmp, root) = project(&url, 250, 10, range("2024-01-04"));
+    seed_live_cursor(&root, "2024-01-01T00:00:00Z");
+    let backfill = ["backfill", "--manifest", MANIFEST];
+
+    // Jan 4 completes first.
+    let first = cli(&root, &[&backfill[..], &["--max-chunks", "1"]].concat(), 0);
+    assert_eq!(first["connectors"][0]["chunks_completed_this_run"], 1);
+    assert_eq!(cursor(&root, "backfill:orders"), Some(iso(noon(3))));
+
+    // The end date shrinks to Jan 2, dropping pending Jan 3 but keeping completed Jan 4.
+    set_backfill(&root, range("2024-01-02"));
+    let shortened = cli(&root, &backfill, 1);
+    let row = &shortened["connectors"][0];
+    assert_eq!(row["status"], "failed", "{row}");
+    assert_eq!(row["chunks_completed_this_run"], 1);
+    assert_eq!(row["progress"]["completed"], 2);
+    assert_eq!(row["progress"]["total"], 2);
+    let error = row["error"].as_str().unwrap();
+    assert!(
+        error
+            .starts_with("backfill_coverage_gap: no completed chunk covers 2024-01-03..2024-01-03"),
+        "{error}"
+    );
+    // Jan 4's cursor is never promoted over the unloaded Jan 3.
+    assert_eq!(
+        cursor(&root, "orders").as_deref(),
+        Some("2024-01-01T00:00:00Z")
+    );
+    assert_eq!(cursor(&root, "backfill:orders"), Some(iso(noon(3))));
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        2
+    );
+
+    // Restoring the range loads only Jan 3, then promotes.
+    shop.take_requests();
+    set_backfill(&root, range("2024-01-04"));
+    let restored = cli(&root, &backfill, 0);
+    assert_eq!(restored["connectors"][0]["chunks_completed_this_run"], 1);
+    assert_eq!(
+        order_windows(&shop.take_requests()),
+        [("2024-01-03T00:00:00Z".into(), "2024-01-04T00:00:00Z".into())]
+    );
+    assert_eq!(cursor(&root, "orders"), Some(iso(noon(3))));
+    assert_eq!(cursor(&root, "backfill:orders"), None);
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        3
+    );
+}
+
+#[test]
+fn the_daemon_finishes_an_interrupted_cursor_promotion() {
+    let noon = |day: i64| EPOCH_START + day * 86_400 + 43_200;
+    let shop = Arc::new(Shop::at((0..5).map(noon)));
+    let url = shop.serve();
+    let backfill = json!({"enabled": true, "start_date": "2024-01-01", "end_date": "2024-01-05",
+                          "chunk_days": 1, "order": "oldest_first"});
+    let (_tmp, root) = project(&url, 250, 10, backfill);
+    seed_live_cursor(&root, "2024-01-01T00:00:00Z");
+    let done = cli(&root, &["backfill", "--manifest", MANIFEST], 0);
+    assert_eq!(done["connectors"][0]["progress"]["completed"], 5);
+    assert_eq!(cursor(&root, "orders"), Some(iso(noon(4))));
+
+    // The process stopped after the last chunk but before promotion: every chunk is
+    // completed, the live cursor is still old, and the held cursor remains.
+    let conn = db(&root);
+    conn.execute_batch(&format!(
+        "UPDATE src_shop._archway_rest_state SET cursor_value = '2024-01-01T00:00:00Z' \
+         WHERE stream_name = 'orders';
+         INSERT INTO src_shop._archway_rest_state VALUES ('backfill:orders', '{}', 'seed', 0)",
+        iso(noon(4))
+    ))
+    .unwrap();
+    drop(conn);
+    // Keep the connector off the live-sync schedule so only the backfill path can act.
+    let ledger = rusqlite::Connection::open(
+        root.join("state")
+            .join(archway_data_ledger::LEDGER_FILENAME),
+    )
+    .unwrap();
+    ledger
+        .execute(
+            "UPDATE connector_state SET next_due_utc = '2999-01-01T00:00:00+00:00'",
+            [],
+        )
+        .unwrap();
+    drop(ledger);
+    shop.take_requests();
+
+    let daemon = cli(
+        &root,
+        &[
+            "daemon",
+            "--manifest",
+            MANIFEST,
+            "--max-ticks",
+            "1",
+            "--poll-interval",
+            "0",
+        ],
+        0,
+    );
+    let runs = daemon["runs"].as_array().unwrap();
+    assert!(
+        runs.iter()
+            .any(|r| r["mode"] == "backfill" && r["connectors_ok"] == 1),
+        "{daemon}"
+    );
+    assert!(shop.take_requests().is_empty(), "promotion reloads nothing");
+    assert_eq!(cursor(&root, "orders"), Some(iso(noon(4))));
+    assert_eq!(cursor(&root, "backfill:orders"), None);
+
+    // With nothing held, the daemon no longer selects the finished connector.
+    let idle = cli(
+        &root,
+        &[
+            "daemon",
+            "--manifest",
+            MANIFEST,
+            "--max-ticks",
+            "1",
+            "--poll-interval",
+            "0",
+        ],
+        0,
+    );
+    assert!(
+        idle["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["mode"] != "backfill"),
+        "{idle}"
+    );
+}

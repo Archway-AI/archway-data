@@ -66,6 +66,20 @@ pub(crate) fn promote_backfill_cursors(
         .map_err(|e| e.to_string())
 }
 
+/// Whether a `rest_source` raw database still holds backfill cursors awaiting promotion.
+pub(crate) fn has_held_backfill_cursors(
+    manifest: &StoreManifest,
+    connector: &ConnectorSpec,
+    lock_timeout: Duration,
+) -> Result<bool, String> {
+    let path = connector_db_path(manifest, connector).map_err(|e| e.to_string())?;
+    refuse_symlink_components(&path).map_err(|_| "unsafe raw database path")?;
+    let _lock = OperationLock::acquire_shared_readonly(&path, lock_timeout)
+        .map_err(|_| "cannot lock raw DuckDB for reading")?;
+    RestSourceExecutor::has_held_backfill_cursors(&path, &connector.dataset_name)
+        .map_err(|e| e.to_string())
+}
+
 fn load(
     manifest: &StoreManifest,
     connector: &ConnectorSpec,
