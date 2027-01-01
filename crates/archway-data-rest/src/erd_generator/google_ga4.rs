@@ -182,12 +182,16 @@ impl RestStreamSpec {
 }
 
 // The loader deletes by UTC date while Google reports by the account or property's local
-// date, which runs from one day behind UTC (UTC-12) to one day ahead (UTC+14). A deleted
-// day must always lie inside the requested range, or it is lost until a full resync.
+// date, which runs from one day behind UTC (UTC-12) to one day ahead (UTC+14).
 //
-// GAQL `LAST_30_DAYS` and GA4 `30daysAgo`..`yesterday` cover local days -30..-1. Ahead of
-// UTC that starts at UTC day -29, so 29 is the widest safe lookback. At or west of UTC the
-// local day -30 is merged, not replaced.
+// Lower bound (guaranteed): GAQL `LAST_30_DAYS` and GA4 `30daysAgo`..`yesterday` cover local
+// days -30..-1. Ahead of UTC that starts at UTC day -29, so a 29-day cutoff never deletes an
+// older historical day that was not requested, in any time zone. At or west of UTC the local
+// day -30 is merged, not replaced.
+//
+// Upper bound (not bounded yet): the delete is `date >= cutoff` with no end date, so rows
+// dated on the local today or later, which the request excludes, are deleted too. They come
+// back once a later request covers them. An account-time-zone upper limit is not wired.
 const LOOKBACK_DAYS: u32 = 29;
 const ADS_DATE_RANGE: &str = "LAST_30_DAYS";
 const GA4_START_DATE: &str = "30daysAgo";

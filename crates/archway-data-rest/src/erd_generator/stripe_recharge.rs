@@ -229,6 +229,8 @@ pub(super) fn stripe() -> ErdBlueprint {
                 col("failure_code", Varchar),
                 col("failure_message", Varchar),
                 col("description", Varchar),
+                // fivetran/stripe filters on the boolean `livemode` of charges.
+                col("livemode", Boolean),
                 ("created", "created_at", Timestamptz),
                 col("metadata", Json),
             ],
@@ -241,7 +243,7 @@ pub(super) fn stripe() -> ErdBlueprint {
         json!([{"id":"ch_demo","customer":"cus_demo","payment_intent":"pi_demo","balance_transaction":"txn_demo",
                "invoice":"in_demo","amount":900,"amount_refunded":100,"currency":"usd","status":"succeeded",
                "paid":true,"captured":true,"refunded":false,"failure_code":null,"failure_message":null,
-               "description":"Subscription","created":1735776000,"metadata":{}}]),
+               "description":"Subscription","livemode":true,"created":1735776000,"metadata":{}}]),
     );
     let refunds = stripe_created(
         "refunds",
@@ -430,6 +432,7 @@ pub(super) fn stripe() -> ErdBlueprint {
                 col("canceled_at", Timestamptz),
                 col("trial_start", Timestamptz),
                 col("trial_end", Timestamptz),
+                col("livemode", Boolean),
                 ("created", "created_at", Timestamptz),
                 col("metadata", Json),
             ],
@@ -440,7 +443,7 @@ pub(super) fn stripe() -> ErdBlueprint {
                "collection_method":"charge_automatically","cancel_at_period_end":false,
                "current_period_start":1735776000,"current_period_end":1738454400,
                "start_date":1735776000,"ended_at":null,"canceled_at":null,"trial_start":null,
-               "trial_end":null,"created":1735776000,"metadata":{}}]),
+               "trial_end":null,"livemode":true,"created":1735776000,"metadata":{}}]),
     )
     .query(&[("status", "all"), ("limit", "100")]);
     let mut subscription_items = stripe_list(

@@ -469,7 +469,8 @@ pub use compat_views::{
 };
 pub use matrix::{
     COMPATIBILITY_MATRIX_SCHEMA, ColumnCompatibility, CompatibilityMatrix, PackCompatibility,
-    TableCompatibility, compatibility_matrix, pack_compatibility,
+    TableCompatibility, ViewColumnCompatibility, compatibility_matrix, pack_compatibility,
+    pack_table_mapping,
 };
 
 impl GeneratedPack {
@@ -513,66 +514,11 @@ pub fn write_erd_pack(provider: &str, out_dir: &Path, force: bool) -> Result<Gen
 /// Replay the exported source through Studio. Run a private Tokio runtime even
 /// when called by an application that already has a runtime on the caller thread.
 pub fn verify_erd_pack_offline(pack: &GeneratedPack) -> Result<ErdVerificationReport> {
-    // GeneratedPack is mutable. Never execute arbitrary SQL or write unvalidated paths.
-    if pack.compat_views_sql
-        != compile_views(
-            &pack.spec,
-            &pack.erd_audit,
-            &pack.fixtures,
-            &pack.compat_view_options,
-        )?
-    {
-        return Err(Invalid("compatibility SQL differs from contract"));
-    }
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
-    write_generated_pack(pack, &root, false)?;
-    // Source and view schema names cannot use the reserved prefix.
-    let path = root.join("_archway_offline.duckdb");
-    let offline = std::thread::scope(|scope| {
-        scope
-            .spawn(|| -> Result<_> {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?
-                    .block_on(studio::test_rest_source_offline_at(
-                        &root.join("source.rest.json"),
-                        &root.join("fixtures"),
-                        &path,
-                        &pack.compat_view_options.source_schema,
-                    ))
-            })
-            .join()
-            .map_err(|_| RestError::Database)?
-    })?;
-    if !offline.passed
-        || offline
-            .first_sync
-            .streams
-            .iter()
-            .any(|s| s.truncated || s.rows_loaded == 0)
-        || offline
-            .second_sync
-            .streams
-            .iter()
-            .zip(&pack.spec.streams)
-            .any(|(receipt, stream)| {
-                receipt.truncated
-                    || match stream.write_disposition {
-                        WriteDisposition::Scd2 => receipt.rows_loaded != 0,
-                        _ => receipt.rows_loaded == 0,
-                    }
-            })
-    {
-        return Err(RestError::Response("ERD replay failed"));
-    }
+    let (path, offline) = materialize_erd_pack_offline(pack, &root)?;
     let dataset = &pack.compat_view_options.source_schema;
     let db = loader::open(&path, dataset)?;
-    if pack.compat_view_options.dialect == SqlDialect::DuckDb
-        && pack.compat_view_options.catalog.is_none()
-    {
-        db.execute_batch(&pack.compat_views_sql)?;
-    }
     let view_schema = &pack.compat_view_options.view_schema;
     let mut table_rows = BTreeMap::new();
     let mut view_rows = BTreeMap::new();
@@ -622,6 +568,74 @@ pub fn verify_erd_pack_offline(pack: &GeneratedPack) -> Result<ErdVerificationRe
     })
 }
 
+/// Replay the pack's fixtures into `_archway_offline.duckdb` inside the empty private
+/// directory `root`, create its DuckDB compatibility views, and return the database path.
+/// The canonical tables and views then carry the exact types a first sync produces.
+pub fn materialize_erd_pack_offline(
+    pack: &GeneratedPack,
+    root: &Path,
+) -> Result<(std::path::PathBuf, OfflineTestReport)> {
+    // GeneratedPack is mutable. Never execute arbitrary SQL or write unvalidated paths.
+    if pack.compat_views_sql
+        != compile_views(
+            &pack.spec,
+            &pack.erd_audit,
+            &pack.fixtures,
+            &pack.compat_view_options,
+        )?
+    {
+        return Err(Invalid("compatibility SQL differs from contract"));
+    }
+    let root = root.canonicalize()?;
+    write_generated_pack(pack, &root, false)?;
+    // Source and view schema names cannot use the reserved prefix.
+    let path = root.join("_archway_offline.duckdb");
+    let offline = std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> Result<_> {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(studio::test_rest_source_offline_at(
+                        &root.join("source.rest.json"),
+                        &root.join("fixtures"),
+                        &path,
+                        &pack.compat_view_options.source_schema,
+                    ))
+            })
+            .join()
+            .map_err(|_| RestError::Database)?
+    })?;
+    if !offline.passed
+        || offline
+            .first_sync
+            .streams
+            .iter()
+            .any(|s| s.truncated || s.rows_loaded == 0)
+        || offline
+            .second_sync
+            .streams
+            .iter()
+            .zip(&pack.spec.streams)
+            .any(|(receipt, stream)| {
+                receipt.truncated
+                    || match stream.write_disposition {
+                        WriteDisposition::Scd2 => receipt.rows_loaded != 0,
+                        _ => receipt.rows_loaded == 0,
+                    }
+            })
+    {
+        return Err(RestError::Response("ERD replay failed"));
+    }
+    let db = loader::open(&path, &pack.compat_view_options.source_schema)?;
+    if pack.compat_view_options.dialect == SqlDialect::DuckDb
+        && pack.compat_view_options.catalog.is_none()
+    {
+        db.execute_batch(&pack.compat_views_sql)?;
+    }
+    Ok((path, offline))
+}
+
 /// The versioned, machine-readable compatibility matrix of every built-in pack. Its JSON
 /// and Markdown renderings are committed under `docs/` and checked by a test.
 mod matrix {
@@ -632,9 +646,10 @@ mod matrix {
 
     const GLOBAL_DEVIATIONS: &[&str] = &[
         "No compatibility view emits _fivetran_deleted. Rows a provider stops returning stay in merge tables; compare parity on _fivetran_deleted = false on the Fivetran side.",
-        "_fivetran_synced is the Archway extraction time (_archway_extracted_at), not Fivetran's sync time.",
+        "_fivetran_synced is the Archway extraction time (_archway_extracted_at), not Fivetran's sync time, and keeps that column's varchar UTC text.",
+        "Columns marked (inferred), declared: false in JSON, have no declared type. The loader takes the type from the first values it loads (boolean, bigint, double or varchar, widening to varchar on conflict; projected *_at text stays varchar), so the listed type is what the pack's fixtures produce and live data can differ.",
         "Default packs keep one current row per key. Fivetran HISTORY-mode tables need the scd2_history profile (or write_disposition \"scd2\" on the stream); versions start at the first scd2 sync and are bounded by extraction time.",
-        "Report windows delete by UTC date. Google Ads (GAQL LAST_30_DAYS) and GA4 (30daysAgo..yesterday) request 30 local days and replace the last 29 UTC days, the widest cutoff that stays inside the request for every time zone. The oldest local day is merged, not replaced, for accounts and properties at or west of UTC.",
+        "Report windows delete by UTC date. Google Ads (GAQL LAST_30_DAYS) and GA4 (30daysAgo..yesterday) request local days -30 to -1 and delete rows dated on or after the UTC date 29 days ago. That lower bound never deletes an older, unrequested day in any time zone from UTC-12 to UTC+14; the oldest local day is merged, not replaced, for accounts and properties at or west of UTC. The delete has no upper bound: rows dated on the local today or later are not requested but are deleted until a later sync returns them.",
     ];
 
     #[derive(Clone, Debug, Serialize)]
@@ -670,7 +685,11 @@ mod matrix {
         pub grain: Option<String>,
         pub primary_key: Vec<String>,
         pub foreign_keys: BTreeMap<String, String>,
+        /// Canonical table columns: every mapped or injected column, plus
+        /// `_archway_array_index` for embedded child tables. Empty for a derived view.
         pub columns: Vec<ColumnCompatibility>,
+        /// Every column of the compatibility view, in view order, with its DuckDB type.
+        pub view_columns: Vec<ViewColumnCompatibility>,
         pub write_disposition: WriteDisposition,
         /// `current_state`, `scd2_available` (opt-in profile) or `current_state_only`.
         pub history_mode: &'static str,
@@ -678,14 +697,31 @@ mod matrix {
         pub refresh: String,
     }
 
+    /// A canonical table column. Types are DuckDB `information_schema` spellings, lowercased,
+    /// read from a real replay of the pack's offline fixtures.
     #[derive(Clone, Debug, Serialize)]
     pub struct ColumnCompatibility {
         pub name: String,
-        /// Column name in the compatibility view when it differs.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub view_name: Option<String>,
         #[serde(rename = "type")]
         pub column_type: String,
+        /// `false` when the pack declares no type, so the loader infers one from the values
+        /// it loads (BOOLEAN, BIGINT, DOUBLE or VARCHAR, widening to VARCHAR on conflict).
+        pub declared: bool,
+        /// Type of the same-named compatibility view column when it differs.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub compat_type: Option<String>,
+    }
+
+    /// A compatibility view column.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct ViewColumnCompatibility {
+        pub name: String,
+        #[serde(rename = "type")]
+        pub column_type: String,
+        /// The canonical or `_archway_` metadata column the view reads, or `None` for a
+        /// computed column or a column of a derived view.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub source: Option<String>,
     }
 
     impl PackCompatibility {
@@ -704,26 +740,51 @@ mod matrix {
         }
     }
 
-    fn type_name(ty: Option<&ColumnType>) -> String {
-        ty.map_or("varchar", |ty| ty.duckdb_ddl())
-            .to_ascii_lowercase()
-    }
-
+    /// Canonical columns before typing: `column_type` stays empty until [`typed`].
     fn columns(
         names: impl IntoIterator<Item = String>,
         types: &BTreeMap<String, ColumnType>,
-        aliases: &BTreeMap<String, String>,
     ) -> Vec<ColumnCompatibility> {
         let mut seen = BTreeSet::new();
         names
             .into_iter()
-            .filter(|name| seen.insert(name.clone()))
+            .filter(|name| seen.insert(name.to_ascii_lowercase()))
             .map(|name| ColumnCompatibility {
-                view_name: aliases.get(&name).cloned(),
-                column_type: type_name(types.get(&name)),
+                declared: types.contains_key(&name) || name == "_archway_array_index",
+                column_type: String::new(),
+                compat_type: None,
                 name,
             })
             .collect()
+    }
+
+    /// Which column each compatibility view column reads, keyed by lowercased view column.
+    /// Mirrors the select list of `compat_views::ViewTable::select`.
+    fn view_sources(
+        fields: impl IntoIterator<Item = String>,
+        aliases: &BTreeMap<String, String>,
+        disposition: WriteDisposition,
+    ) -> BTreeMap<String, String> {
+        let mut sources = BTreeMap::from([(
+            "_fivetran_synced".to_owned(),
+            "_archway_extracted_at".to_owned(),
+        )]);
+        if disposition == WriteDisposition::Scd2 {
+            for (alias, column) in [
+                ("_fivetran_start", "_archway_valid_from"),
+                ("_fivetran_end", "_archway_valid_to"),
+                ("_fivetran_active", "_archway_is_current"),
+            ] {
+                sources.insert(alias.into(), column.into());
+            }
+        }
+        for field in fields {
+            sources.insert(field.to_ascii_lowercase(), field);
+        }
+        for (column, alias) in aliases {
+            sources.insert(alias.to_ascii_lowercase(), column.clone());
+        }
+        sources
     }
 
     fn refresh(stream: &RestStreamSpec) -> String {
@@ -759,9 +820,11 @@ mod matrix {
         }
     }
 
+    /// Entity tables and, for each, the source of every view column it selects.
     fn entity_tables(
         pack: &GeneratedPack,
         entities: &[ErdEntityContract],
+        sources: &mut Vec<BTreeMap<String, String>>,
     ) -> Result<Vec<TableCompatibility>> {
         let provider = pack.spec.name.as_str();
         let mut out = Vec::new();
@@ -773,12 +836,17 @@ mod matrix {
                     .ok_or(Invalid("missing entity contract"))
             };
             let entity = contract(&stream.name)?;
-            let names = stream.column_map.values().cloned().chain(
-                stream
-                    .parent_stream
-                    .as_ref()
-                    .and_then(|p| p.inject_field.clone()),
-            );
+            let names: Vec<String> = stream
+                .column_map
+                .values()
+                .cloned()
+                .chain(
+                    stream
+                        .parent_stream
+                        .as_ref()
+                        .and_then(|p| p.inject_field.clone()),
+                )
+                .collect();
             let table = |entity: &ErdEntityContract, columns, disposition| TableCompatibility {
                 table: entity.table_name.clone(),
                 compat_view: Some(entity.compat_view.clone()),
@@ -787,25 +855,49 @@ mod matrix {
                 primary_key: entity.primary_key.clone(),
                 foreign_keys: entity.foreign_keys.clone(),
                 columns,
+                view_columns: Vec::new(),
                 write_disposition: disposition,
                 history_mode: history_mode(provider, &entity.table_name, disposition),
                 delete_semantics: entity.delete_semantics.clone(),
                 refresh: refresh(stream),
             };
+            let fields = names
+                .iter()
+                .cloned()
+                .chain(stream.column_types.keys().cloned());
+            sources.push(view_sources(
+                fields,
+                &entity.column_aliases,
+                stream.write_disposition,
+            ));
             out.push(table(
                 entity,
-                columns(names, &stream.column_types, &entity.column_aliases),
+                columns(names, &stream.column_types),
                 stream.write_disposition,
             ));
             for child in &stream.child_tables {
                 let entity = contract(&child.name)?;
-                let names = child.column_map.values().cloned().chain([
-                    child.parent_fk_column.clone(),
-                    "_archway_array_index".to_owned(),
-                ]);
+                let names: Vec<String> = child
+                    .column_map
+                    .values()
+                    .cloned()
+                    .chain([
+                        child.parent_fk_column.clone(),
+                        "_archway_array_index".to_owned(),
+                    ])
+                    .collect();
+                let fields = names[..names.len() - 1]
+                    .iter()
+                    .cloned()
+                    .chain(child.column_types.keys().cloned());
+                sources.push(view_sources(
+                    fields,
+                    &entity.column_aliases,
+                    stream.write_disposition,
+                ));
                 let mut t = table(
                     entity,
-                    columns(names, &child.column_types, &entity.column_aliases),
+                    columns(names, &child.column_types),
                     stream.write_disposition,
                 );
                 t.refresh = format!("Replace the positions of each returned {} row", stream.name);
@@ -840,18 +932,6 @@ mod matrix {
                 .split_once(&format!(" FROM {prefix}"))
                 .and_then(|(_, r)| r.split_once('"'))
                 .map(|(parent, _)| parent.to_owned());
-            let body = statement.split_once(" AS\n").map_or("", |(_, b)| b);
-            let names = body
-                .match_indices(" AS \"")
-                .filter_map(|(i, m)| body[i + m.len()..].split_once('"'))
-                .map(|(name, _)| name.to_owned());
-            let cols = columns(names, &BTreeMap::new(), &BTreeMap::new())
-                .into_iter()
-                .map(|mut c| {
-                    c.column_type = "derived".into();
-                    c
-                })
-                .collect();
             out.push(TableCompatibility {
                 table: name.clone(),
                 compat_view: Some(name),
@@ -859,7 +939,8 @@ mod matrix {
                 grain: None,
                 primary_key: Vec::new(),
                 foreign_keys: BTreeMap::new(),
-                columns: cols,
+                columns: Vec::new(),
+                view_columns: Vec::new(),
                 write_disposition: WriteDisposition::Merge,
                 history_mode: "current_state_only",
                 delete_semantics: "Follows the parent view.".into(),
@@ -869,17 +950,126 @@ mod matrix {
         Ok(out)
     }
 
-    fn erd_pack(pack: &GeneratedPack) -> Result<Vec<TableCompatibility>> {
-        let mut tables = entity_tables(pack, &pack.erd_audit.entities)?;
+    /// Matrix tables before typing, and the view column sources of each entity table.
+    type Structure = (Vec<TableCompatibility>, Vec<BTreeMap<String, String>>);
+
+    /// Tables, keys and views of an ERD pack, with each entity's view column sources.
+    fn erd_pack(pack: &GeneratedPack) -> Result<Structure> {
+        let mut sources = Vec::new();
+        let mut tables = entity_tables(pack, &pack.erd_audit.entities, &mut sources)?;
         let known = tables
             .iter()
             .filter_map(|t| t.compat_view.clone())
             .collect();
         tables.extend(derived_views(pack, &known)?);
+        Ok((tables, sources))
+    }
+
+    fn describe(
+        db: &duckdb::Connection,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Vec<(String, String)>> {
+        Ok(db
+            .prepare(
+                "SELECT column_name, lower(data_type) FROM information_schema.columns
+                 WHERE table_catalog = current_database() AND table_schema = ? AND table_name = ?
+                 ORDER BY ordinal_position",
+            )?
+            .query_map([schema, relation], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<duckdb::Result<_>>()?)
+    }
+
+    /// Fill every column type from a real DuckDB replay of the pack's fixtures.
+    fn typed(
+        pack: &GeneratedPack,
+        (mut tables, sources): Structure,
+    ) -> Result<Vec<TableCompatibility>> {
+        let temp = tempfile::tempdir()?;
+        let (path, _) = materialize_erd_pack_offline(pack, &temp.path().canonicalize()?)?;
+        let db = duckdb::Connection::open(&path)?;
+        let (source_schema, view_schema) = (
+            &pack.compat_view_options.source_schema,
+            &pack.compat_view_options.view_schema,
+        );
+        let mut sources = sources.into_iter();
+        for table in &mut tables {
+            let view = table
+                .compat_view
+                .as_deref()
+                .ok_or(Invalid("missing view"))?;
+            let described = describe(&db, view_schema, view)?;
+            if described.is_empty() {
+                return Err(Invalid("compatibility view not materialized"));
+            }
+            let entity_sources = if table.derived_from.is_none() {
+                sources.next().ok_or(Invalid("missing view sources"))?
+            } else {
+                BTreeMap::new()
+            };
+            table.view_columns = described
+                .into_iter()
+                .map(|(name, column_type)| ViewColumnCompatibility {
+                    source: entity_sources.get(&name.to_ascii_lowercase()).cloned(),
+                    name,
+                    column_type,
+                })
+                .collect();
+            if table.derived_from.is_some() {
+                continue;
+            }
+            let actual: BTreeMap<String, String> = describe(&db, source_schema, &table.table)?
+                .into_iter()
+                .map(|(name, ty)| (name.to_ascii_lowercase(), ty))
+                .collect();
+            for column in &mut table.columns {
+                column.column_type = actual
+                    .get(&column.name.to_ascii_lowercase())
+                    .cloned()
+                    .ok_or(Invalid("fixture replay left a mapped column absent"))?;
+                column.compat_type = table
+                    .view_columns
+                    .iter()
+                    .find(|v| {
+                        v.name.eq_ignore_ascii_case(&column.name)
+                            && v.source.as_deref() == Some(column.name.as_str())
+                    })
+                    .filter(|v| v.column_type != column.column_type)
+                    .map(|v| v.column_type.clone());
+            }
+        }
         Ok(tables)
     }
 
+    /// Tables, keys, views and lifecycle of a built-in pack without column types, and
+    /// without replaying its fixtures. [`pack_compatibility`] adds DuckDB-verified columns.
+    pub fn pack_table_mapping(provider: &str) -> Result<PackCompatibility> {
+        pack_entry(provider, false)
+    }
+
+    /// The matrix entry of a built-in pack. Replays the pack's offline fixtures (and the
+    /// opt-in Klaviyo blueprint's) into a temporary DuckDB database and reads every canonical
+    /// table and compatibility view column type from `information_schema`.
     pub fn pack_compatibility(provider: &str) -> Result<PackCompatibility> {
+        pack_entry(provider, true)
+    }
+
+    fn pack_entry(provider: &str, with_columns: bool) -> Result<PackCompatibility> {
+        let build = |pack: &GeneratedPack| -> Result<Vec<TableCompatibility>> {
+            let structure = erd_pack(pack)?;
+            if with_columns {
+                typed(pack, structure)
+            } else {
+                Ok(structure
+                    .0
+                    .into_iter()
+                    .map(|mut t| {
+                        t.columns.clear();
+                        t
+                    })
+                    .collect())
+            }
+        };
         let certification = builtin_pack_certification(provider);
         let scd2 = scd2_history_tables(provider)
             .iter()
@@ -890,7 +1080,7 @@ mod matrix {
             let opt_in_tables = if provider == "klaviyo" {
                 let full = generate_erd_pack_from_blueprint(&klaviyo_omnichannel_blueprint())?;
                 let default: BTreeSet<_> = pack.spec.streams.iter().map(|s| &s.name).collect();
-                erd_pack(&full)?
+                build(&full)?
                     .into_iter()
                     .filter(|t| !default.contains(&t.table))
                     .collect()
@@ -905,7 +1095,7 @@ mod matrix {
                 view_schema: Some(pack.compat_view_options.view_schema.clone()),
                 scd2_history_tables: scd2,
                 accepted_deviations: pack.erd_audit.improvements.clone(),
-                tables: erd_pack(&pack)?,
+                tables: build(&pack)?,
                 opt_in_tables,
             });
         }
@@ -921,6 +1111,7 @@ mod matrix {
                 primary_key: s.primary_key.clone(),
                 foreign_keys: BTreeMap::new(),
                 columns: Vec::new(),
+                view_columns: Vec::new(),
                 write_disposition: s.write_disposition,
                 history_mode: "current_state_only",
                 delete_semantics: "Raw JSON rows. Merge retains rows absent from later responses."
@@ -976,7 +1167,7 @@ mod matrix {
                 "# Compatibility matrix".to_owned(),
                 String::new(),
                 format!(
-                    "Generated from the built-in packs (`{}`). Do not edit by hand: run `ARCHWAY_UPDATE_COMPAT_MATRIX=1 cargo test -p archway-data-rest --test w6c_compat_matrix` and commit both files. The [JSON version](compatibility-matrix.json) lists every column with its type.",
+                    "Generated from the built-in packs (`{}`). Do not edit by hand: run `ARCHWAY_UPDATE_COMPAT_MATRIX=1 cargo test -p archway-data-rest --test w6c_compat_matrix` and commit both files. Column types are the DuckDB types of a real replay of each pack's offline fixtures. The [JSON version](compatibility-matrix.json) lists every table and view column with its type and source.",
                     self.schema
                 ),
                 String::new(),
@@ -1029,29 +1220,53 @@ mod matrix {
                     if !title.is_empty() {
                         out.extend([title.to_owned(), String::new()]);
                     }
-                    out.push("| Table | View | Primary key | Foreign keys | History | Deletes | Refresh | Columns |".to_owned());
-                    out.push("| --- | --- | --- | --- | --- | --- | --- | --- |".to_owned());
+                    out.push("| Table | View | Primary key | Foreign keys | History | Deletes | Refresh | Columns | View-only and retyped columns |".to_owned());
+                    out.push("| --- | --- | --- | --- | --- | --- | --- | --- | --- |".to_owned());
                     for t in tables {
                         let fks: Vec<String> = t
                             .foreign_keys
                             .iter()
                             .map(|(k, v)| format!("{k} → {v}"))
                             .collect();
-                        let cols: Vec<String> = t
-                            .columns
-                            .iter()
-                            .map(|c| match &c.view_name {
-                                Some(v) => format!("{} (as {v})", c.name),
-                                None => c.name.clone(),
-                            })
-                            .collect();
+                        let cols: Vec<String> = if t.derived_from.is_some() {
+                            t.view_columns
+                                .iter()
+                                .map(|c| format!("{} {}", c.name, c.column_type))
+                                .collect()
+                        } else {
+                            t.columns
+                                .iter()
+                                .map(|c| {
+                                    let inferred = if c.declared { "" } else { " (inferred)" };
+                                    format!("{} {}{inferred}", c.name, c.column_type)
+                                })
+                                .collect()
+                        };
+                        let extra: Vec<String> = if t.derived_from.is_some() {
+                            Vec::new()
+                        } else {
+                            t.view_columns
+                                .iter()
+                                .filter(|v| v.source.as_deref() != Some(v.name.as_str()))
+                                .map(|v| match &v.source {
+                                    Some(source) => {
+                                        format!("{} {} from {source}", v.name, v.column_type)
+                                    }
+                                    None => format!("{} {} computed", v.name, v.column_type),
+                                })
+                                .chain(t.columns.iter().filter_map(|c| {
+                                    let compat = c.compat_type.as_ref()?;
+                                    Some(format!("{} {} in view", c.name, compat))
+                                }))
+                                .collect()
+                        };
                         let view = match (&t.compat_view, &t.derived_from) {
                             (Some(v), Some(parent)) => format!("`{v}` from `{parent}`"),
                             (Some(v), None) => format!("`{v}`"),
                             _ => "-".into(),
                         };
                         out.push(format!(
-                            "| `{}` | {} | {} | {} | {} | {} | {} | {} |",
+                            "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |",
                             t.table,
                             view,
                             code(&t.primary_key),
@@ -1067,6 +1282,11 @@ mod matrix {
                                 "raw JSON".into()
                             } else {
                                 cell(&cols.join(", "))
+                            },
+                            if extra.is_empty() {
+                                "-".into()
+                            } else {
+                                cell(&extra.join(", "))
                             },
                         ));
                     }

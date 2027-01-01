@@ -1281,17 +1281,18 @@ async fn sync_report(
 }
 
 #[tokio::test]
-async fn report_windows_never_delete_an_unrequested_local_day_in_any_time_zone() {
+async fn report_windows_never_delete_an_unrequested_day_before_the_window_in_any_time_zone() {
     use chrono::{Days, NaiveDate, Utc};
     let utc = Utc::now().date_naive();
     let ago = |n: u64| utc - Days::new(n);
     // (zone, local today minus UTC today)
     let zones = [
         ("UTC", 0i64),
+        ("UTC-12", -1),
         ("UTC-8", -1),
         ("UTC-8", 0),
         ("UTC+12", 0),
-        ("UTC+12", 1),
+        ("UTC+14", 1),
     ];
     for (provider, stream, metric, requested_days, lookback) in [
         ("google_ads", "campaign_stats", "clicks", 30u64, 29u64),
@@ -1350,9 +1351,11 @@ async fn report_windows_never_delete_an_unrequested_local_day_in_any_time_zone()
                 let expected = if returned.contains(date) {
                     Some(2)
                 } else if *date >= cutoff {
-                    // Safe only because the provider was asked for this local day.
+                    // Lower bound: a deleted day before the local today was requested.
+                    // Upper bound: the delete is `date >= cutoff` without an end date, so
+                    // the local today and later dates are deleted although not requested.
                     assert!(
-                        requested.contains(date) || *date >= local,
+                        *date < local && requested.contains(date) || *date >= local,
                         "{provider} {zone}{shift:+}: deleted unrequested {date}"
                     );
                     None
@@ -1365,9 +1368,15 @@ async fn report_windows_never_delete_an_unrequested_local_day_in_any_time_zone()
                     "{provider} {zone}{shift:+} {date}"
                 );
             }
-            // Local day 31 always survives: it is older than the cutoff or was requested.
-            let day31 = local - Days::new(31);
-            assert!(rows.contains_key(&day31), "{provider} {zone}{shift:+}");
+            // Every historical day older than the requested range survives.
+            for n in 31..=39 {
+                let day = local - Days::new(n);
+                assert_eq!(rows.get(&day), Some(&1), "{provider} {zone}{shift:+} {day}");
+            }
+            // Rows on the local today or later are outside the request yet deleted.
+            for day in history.iter().filter(|d| **d >= local) {
+                assert!(!rows.contains_key(day), "{provider} {zone}{shift:+} {day}");
+            }
             // (local day 29 removed, local day 30 removed)
             let expected = match shift {
                 1 => (true, true),
@@ -1416,6 +1425,14 @@ async fn stripe_lifecycle_states_converge_across_repeated_syncs() {
     let now = chrono::Utc::now().timestamp();
     let day = 86_400;
     let created = now - 45 * day;
+    // The newest transaction sets the high-water mark. Older ones, created 45, 89 and 91
+    // days before it, settle on the last sync: inside the 90-day lookback or outside it.
+    let newest = now - day;
+    let late = [
+        ("txn_45d", newest - 45 * day),
+        ("txn_89d", newest - 89 * day),
+        ("txn_91d", newest - 91 * day),
+    ];
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().canonicalize().unwrap().join("lifecycle.duckdb");
     let mut spec = generate_erd_pack("stripe").unwrap().spec;
@@ -1444,7 +1461,7 @@ async fn stripe_lifecycle_states_converge_across_repeated_syncs() {
         ("available", "succeeded", "won", "void", "paid"),
     ];
     let mut gte = Vec::new();
-    for (txn, refund, dispute, credit, payout) in states {
+    for (txn_status, refund, dispute, credit, payout) in states {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let app = Router::new().fallback(get(
             move |uri: Uri, Query(q): Query<BTreeMap<String, String>>| {
@@ -1457,11 +1474,14 @@ async fn stripe_lifecycle_states_converge_across_repeated_syncs() {
                             tx.send(q.get("created[gte]").cloned()).unwrap();
                             // The API filters by creation time.
                             let floor = q.get("created[gte]").map_or(0, |v| v.parse().unwrap());
-                            let mut t = row("txn_late", txn);
-                            t["amount"] = json!(-800);
-                            t["available_on"] = json!(created + 40 * day);
-                            t["fee_details"] = json!([]);
-                            if created >= floor { vec![t] } else { vec![] }
+                            let txn = |id: &str, at: i64, status: &str| {
+                                json!({"id":id,"created":at,"status":status,"amount":-800,
+                                       "available_on":at + 40 * day,"fee_details":[]})
+                            };
+                            std::iter::once(txn("txn_newest", newest, "available"))
+                                .chain(late.iter().map(|&(id, at)| txn(id, at, txn_status)))
+                                .filter(|t| t["created"].as_i64().unwrap() >= floor)
+                                .collect()
                         }
                         "/v1/refunds" => vec![row("re_late", refund)],
                         "/v1/disputes" => vec![row("dp_late", dispute)],
@@ -1496,7 +1516,7 @@ async fn stripe_lifecycle_states_converge_across_repeated_syncs() {
                 "SELECT t.status, r.status, d.status, c.status, p.status,
                         (SELECT count(*) FROM raw.balance_transactions)
                  FROM raw.balance_transactions t, raw.refunds r, raw.disputes d,
-                      raw.credit_notes c, raw.payouts p",
+                      raw.credit_notes c, raw.payouts p WHERE t.id = 'txn_45d'",
                 [],
                 |r| {
                     Ok((
@@ -1513,16 +1533,125 @@ async fn stripe_lifecycle_states_converge_across_repeated_syncs() {
         assert_eq!(
             got,
             (
-                txn.into(),
+                txn_status.into(),
                 refund.into(),
                 dispute.into(),
                 credit.into(),
                 payout.into(),
-                1
+                4
             )
         );
+        let settled: BTreeMap<String, String> = db
+            .prepare("SELECT id, status FROM raw.balance_transactions")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<duckdb::Result<_>>()
+            .unwrap();
+        // The 45- and 89-day settlements converge after the high-water mark advanced;
+        // a settlement more than 90 days after the newest creation is outside the window.
+        let first = states[0].0;
+        let expected = BTreeMap::from([
+            ("txn_newest".to_owned(), "available".to_owned()),
+            ("txn_45d".to_owned(), txn_status.to_owned()),
+            ("txn_89d".to_owned(), txn_status.to_owned()),
+            ("txn_91d".to_owned(), first.to_owned()),
+        ]);
+        assert_eq!(settled, expected);
     }
-    // The balance transaction settles 45 days after creation and is still requested.
-    let lookback = (created - 90 * day).to_string();
+    // Every later sync asks for 90 days before the newest creation, never the oldest.
+    let lookback = (newest - 90 * day).to_string();
     assert_eq!(gte, [None, Some(lookback.clone()), Some(lookback)]);
+}
+
+// fivetran/stripe v1.12.0 keeps live rows with `livemode = true`; a text or missing
+// column would drop every live row or keep test rows.
+#[tokio::test]
+async fn stripe_livemode_stays_boolean_in_tables_and_compatibility_views() {
+    use axum::{Json, Router, http::Uri, routing::get};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("livemode.duckdb");
+    let pack = generate_erd_pack("stripe").unwrap();
+    let mut spec = pack.spec.clone();
+    spec.auth = AuthSpec::None;
+    spec.streams
+        .retain(|s| matches!(s.name.as_str(), "charges" | "subscriptions"));
+    let app = Router::new().fallback(get(move |uri: Uri| async move {
+        let prefix = match uri.path() {
+            "/v1/charges" => "ch",
+            "/v1/subscriptions" => "sub",
+            _ => panic!("unexpected resource"),
+        };
+        let row = |mode: &str, live: bool| {
+            json!({"id":format!("{prefix}_{mode}"),"created":1735776000,"status":"active",
+                   "amount":900,"livemode":live})
+        };
+        Json(json!({"object":"list","data":[row("live", true), row("test", false)],"has_more":false}))
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dataset = &pack.compat_view_options.source_schema;
+    RestSourceExecutor::sync(
+        &spec,
+        &Default::default(),
+        &path,
+        dataset,
+        ExecutionOptions {
+            allow_loopback_http: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    server.abort();
+    let db = duckdb::Connection::open(&path).unwrap();
+    // Only the two loaded tables have source tables, so create just their views.
+    for statement in render_source_compat_view_statements(&spec, &pack.compat_view_options)
+        .map(|s| std::iter::once(s.schema_ddl).chain(s.view_statements))
+        .unwrap()
+    {
+        db.execute_batch(&statement).unwrap();
+    }
+    for (schema, relation) in [
+        (dataset.as_str(), "charges"),
+        (dataset.as_str(), "subscriptions"),
+        ("stripe_fivetran", "charge"),
+        ("stripe_fivetran", "subscription_history"),
+    ] {
+        let ty: String = db
+            .query_row(
+                "SELECT data_type FROM information_schema.columns
+                 WHERE table_schema = ? AND table_name = ? AND column_name = 'livemode'",
+                [schema, relation],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("{schema}.{relation}: {e}"));
+        assert_eq!(ty, "BOOLEAN", "{schema}.{relation}");
+        let live: Vec<String> = db
+            .prepare(&format!(
+                "SELECT id FROM \"{schema}\".\"{relation}\" WHERE livemode = true ORDER BY id"
+            ))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<duckdb::Result<_>>()
+            .unwrap();
+        let test: Vec<String> = db
+            .prepare(&format!(
+                "SELECT id FROM \"{schema}\".\"{relation}\" WHERE NOT livemode ORDER BY id"
+            ))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<duckdb::Result<_>>()
+            .unwrap();
+        let prefix = if relation.starts_with("charge") {
+            "ch"
+        } else {
+            "sub"
+        };
+        assert_eq!(live, [format!("{prefix}_live")], "{schema}.{relation}");
+        assert_eq!(test, [format!("{prefix}_test")], "{schema}.{relation}");
+    }
 }

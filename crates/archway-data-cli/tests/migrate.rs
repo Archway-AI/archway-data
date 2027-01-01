@@ -527,15 +527,19 @@ fn fivetran_assessment_is_read_only_and_classifies_every_provider() {
         (json!(true), json!(0))
     );
     assert_eq!(report["readiness"], "needs_custom_sources");
-    // Every named table maps; the free-text name cannot be matched and stays counted.
-    assert_eq!(report["blocking_gaps"], json!([]));
+    // Every named table maps; the free-text name is referenced by position, never echoed.
+    assert_eq!(
+        report["blocking_gaps"],
+        json!(["shopify:shopify.<unnamed:1>"])
+    );
     assert_eq!(report["scrubbed_secret_fields"], 2);
     assert_eq!(
         report["summary"],
         json!({"connectors": 8, "native_rust": 6, "dlt_adapter": 1, "unsupported": 1,
                "paused": 1, "tables_enabled": 6, "tables_excluded": 2, "history_mode_tables": 1,
                "tables_supported": 5, "tables_unsupported": 1, "unnamed_unmapped_tables": 1,
-               "history_mode_gaps": 1})
+               "history_mode_gaps": 1, "incomplete_inventories": 6,
+               "connectors_without_enabled_tables": 0})
     );
     let expected = [
         ("shopify", "native_rust", "rest_source"),
@@ -1006,7 +1010,7 @@ fn assessment_blocks_cutover_and_names_each_missing_table() {
     assert_eq!(report["readiness"], "blocked_missing_tables");
     assert_eq!(
         report["blocking_gaps"],
-        json!(["shopify.metafield", "shopify.payout"])
+        json!(["shopify:shopify.metafield", "shopify:shopify.payout"])
     );
     let shop = &report["connectors"][0];
     assert_eq!(
@@ -1050,7 +1054,7 @@ fn assessment_blocks_cutover_and_names_each_missing_table() {
         "{text}"
     );
     assert!(
-        text.contains("blocking: shopify.metafield, shopify.payout"),
+        text.contains("blocking: shopify:shopify.metafield, shopify:shopify.payout"),
         "{text}"
     );
 }
@@ -1069,7 +1073,13 @@ fn assessment_uses_history_profiles_and_blocks_unmappable_names() {
     // An unnamed enabled table cannot be matched, so cutover stays blocked.
     assert_eq!(report["readiness"], "blocked_missing_tables");
     assert_eq!(report["summary"]["unnamed_unmapped_tables"], 1);
-    assert_eq!(report["blocking_gaps"], json!([]));
+    // The unmappable name is still a named, deterministic blocker that never echoes it.
+    let gaps = report["blocking_gaps"].as_array().unwrap();
+    assert!(!gaps.is_empty());
+    assert_eq!(
+        report["blocking_gaps"],
+        json!(["stripe:stripe.<unnamed:1>"])
+    );
     let stripe = &report["connectors"][0];
     let gaps: BTreeMap<String, String> = stripe["history_mode_gaps"]
         .as_array()
@@ -1089,4 +1099,159 @@ fn assessment_uses_history_profiles_and_blocks_unmappable_names() {
         report["connectors"][1]["supported_tables"],
         json!(["public.orders"])
     );
+}
+
+fn assess_from(platform: &str, input: &str) -> Value {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::write(root.join("export"), input).unwrap();
+    run(
+        &root,
+        &[
+            "migrate", "--from", platform, "--input", "export", "--assess",
+        ],
+        true,
+    )
+}
+
+#[test]
+fn airbyte_assessment_reads_selected_streams_and_blocks_unsupported_ones() {
+    let input = json!({"connections": [{
+        "connectionId": "c1",
+        "source": {"dockerRepository": "airbyte/source-shopify"},
+        "syncCatalog": {"streams": [
+            {"stream": {"name": "orders"},
+             "config": {"selected": true, "syncMode": "incremental", "destinationSyncMode": "append_dedup"}},
+            {"stream": {"name": "metafield"},
+             "config": {"selected": true, "syncMode": "full_refresh", "destinationSyncMode": "overwrite"}},
+            {"stream": {"name": "payout"}, "config": {"selected": false, "syncMode": "full_refresh"}}
+        ]}
+    }]})
+    .to_string();
+    let report = assess_from("airbyte", &input);
+    assert_eq!(report["readiness"], "blocked_missing_tables");
+    assert_eq!(
+        report["blocking_gaps"],
+        json!(["shopify:shopify.metafield"])
+    );
+    let shop = &report["connectors"][0];
+    assert_eq!(shop["inventory"]["status"], "verified");
+    assert_eq!(shop["tables"]["enabled"], json!(["metafield", "orders"]));
+    assert_eq!(shop["tables"]["excluded"], json!(["payout"]));
+    assert_eq!(shop["supported_tables"], json!(["shopify.orders"]));
+    assert_eq!(shop["unsupported_tables"], json!(["shopify.metafield"]));
+    assert_eq!(
+        shop["table_status"]["shopify.orders"]["source_sync_mode"],
+        "incremental_append_dedup"
+    );
+    assert_eq!(
+        shop["fivetran_sync_modes"],
+        json!({"live": 1, "soft_delete": 1})
+    );
+    // Project generation still accepts the same export.
+    let (r, m) = migrate("airbyte", &input);
+    assert_eq!(r["native_rust_count"], 1);
+    assert_eq!(m["connectors"][0]["provider"], "shopify");
+}
+
+#[test]
+fn airbyte_assessment_is_ready_when_every_configured_stream_maps() {
+    for catalog in [
+        // Public API: the listed streams are the selected ones.
+        json!({"configurations": {"streams": [
+            {"name": "orders", "syncMode": "incremental_deduped_history"},
+            {"name": "customers", "syncMode": "full_refresh_overwrite"}]}}),
+        // Protocol configured catalog with namespaces.
+        json!({"configured_catalog": {"streams": [
+            {"stream": {"name": "orders", "namespace": "shop"},
+             "sync_mode": "incremental", "destination_sync_mode": "append_dedup"},
+            {"stream": {"name": "customers", "namespace": "shop"},
+             "sync_mode": "full_refresh", "destination_sync_mode": "overwrite"}]}}),
+    ] {
+        let mut connection = catalog.clone();
+        connection["source"] = json!({"sourceDefinition": {"name": "Shopify"}});
+        let report = assess_from("airbyte", &json!({"connections": [connection]}).to_string());
+        assert_eq!(report["readiness"], "ready", "{report}");
+        assert_eq!(report["blocking_gaps"], json!([]));
+        assert_eq!(report["summary"]["tables_supported"], 2, "{report}");
+        if catalog.get("configured_catalog").is_some() {
+            assert_eq!(
+                report["connectors"][0]["tables"]["enabled"],
+                json!(["shop.customers", "shop.orders"])
+            );
+        }
+    }
+}
+
+#[test]
+fn assessment_never_reports_ready_without_a_verified_table_inventory() {
+    let cases = [
+        (json!({"service": "shopify"}), "missing"),
+        (json!({"service": "shopify", "schemas": {}}), "empty"),
+        (
+            json!({"service": "shopify", "schemas": {"shopify": {"tables": "order"}}}),
+            "malformed",
+        ),
+        (
+            json!({"service": "shopify", "schemas": {"shopify": {"tables": {
+                "order": {"enabled": true}, "customer": "yes"}}}}),
+            "malformed",
+        ),
+    ];
+    for (item, status) in cases {
+        let report = assess("export", &json!({"data": {"items": [item]}}).to_string());
+        assert_eq!(
+            report["readiness"], "blocked_incomplete_inventory",
+            "{status}"
+        );
+        assert_eq!(report["connectors"][0]["inventory"]["status"], status);
+        assert_eq!(
+            report["inventory_gaps"],
+            json!([format!("shopify:inventory_{status}")])
+        );
+        assert_eq!(report["summary"]["incomplete_inventories"], 1);
+    }
+    // A well-formed inventory with every table disabled is explicit, not incomplete, but
+    // the report still needs at least one verified enabled table.
+    let report = assess(
+        "export",
+        &shopify_export(&[]).replace(
+            "\"tables\":{}",
+            "\"tables\":{\"order\":{\"enabled\":false}}",
+        ),
+    );
+    assert_eq!(
+        report["connectors"][0]["inventory"]["status"],
+        "verified_no_enabled_tables"
+    );
+    assert_eq!(report["readiness"], "blocked_incomplete_inventory");
+    assert_eq!(
+        report["inventory_gaps"],
+        json!(["report:no_enabled_tables"])
+    );
+}
+
+#[test]
+fn blocking_gaps_keep_each_connection_and_every_unmappable_name() {
+    let store = |schema: &str| {
+        json!({"service": "shopify", "schemas": {schema: {"tables": {
+            "metafield": {}, "order": {}, "Free text #1": {}, "Free text #2": {}}}}})
+    };
+    let report = assess(
+        "export",
+        &json!({"data": {"items": [store("shopify"), store("shopify")]}}).to_string(),
+    );
+    assert_eq!(report["readiness"], "blocked_missing_tables");
+    assert_eq!(
+        report["blocking_gaps"],
+        json!([
+            "shopify:shopify.<unnamed:1>",
+            "shopify:shopify.<unnamed:2>",
+            "shopify:shopify.metafield",
+            "shopify_2:shopify.<unnamed:1>",
+            "shopify_2:shopify.<unnamed:2>",
+            "shopify_2:shopify.metafield"
+        ])
+    );
+    assert!(!report.to_string().contains("Free text"));
 }
