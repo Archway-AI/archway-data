@@ -421,3 +421,244 @@ fn a_killed_fan_out_resumes_from_its_durable_checkpoint() {
     assert!(!dir.join("sales.resume.duckdb").exists());
     assert!(!dir.join("sales.resume.json").exists());
 }
+
+// ---------------------------------------------------------------------------------------
+// Wave 6A round 3.
+
+fn edit_manifest(root: &Path, edit: impl FnOnce(&mut Value)) {
+    let mut doc: Value = serde_json::from_slice(&fs::read(root.join(MANIFEST)).unwrap()).unwrap();
+    edit(&mut doc);
+    fs::write(root.join(MANIFEST), doc.to_string()).unwrap();
+}
+
+fn snapshots_left(root: &Path) -> usize {
+    fs::read_dir(root.join("work/.publish-snapshots")).map_or(0, |d| d.count())
+}
+
+#[test]
+fn a_rest_source_never_publishes_its_analytics_path_without_provenance() {
+    use std::os::unix::fs::PermissionsExt;
+    let api = Api::new(30);
+    let url = api.serve();
+    let (_tmp, root) = project(&url, "duckdb");
+    let synced = cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    assert_eq!(synced["connectors"][0]["status"], "ok", "{synced}");
+    // A transform whose analytics database sits next to the raw one, in the same
+    // directory: a hand-crafted database there is not a verified generation.
+    fs::create_dir_all(root.join("dbt_repo")).unwrap();
+    let python = root.join("dbt-python");
+    fs::write(&python, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+    edit_manifest(&root, |doc| {
+        doc["dbt_packages_repo"] = json!(root.join("dbt_repo"));
+        doc["dbt_python"] = json!(python);
+        doc["connectors"][0]["transform"] =
+            json!({"dbt_package": "sales", "analytics_database_filename": "analytics.duckdb"});
+        doc["destination"] =
+            json!({"kind": "duckdb", "raw_subdir": "duckdb", "analytics_subdir": "duckdb"});
+    });
+    let spoof = root.join("work/duckdb/analytics.duckdb");
+    let conn = Connection::open(&spoof).unwrap();
+    conn.execute_batch("CREATE TABLE marts AS SELECT 1 AS id")
+        .unwrap();
+    drop(conn);
+    set_destination(&root, lake(&root));
+    let refused = publish(&root, &[], 1);
+    assert_eq!(
+        refused["diagnostic_code"], "unverified_raw_generation",
+        "{refused}"
+    );
+    let spoof_arg = spoof.to_string_lossy().into_owned();
+    let refused = publish(&root, &["--source-db", &spoof_arg], 1);
+    assert_eq!(
+        refused["diagnostic_code"], "unverified_raw_generation",
+        "{refused}"
+    );
+    // The explicit opt-out still publishes it.
+    let forced = publish(
+        &root,
+        &["--source-db", &spoof_arg, "--allow-unverified-generation"],
+        0,
+    );
+    assert_eq!(forced["rows_exported"], 1);
+    // The verified raw database itself still publishes.
+    let raw = root
+        .join("work/duckdb/sales.duckdb")
+        .to_string_lossy()
+        .into_owned();
+    publish(&root, &["--source-db", &raw], 0);
+}
+
+#[test]
+fn publish_refuses_a_generation_synced_for_another_account_or_spec() {
+    let api = Api::new(30);
+    let url = api.serve();
+    let (_tmp, root) = project(&url, "duckdb");
+    cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    set_destination(&root, lake(&root));
+    publish(&root, &[], 0);
+
+    // Same bytes, but the connector now names another account.
+    edit_manifest(&root, |doc| {
+        doc["connectors"][0]["account_id"] = json!("other-shop")
+    });
+    let refused = publish(&root, &[], 1);
+    assert_eq!(refused["diagnostic_code"], "unverified_raw_generation");
+    assert!(
+        refused["error"].as_str().unwrap().contains("account_id"),
+        "{refused}"
+    );
+    edit_manifest(&root, |doc| {
+        doc["connectors"][0]["account_id"] = json!("sales")
+    });
+    publish(&root, &[], 0);
+
+    // Same bytes, but the source spec changed since the sync.
+    let spec = fs::read(root.join("source.json")).unwrap();
+    let mut edited = spec.clone();
+    edited.push(b'\n');
+    fs::write(root.join("source.json"), &edited).unwrap();
+    let refused = publish(&root, &[], 1);
+    assert_eq!(refused["diagnostic_code"], "unverified_raw_generation");
+    assert!(
+        refused["error"].as_str().unwrap().contains("source spec"),
+        "{refused}"
+    );
+    fs::write(root.join("source.json"), &spec).unwrap();
+    publish(&root, &[], 0);
+    assert_eq!(snapshots_left(&root), 0);
+}
+
+#[test]
+fn an_explicit_copy_without_a_lock_sidecar_publishes_only_its_verified_snapshot() {
+    let api = Api::new(30);
+    let url = api.serve();
+    let (_tmp, root) = project(&url, "duckdb");
+    cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    set_destination(&root, lake(&root));
+    let raw = root.join("work/duckdb/sales.duckdb");
+    let copy = root.join("elsewhere/sales.duckdb");
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    fs::copy(&raw, &copy).unwrap();
+    let sidecar = root.join("elsewhere/sales.duckdb.archway-data-runtime.lock");
+    assert!(!sidecar.exists());
+    let copy_arg = copy.to_string_lossy().into_owned();
+
+    // No sidecar, so no OS lock can be held on the copy: the digest of the private
+    // snapshot is what vouches for it, and the destination reads only that snapshot.
+    let ok = publish(&root, &["--source-db", &copy_arg], 0);
+    assert_eq!(ok["rows_exported"], 60);
+    assert!(!sidecar.exists(), "publish never creates a lock sidecar");
+    assert_eq!(snapshots_left(&root), 0, "the snapshot is removed");
+    let text = ok.to_string();
+    assert!(!text.contains(".publish-snapshots"), "{text}");
+
+    // Uncheckpointed writes beside the copy are refused, and so are different bytes.
+    let wal = root.join("elsewhere/sales.duckdb.wal");
+    fs::write(&wal, b"pending").unwrap();
+    let refused = publish(&root, &["--source-db", &copy_arg], 1);
+    assert_eq!(refused["diagnostic_code"], "unverified_raw_generation");
+    fs::remove_file(&wal).unwrap();
+    let conn = Connection::open(&copy).unwrap();
+    conn.execute_batch("INSERT INTO source.parents (id) VALUES (999999)")
+        .unwrap();
+    drop(conn);
+    let _ = fs::remove_file(&wal);
+    let refused = publish(&root, &["--source-db", &copy_arg], 1);
+    assert_eq!(refused["diagnostic_code"], "unverified_raw_generation");
+    assert_eq!(snapshots_left(&root), 0);
+}
+
+/// Commit `id` into `source.parents` of `path` without ever checkpointing it: the row
+/// lives only in the WAL.
+fn commit_to_wal_only(path: &Path, id: i64) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch("PRAGMA disable_checkpoint_on_shutdown; SET checkpoint_threshold = '1GB';")
+        .unwrap();
+    conn.execute("INSERT INTO source.parents (id) VALUES (?)", [id])
+        .unwrap();
+    drop(conn);
+}
+
+#[test]
+fn production_wal_frames_survive_failed_syncs_and_reach_the_next_promotion() {
+    let api = Api::new(20);
+    let url = api.serve();
+    let (_tmp, root) = project(&url, "duckdb");
+    cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    let prod = root.join("work/duckdb/sales.duckdb");
+    let wal = root.join("work/duckdb/sales.duckdb.wal");
+    commit_to_wal_only(&prod, 999_999);
+    assert!(
+        fs::metadata(&wal).unwrap().len() > 0,
+        "the row must live in the WAL"
+    );
+    let (db_bytes, wal_bytes) = (fs::read(&prod).unwrap(), fs::read(&wal).unwrap());
+
+    // Two failing syncs (each sweeps orphans under the write lock) never touch
+    // production or its WAL, and leave no set-aside WAL behind.
+    api.fail_from.store(5, Ordering::SeqCst);
+    for _ in 0..2 {
+        let failed = cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 1);
+        assert_eq!(failed["connectors"][0]["status"], "failed", "{failed}");
+        assert_eq!(fs::read(&prod).unwrap(), db_bytes);
+        assert_eq!(fs::read(&wal).unwrap(), wal_bytes);
+    }
+    let names: Vec<String> = fs::read_dir(root.join("work/duckdb"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!names.iter().any(|n| n.contains("retired")), "{names:?}");
+
+    // The next successful sync promotes a generation that still carries the WAL-only
+    // row; production's WAL was checkpointed first, so no stale WAL is left behind.
+    api.fail_from.store(u64::MAX, Ordering::SeqCst);
+    let ok = cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    assert_eq!(ok["connectors"][0]["status"], "ok", "{ok}");
+    assert!(!wal.exists() || fs::metadata(&wal).unwrap().len() == 0);
+    let conn = Connection::open(&prod).unwrap();
+    let kept: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM source.parents WHERE id = 999999",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 1);
+    drop(conn);
+}
+
+#[test]
+fn a_preview_dir_whose_receipts_land_in_the_production_receipt_dir_is_refused() {
+    let api = Api::new(20);
+    let url = api.serve();
+    let (_tmp, root) = project(&url, "duckdb");
+    cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    let receipts = |root: &Path| fs::read_dir(root.join("receipts")).map_or(0, |d| d.count());
+    let before = receipts(&root);
+    api.take_children();
+    // `<project>/receipts` is the manifest's receipt_dir: previews must not write there.
+    let project_root = root.to_string_lossy().into_owned();
+    for preview_dir in [project_root.clone(), format!("{project_root}/work/../.")] {
+        let refused = cli(
+            &root,
+            &[
+                "sync",
+                "--manifest",
+                MANIFEST,
+                "--force",
+                "--allow-truncated",
+                "--preview-dir",
+                &preview_dir,
+            ],
+            2,
+        );
+        assert!(
+            refused["error"].as_str().unwrap().contains("receipt_dir"),
+            "{refused}"
+        );
+        assert_eq!(receipts(&root), before, "a receipt was written");
+        assert!(!root.join("sales").exists(), "the preview started");
+        assert!(api.take_children().is_empty(), "nothing was extracted");
+    }
+}

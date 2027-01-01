@@ -156,3 +156,47 @@ pub(crate) fn inherited_provenance(
         },
     })
 }
+
+/// The recorded generation a standalone publish may vouch for: complete-sync verified,
+/// and synced for the connector's current `account_id` and source spec digest. `Err`
+/// carries the refusal; the caller still digests the exact bytes it publishes.
+// `tests/webhooks.rs` compiles this module without the publisher.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn verify(
+    ledger: &SyncLedger,
+    connector: &str,
+    account_id: &str,
+    spec_sha256: &str,
+) -> Result<Result<RawGeneration, String>, String> {
+    let Some(recorded) = ledger
+        .raw_generation(connector)
+        .map_err(|e| format!("cannot read raw generation: {e}"))?
+    else {
+        return Ok(Err(format!(
+            "no complete-sync generation is recorded for connector {connector}, so the raw \
+             database's completeness is unknown; run a complete sync, or pass \
+             --allow-unverified-generation"
+        )));
+    };
+    if !recorded.complete_sync_verified {
+        return Ok(Err(format!(
+            "raw database of connector {connector} was not produced by a verified complete \
+             sync (it was written on top of an unverified generation); run a complete sync, \
+             or pass --allow-unverified-generation"
+        )));
+    }
+    // A generation of another account or spec is not this connector's data.
+    if recorded.account_id.as_deref() != Some(account_id) {
+        return Ok(Err(format!(
+            "the recorded raw generation of connector {connector} was synced for another \
+             account_id; run a complete sync, or pass --allow-unverified-generation"
+        )));
+    }
+    if recorded.spec_sha256.as_deref() != Some(spec_sha256) {
+        return Ok(Err(format!(
+            "the recorded raw generation of connector {connector} was synced with another \
+             source spec; run a complete sync, or pass --allow-unverified-generation"
+        )));
+    }
+    Ok(Ok(recorded))
+}

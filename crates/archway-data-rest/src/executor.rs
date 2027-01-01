@@ -9,9 +9,10 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 pub use crate::loader::{
-    ERASURE_META, FULFILLMENT_PII, LEGACY_ERASURE_LOG, LegacyErasureKey, LoadOutcome,
-    REDACTED_CUSTOMERS, REDACTED_ORDERS, ensure_erasure_registry, erasure_digest, erasure_id,
-    record_erasure,
+    ERASURE_META, FULFILLMENT_PII, LEGACY_ERASURE_KEY_REQUIRED, LEGACY_ERASURE_LOG,
+    LEGACY_ERASURE_RESOLVED, LEGACY_KEY_CHECK, LegacyErasureKey, LoadOutcome, REDACTED_CUSTOMERS,
+    REDACTED_ORDERS, ensure_erasure_registry, erasure_digest, erasure_id, record_erasure,
+    record_legacy_key_check, resolve_legacy_receipts,
 };
 use crate::{
     ColumnType, CompatViewOptions, CursorFormat, ParentStreamSpec, RestError, RestSourceSpec,
@@ -656,7 +657,11 @@ impl<'a> Session<'a> {
                 };
                 page = next;
             }
-            if let (true, true, Some(key)) = (worklist, finished, parent) {
+            // A descendant that reached `max_parents` dropped keys only in memory. This
+            // parent, and every later one, stays pending in the durable worklist, so a
+            // resumed run revisits them and rediscovers the overflow.
+            let overflowed = outputs.iter().any(|(_, _, output)| output.truncated);
+            if let (true, true, false, Some(key)) = (worklist, finished, overflowed, parent) {
                 // Descendant keys from this parent's rows commit with its completion, so a
                 // resumed run still visits the children of parents it skips.
                 for (child, _, output) in &mut outputs {
@@ -676,11 +681,12 @@ impl<'a> Session<'a> {
                     .map_err(|_| RestError::Database)?;
             }
         }
+        let overflowed = outputs.iter().any(|(_, _, output)| output.truncated);
         for (child, _, mut output) in outputs {
             output.truncated |= truncated;
             self.parents.insert(child, output);
         }
-        if worklist && !truncated {
+        if worklist && !truncated && !overflowed {
             tx.send(Batch::Drained)
                 .await
                 .map_err(|_| RestError::Database)?;
@@ -932,6 +938,53 @@ impl RestSourceExecutor {
         db.execute_batch("CHECKPOINT;")?;
         db.close().map_err(|_| RestError::Database)?;
         Ok(removed)
+    }
+}
+
+/// Reserved `_archway_rest_state` rows holding a database's own provenance
+/// (`meta:account_id`, `meta:spec_sha256`). Stream names are identifiers, so the prefix
+/// never collides with a stream, and the state table is excluded from exports and schema
+/// drift.
+pub const SYNC_META_PREFIX: &str = "meta:";
+
+impl RestSourceExecutor {
+    /// The provenance value `key` (`account_id`, `spec_sha256`) a database records about
+    /// itself. Read-only: never writes or checkpoints `db_path`; a missing database,
+    /// table or row records nothing.
+    pub fn recorded_meta(db_path: &Path, dataset_name: &str, key: &str) -> Result<Option<String>> {
+        identifier(dataset_name)?;
+        loader::state_value(db_path, dataset_name, &format!("{SYNC_META_PREFIX}{key}"))
+    }
+
+    /// Record provenance values (`(key, value)`) inside the database, then checkpoint
+    /// and close it.
+    pub fn stamp_meta(db_path: &Path, dataset_name: &str, entries: &[(&str, &str)]) -> Result<()> {
+        identifier(dataset_name)?;
+        let keys: Vec<String> = entries
+            .iter()
+            .map(|(k, _)| format!("{SYNC_META_PREFIX}{k}"))
+            .collect();
+        let rows: Vec<(&str, &str)> = keys
+            .iter()
+            .zip(entries)
+            .map(|(k, (_, v))| (k.as_str(), *v))
+            .collect();
+        loader::set_state_values(db_path, dataset_name, &rows)
+    }
+
+    /// Merge every committed WAL frame of an existing database into its main file and
+    /// close it, so the file alone holds all of its committed data. Creates nothing.
+    pub fn checkpoint(db_path: &Path) -> Result<()> {
+        loader::force_checkpoint(db_path)
+    }
+
+    /// Create an empty database at `fresh` for `dataset_name` that keeps only the erasure
+    /// registry of `source` (salted digests and legacy receipts, never raw IDs), so a
+    /// database rebuilt for another account starts without any business row or cursor
+    /// yet never forgets an erasure. `source` is opened read-only.
+    pub fn seed_fresh(source: &Path, fresh: &Path, dataset_name: &str) -> Result<()> {
+        identifier(dataset_name)?;
+        loader::seed_fresh(source, fresh, dataset_name)
     }
 }
 

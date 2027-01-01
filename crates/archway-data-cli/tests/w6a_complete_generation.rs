@@ -256,7 +256,9 @@ fn partial_interrupted_and_preview_syncs_never_replace_the_complete_generation()
     assert_eq!(after.next_due_utc, state.next_due_utc);
 
     // A standalone publish (to the lake, as its manifest destination) verifies and
-    // exports the complete generation.
+    // exports the complete generation. It is bound to the spec that generation was
+    // synced with, so the preview's capped spec is put back first.
+    write_spec(&root, &url, None);
     let mut doc: Value = serde_json::from_slice(&fs::read(root.join(MANIFEST)).unwrap()).unwrap();
     doc["connectors"][0]["destination"] =
         doc["connectors"][0]["publish_targets"][0]["destination"].clone();

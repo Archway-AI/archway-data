@@ -1,12 +1,15 @@
-//! Resumable chunked backfills. A `rest_source` backfill stages every unit of work (a
-//! claimed chunk, or one sub-day interval of a bisected day) in a fresh copy of the raw
-//! database and promotes it only once it loaded cleanly, marking the chunk completed (or
-//! recording the sub-day interval) after the promotion; a failed or truncated unit is
-//! discarded. A whole-day chunk that still truncates is bisected into half-open UTC
-//! sub-day intervals (`12h -> 6h -> 3h -> 1h -> 15m -> 1m`) inside the same run instead
-//! of failing, and completed sub-day intervals persist across process restarts. Chunk
-//! completions are bound to the source spec digest and account, so a changed spec or
-//! account never inherits stale coverage.
+//! Resumable chunked backfills. A `rest_source` backfill loads every unit of work (a
+//! claimed chunk, or one sub-day interval of a bisected day) into a scratch copy of its
+//! durable staging database and commits it there only once it loaded cleanly, marking
+//! the chunk completed (or recording the sub-day interval) afterwards; a failed or
+//! truncated unit is discarded. Production is replaced once, at the end of a run with no
+//! failed chunk, so a failed run leaves it byte-for-byte untouched while its completed
+//! chunks stay in the staging database for the next run. A whole-day chunk that still
+//! truncates is bisected into half-open UTC sub-day intervals
+//! (`12h -> 6h -> 3h -> 1h -> 15m -> 1m`) inside the same run instead of failing, and
+//! completed sub-day intervals persist across process restarts. Chunk completions are
+//! bound to the source spec digest and account, so a changed spec or account never
+//! inherits stale coverage.
 
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -35,6 +38,8 @@ struct RestTotals {
     error: Option<String>,
     engine: Option<Value>,
     native: Option<(u64, u64)>,
+    /// The schema observation of the promoted (or refused) staging database.
+    observation: Option<super::Observation>,
 }
 
 impl<'a> Orchestrator<'a> {
@@ -105,7 +110,7 @@ impl<'a> Orchestrator<'a> {
             ));
         }
         let limit = max_chunks.or(bf.max_chunks_per_tick).or(default_limit);
-        let before = self.snapshot(connector);
+        let mut before = Some(self.snapshot(connector));
         let mut completed = 0u32;
         let mut deferred = 0u32;
         let mut failed = 0u32;
@@ -124,6 +129,9 @@ impl<'a> Orchestrator<'a> {
         let mut attempted = 0u32;
         let mut split = 0u32;
         let mut native_totals: Option<(u64, u64)> = None;
+        // A `rest_source` backfill is observed (and gated) on its staging database
+        // before promotion, inside `backfill_rest`.
+        let mut rest_observation: Option<Option<super::Observation>> = None;
         let parse_date = |s: &str| {
             NaiveDate::parse_from_str(s, "%Y-%m-%d")
                 .map_err(|_| CliError::failure(format!("invalid chunk date {s:?}")))
@@ -224,7 +232,15 @@ impl<'a> Orchestrator<'a> {
                 }
             }
         } else if connector.kind == ConnectorKind::RestSource {
-            let totals = self.backfill_rest(connector, start_date, end_d, limit, run_id, lease)?;
+            let totals = self.backfill_rest(
+                connector,
+                start_date,
+                end_d,
+                limit,
+                run_id,
+                lease,
+                before.take().unwrap_or(Err(())),
+            )?;
             attempted = totals.attempted;
             completed = totals.completed;
             failed = totals.failed;
@@ -235,6 +251,7 @@ impl<'a> Orchestrator<'a> {
             }
             engine = totals.engine;
             native_totals = totals.native;
+            rest_observation = Some(totals.observation);
         } else {
             let planned =
                 plan_backfill_chunks(start_date, end_d, i64::from(bf.chunk_days), bf.order)
@@ -346,9 +363,15 @@ impl<'a> Orchestrator<'a> {
                 .map_err(ledger_err)?;
         }
         let mut transform_value = Value::Null;
-        let observation = (completed > 0 || deferred > 0).then(|| self.observe(connector, before));
+        let observation = match rest_observation {
+            Some(observed) => observed,
+            None => (completed > 0 || deferred > 0)
+                .then(|| self.observe(connector, before.take().unwrap_or(Err(())))),
+        };
+        let gated = connector.kind == ConnectorKind::RestSource;
         if let Some(reason) = observation
             .as_ref()
+            .filter(|_| !gated)
             .and_then(|o| o.failure(connector.schema_drift_policy))
         {
             failed += 1;
@@ -412,6 +435,7 @@ impl<'a> Orchestrator<'a> {
     }
 
     /// The `rest_source` branch of [`Self::backfill_one`].
+    #[allow(clippy::too_many_arguments)]
     fn backfill_rest(
         &self,
         connector: &ConnectorSpec,
@@ -420,6 +444,7 @@ impl<'a> Orchestrator<'a> {
         limit: Option<u32>,
         run_id: &str,
         lease: &LeaseWatch,
+        before: Result<Option<archway_data_ops::DuckDbTableSnapshot>, ()>,
     ) -> Result<RestTotals, CliError> {
         let bf = &connector.backfill;
         let mut t = RestTotals::default();
@@ -464,34 +489,24 @@ impl<'a> Orchestrator<'a> {
             t.failed += 1;
             t.error = Some(scrub_tail(&format!("{code}: {e}"), &self.secrets, 300));
         };
-        let mut stage: Option<crate::native::BackfillStage> = None;
-        let open_stage = |stage: &mut Option<crate::native::BackfillStage>| {
-            if stage.is_none() {
-                *stage = Some(crate::native::BackfillStage::open(
-                    self.manifest,
-                    connector,
-                    self.env,
-                    DB_WRITE_LOCK_TIMEOUT,
-                    run_id,
-                    &self.ledger,
-                )?);
-            }
-            Ok::<_, String>(())
-        };
-        // Held cursors loaded under the previous spec or account are stale too.
-        if invalidated > 0 {
-            let cleared = open_stage(&mut stage).and_then(|()| {
-                let staged = stage.as_ref().ok_or("backfill stage unavailable")?;
-                if staged.has_held_cursors()? {
-                    staged.clear_held_cursors(&self.ledger, run_id)?;
-                }
-                Ok(())
-            });
-            if let Err(e) = cleared {
-                fail(&mut t, "backfill_rebind_failed", &e);
+        // Reuse (or reseed) the durable staging database. Chunks only a stale staging
+        // database held go back to `pending` before anything is claimed.
+        let mut staged = match crate::native::BackfillStage::open(
+            self.manifest,
+            connector,
+            self.env,
+            DB_WRITE_LOCK_TIMEOUT,
+            run_id,
+            &self.ledger,
+            invalidated > 0,
+        ) {
+            Ok(stage) => stage,
+            Err(e) => {
+                fail(&mut t, "backfill_chunk_failed", &e);
                 return Ok(t);
             }
-        }
+        };
+        let mut chunk_failed = false;
         let mut completed_any = false;
         while limit.is_none_or(|l| t.attempted < l) {
             lease.check()?;
@@ -522,16 +537,6 @@ impl<'a> Orchestrator<'a> {
                 parse_date(&chunk.chunk_start)?,
                 parse_date(&chunk.chunk_end)?,
             );
-            if let Err(e) = open_stage(&mut stage) {
-                let err = scrub_tail(&format!("backfill_chunk_failed: {e}"), &self.secrets, 300);
-                self.ledger
-                    .mark_chunk_failed(chunk.id, &err)
-                    .map_err(ledger_err)?;
-                t.failed += 1;
-                t.error = Some(err);
-                break;
-            }
-            let Some(staged) = stage.as_mut() else { break };
             let whole = BackfillInterval::try_from(archway_data_rest::DateWindow { start, end })
                 .map_err(|e| CliError::failure(e.to_string()))?;
             // Sub-day intervals a previous run already promoted are never repeated.
@@ -543,7 +548,8 @@ impl<'a> Orchestrator<'a> {
                 .filter_map(|(s, e)| parse_interval(s, e))
                 .collect();
             // A single day is bisected into sub-day intervals until each one fits. Each
-            // unit loads into a fresh stage and is promoted only if it completed cleanly.
+            // unit loads into a scratch copy and is committed into the staging database
+            // only if it completed cleanly.
             let mut queue = VecDeque::from([whole]);
             let mut outcome: Result<bool, String> = Ok(false);
             while let Some(interval) = queue.pop_front() {
@@ -587,8 +593,8 @@ impl<'a> Orchestrator<'a> {
                 t.native = Some((rows + load.rows, wall + load.wall_ms));
                 if !load.truncated {
                     lease.check()?;
-                    if let Err(e) = staged.commit(&self.ledger, run_id, "backfill") {
-                        outcome = Err(format!("promotion failed: {e}"));
+                    if let Err(e) = staged.commit(Some(chunk.id)) {
+                        outcome = Err(format!("staging commit failed: {e}"));
                         break;
                     }
                     if interval != whole {
@@ -602,7 +608,7 @@ impl<'a> Orchestrator<'a> {
                     }
                     continue;
                 }
-                // Truncated: the partial unit never reaches production.
+                // Truncated: the partial unit never reaches the staging database.
                 staged.discard();
                 if start < end {
                     // Multi-day: split by days in the ledger and retry each half.
@@ -649,6 +655,7 @@ impl<'a> Orchestrator<'a> {
                         .map_err(ledger_err)?;
                     t.failed += 1;
                     t.error = Some(err);
+                    chunk_failed = true;
                     break;
                 }
             }
@@ -678,12 +685,12 @@ impl<'a> Orchestrator<'a> {
         }
         if let (0, BackfillCoverage::Complete { end, .. }) = (t.failed, coverage) {
             lease.check()?;
-            let promoted = open_stage(&mut stage).and_then(|()| {
-                let staged = stage.as_ref().ok_or("backfill stage unavailable")?;
-                if !staged.has_held_cursors()? {
-                    return Ok(0);
+            let promoted = staged.has_held_cursors().and_then(|held| {
+                if held {
+                    staged.promote_cursors(end)
+                } else {
+                    Ok(0)
                 }
-                staged.promote_cursors(end, &self.ledger, run_id)
             });
             if let Err(e) = promoted {
                 t.failed += 1;
@@ -697,6 +704,39 @@ impl<'a> Orchestrator<'a> {
                     )
                 });
             }
+        }
+        // A failed chunk keeps production byte-for-byte untouched: the completed units
+        // wait in the staging database for the next run. Otherwise production is
+        // replaced once, after the schema policy accepted the staging database.
+        if !chunk_failed {
+            lease.check()?;
+            let mut before = Some(before);
+            let mut observation = None;
+            let mut gate = |staging: &std::path::Path| -> Result<(), String> {
+                let observed =
+                    self.observe_staged(connector, before.take().unwrap_or(Err(())), staging);
+                let refused = observed
+                    .failure(connector.schema_drift_policy)
+                    .map(str::to_owned);
+                observation = Some(observed);
+                refused.map_or(Ok(()), Err)
+            };
+            match staged.finish(&self.ledger, run_id, &mut gate) {
+                Ok(None) => {}
+                Ok(Some(reason)) => {
+                    t.failed += 1;
+                    t.error = Some(reason);
+                }
+                Err(e) => {
+                    t.failed += 1;
+                    t.error = Some(scrub_tail(
+                        &format!("backfill_promotion_failed: {e}"),
+                        &self.secrets,
+                        300,
+                    ));
+                }
+            }
+            t.observation = observation;
         }
         Ok(t)
     }

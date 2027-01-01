@@ -404,3 +404,113 @@ async fn failed_child_replays_the_same_parent_before_advancing_its_cursor() {
     }
     assert_eq!(*seen.lock().unwrap(), [1, 2, 2]);
 }
+
+/// `orders -> refunds -> order_line_refunds`: 600 orders with two refunds each and one
+/// line per refund. Refund requests for orders at or above `fail_from` return 500.
+async fn capped_refunds_shop(
+    fail_from: std::sync::Arc<std::sync::atomic::AtomicI64>,
+) -> RestSourceSpec {
+    use std::sync::atomic::Ordering;
+    let router = Router::new()
+        .route(
+            "/api/orders",
+            get(|| async {
+                Json(Value::Array(
+                    (1..=600).map(|id| json!({"id": id})).collect(),
+                ))
+            }),
+        )
+        .route(
+            "/api/orders/{id}/refunds",
+            get(move |Path(id): Path<i64>| {
+                let fail_from = std::sync::Arc::clone(&fail_from);
+                async move {
+                    if id >= fail_from.load(Ordering::SeqCst) {
+                        return Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                    Ok(Json(json!([{"id": id * 10 + 1}, {"id": id * 10 + 2}])))
+                }
+            }),
+        )
+        .route(
+            "/api/refunds/{id}/lines",
+            get(|Path(id): Path<i64>| async move { Json(json!([{"id": id * 10 + 1}])) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    serde_json::from_value(json!({
+        "schema": "archway.rest-source/2", "name": "shop", "base_url": base,
+        "streams": [
+            {"name": "orders", "path": "orders", "primary_key": ["id"], "write_disposition": "merge"},
+            {"name": "refunds", "path": "orders/{order_id}/refunds", "primary_key": ["id"],
+             "write_disposition": "merge",
+             "parent_stream": {"stream": "orders", "parent_key": "id",
+                               "placeholder": "order_id", "inject_field": "order_id"}},
+            {"name": "order_line_refunds", "path": "refunds/{refund_id}/lines",
+             "primary_key": ["id"], "write_disposition": "merge",
+             "parent_stream": {"stream": "refunds", "parent_key": "id", "max_parents": 300,
+                               "placeholder": "refund_id", "inject_field": "refund_id"}}
+        ]
+    }))
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capped_grandchild_interrupted_mid_fan_out_never_resumes_as_complete_with_gaps() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let fail_from = Arc::new(AtomicI64::new(401));
+    let mut spec = capped_refunds_shop(Arc::clone(&fail_from)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("shop.duckdb");
+    let options = ExecutionOptions {
+        max_retries: 0,
+        ..options()
+    };
+    let count = |sql: &str| -> i64 {
+        Connection::open(&path)
+            .unwrap()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    };
+    // `order_line_refunds` reaches its 300-parent cap at order 150, long before the
+    // refunds of order 401 fail and abort the run.
+    let failed = RestSourceExecutor::sync(&spec, &Params::new(), &path, "raw", options).await;
+    assert!(matches!(failed, Err(RestError::Http(500))), "{failed:?}");
+    // No refunds parent past the cap is checkpointed as finished: their dropped
+    // grandchild keys must be rediscovered.
+    let finished_past_cap = "SELECT count(*) FROM raw._archway_pending_parents \
+         WHERE stream_name = 'refunds' AND completed AND CAST(parent_key AS BIGINT) > 150";
+    let has_worklist =
+        count("SELECT count(*) FROM duckdb_tables() WHERE table_name = '_archway_pending_parents'")
+            > 0;
+    if has_worklist {
+        assert_eq!(count(finished_past_cap), 0);
+    }
+
+    // The operator lifts the cap, so the resumed run is not truncated anywhere: it must
+    // still reach the grandchildren whose keys the interrupted run dropped. Resume until a
+    // run reports Complete: it must carry every grandchild.
+    fail_from.store(i64::MAX, Ordering::SeqCst);
+    spec.streams[2].parent_stream.as_mut().unwrap().max_parents = None;
+    let mut runs = 0;
+    loop {
+        runs += 1;
+        assert!(runs <= 12, "the capped fan-out never converged");
+        let receipt = RestSourceExecutor::sync(&spec, &Params::new(), &path, "raw", options)
+            .await
+            .unwrap();
+        let lines = count("SELECT count(*) FROM raw.order_line_refunds");
+        if receipt.outcome == archway_data_rest::LoadOutcome::Complete {
+            assert_eq!(count("SELECT count(*) FROM raw.refunds"), 1200);
+            assert_eq!(
+                lines, 1200,
+                "Complete after {runs} runs with missing grandchildren"
+            );
+            break;
+        }
+        assert!(lines < 1200 || receipt.streams.iter().any(|s| s.truncated));
+    }
+    assert!(!RestSourceExecutor::has_resume_progress(&path, "raw").unwrap());
+}

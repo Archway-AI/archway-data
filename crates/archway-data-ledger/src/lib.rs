@@ -1270,6 +1270,39 @@ impl SyncLedger {
         })
     }
 
+    /// Return `phase` chunks whose rows existed only in a discarded backfill staging
+    /// database to `pending`, clearing their completed sub-day intervals: the chunks in
+    /// `ids`, or every chunk of the connector when `ids` is `None` (a fresh staging
+    /// database after an account change holds nothing). `split` tombstones are kept.
+    /// Returns the number of chunks reset. Callers hold the connector lock.
+    pub fn reset_backfill_chunks(
+        &self,
+        connector_name: &str,
+        phase: &str,
+        ids: Option<&[i64]>,
+    ) -> Result<usize, LedgerError> {
+        let now = now_iso();
+        self.write_txn(|con| {
+            ensure_extensions(con)?;
+            let sql = "UPDATE backfill_chunks SET status = 'pending', last_error_code = NULL, \
+                       completed_intervals_json = NULL, updated_at_utc = ? \
+                       WHERE connector_name = ? AND phase = ? AND status != 'split'";
+            match ids {
+                None => Ok(con.execute(sql, params![now, connector_name, phase])?),
+                Some(ids) => {
+                    let mut reset = 0;
+                    for id in ids {
+                        reset += con.execute(
+                            &format!("{sql} AND id = ?"),
+                            params![now, connector_name, phase, id],
+                        )?;
+                    }
+                    Ok(reset)
+                }
+            }
+        })
+    }
+
     /// Mark a bound chunk `completed`, stamping the binding it was extracted with.
     pub fn mark_chunk_completed_bound(
         &self,

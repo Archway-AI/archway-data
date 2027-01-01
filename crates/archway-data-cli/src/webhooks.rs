@@ -860,6 +860,14 @@ impl Event {
                     ),
                     [erasure_receipt(ctx.key, *customer)],
                 )?;
+                // The salted registry below covers this customer: the receipt is resolved,
+                // so REST loads never need the secret on its account.
+                archway_data_rest::resolve_legacy_receipts(
+                    db,
+                    ctx.dataset,
+                    &[erasure_receipt(ctx.key, *customer)],
+                )
+                .map_err(|_| "cannot record erasure")?;
                 let (owned, binds) = customer_match(db, ctx, "orders", *customer)?;
                 let mut linked: Vec<String> = db
                     .prepare(&format!(

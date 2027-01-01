@@ -711,7 +711,18 @@ async fn customers_erased_only_in_the_legacy_log_stay_erased_and_migrate() {
         .await
         .unwrap();
     assert_erased(&path, "a replay without the key after migration");
-    // A wrong key matches nothing: the legacy receipt is not reversible without it.
+    // Every receipt is resolved now, so even a different key no longer matters.
+    let other_key = ExecutionOptions {
+        legacy_erasure_key: LegacyErasureKey::new(b"another-secret"),
+        ..options()
+    };
+    RestSourceExecutor::sync(&spec, &shop_env(), &path, DATASET, other_key)
+        .await
+        .unwrap();
+    assert_erased(&path, "a replay with another key after migration");
+
+    // An unresolved legacy receipt without the original secret fails closed: a missing
+    // key or a wrong one never reinserts customer 201.
     let other = tempfile::tempdir().unwrap();
     let plain = database(&other, "shop.duckdb");
     {
@@ -728,20 +739,89 @@ async fn customers_erased_only_in_the_legacy_log_stay_erased_and_migrate() {
         )
         .unwrap();
     }
+    let customer_201 = |path: &Path| {
+        count(
+            path,
+            "SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'src_shopify' \
+             AND table_name = 'customers'",
+        ) > 0
+            && count(
+                path,
+                "SELECT count(*) FROM src_shopify.customers WHERE id = 201",
+            ) > 0
+    };
+    let refused = |result: Result<archway_data_rest::RestSyncReceipt, RestError>| {
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "unmigrated legacy customer erasure receipts require the original \
+                 SHOPIFY_WEBHOOK_SECRET to prevent GDPR replay"
+            ),
+            "{error}"
+        );
+    };
+    refused(RestSourceExecutor::sync(&spec, &shop_env(), &plain, DATASET, options()).await);
+    assert!(
+        !customer_201(&plain),
+        "a missing key reinserted customer 201"
+    );
+    // The first key seen records a verifier (an HMAC of a fixed label, no customer ID).
+    let original = ExecutionOptions {
+        legacy_erasure_key: Some(key),
+        ..options()
+    };
     let wrong = ExecutionOptions {
         legacy_erasure_key: LegacyErasureKey::new(b"another-secret"),
         ..options()
     };
-    RestSourceExecutor::sync(&spec, &shop_env(), &plain, DATASET, wrong)
+    let third = tempfile::tempdir().unwrap();
+    let verified = database(&third, "shop.duckdb");
+    fs_copy(&plain, &verified);
+    {
+        let db = Connection::open(&verified).unwrap();
+        db.execute_batch(
+            "CREATE TABLE src_shopify._archway_erasure_meta(key VARCHAR PRIMARY KEY, value VARCHAR NOT NULL)",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO src_shopify._archway_erasure_meta VALUES ('legacy_key_check', ?)",
+            [key.key_check()],
+        )
+        .unwrap();
+    }
+    refused(RestSourceExecutor::sync(&spec, &shop_env(), &verified, DATASET, wrong).await);
+    assert!(
+        !customer_201(&verified),
+        "a wrong key reinserted customer 201"
+    );
+    assert!(
+        !rows(
+            &verified,
+            "SELECT value FROM src_shopify._archway_erasure_meta"
+        )
+        .iter()
+        .any(|v| v.contains("201"))
+    );
+    // The original secret passes the verifier, migrates the receipt and keeps 201 out.
+    RestSourceExecutor::sync(&spec, &shop_env(), &verified, DATASET, original)
         .await
         .unwrap();
-    assert_eq!(
-        count(
-            &plain,
-            "SELECT count(*) FROM src_shopify.customers WHERE id = 201"
-        ),
-        1
+    assert!(!customer_201(&verified));
+    RestSourceExecutor::sync(&spec, &shop_env(), &verified, DATASET, options())
+        .await
+        .unwrap();
+    assert!(
+        !customer_201(&verified),
+        "migrated receipts keep 201 erased"
     );
+}
+
+fn fs_copy(from: &Path, to: &Path) {
+    std::fs::copy(from, to).unwrap();
+    let wal = |p: &Path| PathBuf::from(format!("{}.wal", p.display()));
+    if wal(from).exists() {
+        std::fs::copy(wal(from), wal(to)).unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -792,5 +872,103 @@ fn resume_progress_counts_completed_rows_and_held_cursors_clear() {
             "SELECT stream_name || '=' || cursor_value FROM raw._archway_rest_state"
         ),
         ["orders=5"]
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// P1-13 support: account stamps and fresh databases that keep only the erasure registry.
+
+#[test]
+fn a_fresh_database_keeps_only_the_erasure_registry_and_stamps_read_nothing_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let prod = database(&dir, "prod.duckdb");
+    let fresh = database(&dir, "fresh.duckdb");
+    let key = LegacyErasureKey::new(b"webhook-signing-secret").unwrap();
+    {
+        let db = Connection::open(&prod).unwrap();
+        db.execute_batch(
+            "CREATE SCHEMA raw;
+             CREATE TABLE raw.orders AS SELECT 1 AS id, 'a@example.invalid' AS email;
+             CREATE TABLE raw._archway_rest_state (
+               stream_name VARCHAR PRIMARY KEY, cursor_value VARCHAR,
+               updated_at_utc VARCHAR, rows_total BIGINT);
+             INSERT INTO raw._archway_rest_state VALUES
+               ('orders', '5', NULL, NULL), ('backfill:orders', '9', NULL, NULL);
+             CREATE TABLE raw._archway_erasure_log(
+               customer_id_hash VARCHAR PRIMARY KEY, erased_at TIMESTAMPTZ NOT NULL);",
+        )
+        .unwrap();
+        archway_data_rest::record_erasure(&db, "raw", &["201".into()], &["103".into()]).unwrap();
+        db.execute(
+            "INSERT INTO raw._archway_erasure_log VALUES (?, current_timestamp)",
+            [key.receipt("301")],
+        )
+        .unwrap();
+        archway_data_rest::resolve_legacy_receipts(&db, "raw", &[key.receipt("301")]).unwrap();
+    }
+    RestSourceExecutor::stamp_meta(&prod, "raw", &[("account_id", "shop-a")]).unwrap();
+    let bytes = std::fs::read(&prod).unwrap();
+    assert_eq!(
+        RestSourceExecutor::recorded_meta(&prod, "raw", "account_id")
+            .unwrap()
+            .as_deref(),
+        Some("shop-a")
+    );
+    assert_eq!(
+        std::fs::read(&prod).unwrap(),
+        bytes,
+        "reading the stamp wrote"
+    );
+    assert_eq!(
+        RestSourceExecutor::recorded_meta(&fresh, "raw", "account_id").unwrap(),
+        None
+    );
+
+    RestSourceExecutor::seed_fresh(&prod, &fresh, "raw").unwrap();
+    assert_eq!(
+        std::fs::read(&prod).unwrap(),
+        bytes,
+        "seeding wrote to its source"
+    );
+    let tables = rows(
+        &fresh,
+        "SELECT table_name FROM duckdb_tables() WHERE schema_name = 'raw' ORDER BY 1",
+    );
+    assert_eq!(
+        tables,
+        [
+            "_archway_erasure_log",
+            "_archway_erasure_log_resolved",
+            "_archway_erasure_meta",
+            "_archway_redacted_customers",
+            "_archway_redacted_orders",
+            "_archway_rest_state",
+        ]
+    );
+    // No business row, live or held cursor, or provenance stamp of the old database.
+    assert_eq!(
+        count(&fresh, "SELECT count(*) FROM raw._archway_rest_state"),
+        0
+    );
+    for table in [
+        "_archway_erasure_meta",
+        "_archway_redacted_customers",
+        "_archway_redacted_orders",
+        "_archway_erasure_log",
+        "_archway_erasure_log_resolved",
+    ] {
+        let sql = format!("SELECT count(*) FROM raw.{table}");
+        assert_eq!(count(&fresh, &sql), count(&prod, &sql), "{table}");
+    }
+    // Primary keys survive, so registry upserts keep working in the fresh database.
+    let db = Connection::open(&fresh).unwrap();
+    archway_data_rest::record_erasure(&db, "raw", &["201".into()], &[]).unwrap();
+    drop(db);
+    assert_eq!(
+        count(
+            &fresh,
+            "SELECT count(*) FROM raw._archway_redacted_customers"
+        ),
+        1
     );
 }

@@ -321,6 +321,146 @@ pub(crate) fn has_worklist_rows(path: &Path, dataset: &str) -> Result<bool> {
     Ok(rows > 0)
 }
 
+/// Read-only connection (no writes, no checkpoint): a production database is inspected
+/// without changing a byte of it.
+pub(crate) fn open_read_only(path: &Path) -> Result<Connection> {
+    let config = Config::default()
+        .access_mode(duckdb::AccessMode::ReadOnly)?
+        .threads(1)?
+        .enable_external_access(false)?
+        .with("allow_persistent_secrets", "false")?
+        .with("autoinstall_known_extensions", "false")?
+        .with("autoload_known_extensions", "false")?;
+    Ok(Connection::open_with_flags(path, config)?)
+}
+
+/// A value of the `_archway_rest_state` row `name`, read-only; `None` when the database,
+/// the table or the row is missing.
+pub(crate) fn state_value(path: &Path, dataset: &str, name: &str) -> Result<Option<String>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let conn = open_read_only(path)?;
+    if !table_exists(&conn, dataset, "_archway_rest_state")? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT cursor_value FROM {}._archway_rest_state WHERE stream_name = ?",
+                schema(&conn, dataset)?
+            ),
+            [name],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Upsert `_archway_rest_state` rows `(name, value)`, then checkpoint and close.
+pub(crate) fn set_state_values(path: &Path, dataset: &str, rows: &[(&str, &str)]) -> Result<()> {
+    let mut conn = open(path, dataset)?;
+    let tx = conn.transaction()?;
+    let state = format!("{}._archway_rest_state", schema(&tx, dataset)?);
+    for (name, value) in rows {
+        tx.execute(
+            &format!(
+                "INSERT INTO {state} VALUES (?, ?, ?, NULL) ON CONFLICT (stream_name) \
+                 DO UPDATE SET cursor_value = excluded.cursor_value, \
+                 updated_at_utc = excluded.updated_at_utc"
+            ),
+            params![name, value, Utc::now().to_rfc3339()],
+        )?;
+    }
+    tx.commit()?;
+    conn.execute_batch("CHECKPOINT;")?;
+    conn.close().map_err(|_| RestError::Database)
+}
+
+/// Merge every committed WAL frame of an existing database into its main file
+/// (`FORCE CHECKPOINT`) and close it, without creating any schema or table.
+pub(crate) fn force_checkpoint(path: &Path) -> Result<()> {
+    let config = Config::default()
+        .threads(1)?
+        .enable_external_access(false)?
+        .with("allow_persistent_secrets", "false")?
+        .with("autoinstall_known_extensions", "false")?
+        .with("autoload_known_extensions", "false")?;
+    let conn = Connection::open_with_flags(path, config)?;
+    conn.execute_batch("FORCE CHECKPOINT;")?;
+    conn.close().map_err(|_| RestError::Database)
+}
+
+/// Create an empty REST database at `fresh` that carries over only the erasure registry
+/// of `source` (salted digests, the salt, and legacy receipts with their resolution):
+/// no business row, cursor or worklist. `source` is opened read-only.
+pub(crate) fn seed_fresh(source: &Path, fresh: &Path, dataset: &str) -> Result<()> {
+    let conn = open(fresh, dataset)?;
+    if source.is_file() {
+        let src = open_read_only(source)?;
+        let from = schema(&src, dataset)?;
+        let to = schema(&conn, dataset)?;
+        for table in [
+            ERASURE_META,
+            REDACTED_CUSTOMERS,
+            REDACTED_ORDERS,
+            LEGACY_ERASURE_LOG,
+            LEGACY_ERASURE_RESOLVED,
+        ] {
+            if !table_exists(&src, dataset, table)? {
+                continue;
+            }
+            let columns: Vec<(String, String)> = src
+                .prepare(
+                    "SELECT column_name, data_type FROM duckdb_columns() \
+                     WHERE database_name = current_database() AND schema_name = ? \
+                     AND table_name = ? ORDER BY column_index",
+                )?
+                .query_map(params![dataset, table], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<duckdb::Result<_>>()?;
+            let ddl: String = src.query_row(
+                "SELECT sql FROM duckdb_tables() WHERE database_name = current_database() \
+                 AND schema_name = ? AND table_name = ?",
+                params![dataset, table],
+                |r| r.get(0),
+            )?;
+            // Recreate the table with its constraints (primary keys), in `fresh`'s schema.
+            let body = ddl
+                .find('(')
+                .map(|i| &ddl[i..])
+                .ok_or(RestError::Response("invalid erasure table definition"))?;
+            conn.execute_batch(&format!("CREATE TABLE {to}.{} {body}", quote(table)))?;
+            let select = columns
+                .iter()
+                .map(|(c, _)| format!("CAST({} AS VARCHAR)", quote(c)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let values = columns
+                .iter()
+                .map(|(_, ty)| format!("CAST(? AS {ty})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut read = src.prepare(&format!("SELECT {select} FROM {from}.{}", quote(table)))?;
+            let rows = read
+                .query_map([], |r| {
+                    (0..columns.len())
+                        .map(|i| r.get::<_, Option<String>>(i))
+                        .collect::<duckdb::Result<Vec<_>>>()
+                })?
+                .collect::<duckdb::Result<Vec<_>>>()?;
+            let mut insert = conn.prepare(&format!(
+                "INSERT INTO {to}.{} VALUES ({values})",
+                quote(table)
+            ))?;
+            for row in rows {
+                insert.execute(duckdb::params_from_iter(row))?;
+            }
+        }
+    }
+    conn.execute_batch("CHECKPOINT;")?;
+    conn.close().map_err(|_| RestError::Database)
+}
+
 /// The erasure registry of one dataset: a salt and the salted digests of erased IDs.
 pub(crate) struct Erasure {
     salt: String,
@@ -329,14 +469,27 @@ pub(crate) struct Erasure {
     /// Keyed receipts of customers erased before the salted registry existed
     /// (`_archway_erasure_log`), consulted only when the webhook signing key is known.
     legacy: Option<(LegacyErasureKey, HashSet<String>)>,
-    /// Salted digests of customers matched by a legacy receipt, recorded at the next
-    /// commit so later loads no longer need the key.
-    migrated: Vec<String>,
+    /// Customers matched by a legacy receipt, as `(salted digest, receipt)`: the digest
+    /// joins the salted registry and the receipt is marked resolved at the next commit, so
+    /// later loads no longer need the key.
+    migrated: Vec<(String, String)>,
 }
 
 /// Table of keyed (HMAC-SHA256) customer erasure receipts written by `customers/redact`
 /// before v0.4.1.
 pub const LEGACY_ERASURE_LOG: &str = "_archway_erasure_log";
+
+/// Receipts of [`LEGACY_ERASURE_LOG`] whose customer is already in the salted registry
+/// (migrated by a load, or recorded there by the webhook that wrote the receipt).
+pub const LEGACY_ERASURE_RESOLVED: &str = "_archway_erasure_log_resolved";
+
+/// [`ERASURE_META`] key of the legacy key verifier: an HMAC of a fixed label under the
+/// webhook secret, never of any customer ID.
+pub const LEGACY_KEY_CHECK: &str = "legacy_key_check";
+
+/// Refusal while unresolved legacy receipts exist and the key is missing or wrong.
+pub const LEGACY_ERASURE_KEY_REQUIRED: &str = "unmigrated legacy customer erasure receipts \
+    require the original SHOPIFY_WEBHOOK_SECRET to prevent GDPR replay";
 
 /// The Shopify webhook signing secret, held as its HMAC-SHA256 key block so it stays
 /// `Copy` inside [`crate::ExecutionOptions`]. Legacy erasure receipts are
@@ -364,6 +517,12 @@ impl LegacyErasureKey {
             block[..secret.len()].copy_from_slice(secret);
         }
         Some(Self(block))
+    }
+
+    /// The non-PII verifier recorded under [`LEGACY_KEY_CHECK`]: the key's HMAC of a
+    /// fixed label, so a later load can tell the original secret from another one.
+    pub fn key_check(&self) -> String {
+        self.receipt("archway:legacy-erasure-key-check/1")
     }
 
     /// The legacy receipt of `customer` (canonical decimal text): hex HMAC-SHA256.
@@ -495,8 +654,81 @@ pub fn record_erasure(
     Ok(())
 }
 
-/// Load the registry when either erasure table exists, or when the legacy receipt log
-/// exists and `legacy_key` can read it; `None` otherwise.
+/// Mark legacy receipts resolved: their customers are in the salted registry.
+pub fn resolve_legacy_receipts(
+    conn: &Connection,
+    dataset: &str,
+    receipts: &[String],
+) -> Result<()> {
+    let schema = schema(conn, dataset)?;
+    conn.execute_batch(&format!(
+        "CREATE SCHEMA IF NOT EXISTS {schema};
+         CREATE TABLE IF NOT EXISTS {schema}.{LEGACY_ERASURE_RESOLVED} (
+           customer_id_hash VARCHAR PRIMARY KEY)"
+    ))?;
+    let mut insert = conn.prepare(&format!(
+        "INSERT INTO {schema}.{LEGACY_ERASURE_RESOLVED} VALUES (?) ON CONFLICT DO NOTHING"
+    ))?;
+    for receipt in receipts {
+        insert.execute([receipt])?;
+    }
+    Ok(())
+}
+
+/// Record the verifier of the webhook secret that keys legacy receipts, unless one is
+/// recorded already. Returns whether `key` matches the recorded verifier.
+pub fn record_legacy_key_check(
+    conn: &Connection,
+    dataset: &str,
+    key: &LegacyErasureKey,
+) -> Result<bool> {
+    ensure_erasure_registry(conn, dataset)?;
+    let schema = schema(conn, dataset)?;
+    let recorded: Option<String> = conn
+        .query_row(
+            &format!("SELECT value FROM {schema}.{ERASURE_META} WHERE key = ?"),
+            [LEGACY_KEY_CHECK],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match recorded {
+        Some(check) => Ok(check == key.key_check()),
+        None => {
+            conn.execute(
+                &format!("INSERT INTO {schema}.{ERASURE_META} VALUES (?, ?)"),
+                params![LEGACY_KEY_CHECK, key.key_check()],
+            )?;
+            Ok(true)
+        }
+    }
+}
+
+/// Legacy receipts not yet resolved into the salted registry.
+fn unresolved_legacy_receipts(conn: &Connection, dataset: &str) -> Result<HashSet<String>> {
+    if !table_exists(conn, dataset, LEGACY_ERASURE_LOG)? {
+        return Ok(HashSet::new());
+    }
+    let schema = schema(conn, dataset)?;
+    let resolved = if table_exists(conn, dataset, LEGACY_ERASURE_RESOLVED)? {
+        format!(
+            " WHERE customer_id_hash NOT IN \
+             (SELECT customer_id_hash FROM {schema}.{LEGACY_ERASURE_RESOLVED})"
+        )
+    } else {
+        String::new()
+    };
+    Ok(conn
+        .prepare(&format!(
+            "SELECT customer_id_hash FROM {schema}.{LEGACY_ERASURE_LOG}{resolved}"
+        ))?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<duckdb::Result<_>>()?)
+}
+
+/// Load the registry when either erasure table exists or unresolved legacy receipts do;
+/// `None` otherwise. Unresolved legacy receipts can only be matched with the original
+/// webhook secret, so without it (or with a key that fails the recorded verifier) the
+/// load is refused instead of reinserting an erased customer.
 pub(crate) fn erasure(
     conn: &Connection,
     dataset: &str,
@@ -504,11 +736,17 @@ pub(crate) fn erasure(
 ) -> Result<Option<Erasure>> {
     let customers = table_exists(conn, dataset, REDACTED_CUSTOMERS)?;
     let orders = table_exists(conn, dataset, REDACTED_ORDERS)?;
-    let legacy_key = match legacy_key {
-        Some(key) if table_exists(conn, dataset, LEGACY_ERASURE_LOG)? => Some(key),
-        _ => None,
+    let unresolved = unresolved_legacy_receipts(conn, dataset)?;
+    let legacy = if unresolved.is_empty() {
+        None
+    } else {
+        let key = legacy_key.ok_or(RestError::Invalid(LEGACY_ERASURE_KEY_REQUIRED))?;
+        if !record_legacy_key_check(conn, dataset, &key)? {
+            return Err(RestError::Invalid(LEGACY_ERASURE_KEY_REQUIRED));
+        }
+        Some((key, unresolved))
     };
-    if !customers && !orders && legacy_key.is_none() {
+    if !customers && !orders && legacy.is_none() {
         return Ok(None);
     }
     let salt = ensure_erasure_registry(conn, dataset)?;
@@ -518,10 +756,6 @@ pub(crate) fn erasure(
             .prepare(&format!("SELECT {column} FROM {schema}.{table}"))?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<duckdb::Result<_>>()?)
-    };
-    let legacy = match legacy_key {
-        Some(key) => Some((key, read(LEGACY_ERASURE_LOG, "customer_id_hash")?)),
-        None => None,
     };
     Ok(Some(Erasure {
         customers: read(REDACTED_CUSTOMERS, "customer_id_hmac")?,
@@ -581,12 +815,13 @@ impl Erasure {
             if self.customers.contains(&digest) {
                 return true;
             }
-            if let Some((key, receipts)) = &self.legacy
-                && receipts.contains(&key.receipt(&id))
-            {
-                self.customers.insert(digest.clone());
-                self.migrated.push(digest);
-                return true;
+            if let Some((key, receipts)) = &self.legacy {
+                let receipt = key.receipt(&id);
+                if receipts.contains(&receipt) {
+                    self.customers.insert(digest.clone());
+                    self.migrated.push((digest, receipt));
+                    return true;
+                }
             }
         }
         false
@@ -1686,11 +1921,16 @@ pub(crate) fn load(
             complete_parents(&tx, dataset, &stream.name, &progress.done)?;
             progress.done.clear();
         }
-        let migrated = progress
+        let (migrated, receipts): (Vec<String>, Vec<String>) = progress
             .erasure
             .as_mut()
             .map(|e| std::mem::take(&mut e.migrated))
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .unzip();
+        if !receipts.is_empty() {
+            resolve_legacy_receipts(&tx, dataset, &receipts)?;
+        }
         for (table, digests) in [
             (REDACTED_ORDERS, std::mem::take(&mut progress.erased_orders)),
             (REDACTED_CUSTOMERS, migrated),

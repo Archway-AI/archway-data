@@ -3,17 +3,32 @@
 //! A `rest_source` never writes its production raw DuckDB in place. Each sync copies the
 //! current generation into a private `0600` working copy, `<stem>.resume.duckdb`, next to
 //! a token (`<stem>.resume.json`) naming the generation, spec and account it was copied
-//! from. The sync extracts into that copy, checkpoints and closes it, evaluates the
-//! schema policy on it, and only a complete, accepted load is renamed over the production
-//! file (then the parent directory is fsynced and the generation is recorded in the
-//! ledger as complete-sync verified). A truncated, failed or refused load never touches
-//! production. The working copy is kept (it is the durable resume checkpoint, also after
-//! a crash) while it holds fan-out progress and the production generation, spec and
-//! account are unchanged; otherwise it is discarded.
+//! from. The sync extracts into that copy, stamps the account and spec inside it,
+//! checkpoints and closes it, evaluates the schema policy on it, and only a complete,
+//! accepted load is renamed over the production file (then the parent directory is
+//! fsynced and the generation is recorded in the ledger as complete-sync verified). A
+//! truncated, failed or refused load never touches production. The working copy is kept
+//! (it is the durable resume checkpoint, also after a crash) while it holds fan-out
+//! progress and the production generation, spec and account are unchanged; otherwise it
+//! is discarded.
 //!
-//! Backfills stage each chunk (or sub-day interval) in a fresh `<stem>.staging.<run_id>`
-//! copy and promote it only after that unit loads cleanly, so a failed or truncated unit
-//! never reaches production.
+//! Before any rename, committed frames of production's own WAL are merged into its file
+//! with `FORCE CHECKPOINT`; if that fails, promotion aborts with production intact. No
+//! WAL is ever set aside, renamed or deleted.
+//!
+//! A backfill run accumulates every completed chunk (and sub-day interval) in one durable
+//! `<stem>.backfill.duckdb`, bound by `<stem>.backfill.json` to the production generation
+//! it was seeded from, the spec and the account. Each unit loads into a scratch copy of
+//! it and is committed into it only when clean. Production is replaced once, when a run
+//! ends without a failed chunk; a failed run leaves production byte-for-byte untouched
+//! and the next run resumes from the staging database. If the staging database goes
+//! stale, the chunks it alone held are returned to `pending`.
+//!
+//! When production was written for another account (by its own `meta:account_id` stamp,
+//! or the ledger's record for an unstamped file), syncs and backfills start from an empty
+//! database that keeps only the erasure registry: no previous-account row, live or held
+//! cursor, worklist or resume state survives. The stamp only changes when the rebuilt
+//! generation is promoted, so an interrupted rebind is detected again on the next run.
 //!
 //! `sync --allow-truncated` loads into an isolated preview directory instead and never
 //! touches the production file, the ledger or any publish target.
@@ -38,8 +53,7 @@ use sha2::{Digest, Sha256};
 use tokio::runtime::Handle;
 
 pub(crate) use crate::generation::{
-    GenerationCheck, Provenance, check_generation, file_sha256, fingerprint, has_wal,
-    inherited_provenance, record_generation,
+    Provenance, file_sha256, fingerprint, has_wal, inherited_provenance, record_generation,
 };
 
 pub(crate) struct NativeLoad {
@@ -181,11 +195,38 @@ fn copy_db(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomically replace `prod` with the closed, checkpointed `staged` database and return
-/// the promoted generation's SHA-256. The previous production WAL (already merged into
-/// the stage when it was copied) is set aside first and deleted only after the rename
-/// succeeds; a failed rename restores it, so production is never left without it.
-fn promote(staged: &Path, prod: &Path) -> Result<String, String> {
+/// Merge every committed frame of production's WAL into its own file (DuckDB's
+/// `FORCE CHECKPOINT`), so replacing the file never discards or orphans a committed write.
+/// Fails, leaving production as it is, when the checkpoint fails or a WAL survives it.
+fn flush_production_wal(prod: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(wal(prod)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("cannot inspect the production raw WAL".into()),
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err("production raw WAL is not a regular file".into());
+        }
+        Ok(_) => {}
+    }
+    if fingerprint(prod)?.is_none() {
+        return Err("production raw WAL has no database; promotion aborted".into());
+    }
+    if has_wal(prod) {
+        RestSourceExecutor::checkpoint(prod)
+            .map_err(|_| "cannot checkpoint the production raw WAL; promotion aborted")?;
+        if has_wal(prod) {
+            return Err("production raw WAL survived its checkpoint; promotion aborted".into());
+        }
+    }
+    // Only an empty WAL (no frame) is left: it carries nothing.
+    match fs::remove_file(wal(prod)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("cannot remove the empty production raw WAL".into()),
+    }
+}
+
+/// Flush a closed, checkpointed stage to disk and return its SHA-256.
+fn seal(staged: &Path) -> Result<String, String> {
     if has_wal(staged) {
         return Err("staged raw database was not checkpointed".into());
     }
@@ -193,25 +234,64 @@ fn promote(staged: &Path, prod: &Path) -> Result<String, String> {
     File::open(staged)
         .and_then(|f| f.sync_all())
         .map_err(|_| "cannot flush staged raw database")?;
-    let sha = file_sha256(staged)?;
-    let prod_wal = wal(prod);
-    let retired = suffixed(prod, ".wal.retired");
-    let set_aside = match fs::rename(&prod_wal, &retired) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => return Err("cannot retire the previous raw WAL".into()),
-    };
-    if fs::rename(staged, prod).is_err() {
-        if set_aside {
-            let _ = fs::rename(&retired, &prod_wal);
-        }
-        return Err("cannot promote staged raw database".into());
-    }
-    let _ = fs::remove_file(&retired);
-    File::open(prod.parent().ok_or("missing raw directory")?)
+    file_sha256(staged)
+}
+
+/// `rename(2)` `from` over `to`, then fsync the directory.
+fn replace(from: &Path, to: &Path) -> Result<(), String> {
+    fs::rename(from, to).map_err(|_| "cannot promote staged raw database")?;
+    File::open(to.parent().ok_or("missing raw directory")?)
         .and_then(|d| d.sync_all())
-        .map_err(|_| "cannot flush raw directory")?;
+        .map_err(|_| "cannot flush raw directory".into())
+}
+
+/// Atomically replace `prod` with the closed, checkpointed `staged` database and return
+/// the promoted generation's SHA-256. Production's committed WAL frames are checkpointed
+/// into it first; any failure before the rename leaves production as it was.
+fn promote(staged: &Path, prod: &Path) -> Result<String, String> {
+    let sha = seal(staged)?;
+    flush_production_wal(prod)?;
+    replace(staged, prod)?;
     Ok(sha)
+}
+
+/// `_archway_rest_state` provenance keys a `rest_source` database records about itself.
+const ACCOUNT_META: &str = "account_id";
+const SPEC_META: &str = "spec_sha256";
+
+/// Record the connector's account and spec inside a closed stage before promotion.
+fn stamp(db: &Path, connector: &ConnectorSpec, spec: &str) -> Result<(), String> {
+    RestSourceExecutor::stamp_meta(
+        db,
+        &connector.dataset_name,
+        &[(ACCOUNT_META, &connector.account_id), (SPEC_META, spec)],
+    )
+    .map_err(|_| "cannot record the raw database account".into())
+}
+
+/// Whether production was written for another account than `connector`'s: by the
+/// database's own stamp or, for a file that predates the stamp, by the account the ledger
+/// recorded for its generation. Reads production read-only. The stamp changes only when a
+/// rebuilt generation is promoted, so an interrupted rebind is detected again.
+fn account_changed(
+    ledger: &SyncLedger,
+    connector: &ConnectorSpec,
+    prod: &Path,
+) -> Result<bool, String> {
+    if fingerprint(prod)?.is_none() {
+        return Ok(false);
+    }
+    let recorded =
+        match RestSourceExecutor::recorded_meta(prod, &connector.dataset_name, ACCOUNT_META)
+            .map_err(|_| "cannot read the raw database account")?
+        {
+            Some(account) => Some(account),
+            None => ledger
+                .raw_generation(&connector.name)
+                .map_err(|e| format!("cannot read raw generation: {e}"))?
+                .and_then(|g| g.account_id),
+        };
+    Ok(recorded.is_some_and(|account| account != connector.account_id))
 }
 
 /// The webhook secret (`SHOPIFY_WEBHOOK_SECRET`) that keyed legacy erasure receipts.
@@ -320,8 +400,10 @@ pub(crate) fn sync(
     clean_orphans(&prod)?;
     let scoped = NativeSpec::Rest(spec.clone()).scoped_env(env);
     let options = rest_options(env)?;
+    // Another account's production generation is never the base of this one.
+    let rebind = account_changed(ledger, connector, &prod)?;
     let resume = Resume::new(&prod, connector)?;
-    let work = resume.open(&prod)?;
+    let work = resume.open(&prod, rebind)?;
     let result = handle.block_on(RestSourceExecutor::sync(
         &spec,
         &scoped,
@@ -358,6 +440,10 @@ pub(crate) fn sync(
         });
         resume.settle(&connector.dataset_name, parent_truncated);
         return Ok(load);
+    }
+    if let Err(e) = stamp(&work, connector, &resume.spec) {
+        resume.discard();
+        return Err(e);
     }
     // The schema policy judges the staged generation; a refusal leaves production as is.
     if let Err(reason) = gate(&work) {
@@ -412,17 +498,16 @@ fn sync_sql(
     })
 }
 
-/// Remove per-run staged copies (and set-aside WALs) left by a killed run. Callers hold
-/// the production write lock, so no live run of this database owns one. The durable
-/// resume checkpoint (`<stem>.resume.duckdb`) is not an orphan: [`Resume::open`] keeps or
-/// discards it by its token.
+/// Remove per-run scratch copies (`<stem>.staging.<run_id>.duckdb` and their WALs) left
+/// by a killed run. Callers hold the production write lock, so no live run of this
+/// database owns one. Production's own WAL is never touched, and neither are the durable
+/// resume checkpoint and backfill staging database: their tokens keep or discard them.
 fn clean_orphans(prod: &Path) -> Result<(), String> {
     let name = prod
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("invalid raw database name")?;
     let prefix = format!("{}.staging.", name.strip_suffix(".duckdb").unwrap_or(name));
-    let retired = format!("{name}.wal.retired");
     let dir = prod.parent().ok_or("missing raw directory")?;
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(());
@@ -432,7 +517,7 @@ fn clean_orphans(prod: &Path) -> Result<(), String> {
         let Some(file) = file.to_str() else { continue };
         let staged = file.starts_with(&prefix)
             && (file.ends_with(".duckdb") || file.ends_with(".duckdb.wal"));
-        if (staged || file == retired) && entry.file_type().is_ok_and(|t| t.is_file()) {
+        if staged && entry.file_type().is_ok_and(|t| t.is_file()) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -556,11 +641,14 @@ struct Resume {
     base: Option<String>,
     spec: String,
     account: String,
+    dataset: String,
 }
 
 impl Resume {
     fn new(prod: &Path, connector: &ConnectorSpec) -> Result<Self, String> {
-        Self::bound(prod, spec_sha256(connector)?, connector.account_id.clone())
+        let mut resume = Self::bound(prod, spec_sha256(connector)?, connector.account_id.clone())?;
+        resume.dataset.clone_from(&connector.dataset_name);
+        Ok(resume)
     }
 
     fn bound(prod: &Path, spec: String, account: String) -> Result<Self, String> {
@@ -573,6 +661,7 @@ impl Resume {
             base: fingerprint(prod)?,
             spec,
             account,
+            dataset: "source".into(),
         })
     }
 
@@ -586,9 +675,10 @@ impl Resume {
 
     /// The working copy to extract into: the still-valid checkpoint, or a fresh copy of
     /// production (a stale checkpoint, from another generation, spec or account, is
-    /// deleted). The token is written before extraction starts, so a crash mid-run
-    /// leaves a resumable pair.
-    fn open(&self, prod: &Path) -> Result<PathBuf, String> {
+    /// deleted). With `fresh` (production belongs to another account) the copy is an
+    /// empty database keeping only production's erasure registry. The token is written
+    /// before extraction starts, so a crash mid-run leaves a resumable pair.
+    fn open(&self, prod: &Path, fresh: bool) -> Result<PathBuf, String> {
         let valid = read_regular_file_bounded(&self.meta, 4096)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -598,7 +688,11 @@ impl Resume {
             return Ok(self.db.clone());
         }
         self.discard();
-        copy_db(prod, &self.db)?;
+        if fresh {
+            seed_fresh(prod, &self.db, &self.dataset)?;
+        } else {
+            copy_db(prod, &self.db)?;
+        }
         if archway_data_core::atomic_write_0600(&self.meta, self.token().to_string().as_bytes())
             .is_err()
         {
@@ -624,22 +718,78 @@ impl Resume {
     }
 }
 
-/// A backfill run's staging area. Every unit of work (a whole chunk, or one sub-day
-/// interval of a bisected day) loads into a fresh copy of production and is promoted
-/// only when it completed cleanly; a failed or truncated unit is discarded, so partial
-/// rows never reach production. Each promotion is recorded as a generation that is
-/// verified only if the generation it was applied on top of was.
+/// An empty database at `db` keeping only `prod`'s erasure registry (a partial one is
+/// removed on failure).
+fn seed_fresh(prod: &Path, db: &Path, dataset: &str) -> Result<(), String> {
+    refuse_symlink_components(db).map_err(|_| "unsafe staging path")?;
+    remove_db(db);
+    let mut guard = StageGuard {
+        path: db,
+        armed: true,
+    };
+    RestSourceExecutor::seed_fresh(prod, db, dataset)
+        .map_err(|_| "cannot create a fresh raw database")?;
+    guard.armed = false;
+    Ok(())
+}
+
+/// The durable backfill staging database of `prod` and its token.
+fn backfill_paths(prod: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let staged = sibling(prod, "backfill")?;
+    let token = staged.with_extension("json");
+    refuse_symlink_components(&token).map_err(|_| "unsafe backfill staging path")?;
+    Ok((staged, token))
+}
+
+/// Whether a backfill staging database awaits promotion (a failed or interrupted run).
+pub(crate) fn has_pending_backfill(manifest: &StoreManifest, connector: &ConnectorSpec) -> bool {
+    connector_db_path(manifest, connector)
+        .ok()
+        .and_then(|prod| backfill_paths(&prod).ok())
+        .is_some_and(|(_, token)| fs::symlink_metadata(token).is_ok())
+}
+
+/// A backfill's durable staging area, `<stem>.backfill.duckdb`. Every unit of work (a
+/// whole chunk, or one sub-day interval of a bisected day) loads into a scratch copy of
+/// it (`<stem>.staging.<run_id>.duckdb`) and is committed into it only when the unit
+/// completed cleanly; a failed or truncated unit is discarded. Production is replaced
+/// once, by [`Self::finish`], when a run ends without a failed chunk.
+///
+/// The token (`<stem>.backfill.json`) binds the staging database to the production
+/// generation it was seeded from, the spec and the account, and lists the chunks whose
+/// rows exist only there. A later run reuses it while the binding holds. Otherwise those
+/// chunks go back to `pending` in the ledger before the staging database is discarded and
+/// reseeded: from production, or from an empty database when production belongs to
+/// another account.
 pub(crate) struct BackfillStage {
     prod: PathBuf,
     staged: PathBuf,
+    token: PathBuf,
+    scratch: PathBuf,
     prepared: Prepared,
     dataset: String,
     connector: String,
+    account: String,
+    spec: String,
+    base: Option<String>,
+    /// Chunks completed only in the staging database.
+    chunks: Vec<i64>,
+    /// The staging database differs from production and must be promoted.
+    dirty: bool,
     provenance: Provenance,
     _lock: OperationLock,
 }
 
+fn read_token(path: &Path) -> Option<serde_json::Value> {
+    read_regular_file_bounded(path, 1 << 20)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
 impl BackfillStage {
+    /// Lock production and open (reuse or reseed) the staging database. `rebound` means
+    /// this run invalidated chunks of another spec or account in the ledger, so held
+    /// backfill cursors inherited from production are stale too.
     pub(crate) fn open(
         manifest: &StoreManifest,
         connector: &ConnectorSpec,
@@ -647,6 +797,7 @@ impl BackfillStage {
         lock_timeout: Duration,
         run_id: &str,
         ledger: &SyncLedger,
+        rebound: bool,
     ) -> Result<Self, String> {
         let prepared = prepare_rest(connector, env)?;
         let prod = connector_db_path(manifest, connector).map_err(|e| e.to_string())?;
@@ -654,27 +805,139 @@ impl BackfillStage {
         let lock = OperationLock::acquire_exclusive(&prod, lock_timeout)
             .map_err(|_| "cannot lock raw DuckDB for writing")?;
         clean_orphans(&prod)?;
-        let staged = sibling(&prod, &format!("staging.{run_id}"))?;
-        let mut provenance =
-            inherited_provenance(ledger, &connector.name, &prod, Some(&connector.account_id))?;
-        provenance.spec_sha256 = Some(spec_sha256(connector)?);
-        Ok(Self {
+        let (staged, token) = backfill_paths(&prod)?;
+        let scratch = sibling(&prod, &format!("staging.{run_id}"))?;
+        let spec = spec_sha256(connector)?;
+        let account = connector.account_id.clone();
+        let mut doc = read_token(&token);
+        // A promotion renamed the staging database over production but stopped before
+        // recording it: record it now.
+        if let Some(done) = doc.as_ref().and_then(|d| d.get("promoting"))
+            && let Some(sha) = done.get("sha256").and_then(|v| v.as_str())
+            && fs::symlink_metadata(&staged).is_err()
+            && fingerprint(&prod)?.is_some()
+            && !has_wal(&prod)
+            && file_sha256(&prod)? == sha
+        {
+            let str_of = |key: &str| {
+                doc.as_ref()
+                    .and_then(|d| d.get(key))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            };
+            let provenance = Provenance {
+                verified: done.get("verified").and_then(|v| v.as_bool()) == Some(true),
+                account_id: str_of("account_id"),
+                spec_sha256: str_of("spec_sha256"),
+            };
+            record_generation(
+                ledger,
+                &connector.name,
+                run_id,
+                "backfill",
+                &prod,
+                Some(sha.to_owned()),
+                &provenance,
+            )?;
+            fs::remove_file(&token).map_err(|_| "cannot clear the backfill staging token")?;
+            doc = None;
+        }
+        let base = fingerprint(&prod)?;
+        let mut provenance = inherited_provenance(ledger, &connector.name, &prod, Some(&account))?;
+        provenance.spec_sha256 = Some(spec.clone());
+        let listed: Vec<i64> = doc
+            .as_ref()
+            .and_then(|d| d.get("chunks"))
+            .and_then(|c| c.as_array())
+            .map(|ids| ids.iter().filter_map(serde_json::Value::as_i64).collect())
+            .unwrap_or_default();
+        let valid = doc.as_ref().is_some_and(|d| {
+            d.get("base_fingerprint") == Some(&json!(base))
+                && d.get("spec_sha256") == Some(&json!(spec))
+                && d.get("account_id") == Some(&json!(account))
+        }) && fs::symlink_metadata(&staged).is_ok_and(|m| m.file_type().is_file());
+        let mut stage = Self {
             prod,
             staged,
+            token,
+            scratch,
             prepared,
             dataset: connector.dataset_name.clone(),
             connector: connector.name.clone(),
+            account,
+            spec,
+            base,
+            chunks: Vec::new(),
+            dirty: false,
             provenance,
             _lock: lock,
-        })
+        };
+        if valid {
+            stage.dirty = !listed.is_empty()
+                || doc
+                    .as_ref()
+                    .and_then(|d| d.get("dirty"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true);
+            stage.chunks = listed;
+            return Ok(stage);
+        }
+        // Stale or missing. Chunks only the discarded database held are reloaded; after
+        // an account change nothing of production counts, so every chunk is.
+        let fresh = account_changed(ledger, connector, &stage.prod)?;
+        let reset = if fresh { None } else { Some(listed.as_slice()) };
+        if reset.is_none_or(|ids| !ids.is_empty()) {
+            ledger
+                .reset_backfill_chunks(&stage.connector, "primary", reset)
+                .map_err(|e| format!("cannot reset backfill chunks: {e}"))?;
+        }
+        let _ = fs::remove_file(&stage.token);
+        remove_db(&stage.staged);
+        if fresh {
+            seed_fresh(&stage.prod, &stage.staged, &stage.dataset)?;
+            stage.dirty = true;
+        } else {
+            copy_db(&stage.prod, &stage.staged)?;
+            if fs::symlink_metadata(wal(&stage.staged)).is_ok() {
+                // Units are renamed over the staging database, so it never keeps a WAL.
+                RestSourceExecutor::checkpoint(&stage.staged)
+                    .map_err(|_| "cannot checkpoint the backfill staging database")?;
+            }
+            // Held cursors loaded under another spec are stale.
+            let stamped = RestSourceExecutor::recorded_meta(&stage.prod, &stage.dataset, SPEC_META)
+                .map_err(|_| "cannot read the raw database spec")?;
+            if stage.staged.is_file()
+                && (rebound || stamped.is_some_and(|s| s != stage.spec))
+                && RestSourceExecutor::clear_held_backfill_cursors(&stage.staged, &stage.dataset)
+                    .map_err(|e| e.to_string())?
+                    > 0
+            {
+                stage.dirty = true;
+            }
+        }
+        stage.write_token(None)?;
+        Ok(stage)
     }
 
-    /// Start a unit of work from the current production generation.
+    fn write_token(&self, promoting: Option<(&str, bool)>) -> Result<(), String> {
+        let doc = json!({
+            "base_fingerprint": self.base,
+            "spec_sha256": self.spec,
+            "account_id": self.account,
+            "chunks": self.chunks,
+            "dirty": self.dirty,
+            "promoting": promoting.map(|(sha, verified)| json!({"sha256": sha, "verified": verified})),
+        });
+        archway_data_core::atomic_write_0600(&self.token, doc.to_string().as_bytes())
+            .map_err(|_| "cannot write the backfill staging token".into())
+    }
+
+    /// Start a unit of work from the staging database.
     pub(crate) fn begin(&self) -> Result<(), String> {
-        copy_db(&self.prod, &self.staged)
+        copy_db(&self.staged, &self.scratch)
     }
 
-    /// Load one half-open UTC interval into the staged copy. `truncated` means the
+    /// Load one half-open UTC interval into the scratch copy. `truncated` means the
     /// interval hit a page, record or parent cap and must be narrowed.
     pub(crate) fn load(
         &mut self,
@@ -685,7 +948,7 @@ impl BackfillStage {
             .block_on(RestSourceExecutor::sync(
                 &self.prepared.spec,
                 &self.prepared.scoped,
-                &self.staged,
+                &self.scratch,
                 &self.dataset,
                 ExecutionOptions {
                     backfill_interval: Some(interval),
@@ -703,75 +966,50 @@ impl BackfillStage {
         })
     }
 
-    /// Drop the current unit of work without touching production.
+    /// Drop the current unit of work.
     pub(crate) fn discard(&self) {
-        remove_db(&self.staged);
+        remove_db(&self.scratch);
     }
 
-    /// Promote the current unit and record it as the connector's raw generation.
-    pub(crate) fn commit(
-        &self,
-        ledger: &SyncLedger,
-        run_id: &str,
-        source: &str,
-    ) -> Result<(), String> {
-        let sha = match promote(&self.staged, &self.prod) {
-            Ok(sha) => sha,
-            Err(e) => {
-                self.discard();
-                return Err(e);
+    /// Commit the current unit into the staging database (never into production). A
+    /// unit of `chunk` lists it among the chunks only the staging database holds.
+    pub(crate) fn commit(&mut self, chunk: Option<i64>) -> Result<(), String> {
+        let committed = seal(&self.scratch).and_then(|_| {
+            if fs::symlink_metadata(wal(&self.staged)).is_ok() {
+                return Err("backfill staging database has a WAL".into());
             }
-        };
-        record_generation(
-            ledger,
-            &self.connector,
-            run_id,
-            source,
-            &self.prod,
-            Some(sha),
-            &self.provenance,
-        )
+            replace(&self.scratch, &self.staged)
+        });
+        if let Err(e) = committed {
+            self.discard();
+            return Err(e);
+        }
+        self.dirty = true;
+        if let Some(id) = chunk
+            && !self.chunks.contains(&id)
+        {
+            self.chunks.push(id);
+        }
+        self.write_token(None)
     }
 
-    /// Whether production holds backfill cursors awaiting promotion.
+    /// Whether the staging database holds backfill cursors awaiting promotion.
     pub(crate) fn has_held_cursors(&self) -> Result<bool, String> {
-        RestSourceExecutor::has_held_backfill_cursors(&self.prod, &self.dataset)
+        RestSourceExecutor::has_held_backfill_cursors(&self.staged, &self.dataset)
             .map_err(|e| e.to_string())
-    }
-
-    /// Drop held backfill cursors (loaded under another spec or account) in a staged
-    /// unit promoted at once.
-    pub(crate) fn clear_held_cursors(
-        &self,
-        ledger: &SyncLedger,
-        run_id: &str,
-    ) -> Result<usize, String> {
-        self.begin()?;
-        let cleared =
-            match RestSourceExecutor::clear_held_backfill_cursors(&self.staged, &self.dataset) {
-                Ok(n) => n,
-                Err(e) => {
-                    self.discard();
-                    return Err(e.to_string());
-                }
-            };
-        self.commit(ledger, run_id, "backfill_rebind")?;
-        Ok(cleared)
     }
 
     /// Once completed chunks cover every day through `covered_through` without a gap,
     /// advance each stream's live cursor to the highest cursor the backfill loaded (never
-    /// backwards), in a staged unit. A held cursor past `covered_through` is refused.
+    /// backwards), as one unit. A held cursor past `covered_through` is refused.
     pub(crate) fn promote_cursors(
-        &self,
+        &mut self,
         covered_through: chrono::NaiveDate,
-        ledger: &SyncLedger,
-        run_id: &str,
     ) -> Result<usize, String> {
         self.begin()?;
         let promoted = match RestSourceExecutor::promote_backfill_cursors(
             &self.prepared.spec,
-            &self.staged,
+            &self.scratch,
             &self.dataset,
             covered_through,
         ) {
@@ -781,15 +1019,66 @@ impl BackfillStage {
                 return Err(e.to_string());
             }
         };
-        self.commit(ledger, run_id, "backfill_promotion")?;
+        self.commit(None)?;
         Ok(promoted)
+    }
+
+    /// End of a run without a failed chunk: stamp the account and spec, let `gate`
+    /// (the schema policy) judge the staging database, then promote it over production
+    /// and record the generation, verified only if the generation it was seeded from was.
+    /// Returns the gate's refusal, if any (production untouched, staging kept). A run
+    /// that changed nothing drops the staging copy and leaves production as is.
+    pub(crate) fn finish(
+        &mut self,
+        ledger: &SyncLedger,
+        run_id: &str,
+        gate: Gate<'_>,
+    ) -> Result<Option<String>, String> {
+        if !self.dirty {
+            self.drop_staging();
+            return Ok(None);
+        }
+        RestSourceExecutor::stamp_meta(
+            &self.staged,
+            &self.dataset,
+            &[(ACCOUNT_META, &self.account), (SPEC_META, &self.spec)],
+        )
+        .map_err(|_| "cannot record the raw database account")?;
+        if let Err(reason) = gate(&self.staged) {
+            return Ok(Some(reason));
+        }
+        let sha = seal(&self.staged)?;
+        flush_production_wal(&self.prod)?;
+        // The checkpoint may have changed production's identity: rebind the token so a
+        // crash before the rename still resumes from this staging database.
+        self.base = fingerprint(&self.prod)?;
+        self.write_token(Some((&sha, self.provenance.verified)))?;
+        replace(&self.staged, &self.prod)?;
+        record_generation(
+            ledger,
+            &self.connector,
+            run_id,
+            "backfill",
+            &self.prod,
+            Some(sha),
+            &self.provenance,
+        )?;
+        let _ = fs::remove_file(&self.token);
+        self.chunks.clear();
+        self.dirty = false;
+        Ok(None)
+    }
+
+    fn drop_staging(&self) {
+        let _ = fs::remove_file(&self.token);
+        remove_db(&self.staged);
     }
 }
 
 impl Drop for BackfillStage {
     fn drop(&mut self) {
-        // Committed: the staged path no longer exists. Otherwise discard the copy.
-        remove_db(&self.staged);
+        // The staging database is durable; only this run's scratch copy is removed.
+        remove_db(&self.scratch);
     }
 }
 
@@ -827,6 +1116,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use crate::generation::{GenerationCheck, check_generation};
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -865,37 +1155,109 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), b"untouched");
     }
 
+    /// A DuckDB database holding `rows` committed only in its WAL (never checkpointed).
+    fn uncheckpointed(path: &Path, rows: &[i64]) {
+        let conn = duckdb::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "PRAGMA disable_checkpoint_on_shutdown; SET checkpoint_threshold = '1GB';
+             CREATE TABLE IF NOT EXISTS t (id BIGINT);",
+        )
+        .unwrap();
+        for id in rows {
+            conn.execute("INSERT INTO t VALUES (?)", [id]).unwrap();
+        }
+        drop(conn);
+        assert!(
+            has_wal(path),
+            "the fixture must keep its committed rows in the WAL"
+        );
+    }
+
+    fn ids(path: &Path) -> Vec<i64> {
+        let conn = duckdb::Connection::open(path).unwrap();
+        let mut stmt = conn.prepare("SELECT id FROM t ORDER BY id").unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<duckdb::Result<_>>()
+            .unwrap()
+    }
+
     #[test]
-    fn a_failed_promotion_keeps_the_production_wal() {
+    fn promotion_checkpoints_the_production_wal_and_never_sets_it_aside() {
         let dir = tempfile::tempdir().unwrap();
         let dir = fs::canonicalize(dir.path()).unwrap();
-        let staged = dir.join("raw.staging.x.duckdb");
-        fs::write(&staged, b"new generation").unwrap();
-        // A directory in place of the production file makes the rename fail.
         let prod = dir.join("raw.duckdb");
-        fs::create_dir(&prod).unwrap();
-        fs::write(prod.join("occupied"), b"x").unwrap();
-        fs::write(wal(&prod), b"committed wal").unwrap();
-        assert!(promote(&staged, &prod).is_err());
-        assert_eq!(fs::read(wal(&prod)).unwrap(), b"committed wal");
-        assert!(!suffixed(&prod, ".wal.retired").exists());
+        uncheckpointed(&prod, &[1, 2]);
+        let (db_bytes, wal_bytes) = (fs::read(&prod).unwrap(), fs::read(wal(&prod)).unwrap());
 
-        // A successful promotion retires the old WAL only after the rename.
-        let prod = dir.join("ok.duckdb");
-        fs::write(&prod, b"old").unwrap();
-        fs::write(wal(&prod), b"old wal").unwrap();
-        let sha = promote(&staged, &prod).unwrap();
-        assert_eq!(fs::read(&prod).unwrap(), b"new generation");
-        assert_eq!(sha, format!("{:x}", Sha256::digest(b"new generation")));
+        // An orphan sweep never touches production's WAL.
+        fs::write(dir.join("raw.staging.dead.duckdb"), b"orphan").unwrap();
+        fs::write(dir.join("raw.staging.dead.duckdb.wal"), b"orphan").unwrap();
+        clean_orphans(&prod).unwrap();
+        assert!(!dir.join("raw.staging.dead.duckdb").exists());
+        assert!(!dir.join("raw.staging.dead.duckdb.wal").exists());
+        assert_eq!(fs::read(&prod).unwrap(), db_bytes);
+        assert_eq!(fs::read(wal(&prod)).unwrap(), wal_bytes);
+
+        // A stage that cannot be promoted (uncheckpointed) aborts before production.
+        let staged = dir.join("raw.staging.x.duckdb");
+        uncheckpointed(&staged, &[7]);
+        assert!(promote(&staged, &prod).is_err());
+        assert_eq!(fs::read(&prod).unwrap(), db_bytes);
+        assert_eq!(fs::read(wal(&prod)).unwrap(), wal_bytes);
+        remove_db(&staged);
+
+        // The checkpoint runs before the rename: if the rename then fails, production's
+        // committed rows are all in its own file and nothing was set aside.
+        let blocked = dir.join("blocked.duckdb");
+        uncheckpointed(&blocked, &[5]);
+        flush_production_wal(&blocked).unwrap();
+        assert!(!wal(&blocked).exists());
+        assert!(replace(&dir.join("missing.duckdb"), &blocked).is_err());
+        assert_eq!(ids(&blocked), [5]);
+
+        // A clean promotion: production's WAL frames are merged into its file first,
+        // then the stage replaces it; no WAL is left or renamed anywhere.
+        let stage = dir.join("raw.staging.y.duckdb");
+        let conn = duckdb::Connection::open(&stage).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t AS SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT 3",
+        )
+        .unwrap();
+        drop(conn);
+        let sha = promote(&stage, &prod).unwrap();
+        assert_eq!(sha, file_sha256(&prod).unwrap());
         assert!(!wal(&prod).exists());
-        assert!(!suffixed(&prod, ".wal.retired").exists());
-        assert!(!staged.exists());
+        assert!(!stage.exists());
+        assert_eq!(ids(&prod), [1, 2, 3]);
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("retired"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
 
-        // An uncheckpointed stage is never promoted.
-        fs::write(&staged, b"stage").unwrap();
-        fs::write(wal(&staged), b"pending").unwrap();
-        assert!(promote(&staged, &prod).is_err());
-        assert_eq!(fs::read(&prod).unwrap(), b"new generation");
+    #[test]
+    fn a_failed_production_checkpoint_aborts_before_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(dir.path()).unwrap();
+        // A WAL DuckDB cannot replay: the checkpoint fails, so nothing is replaced.
+        let prod = dir.join("raw.duckdb");
+        let conn = duckdb::Connection::open(&prod).unwrap();
+        conn.execute_batch("CREATE TABLE t AS SELECT 1 AS id")
+            .unwrap();
+        drop(conn);
+        fs::write(wal(&prod), b"not a duckdb wal").unwrap();
+        let before = (fs::read(&prod).unwrap(), fs::read(wal(&prod)).unwrap());
+        let stage = dir.join("raw.staging.x.duckdb");
+        let conn = duckdb::Connection::open(&stage).unwrap();
+        conn.execute_batch("CREATE TABLE t AS SELECT 2 AS id")
+            .unwrap();
+        drop(conn);
+        assert!(promote(&stage, &prod).is_err());
+        assert!(stage.exists(), "the stage was never renamed");
+        assert_eq!(fs::read(wal(&prod)).unwrap(), before.1);
     }
 
     #[test]
@@ -905,29 +1267,32 @@ mod tests {
         let prod = dir.join("raw.duckdb");
         fs::write(&prod, b"generation").unwrap();
         let resume = |account: &str| Resume::bound(&prod, "spec".into(), account.into()).unwrap();
-        let work = resume("a").open(&prod).unwrap();
+        let work = resume("a").open(&prod, false).unwrap();
         assert_eq!(mode(&work), 0o600);
         // Progress committed into the working copy (or a crash) leaves it in place.
         fs::write(&work, b"generation+progress").unwrap();
         assert_eq!(
-            fs::read(resume("a").open(&prod).unwrap()).unwrap(),
+            fs::read(resume("a").open(&prod, false).unwrap()).unwrap(),
             b"generation+progress"
         );
         // Another account never inherits it: a fresh copy of production.
         assert_eq!(
-            fs::read(resume("b").open(&prod).unwrap()).unwrap(),
+            fs::read(resume("b").open(&prod, false).unwrap()).unwrap(),
             b"generation"
         );
         fs::write(&work, b"generation+b").unwrap();
         // Nor does another spec.
         let other = Resume::bound(&prod, "spec2".into(), "b".into()).unwrap();
-        assert_eq!(fs::read(other.open(&prod).unwrap()).unwrap(), b"generation");
+        assert_eq!(
+            fs::read(other.open(&prod, false).unwrap()).unwrap(),
+            b"generation"
+        );
         // Nor a changed production generation.
         let spec2 = || Resume::bound(&prod, "spec2".into(), "b".into()).unwrap();
         fs::write(&work, b"generation+c").unwrap();
         fs::write(&prod, b"generation-2").unwrap();
         assert_eq!(
-            fs::read(spec2().open(&prod).unwrap()).unwrap(),
+            fs::read(spec2().open(&prod, false).unwrap()).unwrap(),
             b"generation-2"
         );
         spec2().discard();

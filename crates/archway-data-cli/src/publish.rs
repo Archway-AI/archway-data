@@ -208,54 +208,113 @@ fn explicit_source(path: PathBuf) -> Result<PathBuf, CliError> {
     }
 }
 
-/// Refuse to publish a `rest_source` raw database unless it is byte-identical (and
-/// checkpointed: no WAL sidecar) to the last generation the ledger recorded, and that
-/// generation descends from a complete, verified sync. Applies to the default raw path and
-/// to every explicit `--source-db` except the connector's own transform output (which
-/// the transform derives from a verified raw generation). An unrecorded database or a
-/// missing ledger fails closed. On success the returned shared lock on `source` must be
-/// held until the destination has snapshotted it, so no writer can change the verified
-/// bytes in between.
+/// A private `0600` copy of a verified raw database whose exact bytes were digested; the
+/// destination publishes this copy, never the live file. Removed on drop.
+struct VerifiedSnapshot {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Drop for VerifiedSnapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A fresh owner-only directory for one snapshot under `<work_root>/.publish-snapshots`.
+fn snapshot_dir(manifest: &StoreManifest) -> Result<PathBuf, CliError> {
+    let root = private_dir(&manifest.work_root, &[Path::new(".publish-snapshots")])
+        .map_err(|e| CliError::failure(e.to_string()))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = root.join(format!("{}-{nanos}", std::process::id()));
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|_| CliError::failure("cannot create publish snapshot directory"))?;
+    Ok(dir)
+}
+
+/// Copy `source` into a brand-new `0600` file (never following a symlink).
+fn copy_snapshot(source: &Path, to: &Path) -> Result<(), CliError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let fail = |_| CliError::failure("cannot snapshot the raw database");
+    let mut src = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(source)
+        .map_err(fail)?;
+    let mut dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(to)
+        .map_err(fail)?;
+    std::io::copy(&mut src, &mut dst).map_err(fail)?;
+    dst.sync_all().map_err(fail)
+}
+
+/// Refuse to publish any database of a `rest_source` connector (its raw file, an explicit
+/// `--source-db`, or whatever sits at its configured analytics path) unless it is exactly
+/// the last generation the ledger recorded, that generation descends from a complete,
+/// verified sync, and it was synced for the connector's current account and spec. An
+/// unrecorded database or a missing ledger fails closed. Only transform outputs of other
+/// connector kinds are exempt.
+///
+/// Verification never trusts the live file: under a shared lock on `source` it refuses a
+/// WAL, copies the main file into a private snapshot and digests those exact bytes. The
+/// snapshot (not `source`) is what the destination publishes, so a missing lock sidecar
+/// or a writer racing the publish cannot substitute other bytes.
 fn verify_generation(
     manifest: &StoreManifest,
     connector: &ConnectorSpec,
     source: &Path,
-) -> Result<(Option<archway_data_core::OperationLock>, Option<String>), CliError> {
+) -> Result<Result<Option<VerifiedSnapshot>, String>, CliError> {
     if connector.kind != ConnectorKind::RestSource {
-        return Ok((None, None));
-    }
-    let (_, analytics) = source_paths(manifest, connector);
-    let resolved = archway_data_core::resolve_lenient(source);
-    if analytics.is_some_and(|a| archway_data_core::resolve_lenient(&a) == resolved) {
-        return Ok((None, None));
+        return Ok(Ok(None));
     }
     let ledger = archway_data_ledger::SyncLedger::open_read_only(&manifest.state_root)
         .map_err(|e| CliError::failure(format!("ledger error: {e}")))?;
-    let reader = archway_data_core::OperationLock::acquire_shared_readonly(
+    let spec = crate::native::spec_sha256(connector).map_err(CliError::failure)?;
+    let name = &connector.name;
+    let recorded = match crate::generation::verify(&ledger, name, &connector.account_id, &spec)
+        .map_err(CliError::failure)?
+    {
+        Ok(recorded) => recorded,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let mismatch = || {
+        format!(
+            "raw database of connector {name} is not the last complete generation recorded \
+             in the ledger; run a complete sync, or pass --allow-unverified-generation"
+        )
+    };
+    let _reader = archway_data_core::OperationLock::acquire_shared_readonly(
         source,
         std::time::Duration::from_secs(120),
     )
     .map_err(|_| CliError::failure("cannot lock raw DuckDB for reading"))?;
-    let name = &connector.name;
-    let refusal =
-        match crate::native::check_generation(&ledger, name, source).map_err(CliError::failure)? {
-            crate::native::GenerationCheck::Verified(g) if g.complete_sync_verified => None,
-            crate::native::GenerationCheck::Verified(_) => Some(format!(
-                "raw database of connector {name} was not produced by a verified complete sync \
-             (it was written on top of an unverified generation); run a complete sync, or \
-             pass --allow-unverified-generation"
-            )),
-            crate::native::GenerationCheck::Unrecorded => Some(format!(
-                "no complete-sync generation is recorded for connector {name}, so the raw \
-             database's completeness is unknown; run a complete sync, or pass \
-             --allow-unverified-generation"
-            )),
-            crate::native::GenerationCheck::Mismatch => Some(format!(
-                "raw database of connector {name} is not the last complete generation recorded \
-             in the ledger; run a complete sync, or pass --allow-unverified-generation"
-            )),
-        };
-    Ok((Some(reader), refusal))
+    if crate::native::has_wal(source) {
+        return Ok(Err(mismatch()));
+    }
+    let dir = snapshot_dir(manifest)?;
+    let file = source
+        .file_name()
+        .unwrap_or(std::ffi::OsStr::new("source.duckdb"));
+    let snapshot = VerifiedSnapshot {
+        path: dir.join(file),
+        dir,
+    };
+    copy_snapshot(source, &snapshot.path)?;
+    if crate::native::has_wal(source)
+        || crate::native::file_sha256(&snapshot.path).map_err(CliError::failure)?
+            != recorded.generation_sha256
+    {
+        return Ok(Err(mismatch()));
+    }
+    Ok(Ok(Some(snapshot)))
 }
 
 /// What `publish` prints: the receipt on stdout or the error document on stderr.
@@ -379,38 +438,45 @@ fn run_publish(
         Some(path) => explicit_source(path)?,
         None => default_source(manifest, connector)?,
     };
-    let (_verified_lock, refusal) = if args.allow_unverified_generation {
-        (None, None)
+    let verified = if args.allow_unverified_generation {
+        Ok(None)
     } else {
         verify_generation(manifest, connector, &source)?
     };
-    if let Some(error) = refusal {
-        return Ok(PublishOutcome {
-            code: 1,
-            receipt: None,
-            error: Some(json!({
-                "status": "error",
-                "command": "publish",
-                "connector": connector.name,
-                "destination_kind": spec.kind(),
-                "diagnostic_code": "unverified_raw_generation",
-                "error": scrub_str(&error, &secrets),
-            })),
-        });
-    }
-    let mut request = DestinationPublishRequest::new(&connector.name, source);
+    let snapshot = match verified {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return Ok(PublishOutcome {
+                code: 1,
+                receipt: None,
+                error: Some(json!({
+                    "status": "error",
+                    "command": "publish",
+                    "connector": connector.name,
+                    "destination_kind": spec.kind(),
+                    "diagnostic_code": "unverified_raw_generation",
+                    "error": scrub_str(&error, &secrets),
+                })),
+            });
+        }
+    };
+    let raw_source = source == source_paths(manifest, connector).0;
+    let published = snapshot.as_ref().map_or(source.clone(), |s| s.path.clone());
+    let mut request = DestinationPublishRequest::new(&connector.name, &published);
     if let Some(id) = args.publish_id {
         request = request.with_publish_id(id);
     }
-    if connector.kind.is_native()
-        && (connector.transform.is_none()
-            || request.source_duckdb == source_paths(manifest, connector).0)
-    {
+    if connector.kind.is_native() && (connector.transform.is_none() || raw_source) {
         request.source_schema.clone_from(&connector.dataset_name);
     }
     let result = destination.publish(manifest, connector, request, seams);
+    drop(snapshot);
     match result {
-        Ok(receipt) => {
+        Ok(mut receipt) => {
+            // Report the database the operator named, not the private snapshot.
+            if receipt.manifest_path.as_deref() == Some(&*published.to_string_lossy()) {
+                receipt.manifest_path = Some(source.to_string_lossy().into_owned());
+            }
             let mut value =
                 serde_json::to_value(&receipt).map_err(|e| CliError::failure(e.to_string()))?;
             scrub_protocol_json(&mut value, &secrets);

@@ -403,6 +403,9 @@ fn truncated_sync_fails_closed_without_publishing_or_advancing_freshness() {
             .generation_sha256,
         good_raw
     );
+    // Each loopback server rewrites the spec with its own port; keep the one the
+    // complete generation was synced with.
+    let good_spec = fs::read(root.join("source.json")).unwrap();
 
     // Three rows overflow max_records: the load is partial and must not replace the lake.
     let partial = sync_rest(&root, json!([{"id":10},{"id":20},{"id":30}]), 1);
@@ -495,12 +498,16 @@ fn truncated_sync_fails_closed_without_publishing_or_advancing_freshness() {
         [10, 20]
     );
 
-    // A standalone publish verifies the raw file against the recorded generation.
+    // A standalone publish verifies the raw file against the recorded generation, and
+    // that generation against the connector's current spec.
     let publish = |extra: &[&str], code: i32| {
         let mut args = vec!["publish", "--manifest", MANIFEST, "--connector", "sales"];
         args.extend_from_slice(extra);
         cli(&root, &args, &[], code)
     };
+    let refused = publish(&["--publish-id", "respecced"], 1);
+    assert_eq!(refused["diagnostic_code"], "unverified_raw_generation");
+    fs::write(root.join("source.json"), &good_spec).unwrap();
     assert_eq!(publish(&[], 0)["rows_exported"], 2);
     let db = Connection::open(root.join("work/duckdb/sales.duckdb")).unwrap();
     db.execute_batch("INSERT INTO source.orders (id) VALUES (99)")

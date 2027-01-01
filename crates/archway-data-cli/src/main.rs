@@ -530,6 +530,9 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
             let skip = !no_skip_unchanged;
             let preview =
                 allow_truncated.then(|| preview_dir.unwrap_or_else(|| m.work_root.join("preview")));
+            if let Some(root) = &preview {
+                orchestrator::check_preview_receipts(root, &m.receipt_dir)?;
+            }
             with_sync_orchestrator(&m, env, engine, skip, preview, |orch| {
                 let result = orch.run_sync(&connector, force, false)?;
                 print(&result);

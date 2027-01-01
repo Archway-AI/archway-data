@@ -78,6 +78,8 @@ struct Shop {
     fail_children_from: AtomicI64,
     /// Serve every order after `updated_at_min`, like an API without an upper-bound filter.
     ignore_upper_bound: AtomicBool,
+    /// Only orders with an id below this value exist yet.
+    visible_below: AtomicI64,
     requests: Mutex<Vec<(String, BTreeMap<String, String>)>>,
 }
 
@@ -95,6 +97,7 @@ impl Shop {
                 .collect(),
             fail_children_from: AtomicI64::new(i64::MAX),
             ignore_upper_bound: AtomicBool::new(false),
+            visible_below: AtomicI64::new(i64::MAX),
             requests: Mutex::new(Vec::new()),
         }
     }
@@ -116,9 +119,11 @@ impl Shop {
             };
             let limit: usize = query["limit"].parse().unwrap();
             let page: usize = query["page"].parse().unwrap();
+            let visible = self.visible_below.load(Ordering::SeqCst);
             let rows: Vec<Value> = self
                 .orders
                 .iter()
+                .filter(|(id, _)| *id < visible)
                 .filter(|(_, t)| min <= t.as_str() && t.as_str() <= max)
                 .skip((page - 1) * limit)
                 .take(limit)
@@ -239,7 +244,8 @@ fn dump(root: &Path) -> String {
         }
     }
     let cursors = "SELECT stream_name || '=' || coalesce(cursor_value, '') \
-                   FROM src_shop._archway_rest_state ORDER BY stream_name";
+                   FROM src_shop._archway_rest_state \
+                   WHERE NOT starts_with(stream_name, 'meta:') ORDER BY stream_name";
     let mut stmt = conn.prepare(cursors).unwrap();
     for row in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap() {
         out.push_str(&row.unwrap());
@@ -392,11 +398,12 @@ fn a_single_day_that_still_overflows_fails_closed_without_looping() {
             )]
         );
     }
-    // The truncated minute never reached production: no order of that day was promoted.
-    assert_eq!(
-        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
-        0
-    );
+    // A failed run never touches production: nothing was promoted at all, and the
+    // completed days wait in the durable staging database.
+    let dir = root.join("work/duckdb");
+    assert!(!dir.join("shop.duckdb").exists());
+    assert!(dir.join("shop.backfill.duckdb").is_file());
+    assert!(dir.join("shop.backfill.json").is_file());
     // Days before the overflow completed; the bisection depth is bounded by log2(8).
     let ledger = chunks(&root);
     assert_eq!(ledger.iter().filter(|c| c.2 == "split").count(), 3);
@@ -958,14 +965,42 @@ fn instant(text: &str) -> chrono::DateTime<chrono::Utc> {
         .with_timezone(&chrono::Utc)
 }
 
+/// Opens a database read-only, so inspecting it never changes a byte.
+fn read_only(path: &Path) -> Connection {
+    let config = duckdb::Config::default()
+        .access_mode(duckdb::AccessMode::ReadOnly)
+        .unwrap();
+    Connection::open_with_flags(path, config).unwrap()
+}
+
+fn sha256(path: &Path) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(fs::read(path).unwrap()))
+}
+
 #[test]
-fn a_failed_chunk_never_promotes_its_partial_rows_into_production() {
-    const ORDERS: i64 = 900;
+fn a_failed_backfill_leaves_verified_production_untouched_and_the_resume_promotes_once() {
+    const ORDERS: i64 = 500;
     let shop = Arc::new(Shop::evenly(ORDERS));
     let url = shop.serve();
     let (_tmp, root) = project(&url, 250, 10, q1(30, "oldest_first"));
-    // Every child request of a March order fails: the Mar 1-30 chunk commits some of its
-    // orders into its stage, then errors.
+    let dir = root.join("work/duckdb");
+    let prod = dir.join("shop.duckdb");
+
+    // A complete sync establishes a verified production generation while only the first
+    // 250 orders exist.
+    shop.visible_below.store(1000 + 250, Ordering::SeqCst);
+    let synced = cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    assert_eq!(synced["connectors"][0]["status"], "ok", "{synced}");
+    let ledger = || archway_data_ledger::SyncLedger::open_read_only(root.join("state")).unwrap();
+    let verified = ledger().raw_generation("shop").unwrap().unwrap();
+    assert!(verified.complete_sync_verified);
+    let before = sha256(&prod);
+    assert_eq!(verified.generation_sha256, before);
+
+    // (a) Every order exists now. Chunks 1 (Jan 1-30) and 2 (Jan 31-Feb 29) complete,
+    // then chunk 3 (Mar 1-30) fails on its line items.
+    shop.visible_below.store(i64::MAX, Ordering::SeqCst);
     let march = shop
         .orders
         .iter()
@@ -973,17 +1008,25 @@ fn a_failed_chunk_never_promotes_its_partial_rows_into_production() {
         .unwrap()
         .0;
     shop.fail_children_from.store(march, Ordering::SeqCst);
+    shop.take_requests();
     let failed = cli(&root, &["backfill", "--manifest", MANIFEST], 1);
     let row = &failed["connectors"][0];
     assert_eq!(row["status"], "failed", "{row}");
     assert_eq!(row["chunks_completed_this_run"], 2);
-    let conn = db(&root);
-    // The completed January and February chunks were promoted ...
+    // Production is byte-for-byte untouched and keeps its verified generation.
+    assert_eq!(sha256(&prod), before);
+    assert!(!dir.join("shop.duckdb.wal").exists());
+    assert_eq!(ledger().raw_generation("shop").unwrap().unwrap(), verified);
+    // Chunks 1 and 2 are durable in the ledger and the staging database.
+    let statuses: Vec<String> = chunks(&root).into_iter().map(|c| c.2).collect();
+    assert_eq!(statuses, ["completed", "completed", "failed", "pending"]);
+    let staged = dir.join("shop.backfill.duckdb");
     let before_march = shop
         .orders
         .iter()
         .filter(|(_, t)| t.as_str() < "2024-03-01")
         .count() as i64;
+    let conn = read_only(&staged);
     assert_eq!(
         scalar(
             &conn,
@@ -991,14 +1034,7 @@ fn a_failed_chunk_never_promotes_its_partial_rows_into_production() {
         ),
         before_march
     );
-    // ... and nothing of the failed chunk: no order, no child.
-    assert_eq!(
-        scalar(
-            &conn,
-            "SELECT count(*) FROM src_shop.orders WHERE updated_at >= '2024-03-01'"
-        ),
-        0
-    );
+    // Nothing of the failed chunk reached the staging database either.
     assert_eq!(
         scalar(
             &conn,
@@ -1007,19 +1043,62 @@ fn a_failed_chunk_never_promotes_its_partial_rows_into_production() {
         0
     );
     drop(conn);
-    // The recorded generation is exactly production, and it is not complete-sync
-    // verified (no sync ever ran), so a standalone publish refuses it.
-    let ledger = archway_data_ledger::SyncLedger::open_read_only(root.join("state")).unwrap();
-    let generation = ledger.raw_generation("shop").unwrap().unwrap();
-    assert!(!generation.complete_sync_verified);
-    assert_eq!(generation.source, "backfill");
-    // No staged copy is left behind.
-    let leftovers: Vec<String> = fs::read_dir(root.join("work/duckdb"))
+    let leftovers: Vec<String> = fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.contains(".staging.") || n.ends_with(".retired"))
+        .filter(|n| n.contains(".staging.") || n.contains("retired"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // (b) The resume reruns only chunk 3 and the untouched chunk 4, never chunks 1-2.
+    shop.fail_children_from.store(i64::MAX, Ordering::SeqCst);
+    shop.take_requests();
+    let resumed = cli(&root, &["backfill", "--manifest", MANIFEST], 0);
+    assert_eq!(resumed["connectors"][0]["chunks_completed_this_run"], 2);
+    let requests = shop.take_requests();
+    assert_eq!(
+        order_windows(&requests),
+        [
+            ("2024-03-01T00:00:00Z".into(), "2024-03-31T00:00:00Z".into()),
+            ("2024-03-31T00:00:00Z".into(), "2024-04-01T00:00:00Z".into())
+        ]
+    );
+    assert!(
+        requests
+            .iter()
+            .filter(|(path, _)| path.ends_with("/line_items.json"))
+            .all(|(path, _)| {
+                let id: i64 = path
+                    .trim_start_matches("/admin/orders/")
+                    .trim_end_matches("/line_items.json")
+                    .parse()
+                    .unwrap();
+                id >= march
+            }),
+        "chunks 1-2 were fetched again"
+    );
+    // The complete result was promoted once, atomically, on top of the verified sync.
+    let promoted = ledger().raw_generation("shop").unwrap().unwrap();
+    assert_eq!(promoted.source, "backfill");
+    assert_eq!(promoted.generation_sha256, sha256(&prod));
+    assert!(promoted.complete_sync_verified);
+    let conn = db(&root);
+    assert_eq!(
+        scalar(&conn, "SELECT count(DISTINCT id) FROM src_shop.orders"),
+        ORDERS
+    );
+    assert_eq!(
+        scalar(&conn, "SELECT count(*) FROM src_shop.order_line_items"),
+        ORDERS * LINES_PER_ORDER
+    );
+    drop(conn);
+    for gone in [
+        "shop.backfill.duckdb",
+        "shop.backfill.json",
+        "shop.duckdb.wal",
+    ] {
+        assert!(!dir.join(gone).exists(), "{gone}");
+    }
 }
 
 #[test]
@@ -1119,10 +1198,26 @@ fn an_account_change_invalidates_completed_chunks_and_the_daemon_reruns_them() {
              VALUES ('backfill:orders', '2099-01-01T00:00:00Z', 'seed', 0)",
         )
         .unwrap();
+    assert_eq!(meta(&root, "account_id").as_deref(), Some("shop"));
     // A different account must never inherit account A's completed coverage.
     let mut doc: Value = serde_json::from_slice(&fs::read(root.join(MANIFEST)).unwrap()).unwrap();
     doc["connectors"][0]["account_id"] = json!("other-account");
     fs::write(root.join(MANIFEST), doc.to_string()).unwrap();
+    // An earlier rebind stopped right after stamping the ledger's chunk bindings with
+    // the new account, so the ledger alone no longer shows the change; the database's
+    // own account stamp still does.
+    let ledger = rusqlite::Connection::open(
+        root.join("state")
+            .join(archway_data_ledger::LEDGER_FILENAME),
+    )
+    .unwrap();
+    ledger
+        .execute(
+            "UPDATE backfill_chunks SET account_id = 'other-account'",
+            [],
+        )
+        .unwrap();
+    drop(ledger);
     shop.take_requests();
     let rerun = daemon(&root);
     assert!(
@@ -1157,8 +1252,25 @@ fn an_account_change_invalidates_completed_chunks_and_the_daemon_reruns_them() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(statuses, ["completed", "pending", "pending"]);
-    // Account A's held cursor was dropped (the rerun chunk is behind the live cursor, so
-    // it holds none of its own).
-    assert_eq!(cursor(&root, "backfill:orders"), None);
-    assert_eq!(cursor(&root, "orders"), Some(iso(noon(2))));
+    // The promoted database was rebuilt from empty for the new account: zero account A
+    // rows (Jan 2 and 3 were only ever loaded under A), no account A live cursor and no
+    // account A held cursor. Only the new account's Jan 1 row and its own held cursor.
+    assert_eq!(meta(&root, "account_id").as_deref(), Some("other-account"));
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        1
+    );
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(*) FROM src_shop.order_line_items"),
+        LINES_PER_ORDER
+    );
+    assert_eq!(cursor(&root, "orders"), None);
+    assert_eq!(cursor(&root, "backfill:orders"), Some(iso(noon(0))));
+    let dir = root.join("work/duckdb");
+    assert!(!dir.join("shop.backfill.duckdb").exists());
+    assert!(!dir.join("shop.resume.duckdb").exists());
+}
+
+fn meta(root: &Path, key: &str) -> Option<String> {
+    cursor(root, &format!("meta:{key}"))
 }

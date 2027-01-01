@@ -1062,9 +1062,10 @@ impl<'a> Orchestrator<'a> {
         started: DateTime<Utc>,
         t0: Instant,
     ) -> Result<Value, CliError> {
+        let dir = self.preview_root().join("receipts");
+        check_preview_receipts(&self.preview_root(), &self.manifest.receipt_dir)?;
         let results = self.fan_out(selected, |c| self.preview_one(c, &run_id));
         let (mut summary, _) = self.summarize("sync", &run_id, started, t0, results);
-        let dir = self.preview_root().join("receipts");
         archway_data_core::refuse_symlink_components(&dir).map_err(crate::cli_error)?;
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -1423,6 +1424,13 @@ impl<'a> Orchestrator<'a> {
                     continue;
                 }
             }
+            // A failed or interrupted run left completed chunks awaiting promotion.
+            if c.kind == ConnectorKind::RestSource
+                && crate::native::has_pending_backfill(self.manifest, c)
+            {
+                out.push(c.name.clone());
+                continue;
+            }
             let p = self
                 .ledger
                 .backfill_progress(&c.name, None)
@@ -1443,6 +1451,22 @@ impl<'a> Orchestrator<'a> {
         }
         Ok(out)
     }
+}
+
+/// Refuse a preview root whose receipt directory (`<root>/receipts`, resolved through
+/// symlinks and `..`, with missing leaves resolved from their nearest existing ancestor)
+/// is, contains or lies inside the production `receipt_dir`, so a preview can never write
+/// a receipt among production receipts. Checked before any preview work starts.
+pub(crate) fn check_preview_receipts(root: &Path, receipt_dir: &Path) -> Result<(), CliError> {
+    let preview = archway_data_core::resolve_lenient(&root.join("receipts"));
+    let production = archway_data_core::resolve_lenient(receipt_dir);
+    if preview.starts_with(&production) || production.starts_with(&preview) {
+        return Err(CliError::failure(
+            "--preview-dir would write preview receipts (<preview-dir>/receipts) into the \
+             production receipt_dir; choose a --preview-dir outside it",
+        ));
+    }
+    Ok(())
 }
 
 fn name_of(v: &Value) -> String {
