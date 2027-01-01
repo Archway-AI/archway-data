@@ -48,8 +48,13 @@ fn history_requires_v2_and_keys_on_both_tables() {
 }
 
 async fn sync(path: &Path, rows: Value) -> u64 {
+    sync_as(path, rows, WriteDisposition::Scd2).await
+}
+
+async fn sync_as(path: &Path, rows: Value, disposition: WriteDisposition) -> u64 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut spec = source();
+    spec.streams[0].write_disposition = disposition;
     spec.base_url = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new().route("/orders", get(move || async move { Json(rows) }));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -241,4 +246,40 @@ fn history_blueprint_round_trips_through_the_pack_verifier() {
     assert_eq!(report.offline.second_sync.rows_loaded, 0);
     assert_eq!(report.view_rows["order"], 1);
     assert_eq!(report.view_rows["order_line"], 1);
+}
+
+#[tokio::test]
+async fn enabling_history_seeds_existing_parent_and_child_hashes_before_merging() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("migration.duckdb");
+    let original = json!([
+        {"id":1,"status":"open","details":{"z":2,"a":1},"items":[{"sku":"a","qty":1}]},
+        {"id":2,"status":"open","items":[{"sku":"b","qty":1}]},
+        {"id":3,"status":"open","items":[{"sku":"c","qty":1}]}
+    ]);
+    assert_eq!(sync_as(&path, original, WriteDisposition::Merge).await, 3);
+    let changed = json!([
+        {"id":1,"status":"open","details":{"a":1,"z":2},"items":[{"sku":"a","qty":1}]},
+        {"id":2,"status":"paid","items":[{"sku":"b","qty":2}]}
+    ]);
+    assert_eq!(sync(&path, changed.clone()).await, 1);
+    assert_eq!(sync(&path, changed).await, 0);
+    let db = Connection::open(path).unwrap();
+    for table in ["orders", "items"] {
+        let state: (u64, u64, u64, u64) = db
+            .query_row(
+                &format!(
+                    "SELECT count(*), count(*) FILTER (WHERE _archway_is_current),
+                count(DISTINCT _archway_pk) FILTER (WHERE _archway_is_current),
+                count(*) FILTER (WHERE length(_archway_row_hash) = 64
+                       AND _archway_valid_from = _archway_extracted_at
+                       AND (_archway_valid_to IS NULL) = _archway_is_current)
+             FROM src_store.{table}"
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (4, 3, 3, 4), "{table}");
+    }
 }

@@ -880,3 +880,90 @@ async fn sync_checkpoints_a_standalone_duckdb_1_4_file() {
     assert_eq!(&header[8..12], b"DUCK");
     assert_eq!(u64::from_le_bytes(header[12..20].try_into().unwrap()), 67);
 }
+
+#[tokio::test]
+async fn window_replacement_commits_all_pages_together_and_preserves_other_partitions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("report.duckdb");
+    let today = chrono::Utc::now().date_naive();
+    let record = |account, region, age, spend: &str| {
+        json!({
+            "account":account, "region":region,
+            "day":(today - chrono::Days::new(age)).to_string(), "spend":spend
+        })
+    };
+    let run = |first: Value, second: Value, max_pages: u32| {
+        let path = path.clone();
+        async move {
+            let endpoint = serve(move |q| {
+                if q.contains_key("after") {
+                    json!({"rows":second})
+                } else {
+                    json!({"rows":first,"next":"page2"})
+                }
+            })
+            .await;
+            let source = serde_json::from_value(json!({
+                "schema":"archway.rest-source/2","name":"stats","base_url":endpoint,
+                "streams":[{"name":"spend","path":"/rows","records_path":"rows","max_pages":max_pages,
+                    "write_disposition":"merge","primary_key":["day","account","region"],
+                    "column_types":{"day":"date","account":"bigint","region":"bigint","spend":"decimal"},
+                    "replace_window":{"date_column":"day","lookback_days":30,"partition_columns":["account","region"]},
+                    "pagination":{"type":"cursor","next_path":"next","param":"after"}}]
+            })).unwrap();
+            RestSourceExecutor::sync(
+                &source,
+                &BTreeMap::new(),
+                &path,
+                "warehouse",
+                ExecutionOptions {
+                    allow_loopback_http: true,
+                    checkpoint_every_pages: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+        }
+    };
+    let totals = || -> (i64, String) {
+        Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*), sum(spend)::VARCHAR FROM warehouse.spend",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    run(
+        json!([record(1, 1, 30, "100"), record(1, 1, 31, "7")]),
+        json!([record(1, 2, 1, "3"), record(2, 1, 1, "5")]),
+        3,
+    )
+    .await
+    .unwrap();
+    assert_eq!(totals(), (4, "115.0000".into()));
+    let capped = run(json!([record(1, 1, 1, "4")]), json!([]), 1).await;
+    assert!(matches!(
+        capped,
+        Err(archway_data_rest::RestError::Response(_))
+    ));
+    assert_eq!(totals(), (4, "115.0000".into()));
+    // A DECIMAL overflow on insertion must roll back both the delete and page one.
+    let result = run(
+        json!([record(1, 1, 1, "4")]),
+        json!([record(2, 2, 2, "99999999999999999999")]),
+        3,
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(totals(), (4, "115.0000".into()));
+    run(
+        json!([record(1, 1, 1, "4")]),
+        json!([record(2, 2, 2, "6")]),
+        3,
+    )
+    .await
+    .unwrap();
+    assert_eq!(totals(), (5, "25.0000".into()));
+}

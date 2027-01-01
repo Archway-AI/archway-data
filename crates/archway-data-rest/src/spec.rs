@@ -134,6 +134,8 @@ impl AuthWire {
 struct StreamWire {
     incremental: Option<IncrementalWire>,
     #[serde(default, deserialize_with = "present")]
+    replace_window: Option<ReplaceWindowSpec>,
+    #[serde(default, deserialize_with = "present")]
     column_types: Option<BTreeMap<String, ColumnType>>,
     #[serde(default, deserialize_with = "present")]
     compat_view: Option<Option<String>>,
@@ -184,6 +186,7 @@ impl TryFrom<SourceWire> for RestSourceSpec {
                     .incremental
                     .as_ref()
                     .is_some_and(|inc| inc.cursor_template.is_some())
+                    || wire.replace_window.is_some()
                     || wire.common.write_disposition == WriteDisposition::Scd2
                     || wire.common.pagination.omit_incremental_on_next_page()
                     || wire.projection.is_some()
@@ -202,6 +205,7 @@ impl TryFrom<SourceWire> for RestSourceSpec {
                     cursor_template: i.cursor_template.flatten(),
                     ..i.common
                 }),
+                replace_window: wire.replace_window,
                 projection: wire.projection,
                 parent_stream: wire.parent_stream.flatten(),
                 async_job: wire.async_job.flatten(),
@@ -389,7 +393,18 @@ pub struct ProjectionSpec {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ReplaceWindowSpec {
+    pub date_column: String,
+    pub lookback_days: u32,
+    #[serde(default)]
+    pub partition_columns: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RestStreamSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replace_window: Option<ReplaceWindowSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projection: Option<ProjectionSpec>,
     pub name: String,
@@ -440,6 +455,7 @@ fn default_max_pages() -> u32 {
 impl Default for RestStreamSpec {
     fn default() -> Self {
         Self {
+            replace_window: None,
             projection: None,
             name: String::new(),
             path: String::new(),
@@ -755,19 +771,33 @@ impl<'a> BulkQuery<'a> {
             return None;
         }
         self.expect("(")?;
-        self.expect("query")?;
-        self.expect(":")?;
-        let inner = if let Some(name) = variable {
-            self.expect("$")?;
-            self.expect(name)?;
-            body.get("variables")?.get(name)?.as_str()?.to_owned()
-        } else {
-            self.literal()?
-        };
+        let mut query = None;
+        let mut grouped = false;
+        while !self.take(")") {
+            let argument = self.name()?;
+            self.expect(":")?;
+            match argument {
+                "query" if query.is_none() => {
+                    query = Some(if let Some(name) = variable {
+                        self.expect("$")?;
+                        if self.name()? != name {
+                            return None;
+                        }
+                        body.get("variables")?.get(name)?.as_str()?.to_owned()
+                    } else {
+                        self.literal()?
+                    });
+                }
+                "groupObjects" if !grouped && matches!(self.name()?, "true" | "false") => {
+                    grouped = true;
+                }
+                _ => return None,
+            }
+        }
+        let inner = query?;
         if inner.trim().is_empty() || !read_only(&inner) {
             return None;
         }
-        self.expect(")")?;
         self.expect("{")?;
         let mut depth = 1_usize;
         while depth > 0 {
@@ -1029,6 +1059,7 @@ impl RestSourceSpec {
                     .incremental
                     .as_ref()
                     .is_some_and(|inc| inc.cursor_template.is_some())
+                    || s.replace_window.is_some()
                     || s.pagination.omit_incremental_on_next_page()
                     || s.projection.is_some()
                     || matches!(
@@ -1401,6 +1432,31 @@ impl RestStreamSpec {
             self.projection.is_some(),
             false,
         )?;
+        if let Some(window) = &self.replace_window {
+            if self.write_disposition != WriteDisposition::Merge
+                || self.incremental.is_some()
+                || self.parent_stream.is_some()
+                || self.async_job.is_some()
+                || !self.child_tables.is_empty()
+                || self.max_records.is_some()
+                || window.lookback_days == 0
+                || chrono::Utc::now()
+                    .date_naive()
+                    .checked_sub_days(chrono::Days::new(window.lookback_days.into()))
+                    .is_none()
+                || self.column_types.get(&window.date_column) != Some(&ColumnType::Date)
+            {
+                return Err(Invalid(
+                    "expected a complete merge report with a typed date window",
+                ));
+            }
+            let mut seen = BTreeSet::from([&window.date_column]);
+            for column in &window.partition_columns {
+                if !seen.insert(column) || !self.column_types.contains_key(column) {
+                    return Err(Invalid("unknown or duplicate window partition column"));
+                }
+            }
+        }
         if !self.child_tables.is_empty() && self.primary_key.is_empty() {
             return Err(Invalid("child tables require a parent primary key"));
         }

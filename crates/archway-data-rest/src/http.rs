@@ -314,7 +314,13 @@ impl Transport {
                     .headers()
                     .get(RETRY_AFTER)
                     .and_then(|value| value.to_str().ok())
-                    .and_then(|value| retry_delay(value, SystemTime::now())),
+                    .and_then(|value| retry_delay(value, SystemTime::now()))
+                    .max(
+                        response
+                            .headers()
+                            .get("x-business-use-case-usage")
+                            .and_then(|header| meta_usage_delay(header.as_bytes())),
+                    ),
                 500 | 502 | 504 => None,
                 _ => return Err(RestError::Http(status)),
             };
@@ -378,13 +384,27 @@ pub(crate) fn has_errors(json: &Value) -> bool {
         .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
 }
 
+fn meta_usage_delay(bytes: &[u8]) -> Option<Duration> {
+    let usage = decode_json(bytes).ok()?;
+    let minutes = usage
+        .as_object()?
+        .values()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|entry| entry.get("estimated_time_to_regain_access")?.as_u64())
+        .max()?;
+    (minutes > 0).then(|| Duration::from_secs(minutes.saturating_mul(60)))
+}
+
 fn is_meta_throttle(bytes: &[u8]) -> bool {
     let Ok(json) = decode_json(bytes) else {
         return false;
     };
     let error = &json["error"];
-    matches!(error["code"].as_u64(), Some(4 | 17 | 32 | 613 | 80004))
-        || error["error_subcode"] == 2446079
+    matches!(
+        error["code"].as_u64(),
+        Some(4 | 17 | 32 | 613 | 80000 | 80003 | 80004 | 80014)
+    ) || error["error_subcode"] == 2446079
         || error["is_transient"] == true
 }
 

@@ -280,6 +280,25 @@ fn only_bulk_export_submissions_can_use_a_read_only_mutation() {
     assert!(!rejected(source.clone()));
     let variable =
         "mutation Start($q: String!) { bulkOperationRunQuery(query: $q) { bulkOperation { id } } }";
+    for (args, valid) in [
+        ("groupObjects:true, query:$q", true),
+        ("query:$q, groupObjects:false", true),
+        ("groupObjects:true", false),
+        ("query:$q, query:$q", false),
+        ("query:$q, groupObjects:true, groupObjects:false", false),
+        ("groupObjects:1, query:$q", false),
+        ("groupObjects:TRUE, query:$q", false),
+        ("groupObjects:$q, query:$q", false),
+        ("query:$q, other:true", false),
+        ("query:$qExtra", false),
+    ] {
+        let mut case = source.clone();
+        case["streams"][0]["async_job"]["submit_body"] = json!({
+            "query": variable.replace("query: $q", args),
+            "variables":{"q":"{ orders { nodes { id } } }"}
+        });
+        assert_eq!(!rejected(case), valid, "{args}");
+    }
     for body in [
         json!({"query":r#"mutation { bulkOperationRunQuery(query: "{ orders(query: \"status:open\") { nodes { id } } }") { bulkOperation { id } } }"#}),
         json!({"query":variable, "variables":{"q":"query { orders { nodes { id } } }"}}),
@@ -577,4 +596,42 @@ fn cursor_templates_require_v2_a_placeholder_and_no_control_characters() {
         spec["streams"][0]["incremental"]["cursor_template"] = json!(template);
         assert!(rejected(spec.clone()));
     }
+}
+
+#[test]
+fn replace_windows_require_complete_typed_v2_merge_reports() {
+    let source = v2(json!([{
+        "name":"spend","path":"daily","write_disposition":"merge","primary_key":["day","account"],
+        "column_types":{"day":"date","account":"bigint"},
+        "replace_window":{"date_column":"day","lookback_days":30,"partition_columns":["account"]}
+    }]));
+    assert!(!rejected(source.clone()));
+    for (key, value) in [
+        ("date_column", json!("account")),
+        ("date_column", json!("day'")),
+        ("lookback_days", json!(0)),
+        ("partition_columns", json!(["day"])),
+        ("partition_columns", json!(["account", "account"])),
+        ("partition_columns", json!(["unknown"])),
+        ("unknown", json!(true)),
+    ] {
+        let mut bad = source.clone();
+        bad["streams"][0]["replace_window"][key] = value;
+        assert!(rejected(bad), "{key}");
+    }
+    for (key, value) in [
+        ("write_disposition", json!("scd2")),
+        ("max_records", json!(5)),
+        (
+            "incremental",
+            json!({"cursor_field":"day","cursor_param":"since","cursor_format":"string"}),
+        ),
+    ] {
+        let mut bad = source.clone();
+        bad["streams"][0][key] = value;
+        assert!(rejected(bad), "{key}");
+    }
+    let mut legacy = valid();
+    legacy["streams"][0]["replace_window"] = Value::Null;
+    assert!(rejected(legacy));
 }

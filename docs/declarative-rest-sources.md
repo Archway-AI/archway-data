@@ -68,7 +68,7 @@ async fn ingest(spec: &RestSourceSpec, env: &BTreeMap<String, String>) -> Result
 - Source names match `^[a-z][a-z0-9_]{1,48}$`. Stream and dataset names are ASCII SQL identifiers of at most 64 characters. The engine reserves the `_archway_` prefix.
 - Paths extend the base URL path. Put query values in `query_params`. Stream `headers` override `default_headers`. The default method is `get`. Use `post` only with read-only search endpoints or GraphQL queries. Restrict the credential to read access. The library cannot verify a remote endpoint's side effects.
 - The probe reads one page of the first stream without opening DuckDB. An explicit `probe` accepts `path`, `method`, `query_params`, `body`, and `records_path`. The records path must select an array of objects. Use an empty path for a root array.
-- HTTPS is required. The client filters private addresses, refuses redirects, and follows only same-origin links. Tests can enable `allow_loopback_http` for `127.0.0.1`, `[::1]`, or `localhost`. Defaults limit each response to 32 MiB and allow four retries for 429, 500, 502, 503, and 504. The default wait cap is 60 seconds.
+- HTTPS is required. The client filters private addresses, refuses redirects, and follows only same-origin links. Tests can enable `allow_loopback_http` for `127.0.0.1`, `[::1]`, or `localhost`. Defaults limit each response to 32 MiB and allow four retries for 429, 500, 502, 503, and 504. The default wait cap is 60 seconds. For Meta throttles, the client also reads the longest positive `estimated_time_to_regain_access` in `x-business-use-case-usage`. It converts minutes to seconds and applies the same wait cap.
 - By default, each stream commits its rows, any child tables, and `_archway_rest_state` together. Earlier streams remain committed if a later stream fails. `merge` keeps the last row for each supported scalar key tuple. In both versions, `append` is the default and adds every row, including repeated keys on later pages or runs. Version 2 also supports `insert_only` for immutable events. It keeps the first row for each key. Choose it explicitly when a replay should skip existing keys. `replace` reloads the snapshot.
 - Tables retain `_archway_raw_json`, `_archway_pk`, `_archway_cursor`, and `_archway_extracted_at`. Each table can promote up to 512 scalar fields with valid column names across all syncs. Metadata columns do not count toward this limit. Additional fields remain in `_archway_raw_json`. Type conflicts in inferred columns widen to `VARCHAR`. Receipt bytes count the UTF-8 record JSON after deduplication. Request counts include retries and token exchanges.
 
@@ -108,7 +108,7 @@ A truncated sync commits the selected rows and updates `rows_total` and `updated
 
 Raise the limits to cover the full window and run the sync again. The next run starts from the same cursor and can read the same rows again. Use `merge` with a stable primary key to avoid duplicates. A complete sync can advance the cursor to the highest value it read.
 
-CLI and daemon syncs checkpoint `merge` and `insert_only` streams every 50 pages by default. Set `ARCHWAY_REST_CHECKPOINT_PAGES` to a positive page count to change the interval or to `0` to disable checkpoints. Rust callers can opt in through `ExecutionOptions::checkpoint_every_pages`. Each checkpoint commits the rows and child tables written so far. A retry starts from the previous completed cursor. The receipt sums writes across all checkpoints. Append and replace streams commit once per stream.
+CLI and daemon syncs checkpoint `merge` and `insert_only` streams every 50 pages by default. Set `ARCHWAY_REST_CHECKPOINT_PAGES` to a positive page count to change the interval or to `0` to disable checkpoints. Rust callers can opt in through `ExecutionOptions::checkpoint_every_pages`. Each checkpoint commits the rows and child tables written so far. A retry starts from the previous completed cursor. The receipt sums writes across all checkpoints. Append, replace, `scd2`, and `replace_window` streams commit once per stream.
 
 ## Version 2
 
@@ -142,6 +142,36 @@ On a stream or child table, `column_types` maps output column names to `varchar`
 ### Migration note for v2
 
 In both v1 and v2, `"write_disposition": "append"` always appends every occurrence, including duplicates on replay. Upgrading the schema alone does not deduplicate rows. For immutable events, set `"write_disposition": "insert_only"` in v2 and declare a stable `primary_key`. The first row for each key wins, even across runs.
+
+### Keep history or replace a reporting window
+
+Set `write_disposition` to `scd2` to keep a history of changes. Give each table a primary key. The loader hashes the promoted values and opens a new version only when those values change. The last row for a key wins within a sync. A refreshed inline array closes any missing children.
+
+Read current versions with `WHERE _archway_is_current`. Version times run from `_archway_valid_from` up to, but excluding, `_archway_valid_to`. Current versions have no end time. When you switch from `merge`, keep the same keys and projection. On the first sync, the loader hashes existing rows from their saved JSON and uses their extraction times as the initial start times.
+
+For a report that omits zero values, use `merge` with `replace_window`. This example requires an endpoint that returns all rows for the past 30 days.
+
+```json
+{
+  "name": "daily_spend",
+  "path": "/reports/last_30_days",
+  "records_path": "rows",
+  "write_disposition": "merge",
+  "primary_key": ["account_id", "day", "campaign_id"],
+  "column_types": {"day": "date", "account_id": "bigint", "spend": "decimal"},
+  "replace_window": {
+    "date_column": "day",
+    "lookback_days": 30,
+    "partition_columns": ["account_id"]
+  }
+}
+```
+
+The loader stages all pages. On completion it deletes rows dated on or after the UTC date minus `lookback_days`, then merges the staged rows in the same transaction. A failed fetch or insert preserves the previous report. This setting controls the local write. Configure the provider request to cover the same dates.
+
+Declare a `date` column, a positive lookback, and types for all partition columns. Each returned row needs a date and every partition value. Only partition tuples present in the report are replaced. Google Ads supplies its customer ID in the request path even when the report is empty. Omit `partition_columns` to replace the whole window, including on an empty response.
+
+Use this setting on a standalone report without `incremental`, `parent_stream`, `child_tables`, `async_job`, or `max_records`. Set `max_pages` above the expected page count. Reaching that limit on a paginated report aborts the write because the loader cannot confirm that the report is complete.
 
 ### Parent requests and nested tables
 
@@ -261,7 +291,7 @@ Use `list_builtin_packs()`, `builtin_pack(name)`, or `builtin_pack_with_base_url
 ## Connector Studio
 
 - `scaffold_rest_source("my_store", None, dir, false)` creates a source, sample page, manifest snippet, and README. Pass `Some("linear")` to start with a pack.
-- `test_rest_source_offline` reads a spec up to 256 KiB, routes API and OAuth requests to loopback, probes once, and replays twice into temporary DuckDB. Supply `<stream>_page1.json`, `<stream>_page2.json`, or shared `page1.json` and `page2.json`. Use relative next URLs. Link headers come from the presence of another fixture. Missing requested pages fail the run.
+- `test_rest_source_offline` reads a spec up to 256 KiB, routes API and OAuth requests to loopback, probes once, and replays twice into temporary DuckDB. Supply `<stream>_page1.json`, `<stream>_page2.json`, or shared `page1.json` and `page2.json`. For an explicit probe, provide `probe.json` to keep its response separate from the first stream. Use relative next URLs. Link headers come from the presence of another fixture. Missing requested pages fail the run.
 - For v2, number fixtures in request order within each stream. Continue numbering across parents. A job uses one file for submission, one per poll, and one for the download. Use `.json` for raw CSV. For NDJSON jobs with `download_url_path`, set the URL in a completed poll fixture to `{{mock_download_url}}`. The local server accepts raw NDJSON in `.jsonl`, `.ndjson`, or `.json` files. It also converts a `.json` array to one object per line.
 - `scaffold_destination_plugin("warehouse", dir, false)` creates a config, checklist, and manifest snippet.
 - `init_project(dir, "shop-1", &["github", "linear"], false)` writes a project manifest, empty credential assignments, source files, and a README. The snippets target the `rest_source` manifest kind.
