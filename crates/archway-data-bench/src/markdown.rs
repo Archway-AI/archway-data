@@ -1,4 +1,4 @@
-use crate::{Report, stats::Stats};
+use crate::{Report, shopify_100k::ShopifyReport, stats::Stats};
 use std::fmt::Write;
 
 /// GitHub table of end-to-end timings. JSON retains the full breakdown and samples.
@@ -97,6 +97,95 @@ pub fn markdown(report: &Report) -> String {
             "\nFailed checks: {}",
             report.parity_failures.join(", ")
         );
+    }
+    out
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / 1_048_576.0)
+}
+
+/// GitHub tables for the Shopify-scale load benchmark. JSON keeps every run.
+pub fn shopify_markdown(r: &ShopifyReport) -> String {
+    let h = &r.host;
+    let mut out = format!(
+        "## Shopify-scale load benchmark\n\n{} {}{} · {} logical CPUs · {} profile · {} runs · {}\n\n",
+        h.os,
+        h.arch,
+        h.cpu
+            .as_deref()
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default(),
+        h.available_parallelism,
+        h.profile,
+        r.config.runs,
+        if r.parity_ok {
+            "Exact-decimal parity passed"
+        } else {
+            "**Parity failed**"
+        }
+    );
+    out.push_str("| Metric | Value |\n| --- | ---: |\n");
+    let rows = &r.rows;
+    let mut row = |k: &str, v: String| {
+        let _ = writeln!(out, "| {k} | {v} |");
+    };
+    row("Orders", rows.orders.to_string());
+    row("Line items", rows.line_items.to_string());
+    row("Refunds", rows.refunds.to_string());
+    row("Total rows", rows.total_rows.to_string());
+    row(
+        "Wall time p50 / min / max (ms)",
+        format!(
+            "{:.1} / {:.1} / {:.1}",
+            r.wall_ms.median_ms, r.wall_ms.min_ms, r.wall_ms.max_ms
+        ),
+    );
+    row(
+        "Load / CHECKPOINT / Parquet p50 (ms)",
+        format!(
+            "{:.1} / {:.1} / {:.1}",
+            r.load_ms.median_ms, r.checkpoint_ms.median_ms, r.parquet_export_ms.median_ms
+        ),
+    );
+    row(
+        "Rows per second (p50 wall)",
+        format!("{:.0}", r.rows_per_sec),
+    );
+    row(
+        &format!("Peak RSS (`{}`)", r.peak_rss_method),
+        r.peak_rss_bytes.map_or_else(|| "n/a".into(), mib),
+    );
+    row("DuckDB file after CHECKPOINT", mib(r.duckdb_bytes));
+    row(
+        "Parquet lake (ZSTD)",
+        format!("{} in {} files", mib(r.parquet_bytes), r.parquet_files),
+    );
+    row(
+        "Parity",
+        if r.parity_ok {
+            "ok".into()
+        } else {
+            "FAILED".into()
+        },
+    );
+    out.push_str("\n| Exact total | Amount |\n| --- | ---: |\n");
+    let t = &r.totals;
+    for (k, v) in [
+        ("Gross sales", &t.gross_sales),
+        ("Discounts", &t.discounts),
+        ("Merchandise refunds (returns)", &t.merchandise_refunds),
+        ("Shipping refunds", &t.shipping_refunds),
+        ("Tax refunds", &t.tax_refunds),
+        ("Net sales (gross - discounts - returns)", &t.net_sales),
+        ("Shipping", &t.shipping),
+        ("Tax", &t.tax),
+        ("Total price", &t.total_price),
+    ] {
+        let _ = writeln!(out, "| {k} | {v} |");
+    }
+    if !r.parity_ok {
+        let _ = writeln!(out, "\nFailed checks: {}", r.parity_failures.join("; "));
     }
     out
 }

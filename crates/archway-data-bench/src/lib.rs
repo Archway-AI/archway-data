@@ -10,8 +10,9 @@ pub mod fixtures;
 pub mod iceberg;
 pub mod manifest_scale;
 mod markdown;
-pub use markdown::markdown;
+pub use markdown::{markdown, shopify_markdown};
 pub mod parity;
+pub mod shopify_100k;
 pub mod stats;
 pub mod store;
 pub mod worker;
@@ -220,12 +221,22 @@ pub fn run_with(config: Config, faults: &Faults) -> Result<Report, String> {
     })
 }
 
-const USAGE: &str = "usage: archway-data-bench [--json | --markdown] [--quick]";
+const USAGE: &str = "usage: archway-data-bench [--json | --markdown] [--quick] [--shopify-100k [--orders <N>] [--runs <N>]]";
+
+fn parse_count(value: Option<String>, flag: &str, max: usize) -> Result<usize, String> {
+    value
+        .and_then(|v| v.replace('_', "").parse::<usize>().ok())
+        .filter(|n| (1..=max).contains(n))
+        .ok_or_else(|| format!("{flag} expects an integer in 1..={max}"))
+}
 
 /// The whole CLI: parse `args`, run with `faults`, write the report to `out` and
 /// diagnostics to `diag`, and return the process exit status: `0` when every parity
 /// check passed, `3` when the full report was written but a parity check failed, `1` when
 /// the benchmark could not run, `2` for a usage error.
+///
+/// `--shopify-100k` runs only the Shopify-scale load benchmark ([`shopify_100k`]):
+/// `--orders` defaults to 100,000 (10,000 with `--quick`).
 pub fn cli_main(
     args: impl IntoIterator<Item = String>,
     faults: &Faults,
@@ -239,7 +250,11 @@ pub fn cli_main(
     }
     let mut format = Format::Text;
     let mut quick = false;
-    for arg in args {
+    let mut shopify = false;
+    let mut orders = None;
+    let mut runs = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" if !matches!(format, Format::Markdown) => format = Format::Json,
             "--markdown" if !matches!(format, Format::Json) => format = Format::Markdown,
@@ -248,6 +263,19 @@ pub fn cli_main(
                 return 2;
             }
             "--quick" => quick = true,
+            "--shopify-100k" => shopify = true,
+            "--orders" | "--runs" => {
+                let parsed = if arg == "--orders" {
+                    parse_count(args.next(), "--orders", shopify_100k::MAX_ORDERS)
+                        .map(|n| orders = Some(n))
+                } else {
+                    parse_count(args.next(), "--runs", 50).map(|n| runs = Some(n))
+                };
+                if let Err(e) = parsed {
+                    let _ = writeln!(diag, "{e}; {USAGE}");
+                    return 2;
+                }
+            }
             "-h" | "--help" => {
                 let _ = writeln!(out, "{USAGE}");
                 return 0;
@@ -258,28 +286,55 @@ pub fn cli_main(
             }
         }
     }
-    let config = if quick {
-        Config::quick()
+    if !shopify && (orders.is_some() || runs.is_some()) {
+        let _ = writeln!(diag, "--orders and --runs require --shopify-100k; {USAGE}");
+        return 2;
+    }
+    let rendered = if shopify {
+        let mut config = if quick {
+            shopify_100k::ShopifyConfig::quick()
+        } else {
+            shopify_100k::ShopifyConfig::full()
+        };
+        config.orders = orders.unwrap_or(config.orders);
+        config.runs = runs.unwrap_or(config.runs);
+        shopify_100k::run(config).and_then(|report| {
+            let text = match format {
+                Format::Text => shopify_100k::summary(&report),
+                Format::Markdown => shopify_markdown(&report),
+                Format::Json => format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| format!("cannot encode report: {e}"))?
+                ),
+            };
+            Ok((text, report.exit_code(), report.parity_failures))
+        })
     } else {
-        Config::full()
+        let config = if quick {
+            Config::quick()
+        } else {
+            Config::full()
+        };
+        run_with(config, faults).and_then(|report| {
+            let text = match format {
+                Format::Text => summary(&report),
+                Format::Markdown => markdown(&report),
+                Format::Json => format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| format!("cannot encode report: {e}"))?
+                ),
+            };
+            Ok((text, report.exit_code(), report.parity_failures))
+        })
     };
-    let report = match run_with(config, faults) {
-        Ok(report) => report,
+    let (text, code, failures) = match rendered {
+        Ok(rendered) => rendered,
         Err(e) => {
             let _ = writeln!(diag, "benchmark failed: {e}");
             return 1;
         }
-    };
-    let text = match format {
-        Format::Text => summary(&report),
-        Format::Markdown => markdown(&report),
-        Format::Json => match serde_json::to_string_pretty(&report) {
-            Ok(text) => format!("{text}\n"),
-            Err(e) => {
-                let _ = writeln!(diag, "cannot encode report: {e}");
-                return 1;
-            }
-        },
     };
     // The full report is always emitted first; a parity failure then fails the run.
     if out
@@ -289,10 +344,10 @@ pub fn cli_main(
     {
         return 1;
     }
-    if report.exit_code() != 0 {
-        let _ = writeln!(diag, "parity check failed: {:?}", report.parity_failures);
+    if code != 0 {
+        let _ = writeln!(diag, "parity check failed: {failures:?}");
     }
-    report.exit_code()
+    code
 }
 
 /// Plain-text summary of the medians and ratios.

@@ -223,3 +223,130 @@ fn conflicting_formats_fail_before_running_the_benchmark() {
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("usage:"));
 }
+
+fn shopify(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_archway-data-bench"))
+        .arg("--shopify-100k")
+        .args(args)
+        .env_remove("PYTHONPATH")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn quick_shopify_json_reports_exact_decimal_parity() {
+    let out = shopify(&["--quick", "--json"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "bench failed: {stderr}");
+    let r: Value = serde_json::from_slice(&out.stdout).expect("stdout is one JSON document");
+    assert_eq!(r["schema"], "archway.bench-shopify/1");
+    assert_eq!(r["config"]["quick"], true);
+    assert_eq!(r["config"]["orders"], 10_000);
+    assert_eq!(
+        r["rows"],
+        serde_json::json!({"orders":10_000,"line_items":20_000,"refunds":1_500,"total_rows":31_500})
+    );
+    assert_eq!(r["parity_ok"], true, "{}", r["parity_failures"]);
+    assert_eq!(r["parity_failures"], serde_json::json!([]));
+    for key in ["wall_ms", "load_ms", "checkpoint_ms", "parquet_export_ms"] {
+        stats_ok(&r[key]);
+    }
+    assert_eq!(r["wall_ms"]["trials"], 2);
+    assert!(r["rows_per_sec"].as_f64().unwrap() > 0.0);
+    assert!(r["duckdb_bytes"].as_u64().unwrap() > 0);
+    assert!(r["parquet_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(r["parquet_files"], 3);
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert!(r["peak_rss_bytes"].as_u64().unwrap() > 1_000_000);
+    }
+    let runs = r["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|run| run["parity_ok"] == true));
+
+    // Exact decimals: net sales = gross - discounts - merchandise returns, with shipping
+    // refunds kept separate.
+    let units = |key: &str| -> i128 {
+        let s = r["totals"][key].as_str().unwrap();
+        let (whole, frac) = s.split_once('.').unwrap();
+        assert_eq!(frac.len(), 4, "{key} = {s}");
+        whole.parse::<i128>().unwrap() * 10_000 + frac.parse::<i128>().unwrap()
+    };
+    assert_eq!(
+        units("net_sales"),
+        units("gross_sales") - units("discounts") - units("merchandise_refunds")
+    );
+    assert_eq!(
+        units("total_refunds"),
+        units("merchandise_refunds") + units("shipping_refunds") + units("tax_refunds")
+    );
+    assert!(units("shipping_refunds") > 0);
+    let checks = r["parity_checks"].as_array().unwrap();
+    for name in [
+        "orders_rows",
+        "line_items_rows",
+        "refunds_rows",
+        "gross_sales",
+        "merchandise_refunds",
+        "shipping_refunds",
+        "net_sales_current_subtotal",
+        "net_sales_gross_minus_discounts_minus_returns",
+        "publish_receipt_rows",
+    ] {
+        let c = checks.iter().find(|c| c["name"] == name).expect(name);
+        assert_eq!(c["ok"], true, "{c}");
+        assert_eq!(c["expected"], c["duckdb"], "{c}");
+        assert_eq!(c["duckdb"], c["parquet"], "{c}");
+    }
+    let net = checks
+        .iter()
+        .find(|c| c["name"] == "net_sales_gross_minus_discounts_minus_returns")
+        .unwrap();
+    assert_eq!(net["expected"], r["totals"]["net_sales"]);
+}
+
+#[test]
+fn shopify_markdown_honors_custom_order_count() {
+    let out = shopify(&["--markdown", "--orders", "1000", "--runs", "1"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let md = String::from_utf8(out.stdout).unwrap();
+    assert!(md.starts_with("## Shopify-scale load benchmark"), "{md}");
+    assert!(md.contains("Exact-decimal parity passed"), "{md}");
+    for row in [
+        "| Orders | 1000 |",
+        "| Line items | 2000 |",
+        "| Refunds | 150 |",
+        "| Total rows | 3150 |",
+        "| Parity | ok |",
+        "| Rows per second (p50 wall) |",
+        "| DuckDB file after CHECKPOINT |",
+        "| Parquet lake (ZSTD) |",
+        "| Net sales (gross - discounts - returns) |",
+        "| Shipping refunds |",
+    ] {
+        assert!(md.contains(row), "missing {row}: {md}");
+    }
+}
+
+#[test]
+fn shopify_flags_are_validated_before_running() {
+    for args in [
+        &["--orders", "0"][..],
+        &["--orders", "many"],
+        &["--orders"],
+        &["--runs", "0"],
+    ] {
+        let out = shopify(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty());
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_archway-data-bench"))
+        .args(["--orders", "10"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("require --shopify-100k"));
+}
