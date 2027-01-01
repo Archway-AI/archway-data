@@ -9,14 +9,61 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    CompatViewOptions, ParentStreamSpec, RestError, RestSourceSpec, RestStreamSpec, Result,
-    SOURCE_SCHEMA_V2, SqlDialect, WriteDisposition,
+    CompatViewOptions, CursorFormat, ParentStreamSpec, RestError, RestSourceSpec, RestStreamSpec,
+    Result, SOURCE_SCHEMA_V2, SqlDialect, WriteDisposition,
     auth::AuthResolver,
     http::{MAX_RESPONSE_BYTES, Transport},
     loader::{self, Batch},
-    page::{Page, Reply},
+    page::{Bounds, Page, Reply},
     spec::{Cursor, field, identifier, scalar},
 };
+
+/// Default cap on one decompressed async-job (bulk export) download.
+pub const DEFAULT_MAX_ASYNC_DOWNLOAD_BYTES: usize = 1024 * 1024 * 1024;
+
+/// `_archway_rest_state` rows named `backfill:<stream>` hold the highest cursor a backfill
+/// chunk loaded. Stream names are identifiers, so the prefix cannot collide with a stream.
+/// Epoch values are held with their unit (`sec:<raw>` or `ms:<raw>`, see [`held_tag`]).
+const BACKFILL_STATE_PREFIX: &str = "backfill:";
+
+/// An inclusive range of UTC calendar days for one historical backfill chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DateWindow {
+    pub start: chrono::NaiveDate,
+    pub end: chrono::NaiveDate,
+}
+
+impl DateWindow {
+    /// The half-open UTC interval `[start 00:00:00Z, end + 1 day 00:00:00Z)`, formatted
+    /// like a cursor of `format`. Adjacent windows share a boundary instant, so no
+    /// timestamp (such as `23:59:59.500Z`) falls between them.
+    fn bounds(self, format: CursorFormat) -> Result<(String, String)> {
+        let start = self.start.and_time(chrono::NaiveTime::MIN).and_utc();
+        let end = self
+            .end
+            .succ_opt()
+            .ok_or(RestError::Invalid("backfill window end out of range"))?
+            .and_time(chrono::NaiveTime::MIN)
+            .and_utc();
+        Ok(match format {
+            CursorFormat::EpochSeconds => {
+                (start.timestamp().to_string(), end.timestamp().to_string())
+            }
+            CursorFormat::EpochMillis => (
+                start.timestamp_millis().to_string(),
+                end.timestamp_millis().to_string(),
+            ),
+            CursorFormat::Iso8601 => (
+                start.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                end.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            ),
+            CursorFormat::String => return Err(OPAQUE_CURSOR),
+        })
+    }
+}
+
+const OPAQUE_CURSOR: RestError =
+    RestError::Invalid("backfill windows need a timestamp or epoch cursor, not an opaque string");
 
 #[derive(Clone, Copy, Debug)]
 pub struct ExecutionOptions {
@@ -28,6 +75,10 @@ pub struct ExecutionOptions {
     pub max_retry_wait_ms: u64,
     /// Persist replay-safe streams at this page interval, retaining the last completed cursor.
     pub checkpoint_every_pages: Option<u32>,
+    /// Load only incremental streams (and their child streams) inside this window.
+    /// The live cursor never moves: the highest loaded cursor is held until
+    /// [`RestSourceExecutor::promote_backfill_cursors`] runs after the last chunk.
+    pub backfill_window: Option<DateWindow>,
 }
 
 impl Default for ExecutionOptions {
@@ -36,10 +87,11 @@ impl Default for ExecutionOptions {
             allow_loopback_http: false,
             max_response_bytes: MAX_RESPONSE_BYTES,
             request_timeout_ms: 30_000,
-            max_async_download_bytes: 256 * 1024 * 1024,
+            max_async_download_bytes: DEFAULT_MAX_ASYNC_DOWNLOAD_BYTES,
             max_retries: 4,
             max_retry_wait_ms: 60_000,
             checkpoint_every_pages: None,
+            backfill_window: None,
         }
     }
 }
@@ -148,20 +200,29 @@ struct Window<'a> {
     pages: u32,
     maximum: Option<Cursor>,
     high: Option<String>,
+    /// Backfill windows keep only records with `floor <= cursor < ceiling`.
+    floor: Option<Cursor>,
+    ceiling: Option<Cursor>,
 }
 
 impl<'a> Window<'a> {
-    fn new(stream: &'a RestStreamSpec, saved: Option<&str>) -> Result<Self> {
-        let maximum = match (&stream.incremental, saved) {
-            (Some(inc), Some(raw)) => Some(inc.parse(raw)?),
-            _ => None,
+    fn new(
+        stream: &'a RestStreamSpec,
+        saved: Option<&str>,
+        bounds: Option<(&str, &str)>,
+    ) -> Result<Self> {
+        let parse = |raw: Option<&str>| match (&stream.incremental, raw) {
+            (Some(inc), Some(raw)) => inc.parse(raw).map(Some),
+            _ => Ok(None),
         };
         Ok(Self {
             stream,
             remaining: stream.max_records.unwrap_or(u64::MAX),
             pages: 0,
-            maximum,
+            maximum: parse(saved)?,
             high: None,
+            floor: parse(bounds.map(|b| b.0))?,
+            ceiling: parse(bounds.map(|b| b.1))?,
         })
     }
 
@@ -170,6 +231,21 @@ impl<'a> Window<'a> {
     }
 
     fn accept(&mut self, rows: &mut Vec<Value>, parent: Option<&Value>, v2: bool) -> Result<bool> {
+        if let (Some(inc), Some(floor), Some(ceiling)) =
+            (&self.stream.incremental, &self.floor, &self.ceiling)
+        {
+            let mut kept = Vec::with_capacity(rows.len());
+            for row in rows.drain(..) {
+                let raw = field(&row, &inc.cursor_field, v2)
+                    .and_then(scalar)
+                    .ok_or(RestError::Response("missing incremental cursor"))?;
+                let value = inc.parse(&raw)?;
+                if *floor <= value && value < *ceiling {
+                    kept.push(row);
+                }
+            }
+            *rows = kept;
+        }
         let sliced = rows.len() as u64 > self.remaining;
         if sliced {
             rows.truncate(self.remaining as usize);
@@ -227,6 +303,8 @@ struct Session<'a> {
     http: Transport,
     parents: BTreeMap<&'a str, Parents>,
     checkpoint_every_pages: Option<u32>,
+    backfill_window: Option<DateWindow>,
+    request_timeout: std::time::Duration,
 }
 
 impl<'a> Session<'a> {
@@ -235,6 +313,8 @@ impl<'a> Session<'a> {
             spec: &source.spec,
             auth: AuthResolver::new(&source.spec.auth, &source.secrets)?,
             checkpoint_every_pages: options.checkpoint_every_pages.filter(|n| *n > 0),
+            backfill_window: options.backfill_window,
+            request_timeout: std::time::Duration::from_millis(options.request_timeout_ms),
             http: Transport::new(options)?,
             parents: BTreeMap::new(),
         })
@@ -260,6 +340,7 @@ impl<'a> Session<'a> {
                 spec,
                 headers: &headers,
                 base: &self.spec.base_url,
+                request_timeout: self.request_timeout,
             }
             .run(&mut self.http, &mut self.auth, page, first, emit)
             .await;
@@ -302,16 +383,32 @@ impl<'a> Session<'a> {
         &mut self,
         stream: &RestStreamSpec,
         saved: Option<String>,
-        defer_cursor: bool,
         tx: mpsc::Sender<Batch>,
     ) -> Result<(u64, bool, Option<String>)> {
-        let mut window = Window::new(stream, saved.as_deref())?;
-        let start = stream
-            .incremental
-            .as_ref()
-            .map(|i| i.resume(saved.as_deref()))
-            .transpose()?
-            .flatten();
+        let (start, end) = match (self.backfill_window, &stream.incremental) {
+            (Some(range), Some(inc)) => {
+                let (start, end) = range.bounds(inc.cursor_format)?;
+                (Some(start), Some(end))
+            }
+            (_, inc) => (
+                inc.as_ref()
+                    .map(|i| i.resume(saved.as_deref()))
+                    .transpose()?
+                    .flatten(),
+                None,
+            ),
+        };
+        let bounds = Bounds {
+            start: start.as_deref(),
+            end: end.as_deref(),
+        };
+        // Offset and list pagination must see the unfiltered page.
+        let windowed = end.is_some();
+        let mut window = Window::new(
+            stream,
+            saved.as_deref(),
+            start.as_deref().zip(end.as_deref()),
+        )?;
         let base = &self.spec.base_url;
         let mut outputs: Vec<_> = self
             .spec
@@ -328,6 +425,8 @@ impl<'a> Session<'a> {
             .remove(stream.name.as_str())
             .unwrap_or_default();
         let mut truncated = inputs.truncated;
+        // A narrower backfill window reloads these children, so skip the wasted fan-out.
+        let skip_children = truncated && self.backfill_window.is_some();
         let legacy = stream.column_types.is_empty()
             && stream
                 .child_tables
@@ -337,6 +436,7 @@ impl<'a> Session<'a> {
         let parents = inputs
             .keys
             .iter()
+            .filter(|_| !skip_children)
             .map(Some)
             .chain(stream.parent_stream.is_none().then_some(None));
         'parents: for parent in parents {
@@ -344,7 +444,7 @@ impl<'a> Session<'a> {
                 truncated = true;
                 break;
             }
-            let mut page = Page::new(base, stream, start.as_deref(), 0, None, parent)?;
+            let mut page = Page::new(base, stream, bounds, 0, None, parent)?;
             for index in 1..=stream.max_pages {
                 // One async download is one page, even if it emits many batches.
                 let v2 = self.spec.schema == SOURCE_SCHEMA_V2;
@@ -367,12 +467,17 @@ impl<'a> Session<'a> {
                             .map_err(|_| RestError::Database)
                     })
                     .await?;
+                let unfiltered = if windowed {
+                    Some(page.next(base, stream, bounds, index, &reply, parent)?)
+                } else {
+                    None
+                };
                 sliced |= accept(&mut reply.records)? || reply.truncated;
                 window.pages += 1;
-                let next = if sliced {
-                    None
-                } else {
-                    page.next(base, stream, start.as_deref(), index, &reply, parent)?
+                let next = match unfiltered {
+                    _ if sliced => None,
+                    Some(next) => next,
+                    None => page.next(base, stream, bounds, index, &reply, parent)?,
                 };
                 tx.send(Batch::Page(reply.records))
                     .await
@@ -400,16 +505,12 @@ impl<'a> Session<'a> {
             output.truncated |= truncated;
             self.parents.insert(child, output);
         }
+        // The live cursor is held until every stream in the run finishes untruncated.
         let candidate = if truncated { None } else { window.high };
-        let (cursor, deferred) = if defer_cursor {
-            (saved, candidate)
-        } else {
-            (candidate.or(saved), None)
-        };
-        tx.send(Batch::Commit(cursor))
+        tx.send(Batch::Commit(saved))
             .await
             .map_err(|_| RestError::Database)?;
-        Ok((window.pages.into(), truncated, deferred))
+        Ok((window.pages.into(), truncated, candidate))
     }
 }
 
@@ -435,7 +536,11 @@ impl RestSourceExecutor {
             .incremental
             .as_ref()
             .and_then(|i| i.initial_value.as_deref());
-        let mut page = Page::new(&spec.base_url, stream, initial, 0, None, None)?;
+        let bounds = Bounds {
+            start: initial,
+            end: None,
+        };
+        let mut page = Page::new(&spec.base_url, stream, bounds, 0, None, None)?;
         let mut records_found = 0;
         let reply = session
             .fetch(stream, &mut page, true, async |rows| {
@@ -460,6 +565,10 @@ impl RestSourceExecutor {
     ) -> Result<RestSyncReceipt> {
         let start = Instant::now();
         identifier(dataset_name)?;
+        // Refuse an unsafe backfill before resolving credentials or sending any request.
+        if options.backfill_window.is_some() {
+            Self::validate_backfill_spec(spec)?;
+        }
         let source = ResolvedSource::new(spec, env, options)?;
         let spec = &source.spec;
         let mut session = Session::new(&source, options)?;
@@ -469,13 +578,9 @@ impl RestSourceExecutor {
             .await
             .map_err(|_| RestError::Database)??;
         let mut streams = Vec::new();
-        let has_descendants: HashSet<&str> = spec
-            .streams
-            .iter()
-            .filter_map(|s| s.parent_stream.as_ref().map(|p| p.stream.as_str()))
-            .collect();
+        let selected = selected_streams(spec, options.backfill_window)?;
         let mut deferred = BTreeMap::new();
-        for stream in &spec.streams {
+        for &stream in &selected {
             let requests = session.http.requests_made;
             let (tx, rx) = mpsc::channel(1);
             let (resume, cursor) = oneshot::channel();
@@ -489,8 +594,7 @@ impl RestSourceExecutor {
                 Ok::<_, RestError>((db, stats))
             });
             let saved = cursor.await.map_err(|_| RestError::Database)?;
-            let defer_cursor = has_descendants.contains(stream.name.as_str());
-            let result = session.stream(stream, saved, defer_cursor, tx).await;
+            let result = session.stream(stream, saved, tx).await;
             let loaded = writer.await.map_err(|_| RestError::Database)?;
             let (pages_fetched, truncated, candidate) = match result {
                 Err(RestError::Database) => {
@@ -512,16 +616,10 @@ impl RestSourceExecutor {
                 requests_made: session.http.requests_made - requests,
             });
         }
-        // Parents precede their children, so one reverse pass reaches every ancestor
-        // whose keys must be replayed for a truncated descendant.
-        let mut truncated_ancestors = HashSet::new();
-        for (stream, receipt) in spec.streams.iter().zip(&streams).rev() {
-            if let Some(parent) = &stream.parent_stream
-                && (receipt.truncated || truncated_ancestors.contains(stream.name.as_str()))
-            {
-                truncated_ancestors.insert(parent.stream.as_str());
-                deferred.remove(&parent.stream);
-            }
+        // A truncated stream leaves a gap (and its ancestors must replay their keys), so no
+        // cursor advances unless every stream in the run completed.
+        if streams.iter().any(|s| s.truncated) {
+            deferred.clear();
         }
         for stream in &mut streams {
             stream.stream_name = session.auth.scrub(&stream.stream_name)
@@ -531,12 +629,25 @@ impl RestSourceExecutor {
         let requests_made = session.http.requests_made;
         drop(session);
         let dataset = dataset_name.to_owned();
+        let backfill = options.backfill_window.is_some();
         let compat_views_applied = tokio::task::spawn_blocking(move || {
             let tx = db.transaction()?;
             for (name, cursor) in deferred {
-                loader::set_cursor(&tx, &dataset, &name, &cursor)?;
+                if backfill {
+                    let stream = source.spec.streams.iter().find(|s| s.name == name);
+                    let inc = stream.and_then(|s| s.incremental.as_ref());
+                    hold_backfill_cursor(&tx, &dataset, inc, &name, &cursor)?;
+                } else {
+                    loader::set_cursor(&tx, &dataset, &name, &cursor)?;
+                }
             }
-            let count = apply_compat_views(&tx, &source.spec, dataset)?;
+            // A backfill window loads a subset of streams, so views over the others could
+            // reference tables that do not exist yet. The next regular sync installs them.
+            let count = if backfill {
+                0
+            } else {
+                apply_compat_views(&tx, &source.spec, dataset)?
+            };
             tx.commit()?;
             db.execute_batch("CHECKPOINT;")?;
             db.close().map_err(|_| RestError::Database)?;
@@ -557,6 +668,289 @@ impl RestSourceExecutor {
             compat_views_applied,
         })
     }
+}
+
+impl RestSourceExecutor {
+    /// Refuse a spec whose streams cannot be backfilled by date window, without reading
+    /// credentials or touching any database: a non-idempotent write disposition, an opaque
+    /// string cursor, or a child stream with its own incremental cursor.
+    pub fn validate_backfill_spec(spec: &RestSourceSpec) -> Result<()> {
+        backfill_streams(spec).map(drop)
+    }
+
+    /// Call once completed backfill chunks cover every day up to `covered_through`
+    /// (inclusive, UTC) without a gap. Each incremental stream's live cursor becomes
+    /// `max(live, highest backfill cursor)` and every held `backfill:*` cursor is cleared,
+    /// in one transaction. Returns the number of streams whose cursor moved.
+    ///
+    /// A held cursor at or after `covered_through + 1 day 00:00:00Z` came from a chunk the
+    /// ledger no longer counts (for example one that committed to DuckDB, then failed and
+    /// was pruned when the range shrank). Promoting it would skip the days in between, so
+    /// the call refuses with [`RestError::CoverageGap`] and changes nothing. Every held row
+    /// is checked, including rows for streams since removed from the spec or no longer
+    /// incremental, by the format its tag declares. An untagged integer outside the spec
+    /// must lie before the bound as both epoch seconds and epoch milliseconds; an
+    /// unparseable held cursor also refuses. A held cursor whose tag no longer matches its
+    /// stream's format is checked, then cleared without promotion.
+    pub fn promote_backfill_cursors(
+        spec: &RestSourceSpec,
+        db_path: &Path,
+        dataset_name: &str,
+        covered_through: chrono::NaiveDate,
+    ) -> Result<usize> {
+        identifier(dataset_name)?;
+        let coverage = DateWindow {
+            start: covered_through,
+            end: covered_through,
+        };
+        let mut db = loader::open(db_path, dataset_name)?;
+        let tx = db.transaction()?;
+        let state = state_table(&tx, dataset_name)?;
+        let held: Vec<(String, Option<String>)> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT stream_name, cursor_value FROM {state} \
+                 WHERE starts_with(stream_name, ?) ORDER BY stream_name"
+            ))?;
+            stmt.query_map([BACKFILL_STATE_PREFIX], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        let bound = covered_through
+            .succ_opt()
+            .ok_or(RestError::Invalid("backfill window end out of range"))?
+            .and_time(chrono::NaiveTime::MIN)
+            .and_utc();
+        let mut promotions = Vec::new();
+        for (key, value) in &held {
+            let name = &key[BACKFILL_STATE_PREFIX.len()..];
+            let (tag, raw) = untag_held(value.as_deref().ok_or(RestError::CoverageGap)?);
+            let inc = spec
+                .streams
+                .iter()
+                .find(|s| s.name == name)
+                .and_then(|s| s.incremental.as_ref());
+            match inc {
+                Some(inc) if tag.is_none_or(|format| format == inc.cursor_format) => {
+                    let (_, limit) = coverage.bounds(inc.cursor_format)?;
+                    let cursor = inc.parse(raw).map_err(|_| RestError::CoverageGap)?;
+                    if cursor >= inc.parse(&limit)? {
+                        return Err(RestError::CoverageGap);
+                    }
+                    promotions.push((name, inc, raw));
+                }
+                _ => {
+                    let formats = match tag {
+                        Some(format) => vec![format],
+                        None if raw.parse::<i64>().is_ok() => {
+                            vec![CursorFormat::EpochSeconds, CursorFormat::EpochMillis]
+                        }
+                        None => vec![CursorFormat::Iso8601],
+                    };
+                    for format in formats {
+                        if held_instant(format, raw)? >= bound {
+                            return Err(RestError::CoverageGap);
+                        }
+                    }
+                }
+            }
+        }
+        let mut promoted = 0;
+        for (name, inc, held) in promotions {
+            let ahead = match loader::cursor(&tx, dataset_name, name)? {
+                Some(live) => inc.parse(held)? > inc.parse(&live)?,
+                None => true,
+            };
+            if ahead {
+                upsert_cursor(&tx, &state, name, held)?;
+                promoted += 1;
+            }
+        }
+        tx.execute(
+            &format!("DELETE FROM {state} WHERE starts_with(stream_name, ?)"),
+            [BACKFILL_STATE_PREFIX],
+        )?;
+        tx.commit()?;
+        db.execute_batch("CHECKPOINT;")?;
+        db.close().map_err(|_| RestError::Database)?;
+        Ok(promoted)
+    }
+
+    /// Whether a backfill left held `backfill:<stream>` cursors that were never promoted,
+    /// for example when the process stopped between the last chunk and promotion. Opens
+    /// the database read-only; a missing database or state table holds nothing.
+    pub fn has_held_backfill_cursors(db_path: &Path, dataset_name: &str) -> Result<bool> {
+        identifier(dataset_name)?;
+        if !db_path.is_file() {
+            return Ok(false);
+        }
+        let config = duckdb::Config::default()
+            .access_mode(duckdb::AccessMode::ReadOnly)?
+            .threads(1)?
+            .enable_external_access(false)?
+            .with("allow_persistent_secrets", "false")?
+            .with("autoinstall_known_extensions", "false")?
+            .with("autoload_known_extensions", "false")?;
+        let db = duckdb::Connection::open_with_flags(db_path, config)?;
+        let exists: i64 = db.query_row(
+            "SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() \
+             AND schema_name = ? AND table_name = '_archway_rest_state'",
+            [dataset_name],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            return Ok(false);
+        }
+        let held: i64 = db.query_row(
+            &format!(
+                "SELECT count(*) FROM {} WHERE starts_with(stream_name, ?)",
+                state_table(&db, dataset_name)?
+            ),
+            [BACKFILL_STATE_PREFIX],
+            |r| r.get(0),
+        )?;
+        Ok(held > 0)
+    }
+}
+
+/// The tag a held cursor of `format` carries, so its unit survives the spec that wrote it:
+/// `-86400000` is a 1967 instant in seconds but 1969-12-31 in milliseconds. RFC 3339
+/// timestamps describe themselves and are held raw. The live cursor is never tagged.
+fn held_tag(format: CursorFormat) -> &'static str {
+    match format {
+        CursorFormat::EpochSeconds => "sec:",
+        CursorFormat::EpochMillis => "ms:",
+        CursorFormat::Iso8601 | CursorFormat::String => "",
+    }
+}
+
+/// Split a held value into the epoch format its tag declares, if any, and the raw cursor.
+fn untag_held(value: &str) -> (Option<CursorFormat>, &str) {
+    for format in [CursorFormat::EpochSeconds, CursorFormat::EpochMillis] {
+        if let Some(raw) = value.strip_prefix(held_tag(format)) {
+            return (Some(format), raw);
+        }
+    }
+    (None, value)
+}
+
+/// The UTC instant of a held cursor read strictly as `format`; anything else refuses.
+fn held_instant(format: CursorFormat, raw: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    let epoch = || raw.parse::<i64>().ok();
+    match format {
+        CursorFormat::Iso8601 => crate::spec::parse_iso_timestamp(raw)
+            .ok()
+            .map(|time| time.to_utc()),
+        CursorFormat::EpochSeconds => epoch().and_then(|n| chrono::DateTime::from_timestamp(n, 0)),
+        CursorFormat::EpochMillis => epoch().and_then(chrono::DateTime::from_timestamp_millis),
+        CursorFormat::String => None,
+    }
+    .ok_or(RestError::CoverageGap)
+}
+
+fn state_table(db: &duckdb::Connection, dataset: &str) -> Result<String> {
+    let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+    let catalog: String = db.query_row("SELECT current_database()", [], |r| r.get(0))?;
+    Ok(format!(
+        "{}.{}._archway_rest_state",
+        quote(&catalog),
+        quote(dataset)
+    ))
+}
+
+/// Keep the highest cursor any backfill chunk loaded for `stream`, without touching the
+/// live cursor that regular syncs resume from.
+fn hold_backfill_cursor(
+    db: &duckdb::Connection,
+    dataset: &str,
+    inc: Option<&crate::IncrementalSpec>,
+    stream: &str,
+    cursor: &str,
+) -> Result<()> {
+    let inc = inc.ok_or(RestError::Database)?;
+    let key = format!("{BACKFILL_STATE_PREFIX}{stream}");
+    if let Some(held) = loader::cursor(db, dataset, &key)? {
+        let keep = match untag_held(&held) {
+            (Some(format), raw) if format != inc.cursor_format => {
+                held_instant(format, raw)? >= held_instant(inc.cursor_format, cursor)?
+            }
+            (_, raw) => inc.parse(raw)? >= inc.parse(cursor)?,
+        };
+        if keep {
+            return Ok(());
+        }
+    }
+    let tagged = format!("{}{cursor}", held_tag(inc.cursor_format));
+    upsert_cursor(db, &state_table(db, dataset)?, &key, &tagged)
+}
+
+fn upsert_cursor(db: &duckdb::Connection, state: &str, stream: &str, cursor: &str) -> Result<()> {
+    db.execute(
+        &format!(
+            "INSERT INTO {state} VALUES (?, ?, ?, NULL)
+             ON CONFLICT (stream_name) DO UPDATE SET
+               cursor_value = excluded.cursor_value,
+               updated_at_utc = excluded.updated_at_utc"
+        ),
+        duckdb::params![stream, cursor, chrono::Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+/// Every stream for a regular sync. A backfill window loads root incremental streams and
+/// the child streams that fan out from them. The window filters only roots: each child
+/// loads its parent's complete history, so a child with its own incremental cursor is
+/// refused. Only `merge` and `insert_only` streams are idempotent when a chunk is retried
+/// or bisected, so any other disposition is refused.
+fn selected_streams(
+    spec: &RestSourceSpec,
+    window: Option<DateWindow>,
+) -> Result<Vec<&RestStreamSpec>> {
+    let Some(window) = window else {
+        return Ok(spec.streams.iter().collect());
+    };
+    if window.start > window.end {
+        return Err(RestError::Invalid("backfill window start after end"));
+    }
+    backfill_streams(spec)
+}
+
+fn backfill_streams(spec: &RestSourceSpec) -> Result<Vec<&RestStreamSpec>> {
+    let mut included = HashSet::new();
+    let mut selected = Vec::new();
+    for stream in &spec.streams {
+        let keep = match &stream.parent_stream {
+            Some(parent) => included.contains(parent.stream.as_str()),
+            None => stream.incremental.is_some(),
+        };
+        if !keep {
+            continue;
+        }
+        if stream.parent_stream.is_some() && stream.incremental.is_some() {
+            return Err(RestError::Invalid(
+                "backfill windows cannot load a child stream with its own incremental cursor: a child updated outside its parent's window would be skipped, so remove the child's incremental spec to load every selected parent's full child history",
+            ));
+        }
+        if !matches!(
+            stream.write_disposition,
+            WriteDisposition::Merge | WriteDisposition::InsertOnly
+        ) {
+            return Err(RestError::Invalid(
+                "backfill windows need merge or insert_only streams (replace, append and scd2 are not idempotent across retried chunks)",
+            ));
+        }
+        if stream
+            .incremental
+            .as_ref()
+            .is_some_and(|i| i.cursor_format == CursorFormat::String)
+        {
+            return Err(OPAQUE_CURSOR);
+        }
+        included.insert(stream.name.as_str());
+        selected.push(stream);
+    }
+    if selected.is_empty() {
+        return Err(RestError::Invalid("backfill needs an incremental stream"));
+    }
+    Ok(selected)
 }
 
 fn apply_compat_views(

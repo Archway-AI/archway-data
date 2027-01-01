@@ -226,6 +226,18 @@ pub struct BackfillProgress {
     pub running: i64,
 }
 
+/// How completely a connector's finished backfill chunks cover its planned range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackfillCoverage {
+    /// Completed chunks form one gap-free interval `[start, end]` covering the range.
+    Complete { start: NaiveDate, end: NaiveDate },
+    /// `chunks` are still `pending`, `running` or `failed`.
+    Outstanding { chunks: i64 },
+    /// No completed chunk covers the inclusive days `from..=to`, yet nothing is queued
+    /// for them (for example after the configured range shrank around a finished chunk).
+    Gap { from: NaiveDate, to: NaiveDate },
+}
+
 /// One `sync_runs` row.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SyncRun {
@@ -957,6 +969,14 @@ impl SyncLedger {
 
     /// Seed planned chunks as `pending`, pruning unstarted `pending`/`failed` rows that
     /// are no longer planned and refreshing `order_index` on existing rows.
+    ///
+    /// Sub-chunks created by [`Self::split_backfill_chunk`] survive reseeding while their
+    /// `split` ancestor still lies inside a planned chunk, and inherit its `order_index`.
+    /// A planned chunk that is not already a non-`split` row only queues the days no
+    /// surviving `completed`, `running`, `pending` or `failed` row covers, so replanning
+    /// never reloads a day. A `pending` or `failed` row overlapping loaded days is replaced
+    /// by its uncovered days. `split` tombstones never count as covered: a split whose
+    /// children were pruned queues the missing days again instead of hiding them.
     pub fn seed_backfill_chunks(
         &self,
         connector_name: &str,
@@ -964,42 +984,174 @@ impl SyncLedger {
         phase: &str,
     ) -> Result<(), LedgerError> {
         let now = now_iso();
-        let desired: HashSet<(String, String)> = chunks
+        let planned: Vec<(String, String)> = chunks
             .iter()
             .map(|(s, e)| (py_date_iso(s), py_date_iso(e)))
             .collect();
+        let desired: HashSet<&(String, String)> = planned.iter().collect();
+        let within = |outer: &(String, String), start: &str, end: &str| {
+            outer.0.as_str() <= start && end <= outer.1.as_str()
+        };
         self.write_txn(|con| {
-            let existing: Vec<(i64, String, String)> = {
+            let existing: Vec<(i64, String, String, String)> = {
                 let mut stmt = con.prepare(
-                    "SELECT id, chunk_start, chunk_end FROM backfill_chunks \
-                     WHERE connector_name = ? AND phase = ? AND status IN ('pending', 'failed')",
+                    "SELECT id, chunk_start, chunk_end, status FROM backfill_chunks \
+                     WHERE connector_name = ? AND phase = ?",
                 )?;
                 stmt.query_map(params![connector_name, phase], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })?
                 .collect::<Result<_, _>>()?
             };
-            for (id, cs, ce) in existing {
-                if !desired.contains(&(cs, ce)) {
+            let mut splits = Vec::new();
+            for (id, cs, ce, status) in &existing {
+                if status != "split" {
+                    continue;
+                }
+                if planned.iter().any(|p| within(p, cs, ce)) {
+                    splits.push((cs.clone(), ce.clone()));
+                } else {
                     con.execute("DELETE FROM backfill_chunks WHERE id = ?", params![id])?;
                 }
             }
-            for (idx, (s, e)) in chunks.iter().enumerate() {
-                con.execute(
-                    "
+            // Days already loaded or being loaded.
+            let loaded: Vec<(String, String)> = existing
+                .iter()
+                .filter(|r| matches!(r.3.as_str(), "completed" | "running"))
+                .map(|r| (r.1.clone(), r.2.clone()))
+                .collect();
+            // Days held by a surviving real row. A `split` tombstone covers nothing itself:
+            // its live days are exactly its surviving children, so a pruned child's days
+            // stay uncovered and are queued again below.
+            let mut covered = Vec::new();
+            let mut rows = HashSet::new();
+            for (id, cs, ce, status) in existing {
+                if status == "split" {
+                    continue;
+                }
+                // An unstarted row that overlaps loaded days, or straddles a split it is not
+                // a half of (for example one inherited from an older planner), would reload
+                // them: drop it so only its uncovered days are queued again below.
+                let overlaps = |c: &(String, String)| c.0 <= ce && cs <= c.1;
+                let stale = matches!(status.as_str(), "pending" | "failed")
+                    && (loaded.iter().any(overlaps)
+                        || splits.iter().any(|p| overlaps(p) && !within(p, &cs, &ce)));
+                let keep = !stale
+                    && (matches!(status.as_str(), "completed" | "running")
+                        || desired.contains(&(cs.clone(), ce.clone()))
+                        || splits.iter().any(|p| within(p, &cs, &ce)));
+                if !keep {
+                    con.execute("DELETE FROM backfill_chunks WHERE id = ?", params![id])?;
+                    continue;
+                }
+                covered.push((cs.clone(), ce.clone()));
+                rows.insert((cs, ce));
+            }
+            for (idx, (s, e)) in planned.iter().enumerate() {
+                let pieces = if rows.contains(&(s.clone(), e.clone())) {
+                    vec![(s.clone(), e.clone())]
+                } else {
+                    uncovered(
+                        (s, e),
+                        covered
+                            .iter()
+                            .filter(|c| c.0.as_str() <= e.as_str() && s.as_str() <= c.1.as_str()),
+                    )?
+                };
+                for (ps, pe) in &pieces {
+                    con.execute(
+                        "
                         INSERT INTO backfill_chunks (
                             connector_name, phase, chunk_start, chunk_end, order_index,
                             status, attempts, updated_at_utc
                         ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)
                         ON CONFLICT(connector_name, phase, chunk_start, chunk_end) DO UPDATE SET
-                            order_index = excluded.order_index
+                            order_index = excluded.order_index,
+                            status = CASE WHEN backfill_chunks.status = 'split'
+                                THEN 'pending' ELSE backfill_chunks.status END,
+                            attempts = CASE WHEN backfill_chunks.status = 'split'
+                                THEN 0 ELSE backfill_chunks.attempts END
                         ",
+                        params![connector_name, phase, ps, pe, idx as i64, now],
+                    )?;
+                }
+                con.execute(
+                    "UPDATE backfill_chunks SET order_index = ? \
+                     WHERE connector_name = ? AND phase = ? AND chunk_start >= ? AND chunk_end <= ?",
+                    params![idx as i64, connector_name, phase, s, e],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Replace a claimed multi-day chunk whose window was truncated with two contiguous
+    /// `pending` halves, atomically. The original row stays as a `split` tombstone so
+    /// reseeding keeps the halves, which inherit the chunk's `order_index`.
+    pub fn split_backfill_chunk(
+        &self,
+        chunk_id: i64,
+        first: (NaiveDate, NaiveDate),
+        second: (NaiveDate, NaiveDate),
+    ) -> Result<(), LedgerError> {
+        let invalid = || LedgerError::InvalidArgument("invalid backfill chunk split".into());
+        let (lo, hi) = if first.0 <= second.0 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        if lo.0 > lo.1 || hi.0 > hi.1 || lo.1.succ_opt() != Some(hi.0) {
+            return Err(invalid());
+        }
+        let now = now_iso();
+        self.write_txn(|con| {
+            let row: Option<(String, String, String, String, i64, String)> = con
+                .query_row(
+                    "SELECT connector_name, phase, chunk_start, chunk_end, order_index, status \
+                     FROM backfill_chunks WHERE id = ?",
+                    params![chunk_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((connector, phase, start, end, order, status)) = row else {
+                return Err(LedgerError::InvalidArgument(
+                    "unknown backfill chunk".into(),
+                ));
+            };
+            if status == "completed"
+                || status == "split"
+                || start != py_date_iso(&lo.0)
+                || end != py_date_iso(&hi.1)
+            {
+                return Err(invalid());
+            }
+            con.execute(
+                "UPDATE backfill_chunks SET status = 'split', last_error_code = 'chunk_truncated', \
+                 updated_at_utc = ? WHERE id = ?",
+                params![now, chunk_id],
+            )?;
+            for (s, e) in [first, second] {
+                con.execute(
+                    "INSERT INTO backfill_chunks (
+                        connector_name, phase, chunk_start, chunk_end, order_index,
+                        status, attempts, updated_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)
+                    ON CONFLICT(connector_name, phase, chunk_start, chunk_end) DO NOTHING",
                     params![
-                        connector_name,
+                        connector,
                         phase,
-                        py_date_iso(s),
-                        py_date_iso(e),
-                        idx as i64,
+                        py_date_iso(&s),
+                        py_date_iso(&e),
+                        order,
                         now
                     ],
                 )?;
@@ -1009,7 +1161,9 @@ impl SyncLedger {
     }
 
     /// Claim `pending`/`failed` chunks (plus `running` ones when `reclaim_interrupted`)
-    /// in `order_index, id` order, marking them `running` and incrementing `attempts`.
+    /// in `order_index, chunk_start, id` order (sub-chunks of one split chunk share its
+    /// `order_index` and run chronologically), marking them `running` and incrementing
+    /// `attempts`.
     pub fn claim_next_chunks(
         &self,
         connector_name: &str,
@@ -1027,7 +1181,7 @@ impl SyncLedger {
             let mut sql = format!(
                 "SELECT id, connector_name, phase, chunk_start, chunk_end, order_index, status, attempts \
                  FROM backfill_chunks WHERE connector_name = ? AND phase = ? AND status IN {statuses} \
-                 ORDER BY order_index ASC, id ASC"
+                 ORDER BY order_index ASC, chunk_start ASC, id ASC"
             );
             if limit.is_some() {
                 sql.push_str(" LIMIT ?");
@@ -1180,6 +1334,10 @@ impl SyncLedger {
         })?;
         let mut progress = BackfillProgress::default();
         for (status, count) in rows.unwrap_or_default() {
+            // A split chunk is fully represented by its sub-chunks.
+            if status == "split" {
+                continue;
+            }
             progress.total += count;
             match status.as_str() {
                 "completed" => progress.completed = count,
@@ -1190,6 +1348,77 @@ impl SyncLedger {
             }
         }
         Ok(progress)
+    }
+
+    /// Whether the connector's `completed` chunks of `phase` form one gap-free run of
+    /// calendar days that covers `[start, end]`, with no `pending`, `running` or `failed`
+    /// chunk left. Cursor promotion must wait for [`BackfillCoverage::Complete`]: a held
+    /// cursor from a chunk past a missing day would let incremental syncs skip that day.
+    pub fn backfill_coverage(
+        &self,
+        connector_name: &str,
+        phase: &str,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<BackfillCoverage, LedgerError> {
+        let rows: Vec<(String, String, String)> = self
+            .read(|con| {
+                let mut stmt = con.prepare(
+                    "SELECT chunk_start, chunk_end, status FROM backfill_chunks \
+                     WHERE connector_name = ? AND phase = ? AND status != 'split'",
+                )?;
+                let rows = stmt
+                    .query_map(params![connector_name, phase], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
+                    .collect::<Result<_, _>>()?;
+                Ok(rows)
+            })?
+            .unwrap_or_default();
+        let outstanding = rows.iter().filter(|r| r.2 != "completed").count();
+        if outstanding > 0 {
+            return Ok(BackfillCoverage::Outstanding {
+                chunks: outstanding as i64,
+            });
+        }
+        let date = |s: &str| {
+            NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .map_err(|_| LedgerError::Integrity(format!("invalid chunk date {s:?}")))
+        };
+        let mut done = rows
+            .iter()
+            .map(|(a, b, _)| Ok((date(a)?, date(b)?)))
+            .collect::<Result<Vec<_>, LedgerError>>()?;
+        done.sort();
+        let Some(&(lo, mut hi)) = done.first() else {
+            return Ok(BackfillCoverage::Gap {
+                from: start,
+                to: end,
+            });
+        };
+        for &(a, b) in &done[1..] {
+            let next = hi.succ_opt().unwrap_or(hi);
+            if a > next {
+                return Ok(BackfillCoverage::Gap {
+                    from: next,
+                    to: a.pred_opt().unwrap_or(a),
+                });
+            }
+            hi = hi.max(b);
+        }
+        if lo > start {
+            return Ok(BackfillCoverage::Gap {
+                from: start,
+                to: lo.pred_opt().unwrap_or(lo),
+            });
+        }
+        if hi < end {
+            return Ok(BackfillCoverage::Gap {
+                from: hi.succ_opt().unwrap_or(hi),
+                to: end,
+            });
+        }
+        Ok(BackfillCoverage::Complete { start: lo, end: hi })
     }
 
     /// One connector's state, if recorded.
@@ -1571,6 +1800,37 @@ impl SyncLedger {
             Ok(())
         })
     }
+}
+
+/// The parts of the inclusive ISO-date window `(start, end)` outside every `covered` range.
+fn uncovered<'a>(
+    (start, end): (&String, &String),
+    covered: impl Iterator<Item = &'a (String, String)>,
+) -> Result<Vec<(String, String)>, LedgerError> {
+    let date = |s: &str| {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            .map_err(|_| LedgerError::Integrity(format!("invalid chunk date {s:?}")))
+    };
+    let mut ranges = covered
+        .map(|(a, b)| Ok((date(a)?, date(b)?)))
+        .collect::<Result<Vec<_>, LedgerError>>()?;
+    ranges.sort();
+    let (mut next, end) = (Some(date(start)?), date(end)?);
+    let mut pieces = Vec::new();
+    for (a, b) in ranges {
+        let Some(from) = next.filter(|from| *from <= end) else {
+            break;
+        };
+        if a > from {
+            let to = a.pred_opt().unwrap_or(a).min(end);
+            pieces.push((py_date_iso(&from), py_date_iso(&to)));
+        }
+        next = next.max(b.succ_opt());
+    }
+    if let Some(from) = next.filter(|from| *from <= end) {
+        pieces.push((py_date_iso(&from), py_date_iso(&end)));
+    }
+    Ok(pieces)
 }
 
 #[cfg(test)]

@@ -466,3 +466,451 @@ fn rejects_invalid_or_oversized_exports_without_echoing_input() {
         assert!(!root.join("out/store-manifest.json").exists());
     }
 }
+
+fn tree(path: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(path).unwrap() {
+        let child = entry.unwrap().path();
+        out.push(child.display().to_string());
+        if child.is_dir() {
+            out.extend(tree(&child));
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn fivetran_assessment_is_read_only_and_classifies_every_provider() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let table = |mode: &str| json!({"enabled": true, "sync_mode": mode});
+    let items = json!([
+        {"service": "shopify", "schema": "shopify", "paused": false,
+         "config": {"api_password": MARKER},
+         "schemas": {"shopify": {"enabled": true, "tables": {
+             "order": table("SOFT_DELETE"), "order_line": table("SOFT_DELETE"),
+             "customer": table("HISTORY"), "abandoned_checkout": {"enabled": false},
+             "Free text with spaces": table("LIVE")}}}},
+        {"service": "stripe", "schemas": {"stripe": {"enabled": true, "tables": {
+             "charge": table("SOFT_DELETE"), "balance_transaction": table("LIVE")}},
+             "stripe_archive": {"enabled": false, "tables": {"charge": table("SOFT_DELETE")}}}},
+        {"service": "postgres", "paused": true, "config": {"password": MARKER}},
+        {"service": "gorgias"},
+        {"service": "netsuite_suiteanalytics"},
+        {"service": "shopify", "schema": "second_store"}
+    ]);
+    fs::write(
+        root.join("export"),
+        json!({"data": {"items": items}}).to_string(),
+    )
+    .unwrap();
+    let before = tree(&root);
+    let args = [
+        "migrate", "--from", "fivetran", "--input", "export", "--assess",
+    ];
+    let report = run(&root, &args, true);
+    assert_eq!(tree(&root), before, "assessment must write nothing");
+    assert_eq!(report["schema"], "archway.migration-assessment/1");
+    assert_eq!(
+        (report["read_only"].clone(), report["files_written"].clone()),
+        (json!(true), json!(0))
+    );
+    assert_eq!(report["readiness"], "needs_custom_sources");
+    assert_eq!(report["scrubbed_secret_fields"], 2);
+    assert_eq!(
+        report["summary"],
+        json!({"connectors": 6, "native_rust": 4, "dlt_adapter": 1, "unsupported": 1,
+               "paused": 1, "tables_enabled": 6, "tables_excluded": 2, "history_mode_tables": 1})
+    );
+    let expected = [
+        ("shopify", "native_rust", "rest_source"),
+        ("stripe", "native_rust", "rest_source"),
+        ("postgres", "native_rust", "sql_source"),
+        ("gorgias", "dlt_adapter", "archway_package"),
+        ("custom_rest", "unsupported", "custom_rest_source"),
+        ("shopify_2", "native_rust", "rest_source"),
+    ];
+    let connectors = report["connectors"].as_array().unwrap();
+    assert_eq!(connectors.len(), expected.len());
+    for (c, (name, class, kind)) in connectors.iter().zip(expected) {
+        assert_eq!(
+            (
+                c["name"].as_str(),
+                c["classification"].as_str(),
+                c["archway_kind"].as_str()
+            ),
+            (Some(name), Some(class), Some(kind))
+        );
+        let native_rest = kind == "rest_source";
+        assert_eq!(c["recommended_backfill"].is_object(), native_rest, "{name}");
+        assert_eq!(
+            !c["native_streams"].as_array().unwrap().is_empty(),
+            native_rest
+        );
+        assert!(!c["deletion_semantics"].as_str().unwrap().is_empty());
+    }
+    let shop = &connectors[0];
+    assert_eq!(
+        shop["tables"]["enabled"],
+        json!(["shopify.customer", "shopify.order", "shopify.order_line"])
+    );
+    assert_eq!(
+        shop["tables"]["excluded"],
+        json!(["shopify.abandoned_checkout"])
+    );
+    assert_eq!(shop["tables"]["unnamed_enabled"], 1);
+    assert_eq!(
+        shop["fivetran_sync_modes"],
+        json!({"history": 1, "live": 1, "soft_delete": 2})
+    );
+    assert!(
+        shop["history_mode_recommendation"]
+            .as_str()
+            .unwrap()
+            .contains("scd2")
+    );
+    assert_eq!(shop["recommended_backfill"]["chunk_days"], 14);
+    assert!(
+        shop["native_streams"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("orders"))
+    );
+    let stripe = &connectors[1];
+    assert_eq!(
+        stripe["schemas"],
+        json!({"enabled": ["stripe"], "excluded": ["stripe_archive"]})
+    );
+    assert_eq!(
+        stripe["tables"]["excluded"],
+        json!(["stripe_archive.charge"])
+    );
+    assert_eq!(connectors[2]["paused"], true);
+    assert!(
+        connectors[2]["deletion_semantics"]
+            .as_str()
+            .unwrap()
+            .contains("CDC")
+    );
+    let steps = report["cutover_checklist"].as_array().unwrap();
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.as_str().unwrap().contains("reconcile"))
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.as_str().unwrap().contains("Dual-run"))
+    );
+
+    // Text output is equally read-only and never echoes free-text table names.
+    let output = Command::new(env!("CARGO_BIN_EXE_archway-data"))
+        .current_dir(&root)
+        .env_clear()
+        .args(args)
+        .args(["--format", "text"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.starts_with("Migration readiness (fivetran): needs_custom_sources"));
+    assert!(text.contains("- gorgias [dlt_adapter -> archway_package]"));
+    assert!(!text.contains(MARKER) && !text.contains("Free text"));
+    assert_eq!(tree(&root), before);
+
+    // An assessment never mixes with project generation.
+    let mixed = Command::new(env!("CARGO_BIN_EXE_archway-data"))
+        .current_dir(&root)
+        .env_clear()
+        .args(args)
+        .args(["--output-dir", "out"])
+        .output()
+        .unwrap();
+    assert_eq!(mixed.status.code(), Some(2));
+    assert_eq!(tree(&root), before);
+}
+
+fn assess(input_name: &str, input: &str) -> Value {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::write(root.join(input_name), input).unwrap();
+    run(
+        &root,
+        &[
+            "migrate", "--from", "fivetran", "--input", input_name, "--assess",
+        ],
+        true,
+    )
+}
+
+#[test]
+fn recommended_backfill_snippet_passes_real_manifest_validation() {
+    let input = json!({"data": {"items": [{"service": "shopify"}]}}).to_string();
+    let report = assess("export", &input);
+    let shop = &report["connectors"][0];
+    let mut snippet = shop["recommended_backfill"].clone();
+    assert!(snippet.is_object());
+    assert!(snippet.get("note").is_none(), "{snippet}");
+    assert!(shop["recommended_backfill_note"].is_string());
+    snippet["start_date"] = json!("2024-01-01");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::write(root.join("export"), &input).unwrap();
+    run(
+        &root,
+        &[
+            "migrate",
+            "--from",
+            "fivetran",
+            "--input",
+            "export",
+            "--output-dir",
+            "out",
+        ],
+        true,
+    );
+    let path = root.join("out/store-manifest.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    doc["connectors"][0]["backfill"] = snippet;
+    fs::write(&path, doc.to_string()).unwrap();
+    let manifest = load_manifest(&path).unwrap();
+    assert!(manifest.connectors[0].backfill.enabled);
+}
+
+#[test]
+fn assessment_recommends_backfill_only_for_providers_with_incremental_roots() {
+    let items = ["shopify_bulk", "tiktok_ads", "stripe", "postgres", "mysql"]
+        .map(|service| json!({"service": service}));
+    let report = assess("export", &json!({"data": {"items": items}}).to_string());
+    let connectors = report["connectors"].as_array().unwrap();
+    for c in &connectors[..2] {
+        assert!(c["recommended_backfill"].is_null(), "{c}");
+        assert!(c["recommended_backfill_note"].is_null(), "{c}");
+    }
+    assert!(connectors[2]["recommended_backfill"].is_object());
+    // Generated SQL snapshots merge and keep keys that vanish from the source.
+    for c in &connectors[3..] {
+        let text = c["deletion_semantics"].as_str().unwrap();
+        assert!(text.contains("merge") && text.contains("retain"), "{text}");
+        assert!(!text.contains("replace"), "{text}");
+    }
+    // Checklist: no chunked backfill for providers without windows, enable before probing.
+    let steps = report["cutover_checklist"].as_array().unwrap();
+    let joined = steps
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("enable each connector"), "{joined}");
+    assert!(joined.contains("skips disabled"), "{joined}");
+    assert!(!joined.contains("--include-disabled"), "{joined}");
+}
+
+#[test]
+fn assessment_parses_yaml_booleans_and_dedupes_tables_by_schema() {
+    let yaml = r#"
+data:
+  items:
+    - service: shopify
+      paused: true
+      schemas:
+        shop_a:
+          enabled: false
+          tables:
+            order: {enabled: true}
+        shop_b:
+          enabled: true
+          tables:
+            order: {enabled: true, sync_mode: HISTORY}
+            customer: {enabled: false}
+        shop_c:
+          enabled: true
+          tables:
+            order: {enabled: true}
+"#;
+    let report = assess("export.yaml", yaml);
+    let shop = &report["connectors"][0];
+    assert_eq!(shop["paused"], true);
+    assert_eq!(report["summary"]["paused"], 1);
+    // `order` in shop_b and shop_c are two tables; shop_a's is excluded by its schema.
+    assert_eq!(report["summary"]["tables_enabled"], 2);
+    assert_eq!(report["summary"]["tables_excluded"], 2);
+    // Listed names keep their schema, so the two enabled `order` tables stay distinct.
+    assert_eq!(
+        shop["tables"]["enabled"],
+        json!(["shop_b.order", "shop_c.order"])
+    );
+    assert_eq!(
+        shop["tables"]["excluded"],
+        json!(["shop_a.order", "shop_b.customer"])
+    );
+    // History tables wait for the backfill: scd2 is not offered alongside chunked backfill.
+    let history = shop["history_mode_recommendation"].as_str().unwrap();
+    assert!(
+        history.contains("after the backfill completes"),
+        "{history}"
+    );
+}
+
+#[test]
+fn assessment_parses_capitalized_yaml_booleans() {
+    let yaml = r#"
+data:
+  items:
+    - service: stripe
+      paused: True
+      schemas:
+        billing:
+          enabled: TRUE
+          tables:
+            charge: {enabled: False}
+            invoice: {enabled: True}
+        legacy:
+          enabled: FALSE
+          tables:
+            charge: {enabled: true}
+"#;
+    let report = assess("export.yaml", yaml);
+    let stripe = &report["connectors"][0];
+    assert_eq!(stripe["paused"], true);
+    assert_eq!(stripe["tables"]["enabled"], json!(["billing.invoice"]));
+    assert_eq!(
+        stripe["tables"]["excluded"],
+        json!(["billing.charge", "legacy.charge"])
+    );
+    assert_eq!(stripe["schemas"]["excluded"], json!(["legacy"]));
+    assert_eq!(report["summary"]["tables_enabled"], 1);
+    assert_eq!(report["summary"]["tables_excluded"], 2);
+}
+
+#[test]
+fn history_and_probe_guidance_match_each_native_pack() {
+    let history = |service: &str| {
+        json!({"service": service, "schemas": {"main": {"tables": {
+            "events": {"sync_mode": "HISTORY"}}}}})
+    };
+    let services = [
+        "stripe",
+        "github",
+        "tiktok_ads",
+        "shopify",
+        "shopify_bulk",
+        "google_ads",
+        "ga4",
+        "postgres",
+        "klaviyo",
+    ];
+    let items: Vec<Value> = services.iter().map(|s| history(s)).collect();
+    let report = assess("export", &json!({"data": {"items": items}}).to_string());
+    let by_name = |name: &str| {
+        report["connectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    // SCD2 is recommended only for archway.rest-source/2 packs.
+    let stripe = by_name("stripe")["history_mode_recommendation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(stripe.contains("write_disposition \"scd2\""), "{stripe}");
+    assert!(stripe.contains("NULL history metadata"), "{stripe}");
+    for v1 in ["github", "tiktok_ads"] {
+        let text = by_name(v1)["history_mode_recommendation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(text.contains("archway.rest-source/1"), "{v1}: {text}");
+        assert!(
+            text.contains("archway.rest-source/2 before enabling scd2"),
+            "{v1}: {text}"
+        );
+        assert!(!text.contains("set write_disposition"), "{v1}: {text}");
+    }
+    // --require-readonly only where a strict probe can pass.
+    let strict = "connect --live-probe --require-readonly";
+    for name in ["stripe", "github", "postgres"] {
+        assert_eq!(by_name(name)["live_probe_recommendation"], strict, "{name}");
+    }
+    for name in ["shopify", "shopify_bulk", "google_ads", "ga4"] {
+        let probe = by_name(name)["live_probe_recommendation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            probe.starts_with("connect --live-probe (without --require-readonly"),
+            "{name}: {probe}"
+        );
+        assert!(probe.contains("read-only scopes"), "{name}: {probe}");
+    }
+    let steps = report["cutover_checklist"].to_string();
+    assert!(
+        !steps.contains("--require-readonly for every connector"),
+        "{steps}"
+    );
+}
+
+#[test]
+fn async_probe_history_and_cutover_guidance_follow_each_pack() {
+    let history = |service: &str| {
+        json!({"service": service, "schemas": {"main": {"tables": {
+            "events": {"sync_mode": "HISTORY"}}}}})
+    };
+    let items: Vec<Value> = ["meta_ads", "shopify_bulk", "shopify"]
+        .iter()
+        .map(|s| history(s))
+        .collect();
+    let report = assess("export", &json!({"data": {"items": items}}).to_string());
+    let c = |i: usize| report["connectors"][i].clone();
+
+    // meta_ads' async insights job has no explicit probe, so a live probe would be refused.
+    let meta = c(0)["live_probe_recommendation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(meta.contains("async_job_probe_unsafe"), "{meta}");
+    assert!(!meta.starts_with("connect --live-probe (without"), "{meta}");
+    assert!(!meta.contains("--require-readonly"), "{meta}");
+    // shopify_bulk has an explicit probe (a GraphQL POST), so the plain probe stays recommended.
+    let bulk = c(1)["live_probe_recommendation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(bulk.starts_with("connect --live-probe (without"), "{bulk}");
+
+    // shopify_bulk has no incremental root: no backfill, so no "backfill first" advice.
+    assert!(c(1)["recommended_backfill"].is_null());
+    let bulk_history = c(1)["history_mode_recommendation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!bulk_history.contains("backfill first"), "{bulk_history}");
+    assert!(
+        !bulk_history.contains("after the backfill completes"),
+        "{bulk_history}"
+    );
+    assert!(
+        bulk_history.contains("write_disposition \"scd2\""),
+        "{bulk_history}"
+    );
+    let shop_history = c(2)["history_mode_recommendation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(shop_history.contains("backfill first"), "{shop_history}");
+
+    // Cutover needs a clean exit as well as equal progress counts.
+    let steps = report["cutover_checklist"].to_string();
+    assert!(steps.contains("exits 0 with status \\\"ok\\\""), "{steps}");
+    assert!(steps.contains("backfill_coverage_gap"), "{steps}");
+    assert!(
+        steps.contains("progress.completed equals progress.total"),
+        "{steps}"
+    );
+}

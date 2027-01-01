@@ -418,3 +418,301 @@ fn generate_source_replays_v1_packs_before_writing() {
         cli(&root, &args, &[], 2);
     }
 }
+
+#[test]
+fn generate_source_from_openapi_replays_json_and_yaml_and_writes_the_same_pack() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let response = json!({
+        "description": "Inventory items",
+        "content": {"application/json": {"schema": {
+            "type": "object", "properties": {"items": {
+                "type": "array", "items": {"$ref": "#/components/schemas/Item"}
+            }}
+        }}}
+    });
+    let components = json!({
+        "schemas": {
+            "Identity": {"type":"object", "properties":{"id":{"type":"integer"}}},
+            "Item": {"allOf": [
+                {"$ref": "#/components/schemas/Identity"},
+                {"type":"object", "properties":{"price":{"type":"number"}, "email":{"type":"string"}}}
+            ]}
+        },
+        "securitySchemes": {"api": {"type":"http", "scheme":"bearer"}}
+    });
+    let spec = json!({
+        "openapi": "3.0.3", "info": {"title":"Inventory", "version":"1"},
+        "servers": [{"url":"https://inventory.example.com"}],
+        "security": [{"api":[]}], "components": components,
+        "paths": {"/unsupported": {"get": {"responses":{"200":{"content":{
+            "application/json":{"schema":false}
+        }}}}}, "/items": {"get": {
+            "parameters": [{"in":"query", "name":"limit", "schema":{"type":"integer"}}],
+            "responses": {"200":response}
+        }}}
+    });
+    fs::write(root.join("inventory.json"), spec.to_string()).unwrap();
+    let yaml = format!(
+        "openapi: 3.1.0
+info: {{title: Warehouse, version: '1'}}
+servers:
+  - url: https://inventory.example.com
+security:
+  - api: []
+components: {components}
+paths:
+  /items:
+    get:
+      parameters:
+        - in: query
+          name: limit
+          schema: {{type: integer}}
+      responses:
+        '200': {response}
+"
+    );
+    fs::write(root.join("warehouse.yaml"), yaml).unwrap();
+    for (input, out) in [
+        ("inventory.json", "from_json"),
+        ("warehouse.yaml", "from_yaml"),
+    ] {
+        let mut args = vec![
+            "generate-source",
+            "--from-openapi",
+            input,
+            "--out",
+            out,
+            "--verify",
+        ];
+        if input == "warehouse.yaml" {
+            args.extend(["--name", "inventory"]);
+        }
+        let report = cli(&root, &args, &[], 0);
+        assert_eq!(report["provider"], "inventory");
+        if input == "inventory.json" {
+            assert_eq!(
+                report["skipped_endpoints"]["/unsupported"],
+                "invalid OpenAPI response schema"
+            );
+        }
+        let offline = &report["verification"]["offline"];
+        assert_eq!(offline["passed"], true);
+        let stream = &offline["streams"][0];
+        assert_eq!(stream["duplicate_merge_keys"], 0);
+        assert!(stream["rows_after_first"].as_u64().unwrap() > 0);
+        assert_eq!(stream["rows_after_first"], stream["rows_after_second"]);
+        let dir = root.join(out);
+        let read_json = |name: &str| -> Value {
+            serde_json::from_slice(&fs::read(dir.join(name)).unwrap()).unwrap()
+        };
+        let generated = read_json("source.rest.json");
+        assert_eq!(generated["schema"], "archway.rest-source/2");
+        assert_eq!(generated["name"], "inventory");
+        assert_eq!(generated["auth"]["type"], "bearer");
+        assert_eq!(generated["probe"]["method"], "get");
+        assert_eq!(generated["probe"]["query_params"]["limit"], "1");
+        let stream = &generated["streams"][0];
+        assert_eq!(stream["primary_key"], json!(["id"]));
+        assert_eq!(stream["column_types"]["price"], "decimal");
+        assert_eq!(stream["records_path"], "items");
+        let audit = read_json("erd-audit.json");
+        assert_eq!(audit["entities"][0]["pii_columns"], json!(["email"]));
+        let name = stream["name"].as_str().unwrap();
+        let fixture_path = format!("fixtures/{name}_page1.json");
+        assert!(
+            !read_json(&fixture_path)["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        if out == "from_yaml" {
+            for file in [
+                "source.rest.json",
+                "erd-audit.json",
+                "compat_views.sql",
+                &fixture_path,
+            ] {
+                assert_eq!(
+                    fs::read(dir.join(file)).unwrap(),
+                    fs::read(root.join("from_json").join(file)).unwrap(),
+                    "{file}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn generate_source_rejects_mixed_input_modes_and_invalid_openapi_before_writing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for extra in [vec!["--list"], vec!["--provider", "stripe"]] {
+        let result = Command::new(env!("CARGO_BIN_EXE_archway-data"))
+            .current_dir(&root)
+            .args([
+                "generate-source",
+                "--from-openapi",
+                "missing.json",
+                "--out",
+                "pack",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert!(
+            String::from_utf8(result.stderr)
+                .unwrap()
+                .contains("cannot be used with")
+        );
+    }
+    for input in [
+        b"{".to_vec(),
+        br#"{"openapi":"2.0","info":{"title":"Legacy"}}"#.to_vec(),
+        vec![b' '; 2 * 1024 * 1024 + 1],
+    ] {
+        fs::write(root.join("api.json"), input).unwrap();
+        cli(
+            &root,
+            &[
+                "generate-source",
+                "--from-openapi",
+                "api.json",
+                "--out",
+                "pack",
+                "--verify",
+            ],
+            &[],
+            2,
+        );
+        assert!(!root.join("pack").exists());
+    }
+}
+
+fn catalog_openapi(server: &str) -> Value {
+    json!({
+        "openapi": "3.1.0", "info": {"title":"Catalog", "version":"1"},
+        "servers":[{"url":server}],
+        "paths":{"/parts":{"get":{
+            "parameters":[{"in":"query","name":"limit","schema":{"type":"integer"}}],
+            "responses":{"200":{"description":"Parts","content":{"application/json":{"schema":{
+                "type":"array","items":{"type":"object","properties":{"id":{"type":"integer"}}}
+            }}}}}
+        }}}
+    })
+}
+
+#[test]
+fn openapi_force_preserves_input_at_generated_artifact_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let input = catalog_openapi("https://catalog.example.com").to_string();
+    fs::create_dir_all(root.join("pack/fixtures")).unwrap();
+    for name in [
+        "source.rest.json",
+        "erd-audit.json",
+        "compat_views.sql",
+        "fixtures/parts_page1.json",
+    ] {
+        let path = format!("pack/{name}");
+        fs::write(root.join(&path), &input).unwrap();
+        let report = cli(
+            &root,
+            &[
+                "generate-source",
+                "--from-openapi",
+                &path,
+                "--out",
+                "pack/fixtures/..",
+                "--force",
+            ],
+            &[],
+            2,
+        );
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("replace its OpenAPI input")
+        );
+        assert_eq!(fs::read_to_string(root.join(&path)).unwrap(), input);
+    }
+}
+
+#[test]
+fn openapi_view_options_and_strict_readonly_probe_use_the_generated_pack() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let input = catalog_openapi(&format!("http://{}", listener.local_addr().unwrap()));
+    fs::write(root.join("catalog.json"), input.to_string()).unwrap();
+    let args = [
+        "generate-source",
+        "--from-openapi",
+        "catalog.json",
+        "--out",
+        "pack",
+    ];
+    let mut invalid = args.to_vec();
+    invalid.extend(["--view-schema", "not.a.schema"]);
+    cli(&root, &invalid, &[], 2);
+    assert!(!root.join("pack").exists());
+    let mut custom = args.to_vec();
+    custom.extend([
+        "--source-schema",
+        "catalog_raw",
+        "--view-schema",
+        "catalog_views",
+        "--dialect",
+        "bigquery",
+    ]);
+    cli(&root, &custom, &[], 0);
+    let sql = fs::read_to_string(root.join("pack/compat_views.sql")).unwrap();
+    assert!(sql.contains("CREATE SCHEMA IF NOT EXISTS `catalog_views`"));
+    assert!(sql.contains("FROM `catalog_raw.parts`"));
+    let spec: Value =
+        serde_json::from_slice(&fs::read(root.join("pack/source.rest.json")).unwrap()).unwrap();
+    assert_eq!(spec["compat_views"]["view_schema"], "catalog_views");
+
+    cli(&root, &["init", "--dir", "project"], &[], 0);
+    fs::rename(root.join("pack"), root.join("project/pack")).unwrap();
+    let manifest_path = root.join("project/store-manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["connectors"] = json!([{
+        "name":"catalog", "kind":"rest_source", "spec_path":"pack/source.rest.json",
+        "dataset_name":"catalog_raw", "database_filename":"catalog.duckdb",
+        "schedule":{"interval_seconds":600}
+    }]);
+    fs::write(&manifest_path, manifest.to_string()).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut lines = BufReader::new(&socket).lines();
+        assert_eq!(
+            lines.next().unwrap().unwrap(),
+            "GET /parts?limit=1 HTTP/1.1"
+        );
+        while !lines.next().unwrap().unwrap().is_empty() {}
+        let body = r#"[{"id":1}]"#;
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let result = cli(
+        &root,
+        &[
+            "connect",
+            "--manifest",
+            "project/store-manifest.json",
+            "--live-probe",
+            "--require-readonly",
+        ],
+        &[("ARCHWAY_ALLOW_LOOPBACK_HTTP", "1")],
+        0,
+    );
+    let probe = &result["connectors"][0]["probe"];
+    assert_eq!(probe["readonly_proven"], true);
+    assert_eq!(probe["records_found"], 1);
+    server.join().unwrap();
+}

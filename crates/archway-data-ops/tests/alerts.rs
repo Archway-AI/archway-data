@@ -314,7 +314,7 @@ fn receipts_are_atomic_0600_scrubbed_and_checksummed() {
     let summary = json!({
         "run_id": "20260101T000000Z-abc", "merchant_id": MERCHANT, "mode": "sync", "status": "failed",
         "started_at_utc": "2026-01-01T00:00:00+00:00", "finished_at_utc": "2026-01-01T00:01:00+00:00",
-        "total_wall_seconds": 60.0, "connectors_ok": 1, "connectors_failed": 1, "connectors_skipped": 0,
+        "total_wall_seconds": 60.0, "connectors_ok": 1, "connectors_failed": 1, "connectors_incomplete": 2, "connectors_skipped": 0,
         "connectors": [
             {"name": "shop", "provider": "shopify", "status": "ok", "elapsed_seconds": 12.5,
              "transform": {"transform_mode": "compiled_dag"}},
@@ -342,6 +342,10 @@ fn receipts_are_atomic_0600_scrubbed_and_checksummed() {
         "{md}"
     );
     assert!(md.contains("- **Total Wall Time:** `60.0s`"));
+    assert!(
+        md.contains("- **Connectors:** `1` ok / `1` failed / `2` incomplete / `0` skipped"),
+        "{md}"
+    );
     assert!(md.contains("bad key [REDACTED] retry \\| later"), "{md}");
     let sums = fs::read_to_string(&paths.checksums_path).unwrap();
     assert_eq!(
@@ -411,4 +415,19 @@ async fn ledger_count_gates_sync_alerts() {
         Some("no_incident_change")
     );
     assert_eq!(h.bodies().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn webhook_summary_carries_the_incomplete_connector_count() {
+    let h = hook().await;
+    let (_tmp, root) = temp_root();
+    let m = manager(&root, &h.url());
+    let mut summary = sync_summary("incomplete", 0, "");
+    summary["connectors_incomplete"] = json!(1);
+    summary["connectors_failed"] = json!(0);
+    let out = dispatch(&m, summary).await;
+    assert!(out.sent, "{:?}", out.to_value());
+    let bodies = h.bodies();
+    assert_eq!(bodies[0]["connectors_incomplete"], json!(1));
+    assert_eq!(bodies[0]["connectors_failed"], json!(0));
 }

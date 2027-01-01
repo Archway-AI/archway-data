@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use reqwest::header::{HeaderMap, LINK};
@@ -18,6 +18,85 @@ pub(crate) struct Page {
 }
 
 type Variables = BTreeMap<String, Value>;
+
+/// Incremental bounds for one request sequence. `end` is set only for a backfill date
+/// window and is formatted like the stream's cursor.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Bounds<'a> {
+    pub start: Option<&'a str>,
+    pub end: Option<&'a str>,
+}
+
+/// Query parameter for the exclusive upper bound matching a lower-bound parameter.
+/// `_max` parameters are inclusive, so the record filter drops the boundary instant.
+fn upper_param(lower: &str) -> Option<String> {
+    [("[gte]", "[lt]"), ("[gt]", "[lt]"), ("_min", "_max")]
+        .into_iter()
+        .find_map(|(lo, hi)| Some(format!("{}{hi}", lower.strip_suffix(lo)?)))
+}
+
+/// A window starts at midnight inclusive, so a strict `[gt]` lower bound becomes `[gte]`.
+fn inclusive_param(lower: &str) -> Cow<'_, str> {
+    match lower.strip_suffix("[gt]") {
+        Some(head) => Cow::Owned(format!("{head}[gte]")),
+        None => Cow::Borrowed(lower),
+    }
+}
+
+/// Rewrite each `field:>since` search term to `field:>=since field:<end` (Shopify search
+/// syntax), so a window is the half-open interval `[start, end)`.
+fn bound_search(value: &mut Value, token: &str, end_token: &str) {
+    match value {
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|v| bound_search(v, token, end_token)),
+        Value::Object(obj) => obj
+            .values_mut()
+            .for_each(|v| bound_search(v, token, end_token)),
+        Value::String(text) => {
+            let mut out = String::new();
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find(token) {
+                let (head, tail) = rest.split_at(at + token.len());
+                out.push_str(head);
+                rest = tail;
+                let term = &head[..at];
+                let strict = !term.ends_with(":>=") && term.ends_with(":>");
+                let Some(term) = term.strip_suffix(":>=").or_else(|| term.strip_suffix(":>"))
+                else {
+                    continue;
+                };
+                if strict {
+                    out.truncate(out.len() - token.len() - 1);
+                    out.push_str(">=");
+                    out.push_str(token);
+                }
+                let field = term
+                    .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '('))
+                    .next()
+                    .unwrap_or_default();
+                if !field.is_empty() && !rest.contains(&format!("{field}:<")) {
+                    out.push_str(&format!(" {field}:<{end_token}"));
+                }
+            }
+            out.push_str(rest);
+            *text = out;
+        }
+        _ => (),
+    }
+}
+
+/// Rewrite a Klaviyo-style `greater-than(field,value)` or `greater-or-equal(field,value)`
+/// filter to the half-open `and(greater-or-equal(field,start),less-than(field,end))`.
+fn bound_filter(filter: &str, end: &str) -> Option<String> {
+    let args = filter
+        .strip_prefix("greater-or-equal(")
+        .or_else(|| filter.strip_prefix("greater-than("))?;
+    let (field, _) = args.split_once(',')?;
+    Some(format!(
+        "and(greater-or-equal({args},less-than({field},{end}))"
+    ))
+}
 
 pub(crate) fn endpoint(base: &str, path: &str) -> Result<Url> {
     Url::parse(&format!(
@@ -121,11 +200,12 @@ impl Page {
     pub fn new(
         base: &str,
         stream: &RestStreamSpec,
-        resume: Option<&str>,
+        bounds: Bounds<'_>,
         index: u32,
         cursor: Option<&str>,
         parent: Option<&Value>,
     ) -> Result<Self> {
+        let resume = bounds.start;
         let (path, mut body) = match &stream.async_job {
             Some(job) => (&job.submit_path, job.submit_body.clone()),
             None => (&stream.path, stream.body.clone()),
@@ -156,14 +236,62 @@ impl Page {
                 .as_ref()
                 .zip(resume)
                 .map(|(template, value)| template.replace("{{cursor}}", value));
-            bind(
-                stream,
-                &mut query,
-                &mut vars,
-                i.cursor_location,
-                &i.cursor_param,
-                formatted.as_deref().or(resume),
-            )?;
+            let lower = formatted.as_deref().or(resume);
+            match (bounds.end, i.cursor_location) {
+                (Some(end), CursorLocation::QueryParam) => {
+                    let closed = lower
+                        .zip(i.cursor_template.as_ref())
+                        .and_then(|(v, _)| bound_filter(v, end));
+                    let param = match closed {
+                        Some(_) => Cow::Borrowed(i.cursor_param.as_str()),
+                        None => inclusive_param(&i.cursor_param),
+                    };
+                    bind(
+                        stream,
+                        &mut query,
+                        &mut vars,
+                        i.cursor_location,
+                        &param,
+                        closed.as_deref().or(lower),
+                    )?;
+                    if closed.is_none()
+                        && let Some(upper) = upper_param(&i.cursor_param)
+                    {
+                        query.entry(upper).or_insert_with(|| end.to_owned());
+                    }
+                }
+                (Some(_), CursorLocation::JsonBodyPlaceholder) => {
+                    let token = stream.body_key(&i.cursor_param)?;
+                    if let Some(value) = &mut body {
+                        bound_search(value, &token, &placeholder("window_end"));
+                    }
+                    bind(
+                        stream,
+                        &mut query,
+                        &mut vars,
+                        i.cursor_location,
+                        &i.cursor_param,
+                        lower,
+                    )?;
+                }
+                (None, _) => bind(
+                    stream,
+                    &mut query,
+                    &mut vars,
+                    i.cursor_location,
+                    &i.cursor_param,
+                    lower,
+                )?,
+            }
+        }
+        if let (Some(start), Some(end)) = (bounds.start, bounds.end) {
+            for (token, value) in [("window_start", start), ("window_end", end)] {
+                let key = placeholder(token);
+                for param in query.values_mut() {
+                    *param = param.replace(&key, value);
+                }
+                vars.insert(key, Value::from(value));
+            }
         }
         let mut numeric = |key: Option<&String>, token: &str, n: u64| {
             if let Some(key) = key {
@@ -246,7 +374,7 @@ impl Page {
         &self,
         base: &str,
         stream: &RestStreamSpec,
-        resume: Option<&str>,
+        bounds: Bounds<'_>,
         index: u32,
         reply: &Reply,
         parent: Option<&Value>,
@@ -279,7 +407,7 @@ impl Page {
                         .and_then(|row| row.get("id"))
                         .and_then(Value::as_str)
                         .ok_or(Response("missing last object ID"))?;
-                    Some(Self::new(base, stream, resume, index, Some(id), parent)?)
+                    Some(Self::new(base, stream, bounds, index, Some(id), parent)?)
                 } else {
                     None
                 }
@@ -308,7 +436,7 @@ impl Page {
                 Some(Self::new(
                     base,
                     stream,
-                    resume,
+                    bounds,
                     index,
                     Some(&token),
                     parent,
@@ -329,7 +457,7 @@ impl Page {
                 if reply.records.len() < *page_size as usize {
                     return Ok(None);
                 }
-                Some(Self::new(base, stream, resume, index, None, parent)?)
+                Some(Self::new(base, stream, bounds, index, None, parent)?)
             }
         };
         if next
@@ -431,4 +559,138 @@ fn link_header<'a>(headers: &'a HeaderMap, rel: &str) -> Result<Option<&'a str>>
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Bounds, Page};
+    use crate::{CursorFormat, CursorLocation, HttpMethod, IncrementalSpec, RestStreamSpec};
+
+    fn stream(param: &str, location: CursorLocation, template: Option<&str>) -> RestStreamSpec {
+        RestStreamSpec {
+            name: "items".into(),
+            path: "/items".into(),
+            incremental: Some(IncrementalSpec {
+                cursor_field: "updated".into(),
+                cursor_param: param.into(),
+                cursor_template: template.map(str::to_owned),
+                cursor_location: location,
+                cursor_format: CursorFormat::Iso8601,
+                lookback_seconds: 0,
+                initial_value: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    const WINDOW: Bounds<'static> = Bounds {
+        start: Some("LO"),
+        end: Some("HI"),
+    };
+
+    fn query(stream: &RestStreamSpec, bounds: Bounds<'_>) -> Vec<(String, String)> {
+        let page = Page::new("https://api.example.com", stream, bounds, 0, None, None).unwrap();
+        page.url.query_pairs().into_owned().collect()
+    }
+
+    #[test]
+    fn backfill_windows_add_the_matching_upper_bound() {
+        let q = CursorLocation::QueryParam;
+        for (lower, sent, upper) in [
+            ("created[gte]", "created[gte]", "created[lt]"),
+            // A strict lower bound would drop records at exactly midnight.
+            (
+                "last_edit.time[gt]",
+                "last_edit.time[gte]",
+                "last_edit.time[lt]",
+            ),
+            ("updated_at_min", "updated_at_min", "updated_at_max"),
+        ] {
+            let pairs = query(&stream(lower, q, None), WINDOW);
+            assert!(pairs.contains(&(sent.into(), "LO".into())), "{pairs:?}");
+            assert!(!pairs.iter().any(|(k, _)| k == lower && lower != sent));
+            assert!(pairs.contains(&(upper.into(), "HI".into())), "{pairs:?}");
+            // Regular syncs never add an upper bound.
+            let open = query(
+                &stream(lower, q, None),
+                Bounds {
+                    start: Some("LO"),
+                    end: None,
+                },
+            );
+            assert_eq!(open, [(lower.to_owned(), "LO".to_owned())]);
+        }
+        // An operator-pinned upper bound wins.
+        let mut pinned = stream("updated_at_min", q, None);
+        pinned
+            .query_params
+            .insert("updated_at_max".into(), "FIXED".into());
+        assert!(query(&pinned, WINDOW).contains(&("updated_at_max".into(), "FIXED".into())));
+        // Unknown parameter shapes rely on record filtering only.
+        assert_eq!(
+            query(&stream("since", q, None), WINDOW),
+            [("since".into(), "LO".into())]
+        );
+    }
+
+    #[test]
+    fn klaviyo_filters_become_half_open() {
+        // `greater-than` would drop a profile updated at exactly midnight.
+        for op in ["greater-or-equal", "greater-than"] {
+            let s = stream(
+                "filter",
+                CursorLocation::QueryParam,
+                Some(&format!("{op}(updated,{{{{cursor}}}})")),
+            );
+            assert_eq!(
+                query(&s, WINDOW),
+                [(
+                    "filter".into(),
+                    "and(greater-or-equal(updated,LO),less-than(updated,HI))".into()
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn graphql_search_terms_and_window_variables_are_bound() {
+        let mut s = stream("since", CursorLocation::JsonBodyPlaceholder, None);
+        s.method = HttpMethod::Post;
+        s.body = Some(json!({
+            "query": "{ orders(query: \"status:any updated_at:>={{since}}\") { id } }",
+            "variables": {"from": "{{window_start}}", "to": "{{window_end}}"}
+        }));
+        let page = Page::new("https://api.example.com", &s, WINDOW, 0, None, None).unwrap();
+        let body = page.body.unwrap();
+        assert_eq!(
+            body["query"],
+            "{ orders(query: \"status:any updated_at:>=LO updated_at:<HI\") { id } }"
+        );
+        assert_eq!(body["variables"], json!({"from": "LO", "to": "HI"}));
+        let mut strict = s.clone();
+        strict.body = Some(json!({"query": "{ orders(query: \"created_at:>{{since}}\") { id } }"}));
+        let page = Page::new("https://api.example.com", &strict, WINDOW, 0, None, None).unwrap();
+        assert_eq!(
+            page.body.unwrap()["query"],
+            "{ orders(query: \"created_at:>=LO created_at:<HI\") { id } }"
+        );
+        let open = Page::new(
+            "https://api.example.com",
+            &s,
+            Bounds {
+                start: Some("LO"),
+                end: None,
+            },
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            open.body.unwrap()["query"],
+            "{ orders(query: \"status:any updated_at:>=LO\") { id } }"
+        );
+    }
 }

@@ -142,6 +142,14 @@ impl NativeSpec {
             .chain(self.optional_env_names())
     }
 
+    /// Native REST settings from the operator environment, refusing an invalid
+    /// `ARCHWAY_REST_MAX_ASYNC_DOWNLOAD_BYTES` (1 MiB to 16 GiB) with a clear error.
+    pub fn checked_rest_options(
+        env: &HashMap<String, String>,
+    ) -> Result<ExecutionOptions, OpsError> {
+        try_rest_options(env)
+    }
+
     /// Copy nonblank credentials and variables declared by this source for sync or probe.
     pub fn scoped_env(&self, env: &HashMap<String, String>) -> BTreeMap<String, String> {
         self.all_env_names()
@@ -155,9 +163,41 @@ impl NativeSpec {
     }
 }
 
-/// Apply operator settings for native REST execution.
+/// Operator override for the async-job (bulk export) download cap, in bytes.
+pub(crate) const MAX_ASYNC_DOWNLOAD_ENV: &str = "ARCHWAY_REST_MAX_ASYNC_DOWNLOAD_BYTES";
+const ASYNC_DOWNLOAD_BOUNDS: std::ops::RangeInclusive<u64> = (1 << 20)..=(16 << 30);
+
+/// Apply operator settings for native REST execution. An invalid download cap falls back
+/// to the default here; sync and probe paths use [`try_rest_options`] to refuse it.
 pub fn rest_options(env: &HashMap<String, String>) -> ExecutionOptions {
-    ExecutionOptions {
+    try_rest_options(env).unwrap_or_else(|_| {
+        let mut fallback = env.clone();
+        fallback.remove(MAX_ASYNC_DOWNLOAD_ENV);
+        try_rest_options(&fallback).unwrap_or_default()
+    })
+}
+
+/// [`rest_options`], refusing an `ARCHWAY_REST_MAX_ASYNC_DOWNLOAD_BYTES` value outside
+/// 1 MiB to 16 GiB. The error names the variable, never its value.
+pub(crate) fn try_rest_options(
+    env: &HashMap<String, String>,
+) -> Result<ExecutionOptions, OpsError> {
+    let defaults = ExecutionOptions::default();
+    let max_async_download_bytes = match env.get(MAX_ASYNC_DOWNLOAD_ENV) {
+        None => defaults.max_async_download_bytes,
+        Some(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|n| ASYNC_DOWNLOAD_BOUNDS.contains(n))
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| {
+                OpsError::InvalidArgument(format!(
+                    "{MAX_ASYNC_DOWNLOAD_ENV} must be an integer byte count from 1048576 (1 MiB) to 17179869184 (16 GiB)"
+                ))
+            })?,
+    };
+    Ok(ExecutionOptions {
         allow_loopback_http: env
             .get("ARCHWAY_ALLOW_LOOPBACK_HTTP")
             .is_some_and(|v| v == "1"),
@@ -166,8 +206,9 @@ pub fn rest_options(env: &HashMap<String, String>) -> ExecutionOptions {
             .and_then(|v| v.parse().ok())
             .or(Some(50))
             .filter(|pages| *pages > 0),
-        ..ExecutionOptions::default()
-    }
+        max_async_download_bytes,
+        ..defaults
+    })
 }
 
 /// Include credentials referenced only in a native spec when scrubbing output.

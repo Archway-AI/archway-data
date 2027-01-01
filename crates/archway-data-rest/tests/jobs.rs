@@ -248,7 +248,7 @@ async fn refuses_malformed_rows_and_oversized_downloads() {
             .route("/download", get(move || async move { payload }));
         let spec = source(router, format).await;
         let opts = ExecutionOptions {
-            max_response_bytes: 64,
+            max_async_download_bytes: 64,
             ..options()
         };
         let err = RestSourceExecutor::probe(&spec, &BTreeMap::new(), opts)
@@ -263,6 +263,63 @@ async fn refuses_malformed_rows_and_oversized_downloads() {
             assert!(
                 matches!(err, RestError::Response(reason) if reason != "response exceeds byte limit")
             );
+        }
+    }
+}
+
+/// JSON and CSV exports obey `max_async_download_bytes` like NDJSON: a download under the
+/// cap loads even when it exceeds the per-page response cap, and one over it is refused.
+#[tokio::test]
+async fn json_and_csv_downloads_obey_the_async_download_cap() {
+    const MIB: usize = 1024 * 1024;
+    let note = "x".repeat(1000);
+    for format in ["json", "csv"] {
+        for (rows, fits) in [(700, true), (1100, false)] {
+            let payload = if format == "json" {
+                let data: Vec<Value> = (0..rows)
+                    .map(|id| json!({"id": id.to_string(), "note": note}))
+                    .collect();
+                json!({"data": data}).to_string()
+            } else {
+                let mut csv = String::from("id,note\n");
+                for id in 0..rows {
+                    csv.push_str(&format!("{id},{note}\n"));
+                }
+                csv
+            };
+            assert_eq!(payload.len() <= MIB, fits);
+            let router = Router::new()
+                .route(
+                    "/api/jobs/42",
+                    get(|| async {
+                        Json(json!({"job":{"state":"done"}, "result":{"url":"/download"}}))
+                    }),
+                )
+                .route("/download", get(move || async move { payload }));
+            let mut spec = source(router, format).await;
+            if format == "json" {
+                spec.streams[0].records_path = "data".into();
+            }
+            let opts = ExecutionOptions {
+                max_response_bytes: 64 * 1024,
+                max_async_download_bytes: MIB,
+                ..options()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().canonicalize().unwrap().join("export.duckdb");
+            let result =
+                RestSourceExecutor::sync(&spec, &BTreeMap::new(), &path, "reports", opts).await;
+            if fits {
+                assert_eq!(result.unwrap().rows_loaded, rows, "{format}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(RestError::Response("response exceeds byte limit"))
+                    ),
+                    "{format}"
+                );
+            }
         }
     }
 }
@@ -673,14 +730,250 @@ async fn ndjson_limits_lines_and_rejects_orphans() {
     ));
 }
 
+async fn parented_source(payload: String) -> RestSourceSpec {
+    let mut spec = ndjson_source(payload).await;
+    let stream = &mut spec.streams[0];
+    stream.async_job.as_mut().unwrap().ndjson_parent_id_field = Some("__parentId".into());
+    stream.projection = Some(serde_json::from_value(json!({})).unwrap());
+    stream.column_map.insert("id".into(), "id".into());
+    stream.child_tables = ["lines", "refunds", "refund_lines"].into_iter().map(|name| {
+        serde_json::from_value(json!({
+            "name": name, "array_path": name, "ndjson_type_field": "kind", "ndjson_type_value": name,
+            "primary_key": ["id"], "parent_fk_column": "order_id", "column_map": {"id":"id"}
+        })).unwrap()
+    }).collect();
+    spec
+}
+
+#[tokio::test]
+async fn bulk_grouped_interleaved_and_children_first_converge() {
+    let a = json!({"id":"a"});
+    let b = json!({"id":"b"});
+    let line_a = json!({"id":"la","kind":"lines","__parentId":"a"});
+    let line_a2 = json!({"id":"la2","kind":"lines","__parentId":"a"});
+    let line_b = json!({"id":"lb","kind":"lines","__parentId":"b"});
+    let refund = json!({"id":"r","kind":"refunds","__parentId":"a"});
+    let refund_line = json!({"id":"rl","kind":"refund_lines","__parentId":"r"});
+    let expected = vec![
+        json!({"id":"a","lines":[line_a,line_a2],"refunds":[{
+            "id":"r","kind":"refunds","__parentId":"a","refund_lines":[refund_line]
+        }],"refund_lines":[]}),
+        json!({"id":"b","lines":[line_b],"refunds":[],"refund_lines":[]}),
+    ];
+    for records in [
+        [&a, &line_a, &line_a2, &refund, &refund_line, &b, &line_b],
+        [&a, &b, &line_a, &line_b, &refund_line, &line_a2, &refund],
+        [&refund_line, &line_b, &line_a, &refund, &line_a2, &b, &a],
+    ] {
+        let payload = records.map(Value::to_string).join("\n");
+        let spec = parented_source(payload).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("bulk.duckdb");
+        let receipt =
+            RestSourceExecutor::sync(&spec, &BTreeMap::new(), &path, "reports", options())
+                .await
+                .unwrap();
+        assert_eq!(receipt.rows_loaded, 2);
+        assert!(!receipt.streams[0].truncated);
+        let db = Connection::open(path).unwrap();
+        let raw: Vec<Value> = db
+            .prepare("SELECT _archway_raw_json FROM reports.report ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| serde_json::from_str(&r.unwrap()).unwrap())
+            .collect();
+        assert_eq!(raw, expected);
+        let mut statement = db
+            .prepare(
+                "SELECT id, order_id FROM reports.lines
+             UNION ALL SELECT id, order_id FROM reports.refunds ORDER BY id",
+            )
+            .unwrap();
+        let children: Vec<(String, String)> = statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<duckdb::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            children,
+            [
+                ("la".into(), "a".into()),
+                ("la2".into(), "a".into()),
+                ("lb".into(), "b".into()),
+                ("r".into(), "a".into())
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn bulk_cap_follows_root_arrival_and_keeps_late_children() {
+    let mut payload: String = (0..1002)
+        .rev()
+        .map(|id| format!("{{\"id\":{id}}}\n"))
+        .collect();
+    payload.push_str(r#"{"id":"last","kind":"lines","__parentId":1001}"#);
+    let mut spec = parented_source(payload).await;
+    for (cap, truncated) in [(1000, true), (1001, true), (1002, false)] {
+        spec.streams[0].max_records = Some(cap);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("bulk.duckdb");
+        let receipt =
+            RestSourceExecutor::sync(&spec, &BTreeMap::new(), &path, "reports", options())
+                .await
+                .unwrap();
+        assert_eq!(
+            (receipt.rows_loaded, receipt.streams[0].truncated),
+            (cap, truncated)
+        );
+        let db = Connection::open(path).unwrap();
+        let (first_id, child_parent): (i64, i64) = db.query_row(
+            "SELECT min(CAST(id AS BIGINT)), (SELECT CAST(order_id AS BIGINT) FROM reports.lines WHERE id='last') FROM reports.report",
+            [], |r| Ok((r.get(0)?, r.get(1)?))
+        ).unwrap();
+        assert_eq!((first_id, child_parent), (1002 - cap as i64, 1001));
+    }
+}
+
+#[tokio::test]
+async fn bulk_validates_the_entire_parent_graph_before_applying_caps() {
+    let child =
+        |id: u32, parent: u32| json!({"id":id, "kind":"lines", "__parentId":parent}).to_string();
+    for (children, error) in [
+        (vec![child(10, 11)], "unknown NDJSON parent"),
+        (vec![child(10, 10)], "cycle in NDJSON parents"),
+        (
+            vec![child(10, 11), child(11, 10)],
+            "cycle in NDJSON parents",
+        ),
+        (
+            (2..68).rev().map(|id| child(id, id - 1)).collect(),
+            "NDJSON nesting limit exceeded",
+        ),
+        (
+            vec![
+                r#"{"id":"1"}"#.into(),
+                child(10, 12),
+                r#"{"id":"12"}"#.into(),
+            ],
+            "unknown NDJSON parent",
+        ),
+        (
+            vec![r#"{"id":1}"#.into(), child(10, 1)],
+            "ambiguous NDJSON parent",
+        ),
+    ] {
+        let mut spec = parented_source(format!(
+            "{{\"id\":0}}\n{{\"id\":1}}\n{}",
+            children.join("\n")
+        ))
+        .await;
+        spec.streams[0].max_records = Some(1);
+        let result = RestSourceExecutor::probe(&spec, &BTreeMap::new(), options()).await;
+        assert!(
+            matches!(result, Err(RestError::Response(reason)) if reason == error),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bulk_bounds_line_count_and_assembled_tree_size() {
+    let opts = ExecutionOptions {
+        max_async_download_bytes: 32 * 1024 * 1024,
+        ..options()
+    };
+    for (payload, error) in [
+        ("\n".repeat(1_000_001), "NDJSON line count limit exceeded"),
+        (
+            format!(r#"{{"id":1,"values":[{}null]}}"#, "null,".repeat(650_000)),
+            "NDJSON root exceeds memory limit",
+        ),
+    ] {
+        let spec = parented_source(payload).await;
+        let result = RestSourceExecutor::probe(&spec, &BTreeMap::new(), opts).await;
+        assert!(
+            matches!(result, Err(RestError::Response(reason)) if reason == error),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bulk_line_budget_scales_past_one_million_records() {
+    use std::fmt::Write;
+
+    let mut payload = String::new();
+    for order in 0..1000 {
+        writeln!(payload, "{{\"id\":{order}}}").unwrap();
+        for item in 0..1000 {
+            let id = 1000 + order * 1000 + item;
+            writeln!(
+                payload,
+                "{{\"id\":{id},\"__parentId\":{order},\"kind\":\"lines\"}}"
+            )
+            .unwrap();
+        }
+    }
+    let mut spec = parented_source(payload).await;
+    spec.streams[0].max_records = Some(1);
+    let small = ExecutionOptions {
+        max_async_download_bytes: 64_000_000,
+        ..options()
+    };
+    assert!(matches!(
+        RestSourceExecutor::probe(&spec, &BTreeMap::new(), small).await,
+        Err(RestError::Response("NDJSON line count limit exceeded"))
+    ));
+    let report = RestSourceExecutor::probe(&spec, &BTreeMap::new(), options())
+        .await
+        .unwrap();
+    assert_eq!(report.records_found, 1);
+}
+
+#[tokio::test]
+async fn bulk_index_budget_counts_records_and_encoded_ids() {
+    let opts = ExecutionOptions {
+        max_async_download_bytes: 256 * 1024,
+        ..options()
+    };
+    for prefix in ["", "order-"] {
+        let payload = (0..6200)
+            .map(|id| format!("{{\"id\":\"{prefix}{id}\"}}\n"))
+            .collect();
+        let mut spec = parented_source(payload).await;
+        spec.streams[0].max_records = Some(1);
+        let report = RestSourceExecutor::probe(&spec, &BTreeMap::new(), opts).await;
+        if prefix.is_empty() {
+            assert_eq!(report.unwrap().records_found, 1);
+        } else {
+            assert!(matches!(
+                report,
+                Err(RestError::Response(
+                    "NDJSON record index exceeds byte limit"
+                ))
+            ));
+        }
+    }
+}
+
 #[tokio::test]
 async fn interrupted_bulk_download_only_retries_before_emitting_rows() {
     use tokio::io::AsyncWriteExt;
 
-    for emitted in [false, true] {
+    for (parented, full_batch) in [(true, false), (true, true), (false, true)] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/export", listener.local_addr().unwrap());
-        let spec = bulk_source(Some(url), None).await;
+        let mut spec = bulk_source(Some(url), None).await;
+        if !parented {
+            spec.streams[0].child_tables.clear();
+            spec.streams[0]
+                .async_job
+                .as_mut()
+                .unwrap()
+                .ndjson_parent_id_field = None;
+        }
         let attempts = Arc::new(AtomicUsize::new(0));
         let calls = attempts.clone();
         let server = tokio::spawn(async move {
@@ -688,7 +981,7 @@ async fn interrupted_bulk_download_only_retries_before_emitting_rows() {
             loop {
                 let mut socket = accept_download(&listener).await;
                 let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
-                let body = if first && !emitted { "{" } else { &payload };
+                let body = if first && !full_batch { "{" } else { &payload };
                 let length = payload.len() + usize::from(first);
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n{body}"
@@ -706,7 +999,7 @@ async fn interrupted_bulk_download_only_retries_before_emitting_rows() {
         )
         .await;
         server.abort();
-        if emitted {
+        if !parented && full_batch {
             assert!(matches!(
                 result,
                 Err(RestError::Response("interrupted NDJSON download"))

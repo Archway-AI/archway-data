@@ -145,6 +145,8 @@ impl CompatViewOptions {
 #[derive(Clone, Debug)]
 pub struct GeneratedPack {
     pub spec: RestSourceSpec,
+    /// OpenAPI GET paths omitted from this pack and the reason for each omission.
+    pub skipped_endpoints: BTreeMap<String, String>,
     /// Keys are file names relative to fixtures/.
     pub fixtures: BTreeMap<String, Value>,
     pub erd_audit: ErdPackAudit,
@@ -260,6 +262,7 @@ pub fn generate_with_view_options(
     let compat_views_sql = compile_views(&spec, &erd_audit, &fixtures, &options)?;
     Ok(GeneratedPack {
         spec,
+        skipped_endpoints: BTreeMap::new(),
         fixtures,
         erd_audit,
         compat_views_sql,

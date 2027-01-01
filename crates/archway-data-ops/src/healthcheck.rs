@@ -429,6 +429,7 @@ pub fn healthcheck_manifest(manifest: &StoreManifest, opts: &HealthOptions) -> (
         let last_ok = state.and_then(ConnectorState::last_successful_sync);
         let lag = lag_seconds(last_ok, now);
         let never_attempted = last_ok.is_none() && status.is_none();
+        let incomplete = status.as_deref() == Some("incomplete");
         rows.push(ConnectorHealthRow {
             name: name.clone(),
             enabled: connector.enabled,
@@ -445,6 +446,10 @@ pub fn healthcheck_manifest(manifest: &StoreManifest, opts: &HealthOptions) -> (
             reasons.push(format!(
                 "{name}: consecutive_failures {failures} >= {max_failures}"
             ));
+        }
+        // A truncated load left the destination behind its source, even on a first failure.
+        if incomplete {
+            reasons.push(format!("{name}: last sync incomplete (sync_truncated)"));
         }
         let Some(max_lag) = opts.max_lag_seconds else {
             continue;

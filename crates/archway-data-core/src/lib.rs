@@ -17,6 +17,7 @@ pub mod contracts;
 pub mod cron_eval;
 pub mod error;
 pub mod fs_safe;
+pub mod json_strict;
 pub mod lock;
 pub mod pyfmt;
 pub mod secrets;

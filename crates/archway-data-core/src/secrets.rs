@@ -223,6 +223,7 @@ pub const PROTOCOL_KEYS: &[&str] = &[
     "connectors",
     "connectors_ok",
     "connectors_failed",
+    "connectors_incomplete",
     "connectors_skipped",
     "post_transform",
     "receipt",
@@ -336,6 +337,7 @@ pub const KNOWN_STATUS_LITERALS: &[&str] = &[
     "partial_deferred",
     "skipped",
     "failed",
+    "incomplete",
     "error",
     "refused",
     "unavailable",
@@ -386,6 +388,9 @@ pub const KNOWN_DIAGNOSTIC_CODES: &[&str] = &[
     "postgres_guard_unavailable",
     "store_views_refresh_failed",
     "reference_unreachable",
+    "sync_truncated",
+    "chunk_truncated",
+    "async_job_probe_unsafe",
 ];
 
 /// Keep a `status` / `diagnostic_code` value verbatim only if it is an exact member of

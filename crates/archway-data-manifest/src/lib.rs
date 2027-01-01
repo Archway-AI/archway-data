@@ -15,7 +15,6 @@
 #![forbid(unsafe_code)]
 
 mod destinations;
-mod json_strict;
 mod model;
 mod providers;
 mod shards;
@@ -27,8 +26,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+pub use archway_data_core::json_strict::{StrictJsonError, parse_strict_json};
 pub use destinations::*;
-pub use json_strict::{StrictJsonError, parse_strict_json};
 pub use model::*;
 pub use providers::{
     ALL_PROVIDERS, CORE_PROVIDERS, DLT_SOURCE_LATE_PLACEHOLDERS, InvocationMode, InvocationParams,
@@ -1433,8 +1432,9 @@ fn validate_document(doc: &Obj, base: &Path) -> Result<StoreManifest, ManifestEr
         };
         let backfill = parse_backfill(item.get("backfill"), &name)?;
         let (provider, incremental) = if kind.is_native() {
-            if backfill.enabled {
-                return Err(err("native sources do not support chunked backfill"));
+            // REST sources backfill natively by date window. SQL sources have no window filter.
+            if backfill.enabled && kind != ConnectorKind::RestSource {
+                return Err(err("sql_source connectors do not support chunked backfill"));
             }
             if let Some(value) = item.get("incremental").filter(|v| !v.is_null()) {
                 closed_object(Some(value), "native source incremental", &[])?;

@@ -362,6 +362,10 @@ impl Download {
         Ok(bytes)
     }
 
+    pub(crate) fn remaining_bytes(&self) -> usize {
+        self.remaining
+    }
+
     pub(crate) fn at_known_end(&self) -> bool {
         self.response.content_length() == Some(0)
     }
