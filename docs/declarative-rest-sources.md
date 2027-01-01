@@ -112,7 +112,7 @@ CLI and daemon syncs checkpoint `merge` and `insert_only` streams every 50 pages
 
 ## Version 2
 
-Set `schema` to `archway.rest-source/2` to use `parent_stream`, `async_job`, `child_tables`, or `column_map`. Version 1 rejects these fields even when they are empty or null. Both versions reject unknown configuration fields. Dotted paths in v1 traverse objects only. In v2, a numeric path segment also indexes an array, starting at zero. For example, `items.0.id` reads the first item’s ID in v2.
+Set `schema` to `archway.rest-source/2` to use `parent_stream`, `async_job`, `child_tables`, or `column_map`. Version 1 rejects these fields even when they are empty or null. Both versions reject unknown configuration fields. Dotted paths in v1 traverse objects only. In v2, a numeric path segment also indexes an array, starting at zero. For example, `items.0.id` reads the first item's ID in v2.
 
 ### Tenant settings and column types
 
@@ -242,9 +242,11 @@ The timeout covers submission, polling, retry waits, and download. Choose exactl
 | `ndjson` | One object per nonblank line. Omit `records_path`. |
 | `csv` | UTF-8 with a unique, nonempty header for each column. Fields stay strings. Quoted commas, line breaks, and doubled quotes are supported. Omit `records_path`. |
 
-CSV decoding rejects rows with the wrong field count. Its 512 MiB expansion budget covers field buffers, repeated column names, each row’s JSON object and hash index, and spare capacity while building the result. The download counts as one page. Without an explicit `probe`, probing a first-stream job runs the export. Supply a lightweight `probe` to avoid submitting a job during a connection check.
+CSV decoding rejects rows with the wrong field count. Its 512 MiB expansion budget covers field buffers, repeated column names, each row's JSON object and hash index, and spare capacity while building the result. The download counts as one page. Without an explicit `probe`, probing a first-stream job runs the export. Supply a lightweight `probe` to avoid submitting a job during a connection check.
 
 ## Built-in packs
+
+The registry contains 21 packs. The five below use the v1 REST spec. The [ERD pack reference](fivetran-erd-packs.md) covers the other 16, including both Shopify packs.
 
 Use `list_builtin_packs()`, `builtin_pack(name)`, or `builtin_pack_with_base_url(name, base_url)`. Update the returned spec or generated file before live use.
 
