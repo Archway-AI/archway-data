@@ -108,7 +108,7 @@ A truncated sync commits the selected rows and updates `rows_total` and `updated
 
 Raise the limits to cover the full window and run the sync again. The next run starts from the same cursor and can read the same rows again. Use `merge` with a stable primary key to avoid duplicates. A complete sync can advance the cursor to the highest value it read.
 
-CLI and daemon syncs checkpoint `merge` and `insert_only` streams every 50 pages by default. Set `ARCHWAY_REST_CHECKPOINT_PAGES` to a positive page count to change the interval or to `0` to disable checkpoints. Rust callers can opt in through `ExecutionOptions::checkpoint_every_pages`. Each checkpoint commits the rows and child tables written so far. A retry starts from the previous completed cursor. The receipt sums writes across all checkpoints. Append, replace, `scd2`, and `replace_window` streams commit once per stream.
+CLI and daemon syncs checkpoint `merge` and `insert_only` streams every 50 pages by default. Set `ARCHWAY_REST_CHECKPOINT_PAGES` to a positive page count to change the interval or to `0` to disable checkpoints. Rust callers can opt in through `ExecutionOptions::checkpoint_every_pages`. Each checkpoint commits the rows and child tables written so far. A retry starts from the previous completed cursor. The receipt sums writes across all checkpoints. Append, replace, `scd2`, `replace_window`, and `replace_by_parent` streams commit once per stream.
 
 ## Version 2
 
@@ -220,6 +220,24 @@ This spec requests orders for each shop. It maps two source fields to SQL column
 Use `{shop_id}` in a path, a query value, or a POST body string. Double braces also work. The executor encodes path segments and query values. A whole JSON placeholder retains the key's type. Optional `inject_field` adds the key to every returned record before cursor and key lookup. A conflicting value fails the stream.
 
 Pagination starts over for each parent. The stream shares one incremental cursor, `max_pages`, and `max_records` across all parents. `max_parents` defaults to 1,000 and accepts 1 through 10,000. An incomplete parent list or an exceeded limit marks the child stream as truncated and preserves its cursor. Use a full parent listing when you need to revisit every parent. Each earlier stream commits independently. Validation rejects a `replace` stream with any incremental ancestor. A partial listing would erase rows for unvisited parents. Use `merge` with stable child keys, or refresh every ancestor in full.
+
+### Replace children by parent
+
+`merge` keeps a child row even after the source removes it. Set `"replace_by_parent": true` on a v2 child stream to replace each refreshed parent's child rows in one commit. The stream needs `parent_stream` with `inject_field`, `write_disposition: "merge"`, and a scalar type for the injected column in `column_types`:
+
+```json
+{
+  "name": "variants",
+  "path": "/products/{product_id}/variants",
+  "parent_stream": {"stream": "products", "parent_key": "id", "placeholder": "product_id", "inject_field": "product_id"},
+  "primary_key": ["product_id", "id"],
+  "write_disposition": "merge",
+  "column_types": {"product_id": "bigint"},
+  "replace_by_parent": true
+}
+```
+
+The loader keeps every child page of the stream until the fan-out finishes, and skips checkpoints. It then deletes the existing rows of every parent visited in this run and inserts the current children, in the same transaction. A refreshed parent with no children loses all its child rows. Parents missing from an incremental parent listing keep their rows. A failed request rolls back the stream, so no row is deleted. A truncated fan-out merges the fetched rows without deleting anything. Validation rejects this setting in v1, on a root stream, with another write disposition, with `incremental`, `async_job`, `child_tables`, or `max_records`, or without a typed parent key column. The `shopify` pack sets it on `product_variants`, `inventory_levels`, `order_line_items`, and `order_shipping_lines`.
 
 ### Normalization and replay
 

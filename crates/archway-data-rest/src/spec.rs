@@ -151,6 +151,8 @@ struct StreamWire {
     column_map: Option<Params>,
     #[serde(default, deserialize_with = "present")]
     child_tables: Option<Vec<ChildTableSpec>>,
+    #[serde(default, deserialize_with = "present")]
+    replace_by_parent: Option<bool>,
     #[serde(flatten)]
     common: RestStreamSpec,
 }
@@ -196,7 +198,8 @@ impl TryFrom<SourceWire> for RestSourceSpec {
                     || wire.compat_view.is_some()
                     || wire.compat_column_aliases.is_some()
                     || wire.column_map.is_some()
-                    || wire.child_tables.is_some())
+                    || wire.child_tables.is_some()
+                    || wire.replace_by_parent.is_some())
             {
                 return Err("v2 stream field on v1 source");
             }
@@ -214,6 +217,7 @@ impl TryFrom<SourceWire> for RestSourceSpec {
                 compat_column_aliases: wire.compat_column_aliases.unwrap_or_default(),
                 column_map: wire.column_map.unwrap_or_default(),
                 child_tables: wire.child_tables.unwrap_or_default(),
+                replace_by_parent: wire.replace_by_parent.unwrap_or_default(),
                 ..wire.common
             });
         }
@@ -446,6 +450,10 @@ pub struct RestStreamSpec {
     pub compat_column_aliases: Params,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_tables: Vec<ChildTableSpec>,
+    /// Replace each refreshed parent's child rows in the commit that loads them, so
+    /// children removed upstream disappear. Requires v2, a parent stream, and merge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace_by_parent: bool,
 }
 
 fn default_max_pages() -> u32 {
@@ -477,6 +485,7 @@ impl Default for RestStreamSpec {
             compat_view: None,
             compat_column_aliases: Params::new(),
             child_tables: Vec::new(),
+            replace_by_parent: false,
         }
     }
 }
@@ -1073,7 +1082,8 @@ impl RestSourceSpec {
                     || !s.column_map.is_empty()
                     || !s.column_types.is_empty()
                     || s.compat_view.is_some()
-                    || !s.compat_column_aliases.is_empty())
+                    || !s.compat_column_aliases.is_empty()
+                    || s.replace_by_parent)
             {
                 return Err(Invalid("v2 stream field on v1 source"));
             }
@@ -1361,6 +1371,15 @@ impl ChildTableSpec {
 }
 
 impl RestStreamSpec {
+    /// The injected parent column and its declared type on a `replace_by_parent` stream.
+    pub(crate) fn replaced_parent_key(&self) -> Option<(&str, ColumnType)> {
+        if !self.replace_by_parent {
+            return None;
+        }
+        let fk = self.parent_stream.as_ref()?.inject_field.as_deref()?;
+        Some((fk, *self.column_types.get(fk)?))
+    }
+
     // For a projected [injected parent key, id], children join on the local ID.
     // The complete key still identifies the parent during merge and replacement.
     pub(crate) fn child_fk_index(&self) -> usize {
@@ -1455,6 +1474,30 @@ impl RestStreamSpec {
                 if !seen.insert(column) || !self.column_types.contains_key(column) {
                     return Err(Invalid("unknown or duplicate window partition column"));
                 }
+            }
+        }
+        if self.replace_by_parent {
+            let fk = self
+                .parent_stream
+                .as_ref()
+                .and_then(|p| p.inject_field.as_ref());
+            // Only discrete scalars compare losslessly, so no two parents share a key.
+            let typed = fk
+                .and_then(|fk| self.column_types.get(fk))
+                .is_some_and(|ty| matches!(ty, ColumnType::Bigint | ColumnType::Varchar));
+            // A primary key without the parent field lets one parent's merge delete another's row.
+            let scoped = fk.is_some_and(|fk| self.primary_key.contains(fk));
+            if self.write_disposition != WriteDisposition::Merge
+                || !typed
+                || !scoped
+                || self.incremental.is_some()
+                || self.async_job.is_some()
+                || self.max_records.is_some()
+                || !self.child_tables.is_empty()
+            {
+                return Err(Invalid(
+                    "replace_by_parent needs a complete merge child stream keyed by a bigint or varchar parent column",
+                ));
             }
         }
         if !self.child_tables.is_empty() && self.primary_key.is_empty() {

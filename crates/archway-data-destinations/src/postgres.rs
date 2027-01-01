@@ -23,7 +23,10 @@
 //! 4. Swap in (replace: rename old → backup, stage → table, drop backup) or append with
 //!    explicit quoted column lists on both sides after verifying the destination's column
 //!    types. Before replacing existing tables, release the requested views' dependencies
-//!    using only the plan's explicit `DROP VIEW IF EXISTS` statements.
+//!    with the plan's explicit `DROP VIEW IF EXISTS` statements, then drop, deepest first
+//!    and without `CASCADE`, any view left in the dedicated compatibility schema that still
+//!    reads a replaced table directly or through other views. This runs even when the plan
+//!    has no views left.
 //! 5. Create the requested views, record the table outcome in the journal and `COMMIT`.
 //!    A transport error on `COMMIT` is [`DestinationError::CommitUncertain`]: retry with
 //!    the same `publish_id`.
@@ -51,7 +54,7 @@ use crate::util::{
     hex, publish_token, quote_ident, quote_literal, require_env, require_identifier,
 };
 use crate::{
-    DestinationBackend, DestinationCapability, DestinationPublishReceipt,
+    CompatViewsPlan, DestinationBackend, DestinationCapability, DestinationPublishReceipt,
     DestinationPublishRequest, WriteMode,
 };
 
@@ -121,6 +124,23 @@ pub enum PostgresOp {
         schema: String,
         /// Views in the plan, or zero for dependency removal before a swap.
         count: usize,
+    },
+    /// Read-only query for every view in `view_schema` that still reads one of `tables`
+    /// in `schema`, such as a compatibility view renamed or removed since the last publish.
+    FindStaleCompatViews {
+        /// Compatibility schema, the only schema whose views are dropped.
+        view_schema: String,
+        /// Target schema.
+        schema: String,
+        /// Tables about to be replaced.
+        tables: Vec<String>,
+    },
+    /// `DROP VIEW IF EXISTS` of one stale compatibility view, never with `CASCADE`.
+    DropStaleCompatView {
+        /// Compatibility schema.
+        view_schema: String,
+        /// View.
+        view: String,
     },
     /// `CREATE TABLE IF NOT EXISTS` of the publish journal.
     CreateJournal {
@@ -246,6 +266,12 @@ pub trait PostgresTransport: Send {
     /// The publish journal row for `publish_id` in `schema`, if any
     /// (`SELECT request_fingerprint, outcome::text .. WHERE publish_id = $1`).
     fn journal_entry(&mut self, schema: &str, publish_id: &str) -> TResult<Option<JournalEntry>>;
+    /// Rows of a [`plan_stale_compat_view_query`] query: each stale view, with one stale
+    /// view it reads or `None` (one row per edge).
+    fn stale_compat_views(
+        &mut self,
+        query: &PostgresStatement,
+    ) -> TResult<Vec<(String, Option<String>)>>;
 }
 
 /// A publish journal row as read back by [`PostgresTransport::journal_entry`].
@@ -800,6 +826,454 @@ fn journal_ddl(schema: &str) -> PostgresStatement {
     )
 }
 
+/// Fail closed unless `value` is a safe identifier PostgreSQL keeps whole. Past
+/// `NAMEDATALEN - 1` bytes the server truncates silently, so a long compatibility schema
+/// could name, and drop views in, a different schema.
+fn require_pg_identifier(field: &str, value: &str) -> Result<()> {
+    require_identifier(field, value)?;
+    if value.len() > MAX_IDENTIFIER_BYTES {
+        return Err(DestinationError::InvalidConfig(format!(
+            "{field} exceeds Postgres' 63-byte identifier limit"
+        )));
+    }
+    Ok(())
+}
+
+/// A view left from an earlier compatibility plan would pin the renamed backup table and
+/// make its `DROP TABLE` fail, directly or through another compatibility view (such as
+/// `inventory_quantity` reading `inventory_level`). This one query finds every plain view
+/// in the dedicated `view_schema` that reads a replaced table at any depth, with each
+/// stale view it reads. `UNION` visits each view once, so a wide or diamond-shaped view
+/// graph costs O(V + E) with no depth cap. A user view elsewhere still blocks the swap
+/// rather than disappear.
+pub fn plan_stale_compat_view_query(
+    view_schema: &str,
+    schema: &str,
+    tables: &[String],
+) -> Result<Option<PostgresStatement>> {
+    require_pg_identifier("compat view schema", view_schema)?;
+    require_pg_identifier("schema", schema)?;
+    let mut names = Vec::with_capacity(tables.len());
+    for table in tables {
+        require_pg_identifier("table name", table)?;
+        names.push(quote_literal(table));
+    }
+    if view_schema == schema || tables.is_empty() {
+        return Ok(None);
+    }
+    let sql = format!(
+        "WITH RECURSIVE compat_edges(parent_oid, child_oid) AS ( \
+         SELECT DISTINCT d.refobjid, r.ev_class FROM pg_depend d \
+         JOIN pg_rewrite r ON r.oid = d.objid \
+         JOIN pg_class vc ON vc.oid = r.ev_class \
+         JOIN pg_namespace vn ON vn.oid = vc.relnamespace \
+         WHERE d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_class'::regclass \
+         AND d.refobjid <> r.ev_class AND vc.relkind = 'v' AND vn.nspname = {views}), \
+         reachable(oid) AS ( \
+         SELECT e.child_oid FROM compat_edges e \
+         JOIN pg_class t ON t.oid = e.parent_oid \
+         JOIN pg_namespace tn ON tn.oid = t.relnamespace \
+         WHERE tn.nspname = {schema} AND t.relname IN ({tables}) \
+         UNION \
+         SELECT e.child_oid FROM reachable r JOIN compat_edges e ON e.parent_oid = r.oid) \
+         SELECT vc.relname::text, pc.relname::text FROM reachable r \
+         JOIN pg_class vc ON vc.oid = r.oid \
+         LEFT JOIN compat_edges e ON e.child_oid = r.oid \
+         AND e.parent_oid IN (SELECT oid FROM reachable) \
+         LEFT JOIN pg_class pc ON pc.oid = e.parent_oid \
+         ORDER BY 1, 2",
+        views = quote_literal(view_schema),
+        schema = quote_literal(schema),
+        tables = names.join(", "),
+    );
+    Ok(Some(PostgresStatement::new(
+        sql,
+        PostgresOp::FindStaleCompatViews {
+            view_schema: view_schema.into(),
+            schema: schema.into(),
+            tables: tables.to_vec(),
+        },
+    )))
+}
+
+/// Kahn's sort over `(view, stale view it reads)` rows: a view is dropped only once every
+/// view reading it is gone, ties broken by name, so `DROP VIEW` never needs `CASCADE`.
+pub fn stale_compat_view_drop_order(edges: &[(String, Option<String>)]) -> Result<Vec<String>> {
+    let views: BTreeSet<&str> = edges.iter().map(|(view, _)| view.as_str()).collect();
+    let mut readers: BTreeMap<&str, usize> = views.iter().map(|view| (*view, 0)).collect();
+    let mut reads: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (view, parent) in edges {
+        let Some(parent) = parent.as_deref() else {
+            continue;
+        };
+        if parent != view
+            && views.contains(parent)
+            && reads.entry(view.as_str()).or_default().insert(parent)
+            && let Some(count) = readers.get_mut(parent)
+        {
+            *count += 1;
+        }
+    }
+    let mut ready: BTreeSet<&str> = readers
+        .iter()
+        .filter(|(_, count)| **count == 0)
+        .map(|(view, _)| *view)
+        .collect();
+    let mut order = Vec::with_capacity(views.len());
+    while let Some(view) = ready.pop_first() {
+        order.push(view.to_owned());
+        for parent in reads.get(view).into_iter().flatten() {
+            if let Some(count) = readers.get_mut(parent) {
+                *count -= 1;
+                if *count == 0 {
+                    ready.insert(parent);
+                }
+            }
+        }
+    }
+    if order.len() != views.len() {
+        return Err(DestinationError::Unsupported(
+            "compat view dependencies form a cycle".into(),
+        ));
+    }
+    Ok(order)
+}
+
+/// One PostgreSQL token. Whitespace and comments are dropped.
+#[derive(Debug, PartialEq, Eq)]
+enum PgToken {
+    /// Unquoted word, ASCII-lowercased as PostgreSQL folds it.
+    Word(String),
+    /// `"..."` identifier, exactly as named.
+    Quoted(String),
+    /// A string literal of any kind, or a dollar-quoted body.
+    Literal,
+    /// A number or `$n` parameter.
+    Number,
+    /// Any other single character, `;` included.
+    Punct(char),
+}
+
+/// `scan.l`'s `space`: exactly these six ASCII bytes. U+00A0 and other Unicode spaces
+/// are identifier bytes to PostgreSQL, not whitespace.
+fn pg_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C')
+}
+
+/// `scan.l`'s `ident_start`: `[A-Za-z\200-\377_]`. Every byte of a non-ASCII character
+/// is in `\200-\377`, so the whole character belongs to the identifier.
+fn pg_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || !c.is_ascii()
+}
+
+fn pg_ident_char(c: char) -> bool {
+    pg_ident_start(c) || c.is_ascii_digit() || c == '$'
+}
+
+fn dollar_tag_char(c: char) -> bool {
+    pg_ident_start(c) || c.is_ascii_digit()
+}
+
+/// Index just past the quote closing a string literal whose body starts at `i`. A plain
+/// string refuses backslashes: with `standard_conforming_strings = off` the server would
+/// read `'a\''` as one string and everything after it as more SQL.
+fn pg_string_end(
+    c: &[char],
+    mut i: usize,
+    escapes: bool,
+) -> std::result::Result<usize, &'static str> {
+    loop {
+        match (c.get(i), c.get(i + 1)) {
+            (Some('\''), Some('\'')) => i += 2,
+            (Some('\''), _) => return Ok(i + 1),
+            (Some('\\'), Some(_)) if escapes => i += 2,
+            (Some('\\'), _) if !escapes => return Err("backslash in a standard string"),
+            (Some(_), _) => i += 1,
+            (None, _) => return Err("unterminated string"),
+        }
+    }
+}
+
+/// Tokenize `sql` as PostgreSQL's lexer does, so no quote, comment or dollar tag can hide
+/// a `;` from the statement checks.
+fn lex_pg(sql: &str) -> std::result::Result<Vec<PgToken>, &'static str> {
+    let c: Vec<char> = sql.chars().collect();
+    let at = |i: usize| c.get(i).copied();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(ch) = at(i) {
+        let next = at(i + 1);
+        if pg_space(ch) {
+            i += 1;
+        } else if ch == '-' && next == Some('-') {
+            while at(i).is_some_and(|c| c != '\n' && c != '\r') {
+                i += 1;
+            }
+        } else if ch == '/' && next == Some('*') {
+            let mut depth = 0usize;
+            loop {
+                match (at(i), at(i + 1)) {
+                    (Some('/'), Some('*')) => {
+                        depth += 1;
+                        i += 2;
+                    }
+                    (Some('*'), Some('/')) => {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    (Some(_), _) => i += 1,
+                    (None, _) => return Err("unterminated comment"),
+                }
+            }
+        } else if matches!(ch, 'u' | 'U')
+            && next == Some('&')
+            && matches!(at(i + 2), Some('\'' | '"'))
+        {
+            return Err("Unicode escapes are refused");
+        } else if matches!(ch, 'e' | 'E') && next == Some('\'') {
+            i = pg_string_end(&c, i + 2, true)?;
+            out.push(PgToken::Literal);
+        } else if ch == '\'' {
+            i = pg_string_end(&c, i + 1, false)?;
+            out.push(PgToken::Literal);
+        } else if ch == '"' {
+            let mut name = String::new();
+            i += 1;
+            loop {
+                match (at(i), at(i + 1)) {
+                    (Some('"'), Some('"')) => {
+                        name.push('"');
+                        i += 2;
+                    }
+                    (Some('"'), _) => {
+                        i += 1;
+                        break;
+                    }
+                    (Some(c), _) => {
+                        name.push(c);
+                        i += 1;
+                    }
+                    (None, _) => return Err("unterminated quoted identifier"),
+                }
+            }
+            if name.is_empty() {
+                return Err("empty quoted identifier");
+            }
+            out.push(PgToken::Quoted(name));
+        } else if ch == '$' && next.is_some_and(|c| c.is_ascii_digit()) {
+            i += 1;
+            while at(i).is_some_and(|c| c.is_ascii_digit()) {
+                i += 1;
+            }
+            out.push(PgToken::Number);
+        } else if ch == '$' {
+            let mut j = i + 1;
+            if at(j).is_some_and(pg_ident_start) {
+                while at(j).is_some_and(dollar_tag_char) {
+                    j += 1;
+                }
+            }
+            if at(j) != Some('$') {
+                return Err("stray $");
+            }
+            let tag = &c[i..=j];
+            let body = j + 1;
+            let end = (body..=c.len().saturating_sub(tag.len()))
+                .find(|&k| c[k..k + tag.len()] == *tag)
+                .ok_or("unterminated dollar-quoted string")?;
+            i = end + tag.len();
+            out.push(PgToken::Literal);
+        } else if pg_ident_start(ch) {
+            let start = i;
+            while at(i).is_some_and(pg_ident_char) {
+                i += 1;
+            }
+            let word: String = c[start..i].iter().collect();
+            out.push(PgToken::Word(word.to_ascii_lowercase()));
+        } else if ch.is_ascii_digit() || (ch == '.' && next.is_some_and(|c| c.is_ascii_digit())) {
+            while at(i).is_some_and(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
+                i += 1;
+            }
+            out.push(PgToken::Number);
+        } else {
+            out.push(PgToken::Punct(ch));
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Which list of a [`CompatViewsPlan`] a statement came from.
+#[derive(Clone, Copy)]
+enum CompatKind {
+    Schema,
+    Drop,
+    Create,
+}
+
+const COMPAT_SHAPE: &str = "compat view statements must be CREATE SCHEMA [IF NOT EXISTS] <schema>, \
+     DROP VIEW [IF EXISTS] <schema>.<view> [RESTRICT] or CREATE [OR REPLACE] VIEW <schema>.<view> AS <query>";
+
+struct CompatTokens {
+    tokens: Vec<PgToken>,
+    pos: usize,
+}
+
+impl CompatTokens {
+    fn keyword(&mut self, word: &str) -> bool {
+        let matched = matches!(self.tokens.get(self.pos), Some(PgToken::Word(w)) if w == word);
+        self.pos += usize::from(matched);
+        matched
+    }
+
+    fn ident(&mut self) -> Option<String> {
+        let name = match self.tokens.get(self.pos)? {
+            PgToken::Word(w) | PgToken::Quoted(w) => w.clone(),
+            _ => return None,
+        };
+        self.pos += 1;
+        Some(name)
+    }
+
+    fn qualified(&mut self) -> Option<[String; 2]> {
+        let schema = self.ident()?;
+        if self.tokens.get(self.pos) != Some(&PgToken::Punct('.')) {
+            return None;
+        }
+        self.pos += 1;
+        Some([schema, self.ident()?])
+    }
+
+    fn done(&self) -> bool {
+        self.pos == self.tokens.len()
+    }
+}
+
+/// Check one compatibility statement and return the view it drops or creates. It must be
+/// exactly one statement of its list's shape, naming only `view_schema` and names
+/// PostgreSQL keeps whole, because `batch_execute` runs every `;`-separated statement and
+/// `CREATE SCHEMA` accepts embedded `CREATE VIEW`, `CREATE TABLE` and `GRANT`.
+fn compat_statement_target(sql: &str, kind: CompatKind, view_schema: &str) -> Result<String> {
+    let shape = || DestinationError::InvalidConfig(COMPAT_SHAPE.into());
+    let mut tokens = lex_pg(sql).map_err(|reason| {
+        DestinationError::InvalidConfig(format!(
+            "compat view statements must be plain PostgreSQL DDL ({reason})"
+        ))
+    })?;
+    if let Some(end) = tokens.iter().position(|t| *t == PgToken::Punct(';')) {
+        if end + 1 != tokens.len() {
+            return Err(DestinationError::InvalidConfig(
+                "compat view statements must be single statements".into(),
+            ));
+        }
+        tokens.pop();
+    }
+    let mut s = CompatTokens { tokens, pos: 0 };
+    let names = match kind {
+        CompatKind::Schema => {
+            if !(s.keyword("create") && s.keyword("schema")) {
+                return Err(shape());
+            }
+            if s.keyword("if") && !(s.keyword("not") && s.keyword("exists")) {
+                return Err(shape());
+            }
+            let schema = s.ident().ok_or_else(shape)?;
+            [schema.clone(), schema]
+        }
+        CompatKind::Drop => {
+            if !(s.keyword("drop") && s.keyword("view")) {
+                return Err(shape());
+            }
+            if s.keyword("if") && !s.keyword("exists") {
+                return Err(shape());
+            }
+            let names = s.qualified().ok_or_else(shape)?;
+            s.keyword("restrict");
+            names
+        }
+        CompatKind::Create => {
+            if !s.keyword("create") || (s.keyword("or") && !s.keyword("replace")) {
+                return Err(shape());
+            }
+            if !s.keyword("view") {
+                return Err(shape());
+            }
+            let names = s.qualified().ok_or_else(shape)?;
+            if !s.keyword("as") {
+                return Err(shape());
+            }
+            let query = matches!(
+                s.tokens.get(s.pos),
+                Some(PgToken::Word(w)) if matches!(w.as_str(), "select" | "with" | "values" | "table")
+            ) || s.tokens.get(s.pos) == Some(&PgToken::Punct('('));
+            if !query {
+                return Err(shape());
+            }
+            s.pos = s.tokens.len();
+            names
+        }
+    };
+    if !s.done() {
+        return Err(shape());
+    }
+    if names.iter().any(|name| name.len() > MAX_IDENTIFIER_BYTES) {
+        return Err(DestinationError::InvalidConfig(
+            "compat view identifier exceeds Postgres' 63-byte identifier limit".into(),
+        ));
+    }
+    let [schema, view] = names;
+    if schema != view_schema {
+        return Err(DestinationError::InvalidConfig(
+            "compat view statements must name only the compat view schema".into(),
+        ));
+    }
+    Ok(view)
+}
+
+/// `CompatViewsPlan` is public and carries caller-written SQL. Every statement is checked
+/// before any SQL runs: a second statement, an embedded schema element, another schema,
+/// or a name PostgreSQL would truncate to a different object is refused outright. So is
+/// a blank or comment-only entry. Only a zero-view cleanup plan may leave
+/// `schema_statement` empty, and `view_count` must count the `CREATE VIEW` statements.
+fn require_compat_view_statements(plan: &CompatViewsPlan) -> Result<()> {
+    let schema = if plan.schema_statement.is_empty() {
+        &[][..]
+    } else {
+        std::slice::from_ref(&plan.schema_statement)
+    };
+    let lists = [
+        (CompatKind::Schema, schema),
+        (CompatKind::Drop, plan.drop_statements.as_slice()),
+        (CompatKind::Create, plan.create_statements.as_slice()),
+    ];
+    for (kind, statements) in lists {
+        for sql in statements {
+            compat_statement_target(sql, kind, &plan.view_schema)?;
+        }
+    }
+    if plan.view_count != plan.create_statements.len() {
+        return Err(DestinationError::InvalidConfig(
+            "compat view_count must equal the number of CREATE VIEW statements".into(),
+        ));
+    }
+    if schema.is_empty() && !plan.create_statements.is_empty() {
+        return Err(DestinationError::InvalidConfig(
+            "compat view plans that create views must carry a CREATE SCHEMA statement".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The plan's `CREATE SCHEMA`, skipped when no view remains to live in it.
+fn compat_schema_ddl(plan: &CompatViewsPlan) -> impl Iterator<Item = &String> {
+    (plan.view_count > 0)
+        .then_some(&plan.schema_statement)
+        .into_iter()
+}
+
 fn apply_compat_views<'a>(
     transport: &mut dyn PostgresTransport,
     schema: &str,
@@ -1075,7 +1549,18 @@ impl PostgresDestination {
             .ok_or_else(|| DestinationError::TransportUnavailable("postgres".into()))?;
         let mut receipt =
             DestinationPublishReceipt::new("postgres", req, format!("pg-{}", req.publish_id));
-        let compat = req.compat_views_plan();
+        // A dedicated compatibility schema is reconciled even when no view remains, so
+        // views from an earlier plan cannot pin the tables this publish replaces.
+        let compat = req
+            .compat_views
+            .as_ref()
+            .filter(|plan| plan.view_count > 0 || plan.view_schema != schema);
+        if let Some(plan) = compat {
+            require_pg_identifier("compat view schema", &plan.view_schema)?;
+        }
+        if let Some(plan) = &req.compat_views {
+            require_compat_view_statements(plan)?;
+        }
         let run = |transport: &mut Box<dyn PostgresTransport>,
                    receipt: &mut DestinationPublishReceipt|
          -> Result<()> {
@@ -1106,7 +1591,9 @@ impl PostgresDestination {
                         transport.as_mut(),
                         &plan.view_schema,
                         plan.view_count,
-                        plan.statements(),
+                        compat_schema_ddl(plan)
+                            .chain(&plan.drop_statements)
+                            .chain(&plan.create_statements),
                     )?;
                 }
                 return Ok(());
@@ -1188,13 +1675,51 @@ impl PostgresDestination {
                     .insert(format!("{schema}.{}", p.table.name), digest);
             }
             // PostgreSQL keeps views bound to the renamed backup until they are dropped.
+            // Stale views go first, deepest first: a removed `inventory_quantity` that reads
+            // the kept `inventory_level` would otherwise make the plan's own drop fail.
             if let Some(plan) = compat {
-                apply_compat_views(
-                    transport.as_mut(),
-                    &plan.view_schema,
-                    0,
-                    &plan.drop_statements,
-                )?;
+                let replaced: Vec<String> = plans
+                    .iter()
+                    .filter(|p| {
+                        req.write_mode == WriteMode::Replace && existing.contains(&p.names.table)
+                    })
+                    .map(|p| p.names.table.clone())
+                    .collect();
+                let mut dropped_stale = BTreeSet::new();
+                if let Some(query) =
+                    plan_stale_compat_view_query(&plan.view_schema, &schema, &replaced)?
+                {
+                    let edges = transport
+                        .stale_compat_views(&query)
+                        .map_err(tx_err("find_stale_compat_views"))?;
+                    let drops: Vec<PostgresStatement> = stale_compat_view_drop_order(&edges)?
+                        .into_iter()
+                        .map(|view| {
+                            let sql = format!(
+                                "DROP VIEW IF EXISTS {}.{}",
+                                quote_ident(&plan.view_schema),
+                                quote_ident(&view)
+                            );
+                            dropped_stale.insert(view.clone());
+                            let op = PostgresOp::DropStaleCompatView {
+                                view_schema: plan.view_schema.clone(),
+                                view,
+                            };
+                            PostgresStatement::new(sql, op)
+                        })
+                        .collect();
+                    if !drops.is_empty() {
+                        transport
+                            .execute_batch(&drops)
+                            .map_err(tx_err("drop_stale_compat_views"))?;
+                    }
+                }
+                // A plain `DROP VIEW` of a view the sweep already dropped would fail.
+                let drops = plan.drop_statements.iter().filter(|sql| {
+                    compat_statement_target(sql, CompatKind::Drop, &plan.view_schema)
+                        .map_or(true, |view| !dropped_stale.contains(&view))
+                });
+                apply_compat_views(transport.as_mut(), &plan.view_schema, 0, drops)?;
             }
             for p in &plans {
                 let names: Vec<String> = p.columns.iter().map(|c| c.name.clone()).collect();
@@ -1208,8 +1733,7 @@ impl PostgresDestination {
                 transport.execute_batch(&swap).map_err(tx_err("swap"))?;
             }
             if let Some(plan) = compat {
-                let creates =
-                    std::iter::once(&plan.schema_statement).chain(&plan.create_statements);
+                let creates = compat_schema_ddl(plan).chain(&plan.create_statements);
                 apply_compat_views(
                     transport.as_mut(),
                     &plan.view_schema,
@@ -1341,6 +1865,7 @@ impl JournalLayout {
 struct MemoryDb {
     schemas: BTreeSet<String>,
     compat_views: Vec<PostgresStatement>,
+    stale_views: Vec<(String, Option<String>)>,
     tables: BTreeMap<(String, String), MemoryTable>,
     journal_layouts: BTreeMap<String, JournalLayout>,
     journal: BTreeMap<(String, String), JournalEntry>,
@@ -1428,6 +1953,15 @@ impl InMemoryPostgresTransport {
         self.lock().committed.schemas.clone()
     }
 
+    /// Seed stale compatibility views as `(view, stale view it reads)` rows, returned by
+    /// the next [`PostgresTransport::stale_compat_views`] query until each is dropped.
+    pub fn seed_stale_compat_views(&self, edges: &[(&str, Option<&str>)]) {
+        self.lock().committed.stale_views = edges
+            .iter()
+            .map(|(view, parent)| ((*view).to_owned(), parent.map(str::to_owned)))
+            .collect();
+    }
+
     /// Compatibility DDL in commit order, including schema creation.
     pub fn committed_compat_views(&self) -> Vec<PostgresStatement> {
         self.lock().committed.compat_views.clone()
@@ -1499,6 +2033,15 @@ fn apply(db: &mut MemoryDb, stmt: &PostgresStatement, created: &mut Vec<String>)
             if *count > 0 {
                 db.schemas.insert(schema.clone());
             }
+            db.compat_views.push(stmt.clone());
+            Ok(())
+        }
+        PostgresOp::FindStaleCompatViews { .. } => {
+            db.compat_views.push(stmt.clone());
+            Ok(())
+        }
+        PostgresOp::DropStaleCompatView { view, .. } => {
+            db.stale_views.retain(|(stale, _)| stale != view);
             db.compat_views.push(stmt.clone());
             Ok(())
         }
@@ -1756,11 +2299,314 @@ impl PostgresTransport for InMemoryPostgresTransport {
             .get(&(schema.to_string(), publish_id.to_string()))
             .cloned())
     }
+
+    fn stale_compat_views(
+        &mut self,
+        query: &PostgresStatement,
+    ) -> TResult<Vec<(String, Option<String>)>> {
+        let mut s = self.lock();
+        let db =
+            s.tx.as_mut()
+                .ok_or(TransportError::new(TransportErrorCode::InvalidResponse))?;
+        db.compat_views.push(query.clone());
+        Ok(db.stale_views.clone())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compat_view_statements_keep_every_name_within_63_bytes() {
+        // An empty `drop` or `create` leaves that list empty.
+        let plan = |schema: &str, view_schema: &str, drop: &str, create: &str| {
+            let list = |sql: &str| -> Vec<String> {
+                Some(sql)
+                    .filter(|s| !s.is_empty())
+                    .map(Into::into)
+                    .into_iter()
+                    .collect()
+            };
+            CompatViewsPlan {
+                view_schema: view_schema.into(),
+                schema_statement: schema.into(),
+                drop_statements: list(drop),
+                create_statements: list(create),
+                view_count: usize::from(!create.is_empty()),
+            }
+        };
+        let fits = "v".repeat(63);
+        let long = "v".repeat(64);
+        // Two-byte characters: 32 of them are 64 bytes even though only 32 characters.
+        let wide = "é".repeat(32);
+        let quoted_quote = format!("{}\"\"", "v".repeat(62));
+        for ok in [
+            plan(
+                "CREATE SCHEMA IF NOT EXISTS shop_fivetran",
+                "shop_fivetran",
+                "DROP VIEW IF EXISTS shop_fivetran.orders",
+                "CREATE VIEW shop_fivetran.orders AS SELECT 1",
+            ),
+            plan(
+                &format!(r#"create schema "{fits}";"#),
+                &fits,
+                &format!(r#"DROP VIEW "{fits}".{fits} RESTRICT ; -- done"#),
+                &format!(r#"CREATE OR REPLACE VIEW "{fits}"."{quoted_quote}" AS SELECT 1;"#),
+            ),
+            plan(
+                r#"CREATE SCHEMA "Shop""#,
+                "Shop",
+                r#"drop view "Shop"."Orders""#,
+                "CREATE VIEW \"Shop\".v AS SELECT ';', $x$;$x$, E'\\';', /* ; /* ; */ */ \"a;b\" -- ;\n FROM t",
+            ),
+        ] {
+            require_compat_view_statements(&ok).unwrap();
+        }
+        for name in [long.clone(), format!(r#""{long}""#), format!(r#""{wide}""#)] {
+            for bad in [
+                plan(&format!("CREATE SCHEMA {name}"), "s", "", ""),
+                plan(&format!("CREATE SCHEMA IF NOT EXISTS {name}"), "s", "", ""),
+                plan("", "s", &format!("DROP VIEW IF EXISTS s.{name}"), ""),
+                plan("", "s", "", &format!("CREATE VIEW s.{name} AS SELECT 1")),
+                plan(
+                    "",
+                    "s",
+                    "",
+                    &format!("CREATE OR REPLACE VIEW {name}.v AS SELECT 1"),
+                ),
+            ] {
+                let err = require_compat_view_statements(&bad).unwrap_err();
+                assert!(
+                    matches!(&err, DestinationError::InvalidConfig(m) if m.contains("63-byte")),
+                    "{name}: {err:?}"
+                );
+            }
+        }
+        for (schema, drop, create) in [
+            ("CREATE SCHEMA s; DROP TABLE t", "", ""),
+            ("CREATE SCHEMA s CREATE VIEW v AS SELECT 1", "", ""),
+            ("CREATE SCHEMA s GRANT SELECT ON TABLES TO public", "", ""),
+            ("CREATE SCHEMA s AUTHORIZATION bob", "", ""),
+            ("CREATE SCHEMA other", "", ""),
+            ("", "DROP VIEW s.a, s.b", ""),
+            ("", "DROP VIEW s.a CASCADE", ""),
+            ("", "DROP VIEW a", ""),
+            ("", "DROP VIEW other.a", ""),
+            ("", "DROP VIEW s.a; DROP TABLE t", ""),
+            ("", "DROP TABLE s.orders", ""),
+            ("", "CREATE VIEW s.v AS SELECT 1", ""),
+            ("", "", "DROP VIEW s.v"),
+            ("", "", "CREATE VIEW s.v AS SELECT 1; DROP TABLE t"),
+            ("", "", "CREATE VIEW s.v AS SELECT 1;;"),
+            (
+                "",
+                "",
+                "CREATE VIEW s.v AS SELECT $$;$$; GRANT ALL ON t TO public",
+            ),
+            ("", "", "CREATE TEMP VIEW s.v AS SELECT 1"),
+            ("", "", "CREATE VIEW s.v (n) AS SELECT 1"),
+            ("", "", "CREATE VIEW s.v AS"),
+            ("", "", "CREATE VIEW v AS SELECT 1"),
+            ("", "", "CREATE OR VIEW s.v AS SELECT 1"),
+            ("", "", "CREATE TABLE s.t (id int)"),
+            ("", "", r#"CREATE VIEW s.U&"d\0061t" AS SELECT 1"#),
+            ("", "", r#"CREATE VIEW s.v AS SELECT u&'\0061'"#),
+            ("", "", r#"CREATE VIEW "s"."unterminated AS SELECT 1"#),
+            (
+                "",
+                "",
+                r#"CREATE VIEW s.v AS SELECT 'a\'' ; DROP TABLE t; --'"#,
+            ),
+            ("", "", "CREATE VIEW s.v AS SELECT 1 /* unterminated"),
+            ("", "", "CREATE VIEW s.v AS SELECT $tag$ unterminated $x$"),
+            ("", "", "GRANT SELECT ON s.v TO public"),
+            ("CREATE SCHEMA s", "", "CREATE VIEW s.v AS 42"),
+            ("CREATE SCHEMA s", "", "CREATE VIEW s.v AS s.t"),
+            ("CREATE SCHEMA s", "", "CREATE VIEW s.v AS ;"),
+        ] {
+            let err = require_compat_view_statements(&plan(schema, "s", drop, create)).unwrap_err();
+            assert!(
+                matches!(&err, DestinationError::InvalidConfig(m) if m.contains("must")),
+                "{schema} {drop} {create}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compat_plans_refuse_blank_entries_and_non_query_bodies() {
+        let base = CompatViewsPlan {
+            view_schema: "s".into(),
+            schema_statement: "CREATE SCHEMA IF NOT EXISTS s".into(),
+            drop_statements: vec!["DROP VIEW IF EXISTS s.v".into()],
+            create_statements: vec!["CREATE VIEW s.v AS SELECT 1".into()],
+            view_count: 1,
+        };
+        require_compat_view_statements(&base).unwrap();
+        for body in [
+            "(SELECT 1)",
+            "WITH cte AS (SELECT 1) SELECT * FROM cte",
+            "VALUES (1)",
+            "TABLE s.t",
+            "select 1",
+        ] {
+            let ok = CompatViewsPlan {
+                create_statements: vec![format!("CREATE VIEW s.v AS {body}")],
+                ..base.clone()
+            };
+            require_compat_view_statements(&ok).unwrap();
+        }
+        // A zero-view cleanup plan may omit the schema statement.
+        require_compat_view_statements(&CompatViewsPlan {
+            schema_statement: String::new(),
+            create_statements: vec![],
+            view_count: 0,
+            ..base.clone()
+        })
+        .unwrap();
+        let mut bad = Vec::new();
+        for blank in ["", "   ", "\t\n", "-- comment", "/* c */", "\u{a0}"] {
+            bad.push(CompatViewsPlan {
+                create_statements: vec![blank.into()],
+                ..base.clone()
+            });
+            bad.push(CompatViewsPlan {
+                drop_statements: vec![blank.into()],
+                ..base.clone()
+            });
+            if !blank.is_empty() {
+                bad.push(CompatViewsPlan {
+                    schema_statement: blank.into(),
+                    ..base.clone()
+                });
+            }
+        }
+        bad.push(CompatViewsPlan {
+            schema_statement: String::new(),
+            ..base.clone()
+        });
+        bad.push(CompatViewsPlan {
+            view_count: 2,
+            ..base.clone()
+        });
+        bad.push(CompatViewsPlan {
+            view_count: 0,
+            ..base.clone()
+        });
+        for plan in bad {
+            let err = require_compat_view_statements(&plan).unwrap_err();
+            assert!(
+                matches!(&err, DestinationError::InvalidConfig(m) if m.contains("must")),
+                "{plan:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lexer_uses_scan_l_whitespace_and_identifier_bytes() {
+        // U+00A0 is two identifier bytes to PostgreSQL, never whitespace.
+        let nbsp = format!("\u{a0}{}", "v".repeat(62));
+        assert_eq!(nbsp.len(), 64);
+        assert_eq!(
+            lex_pg(&format!("a{nbsp}")).unwrap(),
+            [PgToken::Word(format!("a{nbsp}"))]
+        );
+        assert_eq!(
+            lex_pg("a \t\n\r\x0B\x0Cb").unwrap(),
+            [PgToken::Word("a".into()), PgToken::Word("b".into())]
+        );
+        assert_eq!(
+            lex_pg("\u{2003}x").unwrap(),
+            [PgToken::Word("\u{2003}x".into())]
+        );
+        let v62 = "v".repeat(62);
+        for (schema, view_schema, drop, create) in [
+            (
+                format!("CREATE SCHEMA {nbsp}"),
+                v62.clone(),
+                String::new(),
+                String::new(),
+            ),
+            (
+                String::new(),
+                "s".into(),
+                format!("DROP VIEW s.{nbsp}"),
+                String::new(),
+            ),
+            (
+                "CREATE SCHEMA s".into(),
+                "s".into(),
+                String::new(),
+                format!("CREATE VIEW s.{nbsp} AS SELECT 1"),
+            ),
+            (
+                String::new(),
+                v62.clone(),
+                format!("DROP VIEW {nbsp}.v"),
+                String::new(),
+            ),
+        ] {
+            let plan = CompatViewsPlan {
+                view_schema,
+                schema_statement: schema,
+                view_count: usize::from(!create.is_empty()),
+                drop_statements: Some(drop).filter(|s| !s.is_empty()).into_iter().collect(),
+                create_statements: Some(create).filter(|s| !s.is_empty()).into_iter().collect(),
+            };
+            let err = require_compat_view_statements(&plan).unwrap_err();
+            assert!(
+                matches!(&err, DestinationError::InvalidConfig(m) if m.contains("63-byte")),
+                "{plan:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lexer_hides_no_semicolon_inside_quotes_comments_or_dollar_tags() {
+        let semicolons = |sql: &str| {
+            lex_pg(sql)
+                .unwrap()
+                .iter()
+                .filter(|t| **t == PgToken::Punct(';'))
+                .count()
+        };
+        assert_eq!(semicolons("SELECT 'it''s;' , \"a\"\";\""), 0);
+        assert_eq!(semicolons("SELECT E'\\'; x' , $a$ $b$;$b$ ; $a$"), 0);
+        assert_eq!(semicolons("SELECT /* a /* ; */ ; */ 1 -- ;\n"), 0);
+        assert_eq!(semicolons("SELECT $1, a$b; SELECT 2"), 1);
+        assert_eq!(
+            lex_pg(r#"SELECT Foo, "Foo""#).unwrap()[1..],
+            [
+                PgToken::Word("foo".into()),
+                PgToken::Punct(','),
+                PgToken::Quoted("Foo".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn stale_views_drop_after_every_view_that_reads_them() {
+        let edge = |v: &str, p: Option<&str>| (v.to_owned(), p.map(str::to_owned));
+        // base <- left, right <- top (a diamond), plus an unrelated leaf and a self row.
+        let edges = [
+            edge("base", None),
+            edge("left", Some("base")),
+            edge("right", Some("base")),
+            edge("top", Some("left")),
+            edge("top", Some("right")),
+            edge("top", Some("right")),
+            edge("alone", None),
+            edge("alone", Some("alone")),
+            edge("left", Some("not_stale")),
+        ];
+        assert_eq!(
+            stale_compat_view_drop_order(&edges).unwrap(),
+            ["alone", "top", "left", "right", "base"]
+        );
+        let cycle = [edge("a", Some("b")), edge("b", Some("a"))];
+        assert!(stale_compat_view_drop_order(&cycle).is_err());
+        assert!(stale_compat_view_drop_order(&[]).unwrap().is_empty());
+    }
 
     #[test]
     fn dsn_validation_and_secrets() {

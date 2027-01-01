@@ -274,74 +274,24 @@ fn build_compat_views_plan(
             .clone()
             .unwrap_or_else(|| format!("{}_fivetran", connector.provider)),
     };
-    compile_plan_sql(&connector.provider, options)
-}
-
-// Only ERD packs expose a public warehouse SQL renderer today.
-fn compile_plan_sql(
-    provider: &str,
-    options: CompatViewOptions,
-) -> Result<Option<CompatViewsPlan>, CliError> {
-    if !archway_data_rest::list_erd_packs().contains(&provider) {
+    // Warehouse views are published only for ERD pack providers. PostgreSQL drops
+    // the old views before the table swap and creates the new ones after it.
+    if !archway_data_rest::list_erd_packs().contains(&connector.provider.as_str()) {
         return Ok(None);
     }
-    let pack = archway_data_rest::erd_blueprint(provider)
-        .and_then(|blueprint| archway_data_rest::generate_with_view_options(&blueprint, options))
+    let rendered = archway_data_rest::render_source_compat_view_statements(&spec, &options)
         .map_err(|_| CliError::failure("cannot compile warehouse compatibility views"))?;
-    split_view_ddl(pack.compat_view_options.view_schema, &pack.compat_views_sql).map(Some)
-}
-
-// The renderer emits a leading attribution, then terminated DDL. Doubled quote
-// characters close and reopen the same quote without exposing a delimiter.
-fn split_view_ddl(view_schema: String, sql: &str) -> Result<CompatViewsPlan, CliError> {
-    let invalid = || CliError::failure("unexpected compatibility view SQL");
-    let sql = sql.trim_start();
-    let sql = if sql.starts_with("--") {
-        sql.split_once('\n').ok_or_else(invalid)?.1
-    } else {
-        sql
-    };
-    let mut quote = None;
-    let mut start = 0;
-    let mut schema_statement = None;
-    let mut drop_statements = Vec::new();
-    let mut create_statements = Vec::new();
-    for (i, ch) in sql.char_indices() {
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            }
-        } else if matches!(ch, '\'' | '"' | '`') {
-            quote = Some(ch);
-        } else if ch == ';' {
-            let stmt = sql[start..i].trim();
-            start = i + 1;
-            if schema_statement.is_none() {
-                if !stmt.starts_with("CREATE SCHEMA IF NOT EXISTS ") {
-                    return Err(invalid());
-                }
-                schema_statement = Some(stmt.into());
-                continue;
-            }
-            if stmt.starts_with("CREATE VIEW ") || stmt.starts_with("CREATE OR REPLACE VIEW ") {
-                create_statements.push(stmt.into());
-            } else if stmt.starts_with("DROP VIEW IF EXISTS ") {
-                drop_statements.push(stmt.into());
-            } else {
-                return Err(invalid());
-            }
-        }
-    }
-    if !sql[start..].trim().is_empty() {
-        return Err(invalid());
-    }
-    Ok(CompatViewsPlan {
-        view_schema,
-        schema_statement: schema_statement.ok_or_else(invalid)?,
-        view_count: create_statements.len(),
+    let (drop_statements, create_statements) = rendered
+        .view_statements
+        .into_iter()
+        .partition(|statement| statement.starts_with("DROP VIEW "));
+    Ok(Some(CompatViewsPlan {
+        view_schema: rendered.view_schema,
+        schema_statement: rendered.schema_ddl,
         drop_statements,
         create_statements,
-    })
+        view_count: rendered.view_count,
+    }))
 }
 
 fn run_publish(
@@ -900,26 +850,6 @@ mod tests {
             CATALOG_TOKEN,
         ] {
             assert!(!text.contains(secret), "secret leaked: {text}");
-        }
-    }
-
-    #[test]
-    fn view_ddl_keeps_quoted_delimiters_and_rejects_unexpected_sql() {
-        let schema = "CREATE SCHEMA IF NOT EXISTS views";
-        let view = "CREATE VIEW views.items AS SELECT 'a'';b' AS \"a;b\", `x;y` FROM src.items";
-        let plan =
-            super::split_view_ddl("views".into(), &format!("-- heading\n{schema};\n{view};"))
-                .unwrap();
-        assert_eq!(plan.schema_statement, schema);
-        assert!(plan.drop_statements.is_empty());
-        assert_eq!(plan.create_statements, [view]);
-        assert_eq!(plan.view_count, 1);
-        for bad in [
-            "DROP TABLE items;",
-            "CREATE VIEW x AS SELECT 'broken;",
-            "CREATE VIEW x AS SELECT 1",
-        ] {
-            assert!(super::split_view_ddl("views".into(), &format!("{schema};{bad}")).is_err());
         }
     }
 

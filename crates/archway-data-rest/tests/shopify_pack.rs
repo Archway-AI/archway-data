@@ -170,6 +170,32 @@ fn shopify_graphql_queries_stay_within_900_points() {
 }
 
 #[test]
+fn shopify_replaces_removable_children_by_parent() {
+    let pack = generate_erd_pack("shopify").unwrap();
+    let replaced: Vec<_> = pack
+        .spec
+        .streams
+        .iter()
+        .filter(|s| s.replace_by_parent)
+        .map(|s| {
+            let fk = s.parent_stream.as_ref().unwrap().inject_field.as_deref();
+            (s.name.as_str(), fk.unwrap())
+        })
+        .collect();
+    assert_eq!(
+        replaced,
+        [
+            ("order_line_items", "order_id"),
+            ("order_shipping_lines", "order_id"),
+            ("product_variants", "product_id"),
+            ("inventory_levels", "inventory_item_id"),
+        ]
+    );
+    let bulk = generate_erd_pack("shopify_bulk").unwrap();
+    assert!(bulk.spec.streams.iter().all(|s| !s.replace_by_parent));
+}
+
+#[test]
 fn shopify_child_connections_replay_past_a_full_page() {
     let mut pack = generate_erd_pack("shopify").unwrap();
     let connections = [
