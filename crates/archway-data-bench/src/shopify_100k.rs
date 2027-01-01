@@ -188,7 +188,7 @@ const NOTES: &[&str] = &[
 /// Values in units of 1/100 (cents). Every generated amount is a whole number of cents;
 /// the DuckDB and Parquet columns are `DECIMAL(18,4)`.
 #[derive(Debug, Default, Clone, Copy)]
-struct Cents {
+pub(super) struct Cents {
     gross: i128,
     discounts: i128,
     line_discounts: i128,
@@ -289,15 +289,15 @@ pub(crate) fn rfc3339(epoch_seconds: i64) -> String {
 
 const EPOCH_2026: i64 = 1_767_225_600;
 
-struct Order {
-    record: Value,
-    lines: Vec<Value>,
-    refund: Option<Value>,
+pub(super) struct Order {
+    pub record: Value,
+    pub lines: Vec<Value>,
+    pub refund: Option<Value>,
 }
 
 /// One deterministic Shopify order with its line items and optional refund. Adds every
 /// amount to `cents`.
-fn order(i: u64, cents: &mut Cents) -> Order {
+pub(super) fn order(i: u64, cents: &mut Cents) -> Order {
     let id = 5_000_000_000 + i;
     let created = EPOCH_2026 + ((i * 7919) % 31_536_000) as i64;
     let updated = created + 3600 * (1 + (i % 48) as i64);
@@ -739,7 +739,7 @@ fn parity(
     checks
 }
 
-fn totals(cents: &Cents) -> MoneyTotals {
+pub(super) fn totals(cents: &Cents) -> MoneyTotals {
     MoneyTotals {
         gross_sales: decimal4(cents.gross),
         discounts: decimal4(cents.discounts),
@@ -763,16 +763,16 @@ struct RssProbe {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-fn linux_vmhwm() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+pub(super) fn linux_vmhwm(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kb * 1024)
 }
 
-fn ps_rss() -> Option<u64> {
+pub(super) fn ps_rss(pid: u32) -> Option<u64> {
     let out = std::process::Command::new("/bin/ps")
-        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .args(["-o", "rss=", "-p", &pid.to_string()])
         .env_clear()
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -800,7 +800,7 @@ impl RssProbe {
             let (stop, peak) = (Arc::clone(&stop), Arc::clone(&peak));
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    if let Some(rss) = ps_rss() {
+                    if let Some(rss) = ps_rss(std::process::id()) {
                         peak.fetch_max(rss, Ordering::Relaxed);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -816,10 +816,10 @@ impl RssProbe {
             let _ = t.join();
         }
         if cfg!(target_os = "linux") {
-            return linux_vmhwm();
+            return linux_vmhwm(std::process::id());
         }
         if cfg!(target_os = "macos") {
-            if let Some(rss) = ps_rss() {
+            if let Some(rss) = ps_rss(std::process::id()) {
                 self.peak.fetch_max(rss, Ordering::Relaxed);
             }
             return Some(self.peak.load(Ordering::Relaxed)).filter(|n| *n > 0);

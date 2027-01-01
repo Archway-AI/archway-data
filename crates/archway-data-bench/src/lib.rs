@@ -13,6 +13,7 @@ mod markdown;
 pub use markdown::{markdown, shopify_markdown};
 pub mod parity;
 pub mod shopify_100k;
+mod shopify_e2e;
 pub mod stats;
 pub mod store;
 pub mod worker;
@@ -221,7 +222,7 @@ pub fn run_with(config: Config, faults: &Faults) -> Result<Report, String> {
     })
 }
 
-const USAGE: &str = "usage: archway-data-bench [--json | --markdown] [--quick] [--shopify-100k [--orders <N>] [--runs <N>]]";
+const USAGE: &str = "usage: archway-data-bench [--json | --markdown] [--quick] [--shopify-e2e | --shopify-100k [--orders <N>] [--runs <N>]]";
 
 fn parse_count(value: Option<String>, flag: &str, max: usize) -> Result<usize, String> {
     value
@@ -251,6 +252,7 @@ pub fn cli_main(
     let mut format = Format::Text;
     let mut quick = false;
     let mut shopify = false;
+    let mut e2e = false;
     let mut orders = None;
     let mut runs = None;
     let mut args = args.into_iter();
@@ -264,6 +266,7 @@ pub fn cli_main(
             }
             "--quick" => quick = true,
             "--shopify-100k" => shopify = true,
+            "--shopify-e2e" => e2e = true,
             "--orders" | "--runs" => {
                 let parsed = if arg == "--orders" {
                     parse_count(args.next(), "--orders", shopify_100k::MAX_ORDERS)
@@ -286,11 +289,30 @@ pub fn cli_main(
             }
         }
     }
+    if e2e && shopify {
+        let _ = writeln!(diag, "choose one Shopify benchmark. {USAGE}");
+        return 2;
+    }
     if !shopify && (orders.is_some() || runs.is_some()) {
         let _ = writeln!(diag, "--orders and --runs require --shopify-100k; {USAGE}");
         return 2;
     }
-    let rendered = if shopify {
+    let rendered = if e2e {
+        shopify_e2e::run(quick).and_then(|report| {
+            let text = match format {
+                Format::Json => format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&report).map_err(fixtures::err)?
+                ),
+                Format::Text | Format::Markdown => report.summary(),
+            };
+            Ok((
+                text,
+                if report.parity_ok { 0 } else { 3 },
+                report.parity_failures,
+            ))
+        })
+    } else if shopify {
         let mut config = if quick {
             shopify_100k::ShopifyConfig::quick()
         } else {
