@@ -1,50 +1,48 @@
 # Archway Data
 
-Archway Data syncs Shopify orders, payments, and ad spend into DuckDB. One Apache-2.0 Rust binary runs the native connectors, compares sales with exact decimal arithmetic, and publishes tables to warehouses and object storage.
+Archway Data loads Shopify orders, payments, and ad spend into DuckDB. One Apache-2.0 Rust binary runs 26 native REST and GraphQL packs without Python. It reconciles sales with exact decimal arithmetic and publishes tables to warehouses and object storage.
 
 ## Run the offline demo
-
-Start the demo from the directory where you want to keep the sample.
 
 ```sh
 archway-data demo --serve
 ```
 
-Open [the dashboard](http://127.0.0.1:4120). The demo uses 30 days of synthetic data and loopback APIs. It runs the real sync, DuckDB writes, Parquet Lake export, and reconciliation without credentials, internet access, or Python. Five release runs on an eight-core Linux host took 2.145 to 2.425 seconds. [Demo measurements](https://github.com/Archway-AI/archway-data/pull/18)
+Open [the dashboard](http://127.0.0.1:4120). Five connectors load 557 rows from 30 days of synthetic data and write 55 Parquet files. All four reconciliation checks pass. The demo uses loopback APIs and needs no credentials or internet access.
 
-With Docker, run this from the repository root and open the same URL. Allow time for the first image build. Compose keeps the sample in a temporary filesystem.
+![Archway Data offline demo output](docs/assets/demo-terminal.svg)
+
+The sample store sold $1,844.00 in merchandise. Subtract $43.00 in discounts and $162.00 in returns to get $1,639.00 in net sales. The JSON report lists shipping and tax refunds separately. [Shopify refund accounting](docs/shopify-guide.md#reconcile-shopify-net-sales)
+
+Omit `--serve` to print the JSON report and exit. The demo keeps its files in `./archway-demo`. Run it again with a fresh `--dir` or use `--force` to reset the previous sample.
+
+To run the demo in Docker, use the following command from the repository root. Compose keeps the sample in a temporary filesystem.
 
 ```sh
 docker compose -f docker-compose.quickstart.yml up
 ```
 
-Omit `--serve` to print one JSON result to stdout and exit. The CLI keeps the sample in `./archway-demo`. To repeat the demo, choose a fresh directory with `--dir`, or use `--force` to reset the previous sample. The demo prints this summary to stderr.
+## Reproduce the Shopify benchmark
 
-```text
-Northwind Goods   30 days   24 orders   USD
-Gross sales       1844.00
-Discounts           43.00
-Refunds            162.00
-Net sales         1639.00
-Ad spend           350.31
-ROAS                 3.86
-MER                  4.68
-5 connectors synced, 4 parity checks passed, doctor ok
+The [100,000-order benchmark](docs/benchmarks.md#shopify-scale-load-benchmark) generated 315,000 rows, loaded them into DuckDB, and wrote 15.1 MiB of ZSTD Parquet. The median time across three runs on an Apple M6 Mac mini was 1,639.2 ms, or 192,166 rows/s. The timed work excludes HTTP requests and reconciliation.
+
+After each run, the benchmark compared the generator totals with DuckDB and the Parquet files. All three matched to the cent on gross sales of $38,625,519.29 and net sales of $36,739,226.59.
+
+```sh
+cargo run --release --locked -p archway-data-bench -- --shopify-100k --markdown
 ```
-
-All $162.00 in refunds in this sample are merchandise returns. Net sales subtract discounts and merchandise returns from gross sales. The JSON result reports shipping and tax refunds separately. [Shopify refund accounting](docs/shopify-guide.md#reconcile-shopify-net-sales)
-
-Meta spent $191.25 and Google spent $159.06. Attributed ad revenue of $1,350.75 divided by combined spend gives blended return on ad spend (ROAS). Net sales divided by the same spend gives the marketing efficiency ratio (MER).
-
-**Overview** reports five healthy connectors. **Connectors & Schema Drift** lists their Parquet targets and drift counts. **Publish Receipts** shows five successful exports, and **Doctor Preflight** reports 14 checks OK. The sync loaded 557 rows and wrote 55 Parquet files. Three exact-decimal money checks and one row count check passed.
 
 ## Connect a Shopify store
 
 Start with read-only provider credentials and an installed binary.
 
-- **Homebrew.** When the tap carries v0.3.0, use `brew install archway-ai/tap/archway-data`. The release workflow also builds a standalone Homebrew formula.
+- **Homebrew.** When the tap carries v0.4.0, use `brew install archway-ai/tap/archway-data`. The release workflow also builds a standalone Homebrew formula.
 - **macOS or Linux.** Choose the Apple Silicon, Linux x86_64, or Linux arm64 archive. Verify the archive against `SHA256SUMS.txt` before extraction. [GitHub releases](https://github.com/Archway-AI/archway-data/releases)
 - **Docker or Cargo.** Use Compose above for the demo. To install the CLI from this checkout, run `cargo install --locked --path crates/archway-data-cli`. [Installation instructions](docs/quickstart.md)
+
+For browser setup, run `archway-data setup --dir shop`. Open the loopback URL the CLI prints. Choose a bundle or individual packs, then enter credentials and test access.
+
+For terminal setup, start with the Growth bundle.
 
 ```sh
 archway-data init --dir shop --bundle shopify-growth
@@ -53,7 +51,9 @@ umask 077
 cp .env.example .env
 ```
 
-The bundle writes a manifest and five source directories for `shopify`, `klaviyo`, `meta_ads`, `google_ads`, and `stripe`. Each has a `source.rest.json` and a `compat_views.sql`. Fill in the scoped credentials and tenant IDs in your local `.env`. Use shell quoting for values, then export them in the shell that will run the CLI.
+`shopify-growth` includes `shopify`, `klaviyo`, `meta_ads`, `google_ads`, and `stripe`. Use `--bundle shopify-subs` to add Recharge. Use `--bundle shopify-plus` for all six and the five preview packs, 11 connectors in total.
+
+Fill in the scoped credentials and tenant IDs in your local `.env`. Quote values for your shell and keep the file out of Git.
 
 ```sh
 set -a
@@ -76,7 +76,7 @@ Read the synced orders in `work/duckdb/shopify_raw.duckdb`. New Shopify bundles 
 | Monthly active rows (MAR) | Usage plans meter distinct active rows per connection and table each month. | No Core license fee per row. You operate the deployment. | No license fee per row. You pay for the host, storage, and operations. |
 | Upstream `dbt_shopify` | The Fivetran Shopify schema is the package's source contract. | Check the emitted schema and map source fields for the package. | Run the package with `dbt-duckdb` against `shopify_fivetran` views. |
 | Exact-decimal reconciliation | Define business checks in the destination or dbt project. | Define business checks against the loaded tables. | Configure paired SQL queries, money tolerance, and a reconciliation receipt. |
-| Running without Python | The managed connector needs no local interpreter. | The runtime depends on the connector image. | All 21 REST packs, SQL snapshots, and PostgreSQL CDC run in Rust. |
+| Running without Python | The managed connector needs no local interpreter. | The runtime depends on the connector image. | All 26 REST and GraphQL packs, SQL snapshots, and PostgreSQL CDC run in Rust. |
 | Network access and SSRF | The SaaS runtime connects over the network path you authorize. | Set connector egress rules in your cluster. | The REST resolver filters nonpublic addresses at connection time. Local monitoring binds to loopback. |
 
 Pick Fivetran when a fully managed service or a supported enterprise connector matters more than running the pipeline yourself. Pick Airbyte when its catalog covers a source you need and you already operate its infrastructure. Archway Data fits teams whose sources match the packs below and who want local SQL access to every load. [Fivetran pricing](https://fivetran.com/docs/core-concepts/usage-based-pricing) · [Fivetran deployment](https://fivetran.com/docs/core-concepts/deployment-models) · [Airbyte Core pricing](https://airbyte.com/pricing) · [Airbyte installation](https://github.com/airbytehq/abctl)
@@ -100,28 +100,44 @@ The [benchmark report](docs/benchmarks.md) gives the host, workloads, sample cou
 
 ## Built-in connectors
 
-All 21 REST and GraphQL packs run without Python. The [connector certification matrix](docs/connectors.md#connector-certification-matrix) lists the checks for each pack.
+All **26 native packs** run without Python. The [certification matrix](docs/connectors.md#connector-certification-matrix) lists the checks for each pack. Run `archway-data generate-source --list` to see the installed catalog.
 
-- **Upstream dbt in hosted CI (3).** [CI](.github/workflows/ci.yml) builds unmodified `fivetran/shopify` 1.12.0 (103 models, 104 tests), `fivetran/stripe` 1.12.0 (63 models, 48 tests), and `fivetran/klaviyo` 1.6.0 (18 models, 20 tests) against demo data.
-- **Offline typed packs (13).** Tests replay fixtures twice and query the DuckDB compatibility views for `meta_ads`, `google_ads`, `recharge`, and 10 other packs including `ga4`.
-- **Offline raw packs (5).** Tests load fixtures twice and check the merged rows for `hubspot`, `github`, `linear`, `tiktok_ads`, and `posthog`.
+| Verification | Packs | Coverage |
+| --- | ---: | --- |
+| [Upstream dbt in hosted CI](.github/workflows/ci.yml) | 3 | `fivetran/shopify` 1.12.0 (103 models, 104 tests), `fivetran/stripe` 1.12.0 (63 models, 48 tests), and `fivetran/klaviyo` 1.6.0 (18 models, 20 tests) on demo data |
+| Offline typed | 13 | Fixture replays and DuckDB view queries for `meta_ads`, `google_ads`, `recharge`, `ga4`, `shopify_bulk`, `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `jira`, `asana`, and `notion` |
+| Offline raw | 5 | Repeated loads and merge checks for `hubspot`, `github`, `linear`, `tiktok_ads`, and `posthog` |
+| Shopify Plus preview | 5 | Synthetic fixtures and view checks for `gorgias`, `shipbob`, `loop_returns`, `google_search_console`, and `postscript` |
 
-Use [`connect --live-probe`](docs/connectors.md#verify-access) to verify each merchant's credentials against the provider API.
+The previews read the full configured range on every sync. Live merchant verification is pending. Use [`connect --live-probe`](docs/connectors.md#verify-access) with read-only credentials to check your account. Meta Ads probes the ad account with GET. Its insights job uses POST, so `--require-readonly` still exits with code 2.
 
-Stream counts describe requests the pack makes. Table counts include child tables produced by those requests.
+To draft a pack from a local OpenAPI 3.0 or 3.1 document, run the command below. Check the generated keys, pagination, and skipped endpoints before connecting.
 
-| Source family | Pack names and coverage |
-| --- | --- |
-| Commerce | `shopify` (18 tables), `shopify_bulk` (historical orders and lines), `stripe` (15 tables), `recharge` (9 tables) |
-| Marketing and measurement | `klaviyo` (7 streams), `meta_ads` (6 streams), `google_ads` (9 tables), `ga4` (4 reports) |
-| Sales, support, and marketing | `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `hubspot`, `tiktok_ads`, `posthog` |
-| Development and project management | `jira`, `asana`, `notion`, `github`, `linear` |
+```sh
+archway-data generate-source --from-openapi api.yaml --output-dir sources/acme --verify
+```
 
 Native SQL sources support PostgreSQL, MySQL, and MariaDB snapshots. PostgreSQL also supports logical change data capture (CDC) with `pgoutput`. For a source outside the native catalog, `dlt_source` runs your Python adapter in an optional warm worker pool. [Connector reference](docs/connectors.md) · [SQL and CDC](docs/sql-sources.md)
 
+## Keep syncs complete
+
+By default, a truncated REST sync fails closed. It exits with code 1, preserves the cursor and last successful sync time, and skips transforms and publishing. Rows already committed can remain in DuckDB.
+
+For incremental root streams, [chunked backfill](docs/connectors.md#backfill-a-native-rest-source) loads one UTC date window at a time. It splits a window when a limit cuts off the response. If a single day still exceeds the limit, the chunk fails. Raise the limit and resume the backfill.
+
+- Use `replace_by_parent` to reconcile a complete child collection atomically. An empty collection clears that parent's children. Parents outside the refresh keep their rows.
+- To [keep row history](docs/fivetran-erd-packs.md#keep-row-history), finish backfill first. Set `write_disposition` to `scd2` on a keyed v2 stream. A change to projected values starts a new version. An identical replay keeps the current version.
+
 ## Migrate from Fivetran or Airbyte
 
-Choose the command for your inventory. Use an empty output directory.
+Start with a read-only assessment. It lists matching packs, unsupported sources, and recommended probes and backfills. The [savings estimator](docs/benchmarks.md#estimate-savings-for-your-own-store) uses monthly active rows and configurable rates. Use your own rates to compare costs.
+
+```sh
+archway-data migrate --assess --from fivetran --input sources.yml --format text
+archway-data estimate-savings --manifest store-manifest.json --format table
+```
+
+To create a project, choose the command for your inventory. Use an empty output directory.
 
 ```sh
 archway-data migrate --from fivetran --input sources.yml --output-dir ./project
@@ -133,9 +149,23 @@ archway-data migrate --from airbyte --input connections.json --output-dir ./proj
 
 The importer maps source types to templates and writes disabled connectors. Supply fresh credentials, review the generated specs, and enable the sources you want. Historical data and replication checkpoints stay in the original system.
 
+## Connect an MCP client
+
+Run `archway-data mcp install --client claude --manifest store-manifest.json` to preview the Claude Code configuration. Add `--desktop` for Claude Desktop. Use `--client cursor` or `--client codex` for Cursor or Codex. Add `--write` to back up the existing configuration and save the change.
+
+Release archives include [`skills/archway-data/SKILL.md`](skills/archway-data/SKILL.md). It covers schema discovery, read-only queries, and reconciliation. Homebrew installs `SKILL.md` under `share/archway-data`.
+
+## Receive Shopify webhooks
+
+Set `SHOPIFY_WEBHOOK_SECRET` in the receiver's environment. Run `archway-data webhook-serve --manifest store-manifest.json` behind a TLS proxy. The receiver checks the Shopify HMAC and queues deliveries on disk. Use a persistent volume with the [deployment templates](deploy/README.md).
+
+For GDPR erasure, `customers/redact` deletes the local customer row and clears identifying fields in related records. Handle downstream copies and backups separately. Route `customers/data_request` and `shop/redact` to separate handlers. See [customer redaction](deploy/README.md#customer-redaction) for the exact fields and storage limits.
+
 ## Destinations
 
 Sync writes to local DuckDB. Publish tables to PostgreSQL, BigQuery, ClickHouse, Snowflake, Apache Iceberg, Parquet Lake, or the Archway Parquet snapshot catalog. Use `publish_targets` after sync or `archway-data publish` for one connector. Remote writes through the standalone command require `--live`. [Destination interoperability matrix](docs/destinations.md#destination-interoperability-matrix)
+
+For a raw REST pack with compatibility views enabled, use `publish --live --apply-compat-views` to install the views in PostgreSQL, BigQuery, or Snowflake. The default publish exports base tables only.
 
 The `ducklake` manifest kind writes Archway's versioned Parquet snapshot catalog (`archway-parquet-snapshot/1`). Its SQLite and PostgreSQL catalogs use `ducklake_snapshots`, `ducklake_tables`, `ducklake_data_files`, and `ducklake_schema_columns`. They do not implement the upstream DuckLake SQL schema (`ducklake_metadata`, `ducklake_snapshot`, `ducklake_data_file`). Standard DuckLake attachment is unsupported. It requires the upstream schema and verification with an independent reader.
 
@@ -153,7 +183,9 @@ Run `archway-data --help` for the command list and `archway-data <command> --hel
 
 | Commands | Purpose |
 | --- | --- |
-| `demo`, `init`, `migrate` | Run the offline store, create a project, or import a connector inventory. |
+| `demo`, `setup`, `init` | Run the offline store or create a project in the browser or terminal. |
+| `migrate`, `estimate-savings` | Assess or import a connector inventory and estimate monthly costs. |
+| `webhook-serve` | Verify Shopify deliveries and merge queued events into DuckDB. |
 | `generate-source`, `new-source`, `test-connector` | List or export native packs, scaffold a source, or replay REST fixtures twice. |
 | `new-destination`, `publish` | Scaffold a destination contract or publish a connector's DuckDB tables. |
 | `validate`, `doctor`, `connect` | Validate a manifest, check the host offline, or probe source credentials. |

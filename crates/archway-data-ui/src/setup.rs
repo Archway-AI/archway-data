@@ -143,7 +143,7 @@ async fn headers(response: Response) -> Response {
         header::CONTENT_SECURITY_POLICY,
         header::HeaderValue::from_static(concat!(
             "default-src 'self'; style-src 'unsafe-inline'; ",
-            "script-src 'sha256-12LaglTlcgPIoIlQcuodnexgTdfbg9/bjoK2S4yajy4='; ",
+            "script-src 'sha256-73XZWEw/bv7jOfuskxEtHiryRlZINHaoDMT73XmDraQ='; ",
             "frame-ancestors 'none'; base-uri 'none'; form-action 'none'; connect-src 'self'",
         )),
     );

@@ -633,6 +633,9 @@ pub(super) fn build(name: &str, base_url: &str) -> Result<(GeneratedPack, Router
     for (key, var) in std::mem::take(&mut spec.vars) {
         let token = format!("{{{{var.{key}}}}}");
         let sample = var.example.ok_or("missing demo variable example")?;
+        if let Some(probe) = &mut spec.probe {
+            probe.path = probe.path.replace(&token, &sample);
+        }
         for stream in &mut spec.streams {
             stream.path = stream.path.replace(&token, &sample);
             if let Some(job) = &mut stream.async_job {
@@ -641,18 +644,16 @@ pub(super) fn build(name: &str, base_url: &str) -> Result<(GeneratedPack, Router
         }
     }
     spec.validate().map_err(|e| e.to_string())?;
-    let routes = match name {
-        "shopify" => Router::new()
-            .route(&spec.streams[0].path, post(shopify))
-            .route(
-                "/admin/oauth/access_scopes.json",
-                page(pack.fixtures["probe.json"].clone()),
-            ),
+    let mut routes = match name {
+        "shopify" => Router::new().route(&spec.streams[0].path, post(shopify)),
         "stripe" => stripe(),
         "klaviyo" => klaviyo(&pack),
         "meta_ads" => meta_ads(&pack)?,
         "google_ads" => google_ads(&pack)?,
         _ => return Err("unknown demo pack".into()),
     };
+    if let Some(probe) = &pack.spec.probe {
+        routes = routes.route(&probe.path, page(pack.fixtures["probe.json"].clone()));
+    }
     Ok((pack, routes))
 }

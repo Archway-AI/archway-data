@@ -11,7 +11,7 @@ use axum::{
     http::{HeaderMap, Method, Uri},
     routing::get,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 type Params = BTreeMap<String, String>;
 type Fixtures = Arc<BTreeMap<String, Value>>;
@@ -137,6 +137,56 @@ async fn klaviyo_reads_all_campaigns_and_resumes_each_cursor_with_lookback() {
     assert_eq!(matches, 1);
 }
 
+fn meta_env() -> Params {
+    Params::from([
+        ("META_ADS_ACCOUNT_ID".into(), " 42 ".into()),
+        ("META_ADS_ACCESS_TOKEN".into(), "offline-placeholder".into()),
+    ])
+}
+
+#[tokio::test]
+async fn meta_ads_probe_reads_only_the_configured_account() {
+    let mut pack = generate_erd_pack("meta_ads").unwrap();
+    assert_eq!(
+        pack.fixtures["probe.json"],
+        json!({"id":"act_1234567890","name":"Demo account","account_status":1,"currency":"USD"})
+    );
+    let app = Router::new()
+        .route(
+            "/v27.0/act_42",
+            get(|Query(query): Query<Params>| async move {
+                assert_eq!(
+                    query,
+                    Params::from([("fields".into(), "id,name,account_status,currency".into())])
+                );
+                Json(json!({"id":"act_42","name":"Demo account","account_status":1,"currency":"USD"}))
+            }),
+        )
+        .route("/v27.0/act_43", get(|| async { Json(json!({"id":"act_42"})) }))
+        .route("/v27.0/act_44", get(|| async { Json(json!({"error":{"code":100}})) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    pack.spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let options = ExecutionOptions {
+        allow_loopback_http: true,
+        ..Default::default()
+    };
+    let mut env = meta_env();
+    let report = RestSourceExecutor::probe(&pack.spec, &env, options)
+        .await
+        .unwrap();
+    assert_eq!(report.requests_made, 1);
+    assert_eq!(report.records_found, 1);
+    for account in ["43", "44"] {
+        env.insert("META_ADS_ACCOUNT_ID".into(), account.into());
+        assert!(matches!(
+            RestSourceExecutor::probe(&pack.spec, &env, options).await,
+            Err(archway_data_rest::RestError::Response(_))
+        ));
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn meta_ads_requests_the_selected_account_and_preserves_purchase_roas() {
     let app = Router::new().fallback(
@@ -177,11 +227,7 @@ async fn meta_ads_requests_the_selected_account_and_preserves_purchase_roas() {
     );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("marketing.duckdb");
-    let env = Params::from([
-        ("META_ADS_ACCOUNT_ID".into(), " 42 ".into()),
-        ("META_ADS_ACCESS_TOKEN".into(), "offline-placeholder".into()),
-    ]);
-    sync_pack("meta_ads", app, env, &path, 1).await;
+    sync_pack("meta_ads", app, meta_env(), &path, 1).await;
     let db = duckdb::Connection::open(path).unwrap();
     let (purchases, roas): (i64, f64) = db
         .query_row(

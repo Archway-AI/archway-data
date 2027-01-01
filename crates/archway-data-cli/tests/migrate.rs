@@ -886,20 +886,15 @@ fn async_probe_history_and_cutover_guidance_follow_each_pack() {
     let report = assess("export", &json!({"data": {"items": items}}).to_string());
     let c = |i: usize| report["connectors"][i].clone();
 
-    // meta_ads' async insights job has no explicit probe, so a live probe would be refused.
-    let meta = c(0)["live_probe_recommendation"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(meta.contains("async_job_probe_unsafe"), "{meta}");
-    assert!(!meta.starts_with("connect --live-probe (without"), "{meta}");
-    assert!(!meta.contains("--require-readonly"), "{meta}");
-    // shopify_bulk has an explicit probe (a GraphQL POST), so the plain probe stays recommended.
-    let bulk = c(1)["live_probe_recommendation"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(bulk.starts_with("connect --live-probe (without"), "{bulk}");
+    for connector in [c(0), c(1)] {
+        let advice = connector["live_probe_recommendation"].as_str().unwrap();
+        assert!(
+            advice.starts_with("connect --live-probe (without --require-readonly"),
+            "{advice}"
+        );
+        assert!(advice.contains("read-only scopes"), "{advice}");
+        assert!(!advice.contains("async_job_probe_unsafe"), "{advice}");
+    }
 
     // shopify_bulk has no incremental root: no backfill, so no "backfill first" advice.
     assert!(c(1)["recommended_backfill"].is_null());

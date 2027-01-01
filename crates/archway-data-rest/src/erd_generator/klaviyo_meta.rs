@@ -578,6 +578,12 @@ pub(super) fn meta_ads() -> ErdBlueprint {
             ),
         ],
     )
+    .probe(
+        AD_ACCOUNT,
+        &[("fields", crate::http::META_ACCOUNT_FIELDS)],
+        "",
+        json!({"id":"act_1234567890","name":"Demo account","account_status":1,"currency":"USD"}),
+    )
     .var("ad_account_id", SourceVarSpec {
         env: "META_ADS_ACCOUNT_ID".into(),
         required: true,
