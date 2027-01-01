@@ -4,7 +4,26 @@ Use `shopify` for recurring syncs. It reads the Shopify Admin GraphQL API at `/a
 
 ## Authorize the Shopify app
 
-Set `SHOPIFY_SHOP_DOMAIN` to your store's `myshopify.com` hostname. For the full pack, grant `read_orders`, `read_customers`, `read_products`, `read_inventory`, and `read_locations`. Request approval for `read_all_orders` alongside `read_orders` if you need orders older than 60 days. The abandoned checkout stream also requires permission to manage abandoned checkouts. [Shopify access scopes](https://shopify.dev/docs/api/usage/access-scopes)
+Set `SHOPIFY_SHOP_DOMAIN` to the store's `myshopify.com` hostname. Run
+`archway-data connect --manifest shop/store-manifest.json --live-probe` before the first sync.
+The probe requests `GET /admin/oauth/access_scopes.json` and compares the granted handles with the configured streams.
+If `missing_shopify_scopes` appears, inspect `probe.granted_scopes` and `probe.missing_scopes`.
+Update the app grants and retry the probe.
+
+| Streams | Required read scope |
+| --- | --- |
+| Orders, lines, shipping, transactions, refunds, and their children | `read_orders` |
+| Bulk orders or order history older than 60 days | `read_all_orders` in addition to `read_orders` |
+| Customers | `read_customers` |
+| Products, variants, collections | `read_products` |
+| Inventory items and levels | `read_inventory` |
+| Locations | `read_locations` |
+| Abandoned checkouts | `read_checkouts` and permission to manage abandoned checkouts |
+
+The initial orders cursor defaults to 1970. Request approval for `read_all_orders` before loading this history.
+If you need only recent orders, set the orders stream's `incremental.initial_value` to a recent UTC timestamp and check any configured backfill start date.
+See [Shopify access scopes](https://shopify.dev/docs/api/usage/access-scopes).
+A successful probe checks access. It cannot establish how many orders exist.
 
 For an app and store in the same Shopify organization, use the OAuth2 client credentials grant. The connector posts `grant_type=client_credentials` with `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET` to `/admin/oauth/access_token` on the shop domain. It sends the resulting token in `X-Shopify-Access-Token`. [Shopify client credentials grant](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens/client-credentials-grant)
 
@@ -27,70 +46,75 @@ The pack omits `abandonedCheckoutUrl`. This URL lets a buyer resume checkout. Sh
 
 ## Keep order queries within the cost budget
 
-The pack fetches ten orders per page and filters on `updated_at` with a ten-minute lookback. Fetching every order, line, and refund in the same query would multiply the cost of nested selections. The pack tests each generated query against a 900-point budget. The highest estimate in the pack verification was 860, below Shopify's 1,000-point ceiling. Shopify assigns the actual cost. [Query cost test](../crates/archway-data-rest/tests/shopify_pack.rs) and [Shopify pack verification](https://github.com/Archway-AI/archway-data/pull/17)
+The pack fetches ten orders per page and filters on `updated_at` with a ten-minute lookback. Fetching every order, line, and refund in the same query would multiply the cost of nested selections. The pack tests each generated query against a 900-point budget. Shopify assigns the actual cost. [Query cost test](../crates/archway-data-rest/tests/shopify_pack.rs) and [Shopify pack verification](https://github.com/Archway-AI/archway-data/pull/17)
 
-The pack pages through order lines and shipping lines independently, 50 at a time per order. It requests refunds separately for each order. Each refund has separate cursors for returned items, adjustments, and refunded shipping lines, with 100 rows per page.
+The pack pages through order lines and shipping lines independently, 50 at a time per order. It requests refunds separately for each order. Each refund has separate cursors for returned items, adjustments, and refunded shipping lines, with 100 rows per page. After the last page, each refreshed refund replaces its three child collections. An empty collection clears old rows. Other refunds retain their children.
 
 Each child stream can visit 10,000 distinct parents and fetch 10,000 pages per sync. A store with many lines per order can hit the page limit first. When a child reports truncation, the executor restores the saved cursor of its ancestors. The next sync can revisit those orders. A repeat run with the same oversized window can hit the same limit.
 
 ## Backfill more than 10,000 orders
 
-Shopify defaults to ungrouped bulk results in this API version. The pack expects each line after its parent and before the next order. If the stream includes interleaved orders and lines, the loader stops with `unknown NDJSON parent`. The bulk pack requests `groupObjects: true` to keep each order and its lines together. Keep the incremental start time at the beginning of the history you still need if a bulk run fails. [Shopify bulk grouping](https://shopify.dev/changelog/posts/bulk-operations-group-objects-default-changed-to-false) and [streaming loader](../crates/archway-data-rest/src/job/ndjson.rs)
+1. Run `archway-data init --dir history --pack shopify_bulk`. Export the three client credential variables. Record the UTC start time.
+2. Run `archway-data connect --manifest history/store-manifest.json --live-probe`. Confirm both order scopes.
+3. Run `archway-data sync --manifest history/store-manifest.json`. The pack submits `bulkOperationRunQuery` and polls `node(id: $id)`. Check the receipt for truncation or errors before using the export.
+4. Set the incremental project's orders cursor to the recorded start time or earlier. Sync `shopify` to pick up changes during the export.
+5. Combine the two databases in your reporting model. Prefer the incremental version of each overlapping order and its refreshed children. Merge orders by `id`, order children by `(order_id, id)`, and refund children by `(refund_id, id)`.
 
-1. Run `archway-data init --dir history --pack shopify_bulk`. Export the three Shopify client credential variables described above. Record the UTC time before starting the export.
-2. Run `archway-data sync --manifest history/store-manifest.json`. The pack submits `bulkOperationRunQuery` and polls `node(id: $id)` with the returned operation ID. After Shopify reports `COMPLETED`, the loader streams the NDJSON download. It matches each line's `__parentId` to its open order before it writes the order and its lines. Read the receipt and confirm the export completed without truncation.
-3. Once the export completes, open a fresh incremental project. Set the `orders` stream's `incremental.initial_value` in `shop/sources/shopify/source.rest.json` to the UTC start time of the export or earlier. Run `archway-data sync --manifest shop/store-manifest.json --connector shopify`. The overlap picks up order updates during the export.
-4. Combine `src_shopify_bulk` history and `src_shopify` updates in your reporting model. Merge orders on `id` and lines on `(order_id, id)`. Prefer the incremental row on overlap. The packs use separate files and cursors. Bulk history covers orders and their lines only. Plan a separate historical load if your reports also need older refunds or other order children.
+The [NDJSON reader](../crates/archway-data-rest/src/job/ndjson.rs) spools the bounded download to a temporary file. It resolves `__parentId` after reading all records. Children may arrive first or interleave across orders. Ambiguous parents, missing parents, and cycles fail the job.
 
-## Reconcile Shopify net sales
+Before applying a root limit, the reader checks all nonblank records against `objectCount` and all roots against `rootObjectCount` when present. A mismatch fails with `bulk object count mismatch`. A null download URL requires an explicit zero `objectCount` and no conflicting root count. These counts verify delivery of the export. They cannot detect orders the app lacks permission to read.
 
-Shopify's `subtotalPriceSet.shopMoney.amount` maps to `src_shopify.orders.subtotal_price`. It already deducts discounts.
+The bulk database contains typed `orders`, `order_line_items`, `order_shipping_lines`, `transactions`, `refunds`, `order_line_refunds`, `order_adjustments`, and `refund_shipping_lines` tables under `src_shopify_bulk`. Inline transactions and refunds belong to the order record. Shopify [restricts connections inside lists](https://community.shopify.dev/t/can-i-perform-bulk-operation-query-to-refund-line-items/27907). The job therefore pages through the three refund collections with the authenticated [refund query](https://shopify.dev/docs/api/admin-graphql/2026-10/queries/refund). Allow at least one extra request per refund. Those requests are separate from the download counts. The bulk sync installs the order and order line compatibility views. Use the generated `compat_views.sql` for all bulk views.
 
-```text
-Gross sales - Discounts = Subtotal
-Subtotal - Merchandise returns = Net sales
+## Report sales by event date
+
+Set the dbt variable `store_timezone` to the store's IANA timezone, for example
+`dbt build --vars '{"store_timezone":"America/New_York"}'`. The default is UTC.
+Use the same variable when compiling the native DAG. The [commerce example](../examples/dbt_commerce_smoke/README.md)
+uses shop money and excludes test orders and their refunds.
+
+* `fct_shopify_financial_events` records a sale on the order's processing date and a return on the refund's processing date. Each uses its own creation timestamp if the processing timestamp is missing.
+* `mart_shopify_orders` shows the lifetime balance per order. It reflects the latest order lines after an edit. The source does not preserve a separate history of edit timestamps.
+* `fct_daily_commerce` groups events by date and currency. The example's ad spend and other marketing metrics are USD only.
+
+A USD 100 sale on January 31 and a USD 40 return on February 2 produce January net sales of USD 100 and February net sales of USD -40. The order's lifetime balance is USD 60. Group monthly results by currency.
+
+```sql
+SELECT event_month, currency, sum(net_sales) AS net_sales, sum(total_sales) AS total_sales
+FROM fct_daily_commerce
+GROUP BY event_month, currency
+ORDER BY event_month, currency;
 ```
 
-Separate shipping and tax refunds from returned merchandise. For a store with tax-inclusive prices, put both sides of the comparison on the same tax basis. [Shopify order subtotal](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/Order#field-Order.fields.subtotalPriceSet)
+Gross merchandise sales exclude gift cards. The model subtracts allocated discounts and merchandise returns. For tax-inclusive prices it removes embedded tax once. Shipping refunds and tax refunds affect total sales separately. A refund without a breakdown affects the refund total only.
 
-Northwind Goods has $1,844.00 in gross sales and $43.00 in discounts. The demo subtracts $162.00 in merchandise returns from the $1,801.00 subtotal. It checks the resulting $1,639.00 against the sum of `current_subtotal_price` for USD orders.
+Shopify exposes [OrderAdjustment.reason](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/OrderAdjustment). The raw table preserves this nullable value. The compatibility view derives `kind` from exact codes. The model keeps discrepancies and unknown adjustments separate from merchandise. It uses the dedicated shipping refund lines and accepts explicit `shipping_refund`, `tax_refund`, `restocking_fee`, and `return_fee` codes in imported data. A retained fee has a negative signed refund amount. Check the signs on imports before combining them with Shopify data.
 
-The demo writes its query to `archway-demo/sources/shopify/sales.sql`. Run it against `archway-demo/work/duckdb/shopify_raw.duckdb` to inspect the amounts as decimals. The query selects USD orders and follows their IDs to lines and refunds. It sums refund lines and adjustments separately so multiple adjustments cannot duplicate a returned line.
+## Check extraction and reconcile sales
 
-| Demo KPI | Calculation |
-| --- | --- |
-| `refunds`, `total_refunded` | Sum of `refunds.total_refunded` across all refund types. |
-| `merchandise_returns` | Sum of `order_line_refunds.subtotal` plus signed adjustments for merchandise. A restocking fee reduces the return. |
-| `shipping_refunds` | Refunded shipping line subtotals plus shipping adjustments, excluding tax. |
-| `tax_refunds` | Refunded item and shipping tax plus adjustment tax. The demo negates `tax_amount` for `REFUND_DISCREPANCY` credits. For a tax reason, use `amount` when `tax_amount` is zero or null. |
-| `net_sales` | Gross line sales minus discounts minus merchandise returns. A discounted return uses the refunded line subtotal as recorded. |
+A new Shopify project includes three checks. Each receipt lists the category and the source of the reference. The two `internal_consistency` checks compare line totals and the remaining order subtotal on Shopify's original subtotal basis. The net check includes signed fee adjustments from the refund snapshot. A snapshot with more than 100 adjustments triggers an error. Use the paginated adjustment table to investigate it.
 
-The demo classifies `order_adjustments.reason` by looking for `tax` first, then `shipping`, ignoring case. It treats other adjustments as merchandise. A credit recorded only in the refund total has no line or adjustment to classify. It increases both `refunds` and `total_refunded` but leaves the three components unchanged.
+The `extraction_completeness` check requires every order to have lines. Matching local counts cannot detect an order missing from both tables. To supply an independent reference, run this read-only [ordersCount query](https://shopify.dev/docs/api/admin-graphql/2026-10/queries/ordersCount) against the same store and snapshot. For a partial sync, apply the same time window and filters as the extract.
 
-Check the reasons and signs in your store before reusing this rule. Compare one shop currency at a time and match dates and test order filters on both sides.
-
-New Shopify bundles include [three per-order checks](fivetran-erd-packs.md#shopify-setup-and-accounting). The following example shows a separate aggregate check for USD orders on the same tax basis as the demo. The check compares gross line sales with the sum of the order subtotals and discounts.
-
-```json
-{
-  "enabled": true,
-  "reference_kind": "duckdb",
-  "checks": [{
-    "name": "shopify_gross_sales",
-    "connector": "shopify",
-    "kind": "money_parity",
-    "duckdb_sql": "SELECT sum(l.price * l.quantity) FROM src_shopify.order_line_items l JOIN src_shopify.orders o ON o.id = l.order_id WHERE o.currency = 'USD'",
-    "reference_sql": "SELECT sum(subtotal_price + total_discounts) FROM src_shopify.orders WHERE currency = 'USD'",
-    "tolerance": 0
-  }]
+```graphql
+query OrderCoverage {
+  ordersCount(query: "status:any", limit: null) { count precision }
 }
 ```
 
-Run `archway-data reconcile --manifest shop/store-manifest.json`. The engine compares the two decimal results using exact arithmetic. A tolerance of `0` requires equality. The [demo checks](../crates/archway-data-cli/src/demo.rs) use `0.01` for money and check order counts separately.
+Use only an exact count. Refresh it for each run. Enter the count in setup or supply it for a single command, replacing `24` with your result.
+
+```sh
+SHOPIFY_ORDERS_COUNT=24 archway-data reconcile --manifest shop/store-manifest.json
+```
+
+The generated manifest declares `"reference_env": ["SHOPIFY_ORDERS_COUNT"]`. The count supplements the local check. If only one of two expected orders arrived, the status is `mismatch`. Without an independent count, zero orders and zero lines produce `unverified_empty` and an overall `unverified` status. Both outcomes exit nonzero. A successful local check on a nonempty store still has `reference: local`. For `independent_parity` on money, configure a separate DuckDB reference database or BigQuery and compare the same periods and currencies.
+
+The demo writes its USD query to `archway-demo/sources/shopify/sales.sql`. Run it against `archway-demo/work/duckdb/shopify_raw.duckdb`. Northwind Goods has $1,844.00 in gross sales, $43.00 in discounts, and $162.00 in merchandise returns. Net sales are $1,639.00.
 
 ## Choose the transform engine
 
-`archway-data transform` runs compiled dbt `table` and `view` models directly in DuckDB. The [commerce comparison](../examples/dbt_commerce_smoke/check_parity.py) covers `stg_shopify_orders`, `stg_shopify_order_lines`, `stg_shopify_refunds`, and `mart_shopify_orders`. For each model, `EXCEPT ALL` returned zero rows in both directions between dbt and Rust.
+`archway-data transform` runs compiled dbt `table` and `view` models directly in DuckDB. The [commerce comparison](../examples/dbt_commerce_smoke/check_parity.py) covers `stg_shopify_orders`, `stg_shopify_order_lines`, `stg_shopify_refunds`, `fct_shopify_financial_events`, and `mart_shopify_orders`. For each model, `EXCEPT ALL` returned zero rows in both directions between dbt and Rust.
 
 The native engine does not run incremental materializations. The upstream `dbt_shopify` package includes two incremental models, `shopify__orders` and `shopify__order_lines`. Run the full package with `dbt-duckdb` directly against `shopify_fivetran`.
 
@@ -143,7 +167,7 @@ archway-data init --dir commerce --pack shopify --pack klaviyo --pack meta_ads \
 | `stripe` | Trace charges, refunds, payouts, and fees to payment activity. |
 | `recharge` | Use API version `2021-11` for subscriptions, recurring charges, and orders. |
 
-To reproduce the two blended metrics, run `archway-data demo` and start a fresh DuckDB session from the `archway-demo` directory. The three demo databases cover the same 30 days in USD. This query uses the independent net sales reference from reconciliation. It sums Meta spend before expanding purchase actions so multiple actions never multiply an ad's spend.
+To reproduce the two blended metrics, run `archway-data demo` and start a fresh DuckDB session from the `archway-demo` directory. The three demo databases cover the same 30 days in USD. This query uses the demo's current order subtotals. It sums Meta spend before expanding purchase actions so multiple actions never multiply an ad's spend.
 
 ```sql
 ATTACH 'work/duckdb/shopify_raw.duckdb' AS shop (READ_ONLY);

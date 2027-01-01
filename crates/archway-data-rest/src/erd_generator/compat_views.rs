@@ -306,6 +306,15 @@ fn render(
             } else {
                 continue;
             };
+            // Bulk sync installs its original order and line projections. The exported
+            // audit script also projects every financial child from the raw tables.
+            if shopify
+                && !incremental_shopify
+                && audit.is_none()
+                && !matches!(view, "order" | "order_line")
+            {
+                continue;
+            }
             identifier(table.name)?;
             identifier(view)?;
             options.fits(table.name)?;
@@ -355,11 +364,35 @@ fn render(
             }
             let mut query = format!("SELECT {select}\n  FROM {source}");
             if shopify && view == "order_adjustment" {
+                let reason = dialect.quote("reason");
+                let kind = dialect.quote("kind");
+                let order = dialect.quote("order_id");
                 let refund = options.qualified(&options.view_schema, Some("refund"));
+                // The Admin API exposes a nullable discrepancy reason. Keep the raw
+                // reason and map only known codes to the legacy adjustment kinds.
+                let codes = [
+                    ("REFUND_DISCREPANCY", "refund_discrepancy"),
+                    ("PENDING_REFUND_DISCREPANCY", "refund_discrepancy"),
+                    ("FULL_RETURN_BALANCING_ADJUSTMENT", "refund_discrepancy"),
+                    ("SHIPPING_REFUND", "shipping_refund"),
+                    ("RESTOCK", "restocking_fee"),
+                    ("RESTOCKING_FEE", "restocking_fee"),
+                    ("RETURN_FEE", "return_fee"),
+                    ("TAX_REFUND", "tax_refund"),
+                ];
+                let kinds = codes
+                    .map(|(code, label)| {
+                        format!("SELECT '{code}' AS {reason}, '{label}' AS {kind}")
+                    })
+                    .join(" UNION ALL ");
+                let parent = if table.child {
+                    String::new()
+                } else {
+                    format!(", r.{order}")
+                };
                 query = format!(
-                    "SELECT a.*, r.{}, 'refund_discrepancy' AS {} FROM ({query}) a JOIN {refund} r ON r.{} = a.{}",
-                    dialect.quote("order_id"),
-                    dialect.quote("kind"),
+                    "SELECT a.*{parent}, k.{kind} FROM ({query}) a JOIN {refund} r ON r.{} = a.{} \
+                     LEFT JOIN ({kinds}) k ON k.{reason} = upper(replace(a.{reason}, ' ', '_'))",
                     dialect.quote("id"),
                     dialect.quote("refund_id"),
                 );

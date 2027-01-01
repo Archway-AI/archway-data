@@ -7,8 +7,8 @@ where m.net_sales is null
    or m.shipping_refunds is null
    or m.tax_refunds is null
    or m.merchandise_returns is null
-   or m.net_sales is distinct from m.subtotal_price - m.merchandise_returns
-   or m.net_sales is distinct from o.current_subtotal_price
+   or m.net_sales is distinct from m.subtotal_price - m.merchandise_returns - m.return_fees
+   or (not coalesce(o.taxes_included, false) and m.net_sales + m.gift_card_sales - m.gift_card_returns is distinct from o.current_subtotal_price)
    or m.gross_sales - m.discounts is distinct from m.subtotal_price
 
 union all

@@ -2,6 +2,7 @@
 use std::{
     collections::HashMap,
     io::{Read, Write},
+    os::unix::fs::MetadataExt,
     path::Path,
     process::{Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
@@ -33,6 +34,9 @@ use crate::{
 pub type ReferenceRows = Vec<Vec<Value>>;
 pub type ReferenceEnv = HashMap<String, String>;
 
+/// An optional exact ordersCount from the same shop, filters and snapshot as the load.
+pub const SHOPIFY_ORDERS_COUNT: &str = "SHOPIFY_ORDERS_COUNT";
+
 /// The reference runner receives only declared variables and prevalidated SQL.
 pub trait ReferenceRunner {
     fn run(&self, sql: &str, env: &ReferenceEnv) -> Result<ReferenceRows, EngineError>;
@@ -63,12 +67,23 @@ pub struct ReconcileCheckResult {
     pub connector: String,
     pub name: String,
     pub kind: ReconcileCheckKind,
+    pub category: ReconcileCategory,
+    pub reference: ReconcileReference,
     pub status: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconcileCategory {
+    ExtractionCompleteness,
+    InternalConsistency,
+    IndependentParity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Severity {
     Ok,
+    UnverifiedEmpty,
     Mismatch,
     Error,
 }
@@ -76,8 +91,16 @@ impl Severity {
     fn label(self) -> &'static str {
         match self {
             Self::Ok => "ok",
+            Self::UnverifiedEmpty => "unverified",
             Self::Mismatch => "mismatch",
             Self::Error => "error",
+        }
+    }
+
+    fn check_label(self) -> &'static str {
+        match self {
+            Self::UnverifiedEmpty => "unverified_empty",
+            _ => self.label(),
         }
     }
 }
@@ -369,14 +392,53 @@ fn matches(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconcileReference {
+    Local,
+    ProviderCount,
+    #[serde(rename = "duckdb")]
+    DuckDb,
+    #[serde(rename = "bigquery")]
+    BigQuery,
+    Runner,
+}
+
+struct Check<'a> {
+    spec: &'a ReconcileCheckSpec,
+    category: ReconcileCategory,
+    reference: ReconcileReference,
+}
+
+// SQL equality can also compare a scalar count. Keep zero-valued money
+// deltas and other legitimate zero results distinct from empty coverage.
+fn projects_count(query: &sqlparser::ast::Query) -> bool {
+    use sqlparser::ast::{Expr, SelectItem};
+    let Some(select) = query.body.as_select() else {
+        return false;
+    };
+    let [item] = select.projection.as_slice() else {
+        return false;
+    };
+    let mut expr = match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+        _ => return false,
+    };
+    while let Expr::Cast { expr: inner, .. } | Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    matches!(expr, Expr::Function(f) if f.name.0.last().is_some_and(|id| id.value.eq_ignore_ascii_case("count")))
+}
+
 fn run_check(
     manifest: &StoreManifest,
-    check: &ReconcileCheckSpec,
+    planned: &Check<'_>,
     scoped: &ReferenceEnv,
     runner: Option<&dyn ReferenceRunner>,
-) -> Result<bool, EngineError> {
-    let spec = &manifest.reconcile;
-    let bigquery = spec.reference_kind.as_deref() == Some("bigquery");
+) -> Result<Severity, EngineError> {
+    use ReconcileReference::*;
+    let check = planned.spec;
+    let bigquery = manifest.reconcile.reference_kind.as_deref() == Some("bigquery");
     let sql = check.reference_sql.as_ref().unwrap_or(&check.duckdb_sql);
     // DuckDB prepares and executes intermediate statements in a batch. Give it
     // only the single query reconstructed from the verified AST.
@@ -394,18 +456,53 @@ fn run_check(
         .ok_or(EngineError::InvalidInput)?;
     let path = connector_db_path(manifest, connector)?;
     let local = duckdb_rows(&path, &local_query.to_string())?;
-    let reference = if let Some(runner) = runner {
-        runner.run(sql, scoped)?
-    } else if bigquery {
-        bigquery_rows(manifest, sql, scoped)?
-    } else if let Some(key) = spec.reference_env.first() {
-        duckdb_rows(Path::new(&scoped[key]), &reference_query.to_string())?
-    } else if check.reference_sql.is_some() {
-        duckdb_rows(&path, &reference_query.to_string())?
-    } else {
-        return Err(EngineError::InvalidInput);
+    let (reference, independent) = match planned.reference {
+        Runner => (
+            runner.ok_or(EngineError::InvalidInput)?.run(sql, scoped)?,
+            true,
+        ),
+        BigQuery => (bigquery_rows(manifest, sql, scoped)?, true),
+        DuckDb => {
+            let other = Path::new(&scoped[&manifest.reconcile.reference_env[0]]);
+            let rows = duckdb_rows(other, &reference_query.to_string())?;
+            let raw = path.metadata()?;
+            let reference = other.metadata()?;
+            let independent = (raw.dev(), raw.ino()) != (reference.dev(), reference.ino());
+            (rows, independent)
+        }
+        ProviderCount | Local => {
+            // A provider count supplements, never replaces, the local line check.
+            let confirmed = planned.reference == ProviderCount;
+            if confirmed {
+                let expected = scoped[SHOPIFY_ORDERS_COUNT]
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| EngineError::InvalidInput)?;
+                if !compare(&scalar(&local)?, &expected.to_string(), "0", true)? {
+                    return Ok(Severity::Mismatch);
+                }
+            }
+            if check.reference_sql.is_none() {
+                return if confirmed {
+                    Ok(Severity::Ok)
+                } else {
+                    Err(EngineError::InvalidInput)
+                };
+            }
+            (duckdb_rows(&path, &reference_query.to_string())?, confirmed)
+        }
     };
-    matches(check, &local, &reference, bigquery && runner.is_none())
+    if !matches(check, &local, &reference, planned.reference == BigQuery)? {
+        return Ok(Severity::Mismatch);
+    }
+    let coverage = check.kind == ReconcileCheckKind::RowCountParity
+        || (local.len() == 1 && projects_count(&local_query));
+    if !independent
+        && (local.is_empty() || (coverage && compare(&scalar(&local)?, "0", "0", true)?))
+    {
+        return Ok(Severity::UnverifiedEmpty);
+    }
+    Ok(Severity::Ok)
 }
 
 fn receipt_secrets(manifest: &StoreManifest, env: &ReferenceEnv) -> Vec<String> {
@@ -462,23 +559,11 @@ impl ReconcileOptions {
     }
 }
 
-fn severity(result: Result<bool, EngineError>) -> Severity {
-    match result {
-        Ok(true) => Severity::Ok,
-        Ok(false) => Severity::Mismatch,
-        Err(_) => Severity::Error,
-    }
-}
-
 /// Evaluate `eval` for every check on at most `max_parallel` scoped threads, returning
 /// severities indexed exactly like `checks`.
-fn evaluate_parallel<F>(
-    checks: &[ReconcileCheckSpec],
-    max_parallel: usize,
-    eval: F,
-) -> Vec<Severity>
+fn evaluate_parallel<F>(checks: &[Check<'_>], max_parallel: usize, eval: F) -> Vec<Severity>
 where
-    F: Fn(&ReconcileCheckSpec) -> Severity + Sync,
+    F: Fn(&Check<'_>) -> Severity + Sync,
 {
     let workers = max_parallel
         .clamp(1, MAX_RECONCILE_PARALLELISM)
@@ -528,7 +613,9 @@ pub fn run_reconcile(
         Some(runner) => reconcile(manifest, env, ledger, true, |checks, scoped| {
             checks
                 .iter()
-                .map(|check| severity(run_check(manifest, check, scoped, Some(runner))))
+                .map(|check| {
+                    run_check(manifest, check, scoped, Some(runner)).unwrap_or(Severity::Error)
+                })
                 .collect()
         }),
         None => {
@@ -569,7 +656,7 @@ pub fn run_reconcile_with_options(
         |checks, scoped| {
             evaluate_parallel(checks, max_parallel, |check| {
                 let runner = reference_runner.map(|r| r as &dyn ReferenceRunner);
-                severity(run_check(manifest, check, scoped, runner))
+                run_check(manifest, check, scoped, runner).unwrap_or(Severity::Error)
             })
         },
     )
@@ -580,7 +667,7 @@ fn reconcile(
     env: &ReferenceEnv,
     ledger: Option<&SyncLedger>,
     has_runner: bool,
-    evaluate: impl FnOnce(&[ReconcileCheckSpec], &ReferenceEnv) -> Vec<Severity>,
+    evaluate: impl FnOnce(&[Check<'_>], &ReferenceEnv) -> Vec<Severity>,
 ) -> Result<ReconcileReceipt, EngineError> {
     let spec = &manifest.reconcile;
     let mut receipt = ReconcileReceipt {
@@ -600,14 +687,16 @@ fn reconcile(
         receipt.reason = Some("invalid_reconcile_config");
         return Ok(receipt);
     }
+    let provider_count = spec.reference_kind.as_deref() == Some("duckdb")
+        && spec.reference_env == [SHOPIFY_ORDERS_COUNT];
     let mut scoped = ReferenceEnv::new();
     for name in &spec.reference_env {
         validate_env_var_name(name)?;
-        let value = env
-            .get(name)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or(EngineError::MissingReferenceEnv)?;
-        scoped.insert(name.clone(), value.clone());
+        if let Some(value) = env.get(name).filter(|s| !s.trim().is_empty()) {
+            scoped.insert(name.clone(), value.clone());
+        } else if !provider_count {
+            return Err(EngineError::MissingReferenceEnv);
+        }
     }
     if spec.reference_kind.as_deref() == Some("bigquery")
         && !has_runner
@@ -615,30 +704,67 @@ fn reconcile(
     {
         return Err(EngineError::MissingReferenceEnv);
     }
-    // Checks have no side effects, so refusing a disabled destination before running any
-    // of them yields the same error the sequential loop produced.
+    // Keep the manifest's closed key set. A single declared SHOPIFY_ORDERS_COUNT
+    // in reference_env selects the optional count source for Shopify coverage.
+    let mut checks = Vec::with_capacity(spec.checks.len());
     for check in &spec.checks {
-        if let Some(c) = manifest.connector(&check.connector) {
+        use ReconcileReference::*;
+        let connector = manifest.connector(&check.connector);
+        if let Some(c) = connector {
             ensure_destination_enabled(&c.destination)?;
         }
+        let count = check.kind == ReconcileCheckKind::RowCountParity;
+        let reference = if has_runner {
+            Runner
+        } else if spec.reference_kind.as_deref() == Some("bigquery") {
+            BigQuery
+        } else if provider_count {
+            if count
+                && scoped.contains_key(SHOPIFY_ORDERS_COUNT)
+                && connector
+                    .is_some_and(|c| matches!(c.provider.as_str(), "shopify" | "shopify_bulk"))
+            {
+                ProviderCount
+            } else {
+                Local
+            }
+        } else if !spec.reference_env.is_empty() {
+            DuckDb
+        } else {
+            Local
+        };
+        let category = if count {
+            ReconcileCategory::ExtractionCompleteness
+        } else if reference == Local {
+            ReconcileCategory::InternalConsistency
+        } else {
+            ReconcileCategory::IndependentParity
+        };
+        checks.push(Check {
+            spec: check,
+            reference,
+            category,
+        });
     }
-
     let secrets = receipt_secrets(manifest, env);
-    let severities = evaluate(&spec.checks, &scoped);
-    debug_assert_eq!(severities.len(), spec.checks.len());
+    let severities = evaluate(&checks, &scoped);
+    debug_assert_eq!(severities.len(), checks.len());
     // Deterministic receipts: sort by check name. The sort is stable, so checks that
     // share a name keep manifest declaration order. Completion order never matters.
-    let mut paired: Vec<_> = spec.checks.iter().zip(severities).collect();
-    paired.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
+    let mut paired: Vec<_> = checks.into_iter().zip(severities).collect();
+    paired.sort_by(|(a, _), (b, _)| a.spec.name.cmp(&b.spec.name));
     let mut statuses = HashMap::new();
-    for (check, severity) in paired {
+    for (planned, severity) in paired {
+        let check = planned.spec;
         let worst = statuses.entry(&check.connector).or_insert(Severity::Ok);
         *worst = severity.max(*worst);
         receipt.checks.push(ReconcileCheckResult {
             connector: scrub_str(&check.connector, &secrets),
             name: scrub_str(&check.name, &secrets),
             kind: check.kind,
-            status: severity.label(),
+            category: planned.category,
+            reference: planned.reference,
+            status: severity.check_label(),
         });
     }
     let checked = Utc::now();

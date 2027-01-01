@@ -48,7 +48,18 @@ fn pack(provider: &str, auth: AuthSpec, streams: Vec<StreamBlueprint>) -> ErdBlu
         records_path: "access_scopes".into(),
         ..Default::default()
     });
-    blueprint.probe_fixture = Some(json!({"access_scopes":[{"handle":"read_orders"}]}));
+    let mut scopes = vec!["read_orders", "read_all_orders"];
+    if provider == "shopify" {
+        scopes.extend([
+            "read_customers",
+            "read_products",
+            "read_inventory",
+            "read_locations",
+            "read_checkouts",
+        ]);
+    }
+    blueprint.probe_fixture = Some(json!({"access_scopes":scopes.into_iter()
+        .map(|handle| json!({"handle":handle})).collect::<Vec<_>>() }));
     blueprint
 }
 
@@ -152,7 +163,7 @@ const ORDER_FIELDS: &str = "
     totalShippingPriceSet { shopMoney { amount } } totalRefundedSet { shopMoney { amount } }
     currentTotalPriceSet { shopMoney { amount } } currentSubtotalPriceSet { shopMoney { amount } }
     currentTotalDiscountsSet { shopMoney { amount } } currentTotalTaxSet { shopMoney { amount } }
-    sourceName note tags test confirmed";
+    sourceName note tags test taxesIncluded confirmed";
 
 const LINE_FIELDS: &str = "
     id product { legacyResourceId } variant { legacyResourceId } sku title variantTitle vendor name
@@ -228,6 +239,7 @@ fn order() -> EntityBlueprint {
             ("note", "note", Varchar),
             ("tags", "tags", Json),
             ("test", "test", Boolean),
+            ("taxesIncluded", "taxes_included", Boolean),
             ("confirmed", "confirmed", Boolean),
         ],
     )
@@ -285,7 +297,7 @@ fn order_fixture() -> Value {
         "totalShippingPriceSet":money("5.00"),"totalRefundedSet":money("20.00"),
         "currentTotalPriceSet":money("90.25"),"currentSubtotalPriceSet":money("80.25"),
         "currentTotalDiscountsSet":money("10.125"),"currentTotalTaxSet":money("5.00"),
-        "sourceName":"web","note":null,"tags":["sample"],"test":false,"confirmed":true
+        "sourceName":"web","note":null,"tags":["sample"],"test":false,"taxesIncluded":false,"confirmed":true
     })
 }
 
@@ -302,25 +314,180 @@ fn line_fixture() -> Value {
     })
 }
 
+const TRANSACTION_FIELDS: &str = "id parentTransaction { id } kind status gateway
+           amountSet { shopMoney { amount currencyCode } } createdAt processedAt test errorCode";
+
+fn transaction_fixture() -> Value {
+    json!([{
+        "id":"gid://shopify/OrderTransaction/104","parentTransaction":null,
+        "kind":"SALE","status":"SUCCESS","gateway":"manual",
+        "amountSet":{"shopMoney":{"amount":"110.25","currencyCode":"USD"}},
+        "createdAt":CREATED,"processedAt":CREATED,"test":false,"errorCode":null
+    }])
+}
+
+fn transaction() -> EntityBlueprint {
+    typed(
+        "transaction",
+        "One payment transaction per order",
+        &["order_id", "id"],
+        &[
+            ("id", "id", Varchar),
+            ("parentTransaction.id", "parent_id", Varchar),
+            ("kind", "kind", Varchar),
+            ("status", "status", Varchar),
+            ("gateway", "gateway", Varchar),
+            ("amountSet.shopMoney.amount", "amount", Decimal),
+            ("amountSet.shopMoney.currencyCode", "currency", Varchar),
+            ("createdAt", "created_at", Timestamptz),
+            ("processedAt", "processed_at", Timestamptz),
+            ("test", "test", Boolean),
+            ("errorCode", "error_code", Varchar),
+        ],
+    )
+    .types(&[("order_id", Bigint)])
+    .table("transactions")
+    .deletes(REPLACE_CHILDREN)
+}
+
+const SHIPPING_FIELDS: &str = "id title code source originalPriceSet { shopMoney { amount } }
+         discountedPriceSet { shopMoney { amount } }
+         taxLines { title rate priceSet { shopMoney { amount } } }";
+
+fn shipping_line() -> EntityBlueprint {
+    typed(
+        "order_shipping_line",
+        "One shipping line per order",
+        &["order_id", "id"],
+        &[
+            ("id", "id", Varchar),
+            ("title", "title", Varchar),
+            ("code", "code", Varchar),
+            ("source", "source", Varchar),
+            ("originalPriceSet.shopMoney.amount", "price", Decimal),
+            ("taxLines", "tax_lines", Json),
+            (
+                "discountedPriceSet.shopMoney.amount",
+                "discounted_price",
+                Decimal,
+            ),
+        ],
+    )
+    .types(&[("order_id", Bigint)])
+    .deletes(REPLACE_CHILDREN)
+}
+
+fn shipping_fixture() -> Value {
+    json!({
+        "id":"gid://shopify/ShippingLine/103","title":"Standard","code":"STD","source":"shopify",
+        "taxLines":[],"originalPriceSet":money("5.00"),"discountedPriceSet":money("5.00")
+    })
+}
+
+const REFUND_FIELDS: &str =
+    "id createdAt processedAt note totalRefundedSet { shopMoney { amount } }";
+
+fn refund() -> EntityBlueprint {
+    typed(
+        "refund",
+        "One refund issued on an order",
+        &["order_id", "id"],
+        &[
+            ("id", "id", Varchar),
+            ("createdAt", "created_at", Timestamptz),
+            ("processedAt", "processed_at", Timestamptz),
+            ("note", "note", Varchar),
+            (
+                "totalRefundedSet.shopMoney.amount",
+                "total_refunded",
+                Decimal,
+            ),
+        ],
+    )
+    .types(&[("order_id", Bigint)])
+}
+
+fn refund_fixture() -> Value {
+    json!({"id":"gid://shopify/Refund/501","createdAt":UPDATED,"processedAt":UPDATED,
+        "note":null,"totalRefundedSet":money("20")})
+}
+
+const ORDER_LINE_REFUND_FIELDS: &str = "id lineItem { id } quantity restockType
+         subtotalSet { shopMoney { amount } } totalTaxSet { shopMoney { amount } }";
+
+fn order_line_refund() -> EntityBlueprint {
+    typed(
+        "order_line_refund",
+        "One refunded line per refund",
+        &["refund_id", "id"],
+        &[
+            ("id", "id", Varchar),
+            ("lineItem.id", "order_line_id", Varchar),
+            ("quantity", "quantity", Bigint),
+            ("restockType", "restock_type", Varchar),
+            ("subtotalSet.shopMoney.amount", "subtotal", Decimal),
+            ("totalTaxSet.shopMoney.amount", "total_tax", Decimal),
+        ],
+    )
+    .types(&[("refund_id", Varchar)])
+    .fk("order_line_id", "order_line_items.id")
+    .deletes(REPLACE_CHILDREN)
+}
+
+const ORDER_ADJUSTMENT_FIELDS: &str =
+    "id amountSet { shopMoney { amount } } taxAmountSet { shopMoney { amount } } reason";
+
+fn order_adjustment() -> EntityBlueprint {
+    typed(
+        "order_adjustment",
+        "One adjustment per refund",
+        &["refund_id", "id"],
+        &[
+            ("id", "id", Varchar),
+            ("amountSet.shopMoney.amount", "amount", Decimal),
+            ("taxAmountSet.shopMoney.amount", "tax_amount", Decimal),
+            ("reason", "reason", Varchar),
+        ],
+    )
+    .types(&[("refund_id", Varchar)])
+    .deletes(REPLACE_CHILDREN)
+}
+
+const REFUND_SHIPPING_LINE_FIELDS: &str =
+    "id createdAt shippingLine { id } subtotalAmountSet { shopMoney { amount } }
+         taxAmountSet { shopMoney { amount } }";
+
+fn refund_shipping_line() -> EntityBlueprint {
+    typed(
+        "refund_shipping_line",
+        "One refunded shipping line per refund",
+        &["refund_id", "id"],
+        &[
+            ("id", "id", Varchar),
+            ("shippingLine.id", "shipping_line_id", Varchar),
+            ("createdAt", "created_at", Timestamptz),
+            ("subtotalAmountSet.shopMoney.amount", "subtotal", Decimal),
+            ("taxAmountSet.shopMoney.amount", "total_tax", Decimal),
+        ],
+    )
+    .types(&[("refund_id", Varchar)])
+    .fk("shipping_line_id", "order_shipping_lines.id")
+    .deletes(REPLACE_CHILDREN)
+}
+
 fn orders() -> StreamBlueprint {
     // The parent fan-out reads the raw id. Bulk exports instead need the original GID for __parentId.
     let fields = format!(
         "id: legacyResourceId {ORDER_FIELDS}
          discountCodes
-         transactions {{ id parentTransaction {{ id }} kind status gateway
-           amountSet {{ shopMoney {{ amount currencyCode }} }} createdAt processedAt test errorCode }}
+         transactions {{ {TRANSACTION_FIELDS} }}
          fulfillments {{ id status displayStatus createdAt updatedAt location {{ legacyResourceId }}
            trackingInfo {{ company number url }} }}"
     );
     let mut node = order_fixture();
     node["id"] = node["legacyResourceId"].clone();
     node["discountCodes"] = json!(["SAVE"]);
-    node["transactions"] = json!([{
-        "id":"gid://shopify/OrderTransaction/104","parentTransaction":null,
-        "kind":"SALE","status":"SUCCESS","gateway":"manual",
-        "amountSet":{"shopMoney":{"amount":"110.25","currencyCode":"USD"}},
-        "createdAt":CREATED,"processedAt":CREATED,"test":false,"errorCode":null
-    }]);
+    node["transactions"] = transaction_fixture();
     node["fulfillments"] = json!([{
         "id":"gid://shopify/Fulfillment/105","status":"SUCCESS","displayStatus":"DELIVERED",
         "createdAt":CREATED,"updatedAt":UPDATED,"location":{"legacyResourceId":"401"},
@@ -349,31 +516,7 @@ fn orders() -> StreamBlueprint {
         .deletes(REPLACE_CHILDREN)
         .alias("_archway_array_index", "index"),
     )
-    .child(
-        "transactions",
-        "order_id",
-        typed(
-            "transaction",
-            "One payment transaction per order",
-            &["order_id", "id"],
-            &[
-                ("id", "id", Varchar),
-                ("parentTransaction.id", "parent_id", Varchar),
-                ("kind", "kind", Varchar),
-                ("status", "status", Varchar),
-                ("gateway", "gateway", Varchar),
-                ("amountSet.shopMoney.amount", "amount", Decimal),
-                ("amountSet.shopMoney.currencyCode", "currency", Varchar),
-                ("createdAt", "created_at", Timestamptz),
-                ("processedAt", "processed_at", Timestamptz),
-                ("test", "test", Boolean),
-                ("errorCode", "error_code", Varchar),
-            ],
-        )
-        .types(&[("order_id", Bigint)])
-        .table("transactions")
-        .deletes(REPLACE_CHILDREN),
-    )
+    .child("transactions", "order_id", transaction())
     .child(
         "fulfillments",
         "order_id",
@@ -492,69 +635,31 @@ fn order_shipping_lines() -> StreamBlueprint {
         Parent::Order,
         "shippingLines",
         50,
-        "id title code source originalPriceSet { shopMoney { amount } }
-         discountedPriceSet { shopMoney { amount } }
-         taxLines { title rate priceSet { shopMoney { amount } } }",
-        typed(
-            "order_shipping_line",
-            "One shipping line per order",
-            &["order_id", "id"],
-            &[
-                ("id", "id", Varchar),
-                ("title", "title", Varchar),
-                ("code", "code", Varchar),
-                ("source", "source", Varchar),
-                ("originalPriceSet.shopMoney.amount", "price", Decimal),
-                ("taxLines", "tax_lines", Json),
-                (
-                    "discountedPriceSet.shopMoney.amount",
-                    "discounted_price",
-                    Decimal,
-                ),
-            ],
-        )
-        .types(&[("order_id", Bigint)])
-        .deletes(REPLACE_CHILDREN),
-        json!({
-            "id":"gid://shopify/ShippingLine/103","title":"Standard","code":"STD","source":"shopify",
-            "taxLines":[],"originalPriceSet":money("5.00"),"discountedPriceSet":money("5.00")
-        }),
+        SHIPPING_FIELDS,
+        shipping_line(),
+        shipping_fixture(),
     ))
 }
 
 fn refunds() -> StreamBlueprint {
-    let query = "query OrderRefunds($order_id: ID!) {
-        order(id: $order_id) { refunds {
-          id createdAt processedAt note totalRefundedSet { shopMoney { amount } }
-        } }
-    }";
-    let fixture = json!({"data":{"order":{"refunds":[{
-        "id":"gid://shopify/Refund/501","createdAt":UPDATED,"processedAt":UPDATED,
-        "note":null,"totalRefundedSet":money("20")
-    }]}}});
+    let query = format!(
+        "query OrderRefunds($order_id: ID!) {{
+        order(id: $order_id) {{ refunds {{ {REFUND_FIELDS}
+            orderAdjustments(first: 100) {{
+                nodes {{ reason amountSet {{ shopMoney {{ amount }} }} }}
+                pageInfo {{ hasNextPage }}
+            }}
+        }} }}
+    }}"
+    );
+    let mut row = refund_fixture();
+    row["orderAdjustments"] = json!({"nodes":[], "pageInfo":{"hasNextPage":false}});
+    let fixture = json!({"data":{"order":{"refunds":[row]}}});
     let mut source = stream(
         "refunds",
         PATH,
         "data.order.refunds",
-        typed(
-            "refund",
-            "One refund issued on an order",
-            &["order_id", "id"],
-            &[
-                ("id", "id", Varchar),
-                ("createdAt", "created_at", Timestamptz),
-                ("processedAt", "processed_at", Timestamptz),
-                ("note", "note", Varchar),
-                (
-                    "totalRefundedSet.shopMoney.amount",
-                    "total_refunded",
-                    Decimal,
-                ),
-            ],
-        )
-        .types(&[("order_id", Bigint)])
-        .fk("order_id", "orders.id")
-        .pii(&["note"]),
+        refund().fk("order_id", "orders.id").pii(&["note"]),
         fixture,
     )
     .parent(parent_id("orders", "order_id"))
@@ -564,89 +669,49 @@ fn refunds() -> StreamBlueprint {
 }
 
 fn order_line_refunds() -> StreamBlueprint {
-    child_connection(
+    replace_by_parent(child_connection(
         "order_line_refunds",
         Parent::Refund,
         "refundLineItems",
         100,
-        "id lineItem { id } quantity restockType
-         subtotalSet { shopMoney { amount } } totalTaxSet { shopMoney { amount } }",
-        typed(
-            "order_line_refund",
-            "One refunded line per refund",
-            &["refund_id", "id"],
-            &[
-                ("id", "id", Varchar),
-                ("lineItem.id", "order_line_id", Varchar),
-                ("quantity", "quantity", Bigint),
-                ("restockType", "restock_type", Varchar),
-                ("subtotalSet.shopMoney.amount", "subtotal", Decimal),
-                ("totalTaxSet.shopMoney.amount", "total_tax", Decimal),
-            ],
-        )
-        .types(&[("refund_id", Varchar)])
-        .fk("order_line_id", "order_line_items.id"),
+        ORDER_LINE_REFUND_FIELDS,
+        order_line_refund(),
         json!({
             "id":"gid://shopify/RefundLineItem/502","lineItem":{"id":"gid://shopify/LineItem/102"},
             "quantity":1,"restockType":"RETURN","subtotalSet":money("20"),"totalTaxSet":money("0")
         }),
-    )
+    ))
 }
 
 fn order_adjustments() -> StreamBlueprint {
-    child_connection(
+    replace_by_parent(child_connection(
         "order_adjustments",
         Parent::Refund,
         "orderAdjustments",
         100,
-        "id amountSet { shopMoney { amount } } taxAmountSet { shopMoney { amount } } reason",
-        typed(
-            "order_adjustment",
-            "One adjustment per refund",
-            &["refund_id", "id"],
-            &[
-                ("id", "id", Varchar),
-                ("amountSet.shopMoney.amount", "amount", Decimal),
-                ("taxAmountSet.shopMoney.amount", "tax_amount", Decimal),
-                ("reason", "reason", Varchar),
-            ],
-        )
-        .types(&[("refund_id", Varchar)]),
+        ORDER_ADJUSTMENT_FIELDS,
+        order_adjustment(),
         json!({
             "id":"gid://shopify/OrderAdjustment/503","reason":"REFUND_DISCREPANCY",
             "amountSet":money("0"),"taxAmountSet":money("0")
         }),
-    )
+    ))
 }
 
 fn refund_shipping_lines() -> StreamBlueprint {
-    child_connection(
+    replace_by_parent(child_connection(
         "refund_shipping_lines",
         Parent::Refund,
         "refundShippingLines",
         100,
-        "id createdAt shippingLine { id } subtotalAmountSet { shopMoney { amount } }
-         taxAmountSet { shopMoney { amount } }",
-        typed(
-            "refund_shipping_line",
-            "One refunded shipping line per refund",
-            &["refund_id", "id"],
-            &[
-                ("id", "id", Varchar),
-                ("shippingLine.id", "shipping_line_id", Varchar),
-                ("createdAt", "created_at", Timestamptz),
-                ("subtotalAmountSet.shopMoney.amount", "subtotal", Decimal),
-                ("taxAmountSet.shopMoney.amount", "total_tax", Decimal),
-            ],
-        )
-        .types(&[("refund_id", Varchar)])
-        .fk("shipping_line_id", "order_shipping_lines.id"),
+        REFUND_SHIPPING_LINE_FIELDS,
+        refund_shipping_line(),
         json!({
             "id":"gid://shopify/RefundShippingLine/504","createdAt":UPDATED,
             "shippingLine":{"id":"gid://shopify/ShippingLine/103"},
             "subtotalAmountSet":money("0"),"taxAmountSet":money("0")
         }),
-    )
+    ))
 }
 
 fn customers() -> StreamBlueprint {
@@ -941,6 +1006,9 @@ pub(super) fn shopify_bulk() -> ErdBlueprint {
         r#"{{ orders(query: "status:any") {{ edges {{ node {{
              id {ORDER_FIELDS}
              lineItems {{ edges {{ node {{ {LINE_FIELDS} }} }} }}
+             shippingLines {{ edges {{ node {{ {SHIPPING_FIELDS} }} }} }}
+             refunds {{ {REFUND_FIELDS} }}
+             transactions {{ {TRANSACTION_FIELDS} }}
         }} }} }} }}"#
     );
     let mutation = format!(
@@ -958,7 +1026,7 @@ pub(super) fn shopify_bulk() -> ErdBlueprint {
         poll_path: PATH.into(),
         poll_method: HttpMethod::Post,
         poll_body: Some(json!({
-            "query":"query PollBulk($id: ID!) { node(id: $id) { ... on BulkOperation { id status errorCode objectCount url } } }",
+            "query":"query PollBulk($id: ID!) { node(id: $id) { ... on BulkOperation { id status errorCode objectCount rootObjectCount url } } }",
             "variables":{"id":"{{job_id}}"}
         })),
         status_path: "data.node.status".into(),
@@ -980,7 +1048,11 @@ pub(super) fn shopify_bulk() -> ErdBlueprint {
     root["id"] = json!("gid://shopify/Order/101");
     let mut line = line_fixture();
     line["__parentId"] = root["id"].clone();
-    let mut orders = stream("orders", PATH, "", order(), json!([root, line]))
+    let mut shipping = shipping_fixture();
+    shipping["__parentId"] = root["id"].clone();
+    root["refunds"] = json!([refund_fixture()]);
+    root["transactions"] = transaction_fixture();
+    let mut orders = stream("orders", PATH, "", order(), json!([root, line, shipping]))
         .job(
             job,
             json!({"data":{
@@ -990,7 +1062,7 @@ pub(super) fn shopify_bulk() -> ErdBlueprint {
             }}),
             json!({"data":{"node":{
                 "id":job_id,"status":"COMPLETED","errorCode":null,
-                "objectCount":"2","url":"{{mock_download_url}}"
+                "objectCount":"3","rootObjectCount":"1","url":"{{mock_download_url}}"
             }}}),
         )
         .child(
@@ -1002,7 +1074,100 @@ pub(super) fn shopify_bulk() -> ErdBlueprint {
                 .deletes(
                     "Replace lines for each returned order. Reject incomplete line collections.",
                 ),
+        )
+        .child(
+            "shippingLines.nodes",
+            "order_id",
+            shipping_line().table("order_shipping_lines"),
+        )
+        .child("transactions", "order_id", transaction())
+        .child(
+            "refunds",
+            "order_id",
+            refund()
+                .table("refunds")
+                .pii(&["note"])
+                .deletes(REPLACE_CHILDREN),
         );
-    orders.spec.child_tables[0].ndjson_id_prefix = Some("gid://shopify/LineItem/".into());
+    for (table, prefix) in orders.spec.child_tables.iter_mut().zip([
+        "LineItem",
+        "ShippingLine",
+        "OrderTransaction",
+        "Refund",
+    ]) {
+        table.ndjson_id_prefix = Some(format!("gid://shopify/{prefix}/"));
+    }
+    // Shopify rejects connections inside list fields in bulk queries. Fetch all three
+    // refund connections by ID, then project them under the order with both keys.
+    let mut details = json!({"id": refund_fixture()["id"]});
+    for (connection, name, table, fixture) in [
+        (
+            "refundLineItems",
+            "order_line_refunds",
+            order_line_refund(),
+            order_line_refunds(),
+        ),
+        (
+            "orderAdjustments",
+            "order_adjustments",
+            order_adjustment(),
+            order_adjustments(),
+        ),
+        (
+            "refundShippingLines",
+            "refund_shipping_lines",
+            refund_shipping_line(),
+            refund_shipping_lines(),
+        ),
+    ] {
+        details[connection] = fixture.pages[0]["data"]["refund"][connection].clone();
+        orders = orders.child(
+            &format!("{connection}.nodes"),
+            "order_id",
+            table
+                .table(name)
+                .types(&[("order_id", Bigint)])
+                .fk("refund_id", "refunds.id"),
+        );
+        orders
+            .spec
+            .child_tables
+            .last_mut()
+            .unwrap()
+            .column_map
+            .insert("refund_id".into(), "refund_id".into());
+    }
+    orders.pages.push(json!({"data":{"refund":details}}));
     pack("shopify_bulk", auth, vec![orders])
+}
+
+impl crate::job::Job<'_> {
+    pub(crate) fn shopify_refund_query(&self) -> Option<String> {
+        if self.spec.job_id_path != "data.bulkOperationRunQuery.bulkOperation.id"
+            || !self
+                .stream
+                .child_tables
+                .iter()
+                .any(|c| c.array_path == "refundLineItems.nodes")
+        {
+            return None;
+        }
+        Some(format!(
+            "query BulkRefund($id: ID!, $lines: String, $shipping: String, $adjustments: String,
+                $fetchLines: Boolean!, $fetchShipping: Boolean!, $fetchAdjustments: Boolean!) {{
+            refund(id: $id) {{
+                id
+                refundLineItems(first: 40, after: $lines) @include(if: $fetchLines) {{
+                    nodes {{ {ORDER_LINE_REFUND_FIELDS} }} pageInfo {{ hasNextPage endCursor }}
+                }}
+                refundShippingLines(first: 40, after: $shipping) @include(if: $fetchShipping) {{
+                    nodes {{ {REFUND_SHIPPING_LINE_FIELDS} }} pageInfo {{ hasNextPage endCursor }}
+                }}
+                orderAdjustments(first: 40, after: $adjustments) @include(if: $fetchAdjustments) {{
+                    nodes {{ {ORDER_ADJUSTMENT_FIELDS} }} pageInfo {{ hasNextPage endCursor }}
+                }}
+            }}
+        }}"
+        ))
+    }
 }

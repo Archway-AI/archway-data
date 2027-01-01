@@ -9,7 +9,7 @@ import duckdb
 
 models = (
     "stg_shopify_orders", "stg_shopify_order_lines", "stg_shopify_refunds",
-    "mart_shopify_orders",
+    "fct_shopify_financial_events", "mart_shopify_orders",
 )
 report = json.load(sys.stdin)["transform"]
 assert report["status"] == "ok" and report["engine"] == "archway-data-native", report
