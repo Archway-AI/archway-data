@@ -273,6 +273,7 @@ pub(crate) fn auto_publish(
         connector,
         #[cfg(test)]
         seams: &seams,
+        last_verification: None,
     };
     auto_publish_with(env, run_id, spec, &mut publisher)
 }

@@ -47,10 +47,10 @@ use crate::export::{
     sandbox_with_source,
 };
 use crate::util::{
-    LOCK_TIMEOUT, StorageLocation, atomic_replace_0600, create_dir_0700_all, derive_uuid, file_uri,
-    now_ms, open_nofollow, parse_storage_location, path_from_file_uri, path_literal, quote_ident,
-    rename_no_replace, require_identifier, require_within, sha256_hex, sha256_reader,
-    write_new_0600,
+    LOCK_TIMEOUT, StorageLocation, atomic_replace_0600, atomic_replace_0600_then,
+    create_dir_0700_all, derive_uuid, file_uri, now_ms, open_nofollow, parse_storage_location,
+    path_from_file_uri, path_literal, quote_ident, rename_no_replace, require_identifier,
+    require_within, sha256_hex, sha256_reader, write_new_0600,
 };
 use crate::{
     DestinationBackend, DestinationCapability, DestinationPublishReceipt,
@@ -126,6 +126,9 @@ pub enum IcebergFaultPoint {
     BeforeNamespaceCommit,
     /// After `current.json` flips, before any table version hint.
     AfterNamespaceCommit,
+    /// After the first table's version hint is renamed into place, before its directory
+    /// `fsync`.
+    BeforeFirstTableHintSync,
     /// After the first table's version hint flips.
     AfterFirstTableHint,
 }
@@ -467,8 +470,10 @@ impl IcebergParquetDestination {
         };
         let pointer_body = serde_json::to_vec_pretty(&pointer)
             .map_err(|_| DestinationError::Catalog("cannot encode pointer".into()))?;
-        atomic_replace_0600(&commits_dir.join(CURRENT_POINTER), &pointer_body)?;
-        progress.commit_point_passed();
+        atomic_replace_0600_then(&commits_dir.join(CURRENT_POINTER), &pointer_body, || {
+            progress.commit_point_passed();
+            Ok(())
+        })?;
         receipt
             .checksums
             .insert(format!("{}/{commit_rel}", req.connector_name), commit_sha);
@@ -477,8 +482,14 @@ impl IcebergParquetDestination {
 
         // Per-table pointers follow the namespace commit.
         for (i, (table, meta_dir, version)) in hints.iter().enumerate() {
-            atomic_replace_0600(&meta_dir.join(VERSION_HINT), version.to_string().as_bytes())?;
-            progress.visible(table);
+            let hint = version.to_string();
+            atomic_replace_0600_then(&meta_dir.join(VERSION_HINT), hint.as_bytes(), || {
+                progress.visible(table);
+                if i == 0 {
+                    self.fault(IcebergFaultPoint::BeforeFirstTableHintSync)?;
+                }
+                Ok(())
+            })?;
             receipt
                 .table_outcomes
                 .insert(table.clone(), "committed".into());

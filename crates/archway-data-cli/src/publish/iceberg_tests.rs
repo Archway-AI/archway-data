@@ -383,6 +383,7 @@ fn auto_publish_receipts_carry_local_and_remote_iceberg_capabilities_through_rep
             manifest: &t.manifest,
             connector,
             seams: &seams,
+            last_verification: None,
         };
         let report = super::auto_publish_with(&env, "run-1", None, &mut publisher);
         let json = serde_json::to_value(&report).unwrap();

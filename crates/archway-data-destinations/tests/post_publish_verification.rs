@@ -4,22 +4,26 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use archway_data_destinations::clickhouse::{ClickHouseJournal, ClickHouseOp, ClickHouseSession};
+use archway_data_destinations::parquet_lake::{ParquetCredentials, ParquetObjectTransport};
 use archway_data_destinations::snowflake::{SnowflakeAuth, SnowflakeStatement};
 use archway_data_destinations::verification::{
-    MODE_LOAD_ROW_COUNT_AND_JOB_JOURNAL, MODE_METADATA_AND_JOURNAL, MODE_NO_VISIBLE_CHANGE,
-    MODE_PER_TABLE_JOURNAL, MODE_STAGED_JOURNAL_TRANSACTION, MODE_TRANSACTIONAL_READBACK,
-    MODE_UNVERIFIED_PARTIAL,
+    MODE_CATALOG_TRANSACTION, MODE_LOAD_ROW_COUNT_AND_JOB_JOURNAL, MODE_MANIFEST_AND_PART_DIGEST,
+    MODE_METADATA_AND_JOURNAL, MODE_NO_VISIBLE_CHANGE, MODE_PER_TABLE_JOURNAL,
+    MODE_STAGED_JOURNAL_TRANSACTION, MODE_TRANSACTIONAL_READBACK, MODE_UNVERIFIED_PARTIAL,
 };
 use archway_data_destinations::{
-    ClickHouseConfig, ClickHouseDestination, ClickHouseTransport, DestinationBackend,
-    DestinationError, DestinationPublishReceipt, DestinationPublishRequest, DestinationRouter,
-    ExtendedDestinationSpec, IcebergFaultPoint, IcebergParquetDestination,
-    InMemoryBigQueryTransport, InMemoryClickHouseTransport, InMemoryPostgresTransport,
-    InMemorySnowflakeTransport, PostPublishVerification, PostgresDestination, PublishTarget,
-    SnowflakeConfig, SnowflakeDestination, SnowflakeTransport, TransportError, TransportErrorCode,
-    WriteMode, publish_to_targets,
+    ClickHouseConfig, ClickHouseDestination, ClickHouseTransport, CompatViewsPlan,
+    DestinationBackend, DestinationError, DestinationPublishReceipt, DestinationPublishRequest,
+    DestinationRouter, DuckLakeDestination, DuckLakeFaultPoint, ExtendedDestinationSpec,
+    IcebergFaultPoint, IcebergParquetDestination, InMemoryBigQueryTransport,
+    InMemoryClickHouseTransport, InMemoryPostgresTransport, InMemorySnowflakeTransport,
+    ParquetLakeConfig, ParquetLakeDestination, PostPublishVerification, PostgresDestination,
+    PublishTarget, SnowflakeConfig, SnowflakeDestination, SnowflakeTransport, TransportError,
+    TransportErrorCode, WriteMode, publish_to_targets,
 };
 use archway_data_manifest::DestinationSpec;
 use common::{scratch, shop_db};
@@ -454,7 +458,13 @@ fn postgres_rollback_leaves_nothing_visible_and_a_lost_commit_ack_is_manual() {
     assert!(v.visible_before_failure.is_empty());
     assert_eq!(v.uncommitted_or_pending, strings(&["line_items", "orders"]));
     assert!(!v.manual_intervention_required);
-    assert!(v.recovery_steps.iter().any(|s| s.contains("rolled back")));
+    assert_eq!(
+        v.recovery_steps,
+        strings(&[
+            "the transaction rolled back table, view and journal changes together",
+            "retry with the same publish_id and input",
+        ])
+    );
 
     pg.lose_next_commit_ack();
     let err = dest
@@ -466,8 +476,18 @@ fn postgres_rollback_leaves_nothing_visible_and_a_lost_commit_ack_is_manual() {
     );
     let v = verification(&dest);
     assert_eq!(v.verification_mode, MODE_UNVERIFIED_PARTIAL);
+    assert!(v.visible_before_failure.is_empty());
     assert_eq!(v.uncommitted_or_pending, strings(&["line_items", "orders"]));
     assert!(v.manual_intervention_required);
+    // A lost COMMIT acknowledgement never claims a rollback.
+    assert_eq!(
+        v.recovery_steps,
+        strings(&[
+            "the commit outcome of line_items, orders is unknown; inspect the destination before any other publish",
+            "the COMMIT acknowledgement was lost: the transaction applied every table, view and journal change or none of them",
+            "look up this publish_id in _archway_publish_journal before retrying or rolling back; a retry with the same publish_id replays a committed publish",
+        ])
+    );
 
     let replay = dest
         .publish(&DestinationPublishRequest::new("shop", &source).with_publish_id("pg-2"))
@@ -498,4 +518,400 @@ fn receipts_journaled_before_verification_still_deserialize() {
     let round: DestinationPublishReceipt =
         serde_json::from_value(serde_json::to_value(&receipt).unwrap()).unwrap();
     assert_eq!(round, receipt);
+}
+
+// ---------------------------------------------------------------- auto-publish rejection
+
+#[test]
+fn a_rejected_target_name_never_inherits_the_previous_targets_evidence() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let bq = InMemoryBigQueryTransport::new();
+    let mut router = bq_router(&s, &bq);
+    let target = |name: &str| PublishTarget {
+        name: name.into(),
+        spec: ExtendedDestinationSpec::Manifest(bq_spec()),
+        write_mode: WriteMode::Replace,
+        tables: None,
+        required: true,
+    };
+    bq.fail_on_copy(2, "backendError: internal");
+    let report = publish_to_targets(
+        "shop",
+        &source,
+        "run-1",
+        &[target("warehouse"), target(" ")],
+        &mut router,
+    );
+    let partial = report.results[0]
+        .post_publish_verification
+        .as_ref()
+        .unwrap();
+    assert_eq!(partial.visible_before_failure, strings(&["line_items"]));
+    let rejected = report.results[1]
+        .post_publish_verification
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        rejected,
+        &PostPublishVerification {
+            verification_mode: MODE_NO_VISIBLE_CHANGE.into(),
+            verified_tables: Vec::new(),
+            visible_before_failure: Vec::new(),
+            uncommitted_or_pending: Vec::new(),
+            manual_intervention_required: false,
+            recovery_steps: strings(&["fix the destination configuration or request, then retry"]),
+        }
+    );
+}
+
+// ---------------------------------------------------------------- Snowflake stages
+
+/// Applies the commit request (every SWAP lands), then loses the response.
+struct SwappedThenFailed(InMemorySnowflakeTransport);
+
+impl SnowflakeTransport for SwappedThenFailed {
+    fn connect(&mut self, c: &SnowflakeConfig, a: SnowflakeAuth<'_>) -> Result<(), TransportError> {
+        self.0.connect(c, a)
+    }
+    fn execute(&mut self, s: SnowflakeStatement<'_>) -> Result<Option<String>, TransportError> {
+        if s.is_commit() {
+            self.0.execute(s)?;
+            return Err(TransportError::new(TransportErrorCode::TransportFailed));
+        }
+        self.0.execute(s)
+    }
+}
+
+/// Fails every compatibility view statement.
+struct FailingViews(InMemorySnowflakeTransport);
+
+impl SnowflakeTransport for FailingViews {
+    fn connect(&mut self, c: &SnowflakeConfig, a: SnowflakeAuth<'_>) -> Result<(), TransportError> {
+        self.0.connect(c, a)
+    }
+    fn execute(&mut self, s: SnowflakeStatement<'_>) -> Result<Option<String>, TransportError> {
+        if s.is_compat_view() {
+            return Err(TransportError::new(TransportErrorCode::TransportFailed));
+        }
+        self.0.execute(s)
+    }
+}
+
+#[test]
+fn snowflake_failed_replace_commit_retains_every_stage_for_reconciliation() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let sf = InMemorySnowflakeTransport::new();
+    let mut dest = SnowflakeDestination::new(
+        snowflake_config(),
+        &snowflake_env(),
+        Some(Box::new(SwappedThenFailed(sf.clone()))),
+    )
+    .unwrap();
+    let err = dest
+        .publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap_err();
+    assert!(
+        !matches!(err, DestinationError::CommitUncertain { .. }),
+        "a plain transport failure: {err}"
+    );
+    assert_eq!(sf.tables().len(), 2, "the swaps landed");
+    assert_eq!(
+        sf.stages().len(),
+        2,
+        "no stage is dropped before reconciliation"
+    );
+    let v = verification(&dest);
+    assert_eq!(v.verification_mode, MODE_UNVERIFIED_PARTIAL);
+    assert!(v.visible_before_failure.is_empty());
+    assert_eq!(v.uncommitted_or_pending, strings(&["line_items", "orders"]));
+    assert!(v.manual_intervention_required);
+    assert_eq!(
+        v.recovery_steps,
+        strings(&[
+            "the commit outcome of line_items, orders is unknown; inspect the destination before any other publish",
+            "replacement swaps commit independently: swapped tables hold the new data and their retained stages hold the previous data",
+            "keep the retained stages until every table is reconciled; retry with the same publish_id and input, or swap the retained stages back to restore the previous tables",
+        ])
+    );
+}
+
+#[test]
+fn snowflake_view_failure_after_stage_cleanup_never_offers_dropped_stages() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let sf = InMemorySnowflakeTransport::new();
+    let mut dest = SnowflakeDestination::new(
+        snowflake_config(),
+        &snowflake_env(),
+        Some(Box::new(FailingViews(sf.clone()))),
+    )
+    .unwrap();
+    let plan = CompatViewsPlan {
+        view_schema: "SHOP_FIVETRAN".into(),
+        schema_statement: "CREATE SCHEMA IF NOT EXISTS DATA.SHOP_FIVETRAN".into(),
+        drop_statements: Vec::new(),
+        create_statements: vec![
+            "CREATE OR REPLACE VIEW DATA.SHOP_FIVETRAN.ORDERS AS SELECT * FROM DATA.STAGE.ORDERS"
+                .into(),
+        ],
+        view_count: 1,
+    };
+    let req = DestinationPublishRequest::new("shop", &source).with_compat_views(Some(plan));
+    dest.publish(&req).unwrap_err();
+    assert_eq!(sf.tables().len(), 2);
+    assert!(
+        sf.stages().is_empty(),
+        "stages were dropped after the commit"
+    );
+    let v = verification(&dest);
+    assert_eq!(v.verification_mode, MODE_UNVERIFIED_PARTIAL);
+    assert_eq!(v.visible_before_failure, strings(&["line_items", "orders"]));
+    assert!(v.uncommitted_or_pending.is_empty());
+    assert!(!v.manual_intervention_required);
+    assert_eq!(
+        v.recovery_steps,
+        strings(&[
+            "tables line_items, orders are visible in the destination from this publish; do not assume the destination is unchanged",
+            "compatibility view statements may be partially applied; a retry with the same publish_id reapplies every view",
+            "the tables committed and their stages were dropped; the previous table data is not retained",
+            "retry with the same publish_id and input: the journal replays the committed tables and the views are reapplied",
+        ])
+    );
+}
+
+// ---------------------------------------------------------------- commit boundaries
+
+#[test]
+fn ducklake_failure_after_catalog_commit_reports_the_snapshot_visible() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let spec = DestinationSpec::DuckLake {
+        catalog_dsn_env: "LAKE_CATALOG".into(),
+        data_path: s.root.join("lake").to_string_lossy().into_owned(),
+    };
+    let env = BTreeMap::from([("LAKE_CATALOG".to_string(), "sqlite:".to_string())]);
+    let mut dest = DuckLakeDestination::from_spec(&spec, &env)
+        .unwrap()
+        .with_fault_point(DuckLakeFaultPoint::AfterCatalogCommit);
+    dest.publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap_err();
+    assert_eq!(
+        dest.list_snapshots().unwrap().len(),
+        1,
+        "the snapshot committed"
+    );
+    let v = verification(&dest);
+    assert_eq!(v.verification_mode, MODE_UNVERIFIED_PARTIAL);
+    assert_eq!(v.visible_before_failure, strings(&["line_items", "orders"]));
+    assert!(v.uncommitted_or_pending.is_empty());
+    assert!(v.manual_intervention_required);
+    assert_eq!(
+        v.recovery_steps,
+        strings(&[
+            "tables line_items, orders are visible in the destination from this publish; do not assume the destination is unchanged",
+            "the catalog transaction committed the snapshot; a post-commit checkpoint, permission or directory sync step failed",
+            "check the catalog files and storage before retrying; a retry to a SQLite catalog adds another snapshot, so never retry an append publish",
+        ])
+    );
+
+    let mut clean = DuckLakeDestination::from_spec(&spec, &env).unwrap();
+    let receipt = clean
+        .publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap();
+    assert_verified(
+        &receipt,
+        MODE_CATALOG_TRANSACTION,
+        &["line_items", "orders"],
+    );
+}
+
+#[test]
+fn iceberg_version_hint_is_visible_before_its_directory_sync() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let mut dest = IcebergParquetDestination::local(s.root.join("warehouse"))
+        .unwrap()
+        .with_fault_point(IcebergFaultPoint::BeforeFirstTableHintSync);
+    dest.publish(&DestinationPublishRequest::new("shop", &source))
+        .unwrap_err();
+    let v = verification(&dest);
+    assert_eq!(v.verification_mode, MODE_UNVERIFIED_PARTIAL);
+    assert_eq!(v.visible_before_failure, strings(&["line_items"]));
+    assert_eq!(v.uncommitted_or_pending, strings(&["orders"]));
+    assert!(!v.manual_intervention_required);
+    assert_eq!(
+        v.recovery_steps,
+        strings(&[
+            "tables line_items are visible in the destination from this publish; do not assume the destination is unchanged",
+            "the namespace commit in current.json is authoritative; version hints that lag it are rolled forward by the next publish or recover_namespace",
+        ])
+    );
+}
+
+// ---------------------------------------------------------------- Parquet Lake
+
+#[derive(Default)]
+struct Objects {
+    stored: BTreeMap<String, Vec<u8>>,
+    /// Fail the upload of the part for this table.
+    fail_part: Option<&'static str>,
+    /// Store the manifest, then lose the acknowledgement.
+    lose_manifest_ack: bool,
+}
+
+#[derive(Clone, Default)]
+struct MemoryObjects(Arc<Mutex<Objects>>);
+
+impl ParquetObjectTransport for MemoryObjects {
+    fn configure(
+        &mut self,
+        _: &ParquetLakeConfig,
+        _: ParquetCredentials<'_>,
+    ) -> Result<(), TransportError> {
+        Ok(())
+    }
+    fn read_manifest(&mut self, uri: &str) -> Result<Option<Vec<u8>>, TransportError> {
+        Ok(self.0.lock().unwrap().stored.get(uri).cloned())
+    }
+    fn create(&mut self, uri: &str, file: &Path, _: &str) -> Result<bool, TransportError> {
+        let mut objects = self.0.lock().unwrap();
+        if objects
+            .fail_part
+            .is_some_and(|table| uri.contains(&format!("/{table}/")))
+        {
+            return Err(TransportError::new(TransportErrorCode::ConnectionFailed));
+        }
+        if objects.stored.contains_key(uri) {
+            return Ok(false);
+        }
+        objects
+            .stored
+            .insert(uri.to_string(), fs::read(file).unwrap());
+        if uri.contains("/_archway_manifests/") && std::mem::take(&mut objects.lose_manifest_ack) {
+            return Err(TransportError::new(TransportErrorCode::CommitUncertain));
+        }
+        Ok(true)
+    }
+    fn checksum(&mut self, uri: &str) -> Result<(String, u64), TransportError> {
+        use sha2::{Digest, Sha256};
+        let objects = self.0.lock().unwrap();
+        let bytes = objects
+            .stored
+            .get(uri)
+            .ok_or_else(|| TransportError::new(TransportErrorCode::TableNotFound))?;
+        Ok((format!("{:x}", Sha256::digest(bytes)), bytes.len() as u64))
+    }
+}
+
+fn parquet_lake(objects: &MemoryObjects) -> ParquetLakeDestination {
+    let config: ParquetLakeConfig = serde_json::from_value(serde_json::json!({
+        "base_uri": "s3://lake-bucket/prefix",
+        "access_key_env": "LAKE_ACCESS", "secret_key_env": "LAKE_SECRET",
+    }))
+    .unwrap();
+    let env = BTreeMap::from([
+        ("LAKE_ACCESS".to_string(), "synthetic-access".to_string()),
+        ("LAKE_SECRET".to_string(), "synthetic-secret".to_string()),
+    ]);
+    ParquetLakeDestination::new(config, &env, Some(Box::new(objects.clone()))).unwrap()
+}
+
+#[test]
+fn parquet_lake_reports_each_manifest_outcome() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let objects = MemoryObjects::default();
+    let mut lake = parquet_lake(&objects);
+    let request = |id: &str| DestinationPublishRequest::new("shop", &source).with_publish_id(id);
+
+    let ok = lake.publish(&request("pq-1")).unwrap();
+    assert_verified(
+        &ok,
+        MODE_MANIFEST_AND_PART_DIGEST,
+        &["line_items", "orders"],
+    );
+    assert!(verification(&lake).is_verified());
+
+    // An interrupted part upload: the manifest was never written.
+    objects.0.lock().unwrap().fail_part = Some("orders");
+    lake.publish(&request("pq-2")).unwrap_err();
+    objects.0.lock().unwrap().fail_part = None;
+    let v = verification(&lake);
+    assert_eq!(v.verification_mode, MODE_NO_VISIBLE_CHANGE);
+    assert!(v.verified_tables.is_empty());
+    assert!(v.visible_before_failure.is_empty());
+    assert_eq!(v.uncommitted_or_pending, strings(&["line_items", "orders"]));
+    assert!(!v.manual_intervention_required);
+    assert_eq!(
+        v.recovery_steps,
+        strings(&[
+            "the publish manifest was not written, so consumers keep the previous manifest",
+            "retry with the same publish_id and input: matching unreferenced parts are reused",
+        ])
+    );
+
+    // A lost manifest acknowledgement: the manifest may be visible.
+    objects.0.lock().unwrap().lose_manifest_ack = true;
+    let err = lake.publish(&request("pq-3")).unwrap_err();
+    assert!(
+        matches!(err, DestinationError::CommitUncertain { .. }),
+        "{err}"
+    );
+    let v = verification(&lake);
+    assert_eq!(v.verification_mode, MODE_UNVERIFIED_PARTIAL);
+    assert!(v.verified_tables.is_empty());
+    assert!(v.visible_before_failure.is_empty());
+    assert_eq!(v.uncommitted_or_pending, strings(&["line_items", "orders"]));
+    assert!(v.manual_intervention_required);
+    assert_eq!(
+        v.recovery_steps,
+        strings(&[
+            "the commit outcome of line_items, orders is unknown; inspect the destination before any other publish",
+            "the publish manifest acknowledgement was lost: the manifest may or may not be visible to consumers",
+            "read this publish_id's manifest under _archway_manifests before retrying; a retry with the same publish_id replays a committed manifest and reuses matching parts",
+        ])
+    );
+    let replay = lake.publish(&request("pq-3")).unwrap();
+    assert!(replay.replayed);
+    assert_verified(
+        &replay,
+        MODE_MANIFEST_AND_PART_DIGEST,
+        &["line_items", "orders"],
+    );
+
+    // A replay whose committed part is corrupt: visible, and never safe to retry blindly.
+    {
+        let mut objects = objects.0.lock().unwrap();
+        let part = objects
+            .stored
+            .keys()
+            .find(|uri| uri.contains("/line_items/") && uri.contains("publish_id=pq-1/"))
+            .cloned()
+            .unwrap();
+        objects.stored.insert(part, b"corrupt".to_vec());
+    }
+    let err = lake.publish(&request("pq-1")).unwrap_err();
+    assert!(matches!(err, DestinationError::Parity(_)), "{err}");
+    let v = verification(&lake);
+    assert_eq!(v.verification_mode, MODE_UNVERIFIED_PARTIAL);
+    assert!(v.verified_tables.is_empty());
+    assert_eq!(v.visible_before_failure, strings(&["line_items", "orders"]));
+    assert!(v.uncommitted_or_pending.is_empty());
+    assert!(v.manual_intervention_required);
+    assert_eq!(
+        v.recovery_steps,
+        strings(&[
+            "tables line_items, orders are visible in the destination from this publish; do not assume the destination is unchanged",
+            "the publish manifest of this publish_id is visible, but a part it references failed verification",
+            "do not retry with this publish_id: restore the referenced part or publish under a new publish_id",
+        ])
+    );
 }

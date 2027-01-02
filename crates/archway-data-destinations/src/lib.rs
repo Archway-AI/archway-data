@@ -60,7 +60,7 @@ pub use clickhouse::{
 pub use duckdb_native::DuckDbDestination;
 pub use ducklake::{
     DUCKLAKE_CATALOG_FILENAME, DuckLakeCatalog, DuckLakeDataFile, DuckLakeDestination,
-    DuckLakeSnapshot,
+    DuckLakeFaultPoint, DuckLakeSnapshot,
 };
 pub use ducklake::{DuckLakeCatalogTransport, InMemoryDuckLakeCatalogTransport};
 pub use error::{DestinationError, Result, TransportError, TransportErrorCode, TransportFailure};

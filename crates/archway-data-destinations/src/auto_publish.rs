@@ -134,20 +134,26 @@ pub fn publish_to_targets<P: TargetPublisher>(
     let mut results = Vec::with_capacity(targets.len());
     for target in targets {
         let id = target_publish_id(run_id, &target.name);
-        let result = if run_id.trim().is_empty()
+        let tables = target.tables.as_deref().unwrap_or_default();
+        let (result, attempt) = if run_id.trim().is_empty()
             || target.name.trim().is_empty()
             || counts[target.name.as_str()] != 1
         {
-            Err(DestinationError::InvalidConfig(
-                "expected a nonempty run id and unique nonempty target names".into(),
-            ))
+            // Never routed: the router's evidence belongs to an earlier target.
+            (
+                Err(DestinationError::InvalidConfig(
+                    "expected a nonempty run id and unique nonempty target names".into(),
+                )),
+                Some(PostPublishVerification::rejected_before_write(tables)),
+            )
         } else {
             let mut request =
                 DestinationPublishRequest::new(connector_name, source_duckdb.as_ref())
                     .with_publish_id(&id)
                     .with_write_mode(target.write_mode);
             request.tables.clone_from(&target.tables);
-            router.publish_target(&target.spec, request)
+            let result = router.publish_target(&target.spec, request);
+            (result, router.last_verification())
         };
         let (receipt, error, verification) = match result {
             Ok(mut receipt) => {
@@ -157,20 +163,16 @@ pub fn publish_to_targets<P: TargetPublisher>(
                 (Some(receipt), None, None)
             }
             Err(e) => {
-                let mut verification = router
-                    .last_verification()
-                    .filter(|v| !v.is_verified())
-                    .unwrap_or_else(|| {
-                        let tables = target.tables.as_deref().unwrap_or_default();
-                        if e.is_before_any_write() {
-                            PostPublishVerification::rejected_before_write(tables)
-                        } else {
-                            PostPublishVerification::unknown_progress(
-                                &router.capabilities(&target.spec),
-                                tables,
-                            )
-                        }
-                    });
+                let mut verification = attempt.filter(|v| !v.is_verified()).unwrap_or_else(|| {
+                    if e.is_before_any_write() {
+                        PostPublishVerification::rejected_before_write(tables)
+                    } else {
+                        PostPublishVerification::unknown_progress(
+                            &router.capabilities(&target.spec),
+                            tables,
+                        )
+                    }
+                });
                 verification.scrub(&secrets);
                 (None, Some(scrub(&e.to_string())), Some(verification))
             }

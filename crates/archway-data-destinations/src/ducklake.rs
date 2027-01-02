@@ -304,6 +304,15 @@ fn lock_catalog(
         .map_err(|_| DestinationError::Catalog("catalog transport unavailable".into()))
 }
 
+/// Test-only fault injection: fail a publish at a fixed point.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuckLakeFaultPoint {
+    /// After the SQLite catalog transaction commits, before its checkpoint, sidecar
+    /// permissions and directory `fsync`.
+    AfterCatalogCommit,
+}
+
 /// Archway Parquet snapshots with a SQLite or PostgreSQL catalog.
 #[derive(Clone)]
 pub struct DuckLakeDestination {
@@ -311,6 +320,7 @@ pub struct DuckLakeDestination {
     data: StorageLocation,
     catalog: std::result::Result<CatalogLocation, DestinationError>,
     remote: Option<Remote>,
+    fault: Option<DuckLakeFaultPoint>,
     last_verification: Option<PostPublishVerification>,
 }
 
@@ -393,8 +403,16 @@ impl DuckLakeDestination {
             data,
             catalog,
             remote: None,
+            fault: None,
             last_verification: None,
         })
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_fault_point(mut self, point: DuckLakeFaultPoint) -> Self {
+        self.fault = Some(point);
+        self
     }
 
     #[must_use]
@@ -469,7 +487,11 @@ impl DuckLakeDestination {
             .snapshot_files(snapshot_id, connector, table_name)
     }
 
-    fn publish_local(&self, req: &DestinationPublishRequest) -> Result<DestinationPublishReceipt> {
+    fn publish_local(
+        &self,
+        req: &DestinationPublishRequest,
+        progress: &mut PublishProgress,
+    ) -> Result<DestinationPublishReceipt> {
         let started = Instant::now();
         req.validate()?;
         let data_root = self.data_root()?.to_path_buf();
@@ -481,6 +503,8 @@ impl DuckLakeDestination {
         };
         let pinned = req.pin_source()?;
         let tables = inspect_source(pinned.path(), &req.source_schema, req.tables.as_deref())?;
+        progress.plan(tables.iter().map(|t| t.name.as_str()));
+        progress.write_mode(req.write_mode);
         if self.remote.is_some() {
             for col in tables.iter().flat_map(|table| &table.columns) {
                 require_identifier("column name", &col.name)?;
@@ -566,8 +590,18 @@ impl DuckLakeDestination {
                 })?
         } else {
             receipt.manifest_path = Some(catalog_path.to_string_lossy().into_owned());
-            Self::commit_sqlite(&catalog_path, &commit)?
+            Self::commit_sqlite(&catalog_path, &commit, || {
+                // The snapshot is visible from here on, whatever fails afterwards.
+                progress.all_visible();
+                match self.fault {
+                    Some(point @ DuckLakeFaultPoint::AfterCatalogCommit) => {
+                        Err(DestinationError::Io(format!("injected fault at {point:?}")))
+                    }
+                    None => Ok(()),
+                }
+            })?
         };
+        progress.all_visible();
         receipt.snapshot_id = outcome.snapshot_id.to_string();
         receipt.bytes_written = u64::try_from(outcome.bytes_written)
             .map_err(|_| DestinationError::Catalog("invalid committed size".into()))?;
@@ -581,9 +615,12 @@ impl DuckLakeDestination {
         Ok(receipt)
     }
 
+    /// Commit `commit` in one SQLite transaction. `committed` runs right after the
+    /// transaction commits, before the checkpoint and the sidecar and directory syncs.
     fn commit_sqlite(
         catalog_path: &Path,
         commit: &DuckLakeSnapshotCommit<'_>,
+        committed: impl FnOnce() -> Result<()>,
     ) -> Result<DuckLakeCommitResult> {
         let conn = commit.connector_name;
         let mut con = open_catalog_rw(catalog_path)?;
@@ -654,6 +691,7 @@ impl DuckLakeDestination {
         }
         tx.commit()
             .map_err(catalog_err("cannot commit catalog transaction"))?;
+        committed()?;
         con.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
             .map_err(catalog_err("cannot checkpoint catalog"))?;
         drop(con);
@@ -708,10 +746,12 @@ impl DestinationBackend for DuckLakeDestination {
         &mut self,
         request: &DestinationPublishRequest,
     ) -> Result<DestinationPublishReceipt> {
-        let mut result = self.preflight().and_then(|()| self.publish_local(request));
-        // One catalog transaction commits every table, so a failure leaves none visible.
+        // One catalog transaction commits every table: they become visible together.
         let mut progress = PublishProgress::default();
         progress.plan(request.tables.iter().flatten());
+        let mut result = self
+            .preflight()
+            .and_then(|()| self.publish_local(request, &mut progress));
         let mut verification = settle_verification("ducklake", &progress, &mut result);
         if let Ok(CatalogLocation::RemotePostgres(dsn)) = &self.catalog {
             let secrets = crate::postgres::dsn_secrets(dsn);

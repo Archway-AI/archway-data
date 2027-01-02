@@ -72,6 +72,9 @@ impl<'a> SnowflakeStatement<'a> {
     pub fn is_commit(&self) -> bool {
         matches!(self.op, Operation::Commit { .. })
     }
+    pub fn is_compat_view(&self) -> bool {
+        matches!(self.op, Operation::CompatView)
+    }
 }
 
 pub trait SnowflakeTransport: Send {
@@ -327,6 +330,7 @@ impl SnowflakeDestination {
             .map(|t| Stage::plan(t, &scope, pinned.path(), &req.source_schema))
             .collect::<Result<Vec<_>>>()?;
         progress.plan(stages.iter().map(|stage| stage.table.name.as_str()));
+        progress.write_mode(req.write_mode);
         let fingerprint = request_fingerprint(
             req.write_mode,
             &stages
@@ -372,6 +376,7 @@ impl SnowflakeDestination {
             progress.all_visible();
         } else {
             let mut created = Vec::new();
+            let mut commit_sent = false;
             let load = (|| -> Result<()> {
                 for stage in &stages {
                     stage.prepare(client.as_mut())?;
@@ -416,6 +421,7 @@ impl SnowflakeDestination {
                     },
                 );
                 commit.statement_count = statements.len();
+                commit_sent = true;
                 let committed = client.execute(commit);
                 if committed.is_err() && req.write_mode == WriteMode::Replace {
                     // Each SWAP commits on its own, so any of them may already be visible.
@@ -434,10 +440,13 @@ impl SnowflakeDestination {
                 })?;
                 Ok(())
             })();
-            // A swapped stage now holds the previous live table. Preserve it for recovery.
+            // Any SWAP in a failed commit request may have committed, leaving the previous
+            // live table in its stage. Keep every stage until an operator reconciles them.
             if req.write_mode == WriteMode::Replace
-                && let Err(error @ DestinationError::CommitUncertain { .. }) = load
+                && commit_sent
+                && let Err(error) = load
             {
+                progress.stages_retained(true);
                 return Err(error);
             }
             for name in created {
@@ -449,6 +458,10 @@ impl SnowflakeDestination {
                     receipt
                         .warnings
                         .push("Snowflake stage cleanup failed".into());
+                    // After a swap the leftover stage holds the previous table data.
+                    if req.write_mode == WriteMode::Replace && load.is_ok() {
+                        progress.stages_retained(true);
+                    }
                 }
             }
             load?;
@@ -539,6 +552,10 @@ impl InMemorySnowflakeTransport {
     }
     pub fn tables(&self) -> BTreeMap<String, u64> {
         self.0.lock().unwrap().tables.clone()
+    }
+    /// Staging tables that still exist, with their loaded row counts.
+    pub fn stages(&self) -> BTreeMap<String, u64> {
+        self.0.lock().unwrap().stages.clone()
     }
     /// Schema and view DDL in execution order.
     pub fn compat_view_statements(&self) -> Vec<String> {

@@ -241,7 +241,18 @@ pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> Result<()> {
 
 /// Atomically replace `path` with `data` (`0600`), then `fsync` the parent (errors propagate).
 pub(crate) fn atomic_replace_0600(path: &Path, data: &[u8]) -> Result<()> {
+    atomic_replace_0600_then(path, data, || Ok(()))
+}
+
+/// [`atomic_replace_0600`] that runs `replaced` as soon as the rename makes `data` visible,
+/// before the parent `fsync`. A later durability failure then cannot hide the replacement.
+pub(crate) fn atomic_replace_0600_then(
+    path: &Path,
+    data: &[u8],
+    replaced: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     atomic_write_0600(path, data)?;
+    replaced()?;
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => fsync_dir(parent),
         _ => Ok(()),

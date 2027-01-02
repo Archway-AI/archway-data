@@ -9,6 +9,10 @@ struct Warehouse {
     jobs: BTreeMap<String, Value>,
     tables: BTreeMap<String, Value>,
     uploads: usize,
+    /// Every copy job into this table finishes with a backend error.
+    fail_copy: Option<&'static str>,
+    /// The next copy job into this table is lost: never run, acknowledged with garbage.
+    lose_copy_ack: Option<&'static str>,
 }
 type SharedWarehouse = Arc<Mutex<Warehouse>>;
 
@@ -44,6 +48,16 @@ fn bq_submit(mock: &mut Warehouse, mut job: Value, upload: bool) -> Response {
         mock.uploads += 1;
         job["statistics"] = json!({"load": {"outputRows": "2"}});
     } else if let Some(copy) = config.get("copy") {
+        let target = copy["destinationTable"]["tableId"].as_str().unwrap();
+        if mock.lose_copy_ack == Some(target) {
+            mock.lose_copy_ack = None;
+            return resp(200, "truncated");
+        }
+        if mock.fail_copy == Some(target) {
+            job["status"] = json!({"state": "DONE", "errorResult": {"reason": "backendError"}});
+            mock.jobs.insert(id, job.clone());
+            return json_resp(200, &job);
+        }
         let source = copy["sourceTable"]["tableId"].as_str().unwrap();
         let rows = mock.tables[source]["numRows"].clone();
         let target = copy["destinationTable"]["tableId"]
@@ -304,4 +318,144 @@ fn live_bigquery_publish_against_loopback_mock() {
     .unwrap();
     assert_eq!(out.code, 2, "{:?}", out.error);
     assert_no_secrets(&format!("{:?}", out.error));
+}
+
+/// A tenant whose `bq_live` connector auto-publishes `customers` and `orders` to one live
+/// BigQuery target.
+fn auto_publish_tenant() -> Tenant {
+    use archway_data_manifest::PublishTargetSpec;
+    let mut t = Tenant::new();
+    let connector = &mut t.manifest.connectors[0];
+    connector.publish_targets = vec![PublishTargetSpec {
+        name: "warehouse".into(),
+        live: true,
+        required: true,
+        apply_compat_views: false,
+        destination: connector.destination.clone(),
+        write_mode: Default::default(),
+        tables: None,
+    }];
+    let (raw, _) = super::source_paths(&t.manifest, &t.manifest.connectors[0]);
+    fs::create_dir_all(raw.parent().unwrap()).unwrap();
+    duckdb::Connection::open(&raw)
+        .unwrap()
+        .execute_batch(
+            "CREATE SCHEMA src_m3;
+             CREATE TABLE src_m3.customers AS SELECT * FROM range(2) t(id);
+             CREATE TABLE src_m3.orders AS SELECT * FROM range(2) t(id);",
+        )
+        .unwrap();
+    t
+}
+
+fn auto_publish_bigquery(
+    t: &Tenant,
+    seams: &LiveTestOverrides,
+) -> archway_data_destinations::AutoPublishReport {
+    let mut publisher = AutoPublisher {
+        manifest: &t.manifest,
+        connector: &t.manifest.connectors[0],
+        seams,
+        last_verification: None,
+    };
+    auto_publish_with(&bigquery_env(), "run-1", None, &mut publisher)
+}
+
+fn target_verification(
+    report: &archway_data_destinations::AutoPublishReport,
+) -> &archway_data_destinations::PostPublishVerification {
+    let outcome = &report.results[0];
+    assert!(!outcome.ok, "{outcome:?}");
+    assert_no_secrets(&serde_json::to_string(report).unwrap());
+    outcome
+        .post_publish_verification
+        .as_ref()
+        .expect("a failed target reports its verification")
+}
+
+#[test]
+fn auto_publish_keeps_partial_bigquery_evidence_through_exhausted_retries() {
+    let state: SharedWarehouse = Arc::default();
+    let origin = serve(Router::new().fallback(bq_route).with_state(state.clone()));
+    let seams = LiveTestOverrides {
+        bigquery_api_base: Some(origin.clone()),
+        bigquery_token_uri: Some(format!("{origin}/token")),
+        allow_insecure_loopback_for_tests: true,
+    };
+    let t = auto_publish_tenant();
+    state.lock().unwrap().fail_copy = Some("orders");
+
+    let report = auto_publish_bigquery(&t, &seams);
+    let v = target_verification(&report);
+    assert_eq!(v.verification_mode, "unverified_partial");
+    assert!(v.verified_tables.is_empty());
+    assert_eq!(v.visible_before_failure, ["customers"]);
+    assert_eq!(v.uncommitted_or_pending, ["orders"]);
+    assert!(!v.manual_intervention_required);
+    assert_eq!(
+        v.recovery_steps,
+        [
+            "tables customers are visible in the destination from this publish; do not assume the destination is unchanged",
+            "retry with the same publish_id and input: committed copy jobs are found in job history and skipped",
+            "delete leftover __archway_stage tables only if no publish with this publish_id is still running",
+        ]
+    );
+    assert_eq!(state.lock().unwrap().tables["customers"]["etag"], "final");
+
+    // Retries under the same run ID exhaust the copy attempts of `orders`. The resulting
+    // `Unsupported` error still reports `customers`, committed by the first attempt.
+    let mut report = report;
+    for _ in 0..32 {
+        if report.results[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("too many"))
+        {
+            break;
+        }
+        report = auto_publish_bigquery(&t, &seams);
+    }
+    let error = report.results[0].error.as_deref().unwrap();
+    assert!(error.contains("too many"), "{error}");
+    let v = target_verification(&report);
+    assert_eq!(v.verification_mode, "unverified_partial");
+    assert_eq!(v.visible_before_failure, ["customers"]);
+    assert_eq!(v.uncommitted_or_pending, ["orders"]);
+}
+
+#[test]
+fn auto_publish_reports_an_uncertain_bigquery_copy_as_manual() {
+    let state: SharedWarehouse = Arc::default();
+    let origin = serve(Router::new().fallback(bq_route).with_state(state.clone()));
+    let seams = LiveTestOverrides {
+        bigquery_api_base: Some(origin.clone()),
+        bigquery_token_uri: Some(format!("{origin}/token")),
+        allow_insecure_loopback_for_tests: true,
+    };
+    let t = auto_publish_tenant();
+    state.lock().unwrap().lose_copy_ack = Some("orders");
+
+    let report = auto_publish_bigquery(&t, &seams);
+    let outcome = &report.results[0];
+    assert!(
+        outcome
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("commit outcome unknown")),
+        "{outcome:?}"
+    );
+    let v = target_verification(&report);
+    assert_eq!(v.verification_mode, "unverified_partial");
+    assert_eq!(v.visible_before_failure, ["customers"]);
+    assert_eq!(v.uncommitted_or_pending, ["orders"]);
+    assert!(v.manual_intervention_required);
+    assert_eq!(
+        v.recovery_steps,
+        [
+            "tables customers are visible in the destination from this publish; do not assume the destination is unchanged",
+            "the commit outcome of orders is unknown; inspect the destination before any other publish",
+            "retry with the same publish_id and input: committed copy jobs are found in job history and skipped",
+            "delete leftover __archway_stage tables only if no publish with this publish_id is still running",
+        ]
+    );
 }

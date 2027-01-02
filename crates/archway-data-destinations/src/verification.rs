@@ -11,7 +11,7 @@
 use archway_data_core::scrub_str;
 use serde::{Deserialize, Serialize};
 
-use crate::{DestinationCapabilities, DestinationError, capabilities_for_kind};
+use crate::{DestinationCapabilities, DestinationError, WriteMode, capabilities_for_kind};
 
 /// Every table the publish committed was verified by the adapter's own readback.
 pub const MODE_TRANSACTIONAL_READBACK: &str = "transactional_readback";
@@ -105,20 +105,24 @@ impl PostPublishVerification {
                 pending.push(table.clone());
             }
         }
-        let views = progress.views_pending;
-        let partial = !visible.is_empty()
-            || !progress.uncertain.is_empty()
-            || uncertain_commit
-            || progress.commit_point_passed;
-        let verification_mode = if partial || views {
+        let outcome = FailureOutcome {
+            uncertain: uncertain_commit || !progress.uncertain.is_empty(),
+            visible: !visible.is_empty() || progress.commit_point_passed,
+            views_pending: progress.views_pending,
+            parity: matches!(error, DestinationError::Parity(_)),
+            write_mode: progress.write_mode,
+            stages_retained: progress.stages_retained,
+        };
+        let partial = outcome.visible || outcome.uncertain;
+        let verification_mode = if partial || outcome.views_pending {
             MODE_UNVERIFIED_PARTIAL
         } else {
             MODE_NO_VISIBLE_CHANGE
         };
         let capabilities = capabilities_for_kind(kind);
-        let manual = uncertain_commit
-            || !progress.uncertain.is_empty()
-            || (partial && !capabilities.supports_idempotent_retry && kind != "iceberg");
+        let manual = outcome.uncertain
+            || (partial && !capabilities.supports_idempotent_retry && kind != "iceberg")
+            || (outcome.visible && outcome.parity);
         let mut steps = Vec::new();
         if !visible.is_empty() {
             steps.push(format!(
@@ -126,13 +130,13 @@ impl PostPublishVerification {
                 visible.join(", ")
             ));
         }
-        if views {
+        if outcome.views_pending {
             steps.push(
                 "compatibility view statements may be partially applied; a retry with the same publish_id reapplies every view"
                     .into(),
             );
         }
-        if !progress.uncertain.is_empty() || uncertain_commit {
+        if outcome.uncertain {
             let named = if progress.uncertain.is_empty() {
                 pending.clone()
             } else {
@@ -147,7 +151,7 @@ impl PostPublishVerification {
                 }
             ));
         }
-        steps.extend(kind_recovery_steps(kind, partial));
+        steps.extend(kind_recovery_steps(kind, &outcome));
         PostPublishVerification {
             verification_mode: verification_mode.into(),
             verified_tables: Vec::new(),
@@ -206,42 +210,88 @@ impl PostPublishVerification {
     }
 }
 
-fn kind_recovery_steps(kind: &str, partial: bool) -> Vec<String> {
-    let steps: &[&str] = match (kind, partial) {
-        ("postgres", _) => &[
+/// What a failed attempt is known to have left behind, as far as recovery advice goes.
+struct FailureOutcome {
+    /// A commit acknowledgement was lost: the destination may or may not hold the change.
+    uncertain: bool,
+    /// Some change is confirmed visible (a table, or a passed commit point).
+    visible: bool,
+    views_pending: bool,
+    /// The attempt failed a checksum or row count comparison.
+    parity: bool,
+    write_mode: Option<WriteMode>,
+    /// Snowflake replacement stages were kept for reconciliation.
+    stages_retained: bool,
+}
+
+fn kind_recovery_steps(kind: &str, o: &FailureOutcome) -> Vec<String> {
+    let steps: &[&str] = match kind {
+        "postgres" if o.uncertain => &[
+            "the COMMIT acknowledgement was lost: the transaction applied every table, view and journal change or none of them",
+            "look up this publish_id in _archway_publish_journal before retrying or rolling back; a retry with the same publish_id replays a committed publish",
+        ],
+        "postgres" if o.visible => &[
+            "an earlier publish with this publish_id committed the tables; this attempt's changes rolled back",
+            "retry with the same publish_id and input",
+        ],
+        "postgres" => &[
             "the transaction rolled back table, view and journal changes together",
             "retry with the same publish_id and input",
         ],
-        ("bigquery", _) => &[
+        "bigquery" => &[
             "retry with the same publish_id and input: committed copy jobs are found in job history and skipped",
             "delete leftover __archway_stage tables only if no publish with this publish_id is still running",
         ],
-        ("snowflake", true) => &[
-            "replacement swaps commit independently: swapped tables hold the new data and their stages hold the previous data",
-            "retry with the same publish_id and input, or swap the retained stages back to restore the previous tables",
+        "snowflake" if o.stages_retained => &[
+            "replacement swaps commit independently: swapped tables hold the new data and their retained stages hold the previous data",
+            "keep the retained stages until every table is reconciled; retry with the same publish_id and input, or swap the retained stages back to restore the previous tables",
         ],
-        ("snowflake", false) => &["retry with the same publish_id and input"],
-        ("clickhouse", true) => &[
+        "snowflake" if o.uncertain && o.write_mode == Some(WriteMode::Append) => &[
+            "the append inserts and the journal row commit in one transaction: every table was appended or none was",
+            "look up this publish_id in _ARCHWAY_PUBLISH_JOURNAL before retrying; a retry with the same publish_id skips a committed append",
+        ],
+        "snowflake" if o.visible => &[
+            "the tables committed and their stages were dropped; the previous table data is not retained",
+            "retry with the same publish_id and input: the journal replays the committed tables and the views are reapplied",
+        ],
+        "snowflake" => &["retry with the same publish_id and input"],
+        "clickhouse" if o.visible || o.uncertain => &[
             "a table can be exchanged or appended without its journal row: compare the target, stage and _archway_publish_journal",
             "resolve the reservation only after the original writer has stopped, then retry with the same publish_id",
         ],
-        ("clickhouse", false) => &["retry with the same publish_id and input"],
-        ("iceberg", true) => &[
+        "clickhouse" => &["retry with the same publish_id and input"],
+        "iceberg" if o.visible || o.uncertain => &[
             "the namespace commit in current.json is authoritative; version hints that lag it are rolled forward by the next publish or recover_namespace",
         ],
-        ("iceberg", false) => &[
+        "iceberg" => &[
             "uncommitted data, manifest and metadata files are orphans that version-hint.text and current.json never reference",
             "retry the publish; readers keep the previous snapshot",
         ],
-        ("parquet" | "parquet_lake", _) => &[
+        "parquet" | "parquet_lake" if o.uncertain => &[
+            "the publish manifest acknowledgement was lost: the manifest may or may not be visible to consumers",
+            "read this publish_id's manifest under _archway_manifests before retrying; a retry with the same publish_id replays a committed manifest and reuses matching parts",
+        ],
+        "parquet" | "parquet_lake" if o.visible => &[
+            "the publish manifest of this publish_id is visible, but a part it references failed verification",
+            "do not retry with this publish_id: restore the referenced part or publish under a new publish_id",
+        ],
+        "parquet" | "parquet_lake" => &[
             "the publish manifest was not written, so consumers keep the previous manifest",
             "retry with the same publish_id and input: matching unreferenced parts are reused",
         ],
-        ("ducklake", _) => &[
+        "ducklake" if o.uncertain => &[
+            "the catalog commit acknowledgement was lost: the snapshot registered every table or none of them",
+            "look up this publish_id in ducklake_snapshots before retrying; only the PostgreSQL catalog replays a committed publish_id",
+        ],
+        "ducklake" if o.visible => &[
+            "the catalog transaction committed the snapshot; a post-commit checkpoint, permission or directory sync step failed",
+            "check the catalog files and storage before retrying; a retry to a SQLite catalog adds another snapshot, so never retry an append publish",
+        ],
+        "ducklake" => &[
             "the catalog transaction did not commit; immutable data files without catalog rows are unreferenced",
             "retry the publish",
         ],
-        ("duckdb", _) => &["rerun the publish"],
+        "duckdb" => &["rerun the publish"],
         _ => &["inspect the destination before retrying"],
     };
     steps.iter().map(|s| (*s).to_string()).collect()
@@ -255,6 +305,8 @@ pub struct PublishProgress {
     uncertain: Vec<String>,
     views_pending: bool,
     commit_point_passed: bool,
+    write_mode: Option<WriteMode>,
+    stages_retained: bool,
 }
 
 impl PublishProgress {
@@ -298,6 +350,16 @@ impl PublishProgress {
     /// The publish passed its commit point, but some table pointers can still lag it.
     pub fn commit_point_passed(&mut self) {
         self.commit_point_passed = true;
+    }
+
+    /// The write mode this attempt publishes with.
+    pub fn write_mode(&mut self, mode: WriteMode) {
+        self.write_mode = Some(mode);
+    }
+
+    /// Whether staging tables that can hold the previous table data were kept.
+    pub fn stages_retained(&mut self, retained: bool) {
+        self.stages_retained = retained;
     }
 
     /// The tables recorded as planned.
