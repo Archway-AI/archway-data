@@ -1481,3 +1481,296 @@ fn publish_sweeps_an_orphaned_erasure_stage_before_failing_on_a_symlinked_intent
     publish(&root, &[], 0);
     assert_eq!(snapshots_left(&root), 0);
 }
+
+// ---------------------------------------------------------------------------------------
+// Wave 8D-1 (P1-G): the generated Shopify `inventory_items -> inventory_levels` fan-out
+// at 12,001 parents survives a real SIGKILL of the `archway-data` process and resumes
+// from its durable worklist.
+
+const SHOPIFY_ITEMS_PER_PAGE: u64 = 250;
+
+/// Loopback Shopify GraphQL: `items` inventory items (250 per page) and one level each.
+/// Level requests for items at or above `hang_from` block until it is raised.
+struct Inventory {
+    items: AtomicU64,
+    hang_from: AtomicU64,
+    levels_seen: Mutex<Vec<u64>>,
+}
+
+impl Inventory {
+    fn respond(&self, body: &Value) -> Value {
+        let query = body["query"].as_str().unwrap_or_default();
+        let vars = &body["variables"];
+        let items = self.items.load(Ordering::SeqCst);
+        if query.contains("inventoryItems(") {
+            let page: u64 = vars["after"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("page-"))
+                .map_or(0, |n| n.parse().unwrap());
+            let first = page * SHOPIFY_ITEMS_PER_PAGE + 1;
+            let last = items.min(first + SHOPIFY_ITEMS_PER_PAGE - 1);
+            let nodes: Vec<Value> = (first..=last)
+                .map(|id| {
+                    json!({"id": id.to_string(), "legacyResourceId": id.to_string(),
+                                 "sku": format!("S{id}"), "tracked": true,
+                                 "updatedAt": "2026-01-05T12:00:00Z"})
+                })
+                .collect();
+            return json!({"data": {"inventoryItems": {"nodes": nodes, "pageInfo":
+                {"hasNextPage": last < items, "endCursor": format!("page-{}", page + 1)}}}});
+        }
+        assert!(query.contains("inventoryLevels("), "{query}");
+        let item: u64 = vars["inventory_item_id"]
+            .as_str()
+            .and_then(|gid| gid.rsplit('/').next())
+            .and_then(|id| id.parse().ok())
+            .unwrap();
+        self.levels_seen.lock().unwrap().push(item);
+        while item >= self.hang_from.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        json!({"data": {"inventoryItem": {"inventoryLevels": {"nodes": [{
+            "id": format!("gid://shopify/InventoryLevel/1?inventory_item_id={item}"),
+            "location": {"legacyResourceId": "1"}, "updatedAt": "2026-01-05T12:00:00Z",
+            "quantities": [{"id": format!("q{item}"), "name": "available",
+                            "quantity": item % 50, "updatedAt": "2026-01-05T12:00:00Z"}]
+        }], "pageInfo": {"hasNextPage": false, "endCursor": "end"}}}}})
+    }
+
+    /// Serve keep-alive HTTP/1.1, one thread per connection, so tens of thousands of
+    /// requests never exhaust the loopback ephemeral ports.
+    fn serve(self: &Arc<Self>) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let api = Arc::clone(self);
+        thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(socket) = socket else { break };
+                let api = Arc::clone(&api);
+                thread::spawn(move || api.connection(socket));
+            }
+        });
+        url
+    }
+
+    fn connection(&self, socket: std::net::TcpStream) {
+        use std::io::Read;
+        let _ = socket.set_nodelay(true);
+        let mut writer = socket.try_clone().unwrap();
+        let mut reader = BufReader::new(socket);
+        loop {
+            let mut head = String::new();
+            if reader.read_line(&mut head).unwrap_or(0) == 0 {
+                return;
+            }
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; length];
+            if reader.read_exact(&mut body).is_err() {
+                return;
+            }
+            let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let data = self.respond(&request).to_string();
+            // One write per response: no small-segment stalls on the loopback.
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",
+                data.len()
+            );
+            if writer.write_all(response.as_bytes()).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn take_levels(&self) -> Vec<u64> {
+        std::mem::take(&mut self.levels_seen.lock().unwrap())
+    }
+}
+
+/// The generated Shopify pack cut down to the inventory fan-out, pointed at `url`.
+fn shopify_inventory_project(url: &str) -> (tempfile::TempDir, PathBuf) {
+    let mut spec = archway_data_rest::generate_erd_pack("shopify")
+        .unwrap()
+        .spec;
+    spec.base_url = url.to_owned();
+    spec.auth = archway_data_rest::AuthSpec::None;
+    spec.streams
+        .retain(|s| matches!(s.name.as_str(), "inventory_items" | "inventory_levels"));
+    assert_eq!(spec.streams.len(), 2);
+    let levels = &spec.streams[1];
+    assert_eq!(levels.name, "inventory_levels");
+    assert!(levels.replace_by_parent && levels.parent_stream.is_some());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    cli(&root, &["init", "--dir", "."], 0);
+    fs::write(
+        root.join("shopify.json"),
+        serde_json::to_vec(&spec).unwrap(),
+    )
+    .unwrap();
+    let mut doc: Value = serde_json::from_slice(&fs::read(root.join(MANIFEST)).unwrap()).unwrap();
+    doc["connectors"] = json!([{
+        "name": "shop", "kind": "rest_source", "provider": "shopify",
+        "spec_path": "shopify.json", "dataset_name": "src_shopify",
+        "database_filename": "shop.duckdb", "schedule": {"interval_seconds": 600},
+        "destination": {"kind": "duckdb"}
+    }]);
+    fs::write(root.join(MANIFEST), doc.to_string()).unwrap();
+    (tmp, root)
+}
+
+fn shop_command(root: &Path, args: &[&str]) -> Command {
+    let mut cmd = command(root, args);
+    cmd.env("SHOPIFY_SHOP_DOMAIN", "example-shop.myshopify.com");
+    cmd
+}
+
+fn shop_sync(root: &Path) -> Value {
+    let output = shop_command(root, &["sync", "--manifest", MANIFEST, "--force"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{stdout} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(result["connectors"][0]["status"], "ok", "{result}");
+    result
+}
+
+fn scalar(path: &Path, sql: &str) -> u64 {
+    Connection::open(path)
+        .unwrap()
+        .query_row(sql, [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn a_sigkilled_12001_parent_generated_shopify_inventory_fan_out_resumes_durably() {
+    const ITEMS: u64 = 12_001;
+    const KILL_AT: u64 = 6_001;
+    let started = Instant::now();
+    let api = Arc::new(Inventory {
+        items: AtomicU64::new(3),
+        hang_from: AtomicU64::new(u64::MAX),
+        levels_seen: Mutex::new(Vec::new()),
+    });
+    let url = api.serve();
+    let (_tmp, root) = shopify_inventory_project(&url);
+    let dir = root.join("work/duckdb");
+    let prod = dir.join("shop.duckdb");
+
+    // Generation 0: a small, complete production database.
+    shop_sync(&root);
+    let generation_zero = sha256(&prod);
+    api.take_levels();
+
+    // The shop grows to 12,001 items (49 pages of 250). The level requests for item
+    // 6,001 onwards block, and once the fan-out reaches it the process is SIGKILLed.
+    api.items.store(ITEMS, Ordering::SeqCst);
+    api.hang_from.store(KILL_AT, Ordering::SeqCst);
+    let mut child = shop_command(&root, &["sync", "--manifest", MANIFEST, "--force"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while !api.levels_seen.lock().unwrap().contains(&KILL_AT) {
+        assert!(
+            Instant::now() < deadline,
+            "the fan-out never reached item {KILL_AT}"
+        );
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("sync exited before the kill: {status}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    // `Child::kill` delivers SIGKILL on Unix: no destructor, no cleanup, no promotion.
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(9)
+    );
+    api.hang_from.store(u64::MAX, Ordering::SeqCst);
+    let first_run = api.take_levels();
+    assert!(first_run.contains(&(KILL_AT - 1)));
+
+    // Production is exactly generation 0: no partial generation was promoted.
+    assert_eq!(
+        sha256(&prod),
+        generation_zero,
+        "a partial load was promoted"
+    );
+    assert!(!dir.join("shop.duckdb.wal").exists());
+    assert_eq!(
+        scalar(&prod, "SELECT count(*) FROM src_shopify.inventory_items"),
+        3
+    );
+    assert!(dir.join("shop.resume.duckdb").is_file());
+    assert!(dir.join("shop.resume.json").is_file());
+
+    // A second real process resumes from the durable worklist and promotes atomically.
+    shop_sync(&root);
+    let second_run = api.take_levels();
+    let total = (first_run.len() + second_run.len()) as u64;
+    assert!(
+        (second_run.len() as u64) < ITEMS - (KILL_AT - 1) + 1_000,
+        "the resumed run refetched {} of {ITEMS} items (first run reached {})",
+        second_run.len(),
+        first_run.len()
+    );
+    assert!(
+        total < ITEMS + 1_000,
+        "{total} level requests across both runs"
+    );
+    assert!(
+        !second_run.iter().any(|&item| item < KILL_AT - 1_000),
+        "the resumed run restarted from the first items"
+    );
+    assert_ne!(sha256(&prod), generation_zero);
+    assert!(!dir.join("shop.resume.duckdb").exists());
+    assert!(!dir.join("shop.resume.json").exists());
+    for (sql, expected) in [
+        ("SELECT count(*) FROM src_shopify.inventory_items", ITEMS),
+        (
+            "SELECT count(DISTINCT id) FROM src_shopify.inventory_items",
+            ITEMS,
+        ),
+        ("SELECT count(*) FROM src_shopify.inventory_levels", ITEMS),
+        (
+            "SELECT count(DISTINCT (inventory_item_id, id)) FROM src_shopify.inventory_levels",
+            ITEMS,
+        ),
+        (
+            "SELECT count(DISTINCT inventory_item_id) FROM src_shopify.inventory_levels",
+            ITEMS,
+        ),
+    ] {
+        assert_eq!(scalar(&prod, sql), expected, "{sql}");
+    }
+    eprintln!(
+        "12,001-parent SIGKILL resume: first run {} level requests, resumed run {}, {:?} total",
+        first_run.len(),
+        second_run.len(),
+        started.elapsed()
+    );
+}

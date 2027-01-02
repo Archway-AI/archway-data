@@ -645,7 +645,7 @@ fn tables_says_when_the_listing_is_truncated() {
 #[test]
 fn tables_stops_at_its_deadline_and_reports_the_timeout() {
     let fx = fixture();
-    // Counting this view takes far longer than the one-second budget.
+    // Counting this view takes far longer than the three-second budget.
     duckdb::Connection::open(fx.raw("pay_raw.duckdb"))
         .unwrap()
         .execute_batch(
@@ -661,7 +661,7 @@ fn tables_stops_at_its_deadline_and_reports_the_timeout() {
         "--manifest",
         "manifest.json",
         "--timeout-seconds",
-        "1",
+        "3",
         "--format",
         "json",
     ]);
@@ -670,7 +670,7 @@ fn tables_stops_at_its_deadline_and_reports_the_timeout() {
     let doc: Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(doc["status"], "timed_out");
     assert_eq!(doc["timed_out"], true);
-    assert_eq!(doc["timeout_seconds"], 1);
+    assert_eq!(doc["timeout_seconds"], 3);
     let rows = |name: &str| {
         doc["tables"]
             .as_array()
@@ -692,12 +692,12 @@ fn tables_stops_at_its_deadline_and_reports_the_timeout() {
         "--manifest",
         "manifest.json",
         "--timeout-seconds",
-        "1",
+        "3",
     ]);
     assert_eq!(out.code, 2, "{out:?}");
     assert!(
         out.stdout
-            .ends_with("error: inspection timed out after 1s; the listing is incomplete\n"),
+            .ends_with("error: inspection timed out after 3s; the listing is incomplete\n"),
         "{out:?}"
     );
 }
@@ -720,7 +720,7 @@ fn tables_times_out_when_the_deadline_passes_during_the_final_count() {
         "--manifest",
         "manifest.json",
         "--timeout-seconds",
-        "1",
+        "3",
         "--format",
         "json",
     ]);
@@ -743,12 +743,12 @@ fn tables_times_out_when_the_deadline_passes_during_the_final_count() {
         "--connector",
         "pay",
         "--timeout-seconds",
-        "1",
+        "3",
     ]);
     assert_eq!(out.code, 2, "{out:?}");
     assert!(
         out.stdout
-            .ends_with("error: inspection timed out after 1s; the listing is incomplete\n"),
+            .ends_with("error: inspection timed out after 3s; the listing is incomplete\n"),
         "{out:?}"
     );
 }

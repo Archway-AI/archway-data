@@ -91,11 +91,12 @@ jobs:
           install -m 755 target/release/archway-data stage/archway-data
           stage/archway-data --help
           cp LICENSE NOTICE README.md stage/
-          cp python/archway_data_worker/server.py stage/python/archway_data_worker/
+          cp python/archway_data_worker/__init__.py python/archway_data_worker/server.py \
+            stage/python/archway_data_worker/
           cp skills/archway-data/SKILL.md stage/skills/archway-data/
           tar -czf "archway-data-$TAG-$TARGET.tar.gz" -C stage \
-            archway-data LICENSE NOTICE README.md python/archway_data_worker/server.py \
-            skills/archway-data/SKILL.md
+            archway-data LICENSE NOTICE README.md python/archway_data_worker/__init__.py \
+            python/archway_data_worker/server.py skills/archway-data/SKILL.md
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: archive-${{ matrix.target }}
@@ -125,11 +126,12 @@ jobs:
           install -m 755 "target/$TARGET/release/archway-data" stage/archway-data
           stage/archway-data --help
           cp LICENSE NOTICE README.md stage/
-          cp python/archway_data_worker/server.py stage/python/archway_data_worker/
+          cp python/archway_data_worker/__init__.py python/archway_data_worker/server.py \
+            stage/python/archway_data_worker/
           cp skills/archway-data/SKILL.md stage/skills/archway-data/
           COPYFILE_DISABLE=1 tar --no-xattrs -czf "archway-data-$TAG-$TARGET.tar.gz" -C stage \
-            archway-data LICENSE NOTICE README.md python/archway_data_worker/server.py \
-            skills/archway-data/SKILL.md
+            archway-data LICENSE NOTICE README.md python/archway_data_worker/__init__.py \
+            python/archway_data_worker/server.py skills/archway-data/SKILL.md
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: archive-${{ env.TARGET }}
@@ -222,7 +224,38 @@ jobs:
           env -i ./archway-data estimate-savings --mar 5000000 --format json |
             jq -e '.schema == "archway.savings/1" and .total_mar == 5000000'
           test -f skills/archway-data/SKILL.md
+          test -f python/archway_data_worker/__init__.py
           python3 -c "import py_compile; py_compile.compile('python/archway_data_worker/server.py', doraise=True)"
+          # The documented quickstart against the packaged binary.
+          env -i ./archway-data init --dir "$TMP/shop" --bundle shopify-growth >/dev/null
+          env -i ./archway-data validate --manifest "$TMP/shop/store-manifest.json" | jq -e '.status == "ok"'
+          env -i ./archway-data plan --manifest "$TMP/shop/store-manifest.json" |
+            jq -e '.command == "plan" and (.connectors | length) > 0'
+      - name: Install, test and uninstall the Homebrew formula from the verified archive
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_ANALYTICS: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            ruby -c dist/archway-data.rb
+            # Point the release URL at the checksummed local archive; the sha256 stanzas
+            # stay exactly as rendered, so Homebrew still verifies every byte.
+            sed -E "s|^  base = \".*\"\$|  base = \"file://$PWD/dist/archway-data-$TAG\"|" \
+              dist/archway-data.rb > "$RUNNER_TEMP/archway-data.rb"
+            grep -q "file://$PWD/dist/archway-data-$TAG" "$RUNNER_TEMP/archway-data.rb"
+            diff <(grep sha256 dist/archway-data.rb) <(grep sha256 "$RUNNER_TEMP/archway-data.rb")
+            ruby -c "$RUNNER_TEMP/archway-data.rb"
+            # Homebrew only loads formulae from taps, so stage it in a throwaway local tap.
+            brew tap-new --no-git archway-verify/local
+            cp "$RUNNER_TEMP/archway-data.rb" "$(brew --repository archway-verify/local)/Formula/archway-data.rb"
+            brew install --formula archway-verify/local/archway-data
+            brew test archway-verify/local/archway-data
+            brew uninstall --formula archway-data
+            brew untap archway-verify/local
+          fi
 
   publish-release:
     needs: [prepare, assemble, verify-artifacts]

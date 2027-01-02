@@ -215,6 +215,31 @@ pub fn expand_user(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+/// Prefix `/private` onto a path under the macOS system links `/tmp/` or `/var/`.
+///
+/// Only the literal leading `/tmp/` or `/var/` is rewritten; every other component is
+/// left as written so symlink checks still see it. Pure and platform-independent; use
+/// [`trusted_system_root`] to apply it only on macOS.
+pub fn expand_macos_system_root(path: &Path) -> PathBuf {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.starts_with(b"/tmp/") || bytes.starts_with(b"/var/") {
+        let mut expanded = OsString::from("/private");
+        expanded.push(path);
+        return expanded.into();
+    }
+    path.to_path_buf()
+}
+
+/// `path` with this platform's trusted OS root links expanded, ready for symlink checks:
+/// [`expand_macos_system_root`] on macOS, unchanged elsewhere.
+pub fn trusted_system_root(path: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        expand_macos_system_root(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Python `Path.resolve(strict=False)` / `os.path.realpath`: make absolute, resolve
 /// symlinks for every existing component and normalize `.`/`..`, appending any
 /// non-existent tail lexically.
@@ -281,6 +306,56 @@ pub fn resolve_lenient(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn expand_macos_system_root_rewrites_only_the_literal_system_links() {
+        for root in ["/tmp", "/var"] {
+            let input = format!("{root}/link/../data.duckdb");
+            assert_eq!(
+                expand_macos_system_root(Path::new(&input)),
+                PathBuf::from(format!("/private{input}"))
+            );
+        }
+        for unchanged in [
+            "/tmp",
+            "/var",
+            "/tmpx/a",
+            "/variable/a",
+            "tmp/a",
+            "var/a",
+            "//tmp/a",
+            "/./tmp/a",
+            "/TMP/a",
+            "/VAR/a",
+            "/private/tmp/a",
+            "/private/var/a",
+            "/home/tmp/a",
+            "",
+        ] {
+            assert_eq!(
+                expand_macos_system_root(Path::new(unchanged)),
+                PathBuf::from(unchanged),
+                "{unchanged}"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_system_root_expands_only_on_macos() {
+        let expected = if cfg!(target_os = "macos") {
+            "/private/tmp/a"
+        } else {
+            "/tmp/a"
+        };
+        assert_eq!(
+            trusted_system_root(Path::new("/tmp/a")),
+            PathBuf::from(expected)
+        );
+        assert_eq!(
+            trusted_system_root(Path::new("/tmpx/a")),
+            PathBuf::from("/tmpx/a")
+        );
+    }
 
     #[test]
     fn bounded_read_refuses_symlinks_and_oversize() {

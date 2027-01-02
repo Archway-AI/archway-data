@@ -1,5 +1,5 @@
 use crate::{CliError, cli_error, print};
-use archway_data_core::{atomic_write_0600, refuse_symlink_components};
+use archway_data_core::{atomic_write_0600, refuse_symlink_components, trusted_system_root};
 use archway_data_engine::{
     ShadowDiffOptions, ShadowDiffPreset, ShadowTableSpec, render_shadow_diff_markdown, shadow_diff,
 };
@@ -102,28 +102,6 @@ fn table_specs(
     Ok(tables.into_values().collect())
 }
 
-// Expand only the two macOS system links. Leave all user components for symlink checks.
-#[cfg(any(target_os = "macos", test))]
-fn macos_system_root(path: &Path) -> PathBuf {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    if bytes.starts_with(b"/tmp/") || bytes.starts_with(b"/var/") {
-        let mut expanded = std::ffi::OsString::from("/private");
-        expanded.push(path);
-        return expanded.into();
-    }
-    path.to_path_buf()
-}
-
-#[cfg(target_os = "macos")]
-fn trusted_system_root(path: &Path) -> PathBuf {
-    macos_system_root(path)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn trusted_system_root(path: &Path) -> PathBuf {
-    path.to_path_buf()
-}
-
 fn check_output(path: &Path, options: &ShadowDiffOptions) -> Result<(), CliError> {
     let source_path = |flag: &str, db: &Path| {
         let invalid = || {
@@ -198,24 +176,4 @@ pub fn run(args: Args) -> Result<i32, CliError> {
         print(&serde_json::to_value(&report).map_err(cli_error)?);
     }
     Ok(i32::from(report.verdict != "ready_to_cutover"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn macos_system_root_preserves_every_component_below_the_system_root() {
-        for root in ["/tmp", "/var"] {
-            let input = format!("{root}/link/../cert.md");
-            assert_eq!(
-                macos_system_root(Path::new(&input)),
-                PathBuf::from(format!("/private{input}"))
-            );
-        }
-        assert_eq!(
-            macos_system_root(Path::new("/private/var/cert.md")),
-            PathBuf::from("/private/var/cert.md")
-        );
-    }
 }

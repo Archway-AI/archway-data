@@ -243,30 +243,8 @@ impl StudioDbError {
     }
 }
 
-/// Expand only the macOS system links `/tmp` and `/var` into `/private`, exactly like
-/// `commands::macos_duckdb_path`. Every other component stays subject to symlink checks.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn macos_system_root(path: &std::path::Path) -> PathBuf {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    if bytes.starts_with(b"/tmp/") || bytes.starts_with(b"/var/") {
-        let mut expanded = std::ffi::OsString::from("/private");
-        expanded.push(path);
-        return expanded.into();
-    }
-    path.to_path_buf()
-}
-
-/// `path` with this platform's trusted OS root links expanded, ready for symlink checks.
-#[cfg(target_os = "macos")]
-pub(crate) fn trusted_system_root(path: &std::path::Path) -> PathBuf {
-    macos_system_root(path)
-}
-
-/// `path` with this platform's trusted OS root links expanded, ready for symlink checks.
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn trusted_system_root(path: &std::path::Path) -> PathBuf {
-    path.to_path_buf()
-}
+/// Shared with `demo`: this platform's trusted OS root links expanded.
+pub(crate) use archway_data_core::trusted_system_root;
 
 fn studio_connector<'a>(
     manifest: &'a StoreManifest,
@@ -1962,26 +1940,6 @@ mod tests {
     }
 
     // ------------------------------------------------------------ studio backend
-
-    #[test]
-    fn only_the_macos_tmp_and_var_roots_are_expanded() {
-        let expand = |p: &str| macos_system_root(std::path::Path::new(p));
-        assert_eq!(expand("/tmp/a/b"), PathBuf::from("/private/tmp/a/b"));
-        assert_eq!(
-            expand("/var/folders/x"),
-            PathBuf::from("/private/var/folders/x")
-        );
-        for unchanged in [
-            "/tmpx/a",
-            "/private/tmp/a",
-            "tmp/a",
-            "/home/tmp/a",
-            "/Users/x",
-            "/tmp",
-        ] {
-            assert_eq!(expand(unchanged), PathBuf::from(unchanged), "{unchanged}");
-        }
-    }
 
     fn text(value: &str) -> duckdb::types::Value {
         duckdb::types::Value::Text(value.to_owned())
