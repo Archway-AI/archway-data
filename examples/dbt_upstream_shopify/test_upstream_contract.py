@@ -663,6 +663,14 @@ class RustCommentStripping(unittest.TestCase):
                 else:
                     self.assertNotIn("Abandoned checkout scope preflight", titles)
 
+    def test_guide_negated_read_checkouts_is_not_flagged(self):
+        self.assertFalse(
+            uc.guide_requires_read_checkouts("Shopify has no `read_checkouts` scope for `abandonedCheckouts`.\n")
+        )
+        self.assertTrue(
+            uc.guide_requires_read_checkouts("| Abandoned checkouts | `read_checkouts` |\n")
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

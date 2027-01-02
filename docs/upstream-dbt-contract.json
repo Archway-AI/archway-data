@@ -828,18 +828,6 @@
       "fivetran_schema": "shopify_fivetran",
       "known_semantic_differences": [
         {
-          "archway": "On this revision docs/shopify-guide.md still lists read_checkouts for abandoned checkouts. That is not the Shopify requirement, which is read_orders with the manage_abandoned_checkouts user permission.",
-          "evidence": "docs/shopify-guide.md",
-          "fivetran": "Fivetran's Shopify app requests its own scopes.",
-          "topic": "Abandoned checkout scope in the Shopify guide"
-        },
-        {
-          "archway": "Shopify 2026-10 serves abandonedCheckouts to read_orders with the manage_abandoned_checkouts user permission. On this revision the Shopify scope check in crates/archway-data-ops/src/probes.rs still requires read_checkouts for the abandoned_checkouts stream. That is not the Shopify requirement. The check reports read_checkouts as missing for a token that Shopify accepts.",
-          "evidence": "crates/archway-data-ops/src/probes.rs",
-          "fivetran": "Fivetran's Shopify app requests its own scopes.",
-          "topic": "Abandoned checkout scope preflight"
-        },
-        {
           "archway": "The view needs the read_orders scope and the manage_abandoned_checkouts user permission. It omits the resume URL, which Shopify returns only with access to all four protected customer fields.",
           "evidence": "docs/shopify-guide.md",
           "fivetran": "ABANDONED_CHECKOUT includes abandoned_checkout_url.",
@@ -858,13 +846,7 @@
           "topic": "Locations"
         },
         {
-          "archway": "Shopify 2026-10 serves locations to read_locations or read_markets_home. On this revision the Shopify scope check in crates/archway-data-ops/src/probes.rs requires read_locations for the locations stream and does not accept read_markets_home. That is narrower than the Shopify requirement. The check reports read_locations as missing for a token that holds read_markets_home instead.",
-          "evidence": "crates/archway-data-ops/src/probes.rs",
-          "fivetran": "Fivetran's Shopify app requests its own scopes.",
-          "topic": "Locations scope preflight"
-        },
-        {
-          "archway": "Units added by an order edit are part of order_line.quantity and are booked on the original sale date. Shopify SalesAgreement records and their happenedAt timestamps are not modeled.",
+          "archway": "For upstream fivetran/shopify compatibility, order_line.quantity keeps the current order quantity. Archway also models immutable Shopify SalesAgreement records (order_sales_agreement and order_sale) with happened_at timestamps so fct_shopify_financial_events books edits and returns on their actual event date without shifting closed periods.",
           "evidence": "docs/shopify-guide.md",
           "fivetran": "Fivetran resyncs the mutable order and order_line rows on updated_at.",
           "topic": "Order edits"
@@ -1964,6 +1946,126 @@
               "type": "VARCHAR"
             },
             {
+              "name": "action_type",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "agreement_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "currency_code",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "line_item_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "line_type",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "quantity",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "total_amount",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "total_discount_after_taxes",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "total_discount_before_taxes",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "total_tax_amount",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            }
+          ],
+          "deletion_note": "Shopify never edits or deletes sales agreements or their sales. Later changes add new agreements.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "order_sale",
+          "native_table": "order_sales",
+          "package_source": "not_defined",
+          "refresh": "Replace the positions of each returned order_sales_agreements row",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "happened_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "order_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "reason",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "sales_has_next_page",
+              "nullable": true,
+              "type": "BOOLEAN"
+            }
+          ],
+          "deletion_note": "Shopify never edits or deletes sales agreements or their sales. Later changes add new agreements.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "order_sales_agreement",
+          "native_table": "order_sales_agreements",
+          "package_source": "not_defined",
+          "refresh": "Full read for every orders row",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
               "name": "code",
               "nullable": true,
               "type": "VARCHAR"
@@ -2992,7 +3094,7 @@
       "fivetran_schema": "stripe_fivetran",
       "known_semantic_differences": [
         {
-          "archway": "Each sync revisits balance transactions created in the last 90 days. A status change more than 90 days after creation needs a full resync.",
+          "archway": "Each default sync revisits balance transactions created in the last 90 days. Older pending settlements are surfaced by stripe_unresolved_financial_objects_sql and converged in place via stripe_with_balance_lookback_days (1 to 3,650 days).",
           "evidence": "docs/compatibility-matrix.json",
           "fivetran": "BALANCE_TRANSACTION rows are updated whenever Fivetran sees a change.",
           "topic": "Balance transaction lookback"

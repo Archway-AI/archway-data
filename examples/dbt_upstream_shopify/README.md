@@ -83,7 +83,7 @@ what these three packages can rely on. Its schema is
 
 Column types, nullability and status come from the built reporting databases.
 History and deletion behavior comes from the
-[compatibility matrix](../../docs/compatibility-matrix.json). All 49 views are
+[compatibility matrix](../../docs/compatibility-matrix.json). All 51 views (27 Shopify, 15 Stripe, 9 Klaviyo) are
 populated by the demo, and every view column is nullable. No view emits
 `_fivetran_deleted`. A child view refreshed with its parent reports
 `replace_by_parent`.

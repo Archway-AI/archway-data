@@ -143,8 +143,10 @@ CURATED_DIFFERENCES = {
         (
             "Order edits",
             "Fivetran resyncs the mutable order and order_line rows on updated_at.",
-            "Units added by an order edit are part of order_line.quantity and are booked on the original sale "
-            "date. Shopify SalesAgreement records and their happenedAt timestamps are not modeled.",
+            "For upstream fivetran/shopify compatibility, order_line.quantity keeps the current order quantity. "
+            "Archway also models immutable Shopify SalesAgreement records (order_sales_agreement and order_sale) "
+            "with happened_at timestamps so fct_shopify_financial_events books edits and returns on their actual "
+            "event date without shifting closed periods.",
             GUIDE,
         ),
         (
@@ -178,8 +180,9 @@ CURATED_DIFFERENCES = {
         (
             "Balance transaction lookback",
             "BALANCE_TRANSACTION rows are updated whenever Fivetran sees a change.",
-            "Each sync revisits balance transactions created in the last 90 days. A status change more than "
-            "90 days after creation needs a full resync.",
+            "Each default sync revisits balance transactions created in the last 90 days. Older pending "
+            "settlements are surfaced by stripe_unresolved_financial_objects_sql and converged in place via "
+            "stripe_with_balance_lookback_days (1 to 3,650 days).",
             MATRIX_DOC,
         ),
         (
@@ -349,7 +352,9 @@ def shopify_api_version():
 def stripe_read_endpoints():
     """List every path the stripe pack reads, from the stream definitions in STRIPE_PACK."""
     source = read_text(REPO / STRIPE_PACK)
-    start = source.find("pub(super) fn stripe() -> ErdBlueprint {")
+    start = source.find("fn stripe_with_lookback(")
+    if start < 0:
+        start = source.find("pub(super) fn stripe() -> ErdBlueprint {")
     end = source.find("\n}\n", start)
     if start < 0 or end < 0 or 'format!("/v1/{name}")' not in source:
         fail(f"cannot find the Stripe streams in {STRIPE_PACK}")
@@ -532,6 +537,27 @@ def has_match_arm(tokens, pattern_key, target_value):
     return False
 
 
+def guide_requires_read_checkouts(guide_text):
+    """Return True when the Shopify guide instructs operators to grant read_checkouts."""
+    for line in guide_text.splitlines():
+        if "`read_checkouts`" not in line:
+            continue
+        lower = line.lower()
+        if any(
+            neg in lower
+            for neg in (
+                "no `read_checkouts`",
+                "not `read_checkouts`",
+                "not require `read_checkouts`",
+                "does not have `read_checkouts`",
+                "never `read_checkouts`",
+            )
+        ):
+            continue
+        return True
+    return False
+
+
 def base_discrepancies(provider):
     """Disclose where this revision of the repository still disagrees with the provider requirement."""
     if provider != "shopify":
@@ -563,7 +589,7 @@ def base_discrepancies(provider):
                 PROBES,
             )
         )
-    if "`read_checkouts`" in read_text(REPO / GUIDE):
+    if guide_requires_read_checkouts(read_text(REPO / GUIDE)):
         entries.append(
             (
                 "Abandoned checkout scope in the Shopify guide",
