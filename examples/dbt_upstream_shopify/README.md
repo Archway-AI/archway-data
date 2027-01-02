@@ -63,3 +63,56 @@ incremental `delete+insert` writes for `shopify__orders` and
 still reads all input rows. The second check verifies that both tables kept
 their cycle 1 comments and the edited rows appear exactly once. A full
 refresh would lose those comments.
+
+## Read the machine-readable contract
+
+[`docs/upstream-dbt-contract.json`](../../docs/upstream-dbt-contract.json) states
+what these three packages can rely on. Its schema is
+`archway.upstream-dbt-contract/1`. Each package entry records:
+
+| Field | Content |
+| --- | --- |
+| `package` | Package name, pinned version, lockfile hash and dependencies from `package-lock.yml` |
+| `fivetran_schema` | The schema the package reads, such as `shopify_fivetran` |
+| `tested_models`, `tested_data_tests` | The counts `check_results.py` requires in both cycles |
+| `required_feature_flags` | Every var in `dbt_project.yml`, and the default of every Boolean `*using*` switch in the installed package |
+| `required_provider_permissions` | The provider scopes or read endpoints the native pack needs |
+| `relations` | Every view in the schema with its DuckDB column types and nullability, `populated` or `intentionally_empty` status, and history and deletion behavior |
+| `unsupported_fivetran_tables` | Upstream tables the pack does not provide, each with a `reason` and an `impact` |
+| `known_semantic_differences` | Behavior that differs from Fivetran, with the file that documents it |
+
+Column types, nullability and status come from the built reporting databases.
+History and deletion behavior comes from the
+[compatibility matrix](../../docs/compatibility-matrix.json). All 49 views are
+populated by the demo, and every view column is nullable. No view emits
+`_fivetran_deleted`. A child view refreshed with its parent reports
+`replace_by_parent`.
+
+The unsupported tables come from the package's own source definitions in
+`target/manifest.json`. Shopify lists 32, including `metafield`, and the
+Shopify Payments tables `payout` and `balance_transaction`. Stripe lists 12.
+Klaviyo lists none.
+
+Check the contract after the loop above, with the three `*_DUCKDB` variables
+still set:
+
+```bash
+python -B "$root/upstream_contract.py" --verify
+```
+
+It exits nonzero on a package version change, a missing view, a column, type
+or nullability change, an empty view, or an upstream table that the contract
+does not list. After an intended change, regenerate the file and commit it:
+
+```bash
+python -B "$root/upstream_contract.py" --update
+```
+
+`--verify-static` needs no database and no installed module. It checks the
+file against `packages.yml`, `package-lock.yml`, `dbt_project.yml`,
+`check_results.py` and the compatibility matrix. The unit tests use it:
+
+```bash
+python3 -B "$root/upstream_contract.py" --verify-static
+python3 -B -m unittest examples/dbt_upstream_shopify/test_upstream_contract.py
+```

@@ -242,6 +242,10 @@ jobs:
             dbt build
             python3 "$root/check_results.py" "$package" "$DBT_PROJECT_DIR/target/run_results.json" 2
           done
+      - name: Verify the upstream dbt contract against the three built databases
+        run: |
+          python3 -B examples/dbt_upstream_shopify/upstream_contract.py --verify
+          python3 -B -m unittest examples/dbt_upstream_shopify/test_upstream_contract.py
 
   docker-smoke:
     runs-on: ubuntu-24.04
