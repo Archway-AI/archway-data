@@ -118,6 +118,11 @@ pub(super) fn publish_live(
     seams: Seams<'_>,
     evidence: &mut Option<PostPublishVerification>,
 ) -> Result<DestinationPublishReceipt, DestinationError> {
+    #[cfg(test)]
+    if let (DestinationSpec::Postgres { .. }, Some(pg)) = (spec, &seams.postgres_transport) {
+        router = router.with_postgres_transport(Box::new(pg.clone()));
+        return publish_routed(router, spec, request, evidence);
+    }
     match spec {
         DestinationSpec::ClickHouse(_) => {
             let client = LiveClickHouseTransport::new().map_err(transport_error("clickhouse"))?;

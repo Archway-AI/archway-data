@@ -34,6 +34,10 @@ pub const MODE_NO_VISIBLE_CHANGE: &str = "no_visible_change";
 /// The publish failed after part of it became visible, or its commit outcome is unknown.
 pub const MODE_UNVERIFIED_PARTIAL: &str = "unverified_partial";
 
+/// Stands for the compatibility views in `uncommitted_or_pending` when only their replay
+/// commit is unknown.
+pub const COMPAT_VIEWS_PENDING: &str = "compat_views";
+
 /// The verification mode a successful publish to `kind` uses.
 pub fn verification_mode_for_kind(kind: &str) -> &'static str {
     match kind {
@@ -111,7 +115,9 @@ impl PostPublishVerification {
             views_pending: progress.views_pending,
             parity: matches!(error, DestinationError::Parity(_)),
             write_mode: progress.write_mode,
-            stages_retained: progress.stages_retained,
+            planned: progress.planned.clone(),
+            retained_stage_tables: progress.retained_stage_tables.clone(),
+            views_uncertain: progress.views_uncertain,
         };
         let partial = outcome.visible || outcome.uncertain;
         let verification_mode = if partial || outcome.views_pending {
@@ -220,12 +226,42 @@ struct FailureOutcome {
     /// The attempt failed a checksum or row count comparison.
     parity: bool,
     write_mode: Option<WriteMode>,
-    /// Snowflake replacement stages were kept for reconciliation.
-    stages_retained: bool,
+    /// Every table the attempt planned, in order.
+    planned: Vec<String>,
+    /// Snowflake tables whose replacement stage still exists and can hold the previous data.
+    retained_stage_tables: Vec<String>,
+    /// Only the commit of a compatibility view replay over committed tables is unknown.
+    views_uncertain: bool,
 }
 
 fn kind_recovery_steps(kind: &str, o: &FailureOutcome) -> Vec<String> {
+    if kind == "snowflake" && !o.retained_stage_tables.is_empty() {
+        let dropped: Vec<&str> = o
+            .planned
+            .iter()
+            .filter(|t| !o.retained_stage_tables.contains(t))
+            .map(String::as_str)
+            .collect();
+        let mut steps = vec![
+            "replacement swaps commit independently: a swapped table holds the new data and its retained stage holds the previous data".to_string(),
+            format!(
+                "stages are retained for {}; keep them until those tables are reconciled, then retry with the same publish_id and input, or swap the retained stages back to restore the previous tables",
+                o.retained_stage_tables.join(", ")
+            ),
+        ];
+        if !dropped.is_empty() {
+            steps.push(format!(
+                "no stage is retained for {}: those stages were dropped and their previous data is not retained",
+                dropped.join(", ")
+            ));
+        }
+        return steps;
+    }
     let steps: &[&str] = match kind {
+        "postgres" if o.views_uncertain => &[
+            "an earlier publish with this publish_id committed the tables; only the COMMIT acknowledgement of the compatibility view replay was lost, so the views may or may not be applied",
+            "the journal records the committed tables, not the view replay: inspect the compatibility views in the destination, then re-run publish --live --apply-compat-views with the same publish_id",
+        ],
         "postgres" if o.uncertain => &[
             "the COMMIT acknowledgement was lost: the transaction applied every table, view and journal change or none of them",
             "look up this publish_id in _archway_publish_journal before retrying or rolling back; a retry with the same publish_id replays a committed publish",
@@ -241,10 +277,6 @@ fn kind_recovery_steps(kind: &str, o: &FailureOutcome) -> Vec<String> {
         "bigquery" => &[
             "retry with the same publish_id and input: committed copy jobs are found in job history and skipped",
             "delete leftover __archway_stage tables only if no publish with this publish_id is still running",
-        ],
-        "snowflake" if o.stages_retained => &[
-            "replacement swaps commit independently: swapped tables hold the new data and their retained stages hold the previous data",
-            "keep the retained stages until every table is reconciled; retry with the same publish_id and input, or swap the retained stages back to restore the previous tables",
         ],
         "snowflake" if o.uncertain && o.write_mode == Some(WriteMode::Append) => &[
             "the append inserts and the journal row commit in one transaction: every table was appended or none was",
@@ -306,7 +338,8 @@ pub struct PublishProgress {
     views_pending: bool,
     commit_point_passed: bool,
     write_mode: Option<WriteMode>,
-    stages_retained: bool,
+    retained_stage_tables: Vec<String>,
+    views_uncertain: bool,
 }
 
 impl PublishProgress {
@@ -357,9 +390,18 @@ impl PublishProgress {
         self.write_mode = Some(mode);
     }
 
-    /// Whether staging tables that can hold the previous table data were kept.
-    pub fn stages_retained(&mut self, retained: bool) {
-        self.stages_retained = retained;
+    /// The replacement stage of `table` was kept and can hold its previous data.
+    pub fn stage_retained(&mut self, table: &str) {
+        if !self.retained_stage_tables.iter().any(|t| t == table) {
+            self.retained_stage_tables.push(table.to_string());
+        }
+    }
+
+    /// The tables were already committed, but the commit of the compatibility view replay
+    /// is unknown. Records [`COMPAT_VIEWS_PENDING`] as the uncertain item.
+    pub fn views_uncertain(&mut self) {
+        self.views_uncertain = true;
+        self.uncertain(COMPAT_VIEWS_PENDING);
     }
 
     /// The tables recorded as planned.

@@ -64,13 +64,13 @@ Capabilities describe what a destination can leave visible. `post_publish_verifi
 
 | Kind | Mode after success | What a failure reports |
 | --- | --- | --- |
-| `postgres` | `transactional_readback` | `no_visible_change` after a rollback. A lost `COMMIT` acknowledgement lists every table as pending and requires inspection. |
+| `postgres` | `transactional_readback` | `no_visible_change` after a rollback. A lost `COMMIT` acknowledgement lists every table as pending and requires inspection. When a replay of a committed publish ID loses the `COMMIT` of its compatibility views, the tables stay visible, `compat_views` is pending, and the operator inspects the views and reruns `publish --live --apply-compat-views`. |
 | `bigquery` | `load_row_count_and_job_journal` | Tables whose copy job committed are visible. The rest are pending. A lost copy acknowledgement that job history cannot reconcile requires inspection. |
-| `snowflake` | `staged_journal_transaction` | A failed stage load changes nothing. A failed replacement commit lists every table as pending and requires inspection, because each `SWAP` commits on its own. Tables stay visible when a view statement fails. |
+| `snowflake` | `staged_journal_transaction` | A failed stage load changes nothing. A failed replacement commit lists every table as pending and requires inspection, because each `SWAP` commits on its own. Recovery steps name only the tables whose stage was retained. Each attempt uses its own stage names, so a later publish never replaces a retained stage. Tables stay visible when a view statement fails. |
 | `clickhouse` | `per_table_journal` | Earlier tables are visible. A table exchanged or appended without its journal row is pending and requires inspection. |
 | `iceberg` (local) | `metadata_and_journal` | Before the namespace commit nothing is visible and the new files are orphans. After it, tables whose `version-hint.text` moved are visible and lagging tables are pending until the next publish rolls them forward. |
 | `parquet_lake` | `manifest_and_part_digest` | Nothing is visible until the manifest commits. An uncertain manifest write lists every table as pending and requires inspection. |
-| `ducklake` | `catalog_transaction` | `no_visible_change`, because one catalog transaction commits every table. |
+| `ducklake` | `catalog_transaction` | A failure before the catalog transaction commits reports `no_visible_change`, because that transaction registers every table or none. A failure after the commit, in a checkpoint, permission or directory sync step, lists every table as visible. A lost commit acknowledgement lists every table as pending and requires inspection of `ducklake_snapshots`. |
 | `duckdb` | `pinned_source_digest` | Not applicable. |
 
 A failure that leaves something visible or uncertain reports `unverified_partial`. A failure that leaves nothing visible reports `no_visible_change`. When a publisher reports no progress, such as the remote Iceberg publisher, an auto-publish report derives the evidence from the destination's capabilities and lists every requested table as pending. The [adapter tests](../crates/archway-data-destinations/tests/post_publish_verification.rs) inject partial failures into the BigQuery, Snowflake, ClickHouse, Iceberg and PostgreSQL publishers and check each field.

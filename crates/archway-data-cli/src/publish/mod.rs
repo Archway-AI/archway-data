@@ -51,6 +51,8 @@ pub(crate) struct LiveTestOverrides {
     pub bigquery_api_base: Option<String>,
     pub bigquery_token_uri: Option<String>,
     pub allow_insecure_loopback_for_tests: bool,
+    /// Live PostgreSQL publishes go to this simulator instead of a network connection.
+    pub postgres_transport: Option<archway_data_destinations::InMemoryPostgresTransport>,
 }
 
 #[cfg(test)]

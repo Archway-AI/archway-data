@@ -501,6 +501,49 @@ fn postgres_rollback_leaves_nothing_visible_and_a_lost_commit_ack_is_manual() {
 }
 
 #[test]
+fn postgres_lost_commit_of_a_view_replay_keeps_committed_tables_visible_only() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let pg = InMemoryPostgresTransport::new();
+    let mut dest = pg_dest(&pg);
+    let req = DestinationPublishRequest::new("shop", &source).with_publish_id("pg-views");
+    dest.publish(&req).unwrap();
+
+    let plan = CompatViewsPlan {
+        view_schema: "shop_fivetran".into(),
+        schema_statement: "CREATE SCHEMA IF NOT EXISTS shop_fivetran".into(),
+        drop_statements: vec!["DROP VIEW IF EXISTS shop_fivetran.orders".into()],
+        create_statements: vec![
+            "CREATE VIEW shop_fivetran.orders AS SELECT order_id FROM analytics_shop.orders".into(),
+        ],
+        view_count: 1,
+    };
+    pg.lose_next_commit_ack();
+    let err = dest
+        .publish(&req.clone().with_compat_views(Some(plan)))
+        .unwrap_err();
+    assert!(
+        matches!(err, DestinationError::CommitUncertain { .. }),
+        "{err}"
+    );
+    let v = verification(&dest);
+    assert_eq!(v.verification_mode, MODE_UNVERIFIED_PARTIAL);
+    assert_eq!(v.visible_before_failure, strings(&["line_items", "orders"]));
+    assert_eq!(v.uncommitted_or_pending, strings(&["compat_views"]));
+    assert!(v.manual_intervention_required);
+    assert_eq!(
+        v.recovery_steps,
+        strings(&[
+            "tables line_items, orders are visible in the destination from this publish; do not assume the destination is unchanged",
+            "the commit outcome of compat_views is unknown; inspect the destination before any other publish",
+            "an earlier publish with this publish_id committed the tables; only the COMMIT acknowledgement of the compatibility view replay was lost, so the views may or may not be applied",
+            "the journal records the committed tables, not the view replay: inspect the compatibility views in the destination, then re-run publish --live --apply-compat-views with the same publish_id",
+        ])
+    );
+}
+
+#[test]
 fn receipts_journaled_before_verification_still_deserialize() {
     let s = scratch();
     let source = s.root.join("shop.duckdb");
@@ -564,6 +607,55 @@ fn a_rejected_target_name_never_inherits_the_previous_targets_evidence() {
             recovery_steps: strings(&["fix the destination configuration or request, then retry"]),
         }
     );
+}
+
+#[test]
+fn a_duplicate_target_name_gets_clean_evidence_after_a_partial_failure() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let bq = InMemoryBigQueryTransport::new();
+    let mut router = bq_router(&s, &bq);
+    let target = |name: &str| PublishTarget {
+        name: name.into(),
+        spec: ExtendedDestinationSpec::Manifest(bq_spec()),
+        write_mode: WriteMode::Replace,
+        tables: None,
+        required: true,
+    };
+    bq.fail_on_copy(2, "backendError: internal");
+    let report = publish_to_targets(
+        "shop",
+        &source,
+        "run-1",
+        &[target("warehouse"), target("mirror"), target("mirror")],
+        &mut router,
+    );
+    let partial = report.results[0]
+        .post_publish_verification
+        .as_ref()
+        .unwrap();
+    assert_eq!(partial.verification_mode, MODE_UNVERIFIED_PARTIAL);
+    assert_eq!(partial.visible_before_failure, strings(&["line_items"]));
+    assert_eq!(partial.uncommitted_or_pending, strings(&["orders"]));
+    // Every copy of a duplicated name is refused before routing, including the one that
+    // directly follows the partial failure, so none can read the router's last evidence.
+    for duplicate in &report.results[1..] {
+        assert!(duplicate.error.is_some());
+        assert_eq!(
+            duplicate.post_publish_verification.as_ref().unwrap(),
+            &PostPublishVerification {
+                verification_mode: MODE_NO_VISIBLE_CHANGE.into(),
+                verified_tables: Vec::new(),
+                visible_before_failure: Vec::new(),
+                uncommitted_or_pending: Vec::new(),
+                manual_intervention_required: false,
+                recovery_steps: strings(&[
+                    "fix the destination configuration or request, then retry"
+                ]),
+            }
+        );
+    }
 }
 
 // ---------------------------------------------------------------- Snowflake stages
@@ -633,8 +725,105 @@ fn snowflake_failed_replace_commit_retains_every_stage_for_reconciliation() {
         v.recovery_steps,
         strings(&[
             "the commit outcome of line_items, orders is unknown; inspect the destination before any other publish",
-            "replacement swaps commit independently: swapped tables hold the new data and their retained stages hold the previous data",
-            "keep the retained stages until every table is reconciled; retry with the same publish_id and input, or swap the retained stages back to restore the previous tables",
+            "replacement swaps commit independently: a swapped table holds the new data and its retained stage holds the previous data",
+            "stages are retained for line_items, orders; keep them until those tables are reconciled, then retry with the same publish_id and input, or swap the retained stages back to restore the previous tables",
+        ])
+    );
+
+    // A later publish gets stages of its own and never replaces the retained ones.
+    let retained = sf.stages();
+    let mut next = SnowflakeDestination::new(
+        snowflake_config(),
+        &snowflake_env(),
+        Some(Box::new(sf.clone())),
+    )
+    .unwrap();
+    next.publish(&DestinationPublishRequest::new("shop", &source).with_publish_id("sf-next"))
+        .unwrap();
+    assert_eq!(sf.stages(), retained, "retained stages keep their rows");
+    let runs: std::collections::BTreeSet<String> = retained
+        .keys()
+        .map(|name| {
+            let id = name.rsplit_once("._ARCHWAY_STAGE_").unwrap().1;
+            assert!(
+                id.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+                "{id} is a valid unquoted Snowflake identifier"
+            );
+            id.split_once('_').unwrap().0.to_string()
+        })
+        .collect();
+    assert_eq!(runs.len(), 1, "stages of one attempt share its run token");
+}
+
+/// Fails the `DROP TABLE` of the second stage and every compatibility view statement.
+struct SecondStageDropAndViewsFail {
+    inner: InMemorySnowflakeTransport,
+    drops: usize,
+}
+
+impl SnowflakeTransport for SecondStageDropAndViewsFail {
+    fn connect(&mut self, c: &SnowflakeConfig, a: SnowflakeAuth<'_>) -> Result<(), TransportError> {
+        self.inner.connect(c, a)
+    }
+    fn execute(&mut self, s: SnowflakeStatement<'_>) -> Result<Option<String>, TransportError> {
+        if s.sql.starts_with("DROP TABLE") {
+            self.drops += 1;
+            if self.drops == 2 {
+                return Err(TransportError::new(TransportErrorCode::TransportFailed));
+            }
+        }
+        if s.is_compat_view() {
+            return Err(TransportError::new(TransportErrorCode::TransportFailed));
+        }
+        self.inner.execute(s)
+    }
+}
+
+#[test]
+fn snowflake_recovery_names_only_the_tables_whose_stage_was_retained() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let sf = InMemorySnowflakeTransport::new();
+    let mut dest = SnowflakeDestination::new(
+        snowflake_config(),
+        &snowflake_env(),
+        Some(Box::new(SecondStageDropAndViewsFail {
+            inner: sf.clone(),
+            drops: 0,
+        })),
+    )
+    .unwrap();
+    let plan = CompatViewsPlan {
+        view_schema: "SHOP_FIVETRAN".into(),
+        schema_statement: "CREATE SCHEMA IF NOT EXISTS DATA.SHOP_FIVETRAN".into(),
+        drop_statements: Vec::new(),
+        create_statements: vec![
+            "CREATE OR REPLACE VIEW DATA.SHOP_FIVETRAN.ORDERS AS SELECT * FROM DATA.STAGE.ORDERS"
+                .into(),
+        ],
+        view_count: 1,
+    };
+    let req = DestinationPublishRequest::new("shop", &source).with_compat_views(Some(plan));
+    dest.publish(&req).unwrap_err();
+    assert_eq!(
+        sf.stages().len(),
+        1,
+        "only the orders stage survived cleanup"
+    );
+    let v = verification(&dest);
+    assert_eq!(v.verification_mode, MODE_UNVERIFIED_PARTIAL);
+    assert_eq!(v.visible_before_failure, strings(&["line_items", "orders"]));
+    assert!(v.uncommitted_or_pending.is_empty());
+    assert_eq!(
+        v.recovery_steps,
+        strings(&[
+            "tables line_items, orders are visible in the destination from this publish; do not assume the destination is unchanged",
+            "compatibility view statements may be partially applied; a retry with the same publish_id reapplies every view",
+            "replacement swaps commit independently: a swapped table holds the new data and its retained stage holds the previous data",
+            "stages are retained for orders; keep them until those tables are reconciled, then retry with the same publish_id and input, or swap the retained stages back to restore the previous tables",
+            "no stage is retained for line_items: those stages were dropped and their previous data is not retained",
         ])
     );
 }

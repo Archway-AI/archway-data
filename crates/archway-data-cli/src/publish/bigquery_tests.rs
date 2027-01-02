@@ -231,6 +231,7 @@ fn live_bigquery_applies_the_raw_pack_only_when_requested() {
         bigquery_api_base: Some(origin.clone()),
         bigquery_token_uri: Some(format!("{origin}/token")),
         allow_insecure_loopback_for_tests: true,
+        ..Default::default()
     };
     let mut opts = unverified("bq_live", &source);
     let out = run_publish(&t.manifest, &env, opts, &seams).unwrap();
@@ -279,6 +280,7 @@ fn live_bigquery_publish_against_loopback_mock() {
         bigquery_api_base: Some(origin.clone()),
         bigquery_token_uri: Some(format!("{origin}/token")),
         allow_insecure_loopback_for_tests: true,
+        ..Default::default()
     };
     let out = run_publish(&t.manifest, &env, args("bq_live", &source), &seams).unwrap();
     let text = format!("{:?} {:?}", out.receipt, out.error);
@@ -381,6 +383,7 @@ fn auto_publish_keeps_partial_bigquery_evidence_through_exhausted_retries() {
         bigquery_api_base: Some(origin.clone()),
         bigquery_token_uri: Some(format!("{origin}/token")),
         allow_insecure_loopback_for_tests: true,
+        ..Default::default()
     };
     let t = auto_publish_tenant();
     state.lock().unwrap().fail_copy = Some("orders");
@@ -431,6 +434,7 @@ fn auto_publish_reports_an_uncertain_bigquery_copy_as_manual() {
         bigquery_api_base: Some(origin.clone()),
         bigquery_token_uri: Some(format!("{origin}/token")),
         allow_insecure_loopback_for_tests: true,
+        ..Default::default()
     };
     let t = auto_publish_tenant();
     state.lock().unwrap().lose_copy_ack = Some("orders");

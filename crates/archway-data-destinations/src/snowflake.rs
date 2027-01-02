@@ -45,6 +45,7 @@ pub struct SnowflakeStatement<'a> {
 
 enum Operation<'a> {
     Setup,
+    StageDdl(&'a str),
     Lookup(&'a str),
     Insert(&'a str),
     Commit {
@@ -122,6 +123,14 @@ pub fn snowflake_type(duckdb_type: &str) -> Result<String> {
     .into())
 }
 
+/// Uppercase token scoping stage names to one connector and publish_id. Each stage also
+/// gets a per-attempt suffix, so no publish can `CREATE OR REPLACE` a stage retained by an
+/// earlier attempt, and the name stays a valid unquoted Snowflake identifier
+/// (`[A-Z0-9_]`, well under 255 characters).
+fn stage_run_token(connector: &str, publish_id: &str) -> String {
+    publish_token(&format!("{connector}:{publish_id}")).to_ascii_uppercase()
+}
+
 struct Stage<'a> {
     table: &'a SourceTable,
     target: String,
@@ -160,6 +169,7 @@ impl<'a> Stage<'a> {
     fn plan(
         table: &'a SourceTable,
         scope: &str,
+        run: &str,
         path: &std::path::Path,
         schema: &str,
     ) -> Result<Self> {
@@ -179,8 +189,8 @@ impl<'a> Stage<'a> {
             fields.push(format!("{name} {ty}{constraint}"));
             names.push(name);
         }
-        let id = publish_token(&derive_uuid(&table.name));
-        let name = format!("{scope}.{STAGE_PREFIX}{id}");
+        let id = publish_token(&derive_uuid(&table.name)).to_ascii_uppercase();
+        let name = format!("{scope}.{STAGE_PREFIX}{run}_{id}");
         let columns = names.join(", ");
         let mut digest = Sha256::new();
         let mut bytes = 0;
@@ -215,7 +225,10 @@ impl<'a> Stage<'a> {
             self.name, self.ddl
         );
         client
-            .execute(SnowflakeStatement::new(&ddl, Operation::Setup))
+            .execute(SnowflakeStatement::new(
+                &ddl,
+                Operation::StageDdl(&self.name),
+            ))
             .map_err(transport("stage_ddl"))?;
         Ok(())
     }
@@ -325,9 +338,10 @@ impl SnowflakeDestination {
         let tables = inspect_source(pinned.path(), &req.source_schema, req.tables.as_deref())?;
         let (database, schema) = target_schema(&self.config);
         let scope = format!("{}.{}", quote_ident(&database), quote_ident(&schema));
+        let run = stage_run_token(&req.connector_name, &req.publish_id);
         let stages = tables
             .iter()
-            .map(|t| Stage::plan(t, &scope, pinned.path(), &req.source_schema))
+            .map(|t| Stage::plan(t, &scope, &run, pinned.path(), &req.source_schema))
             .collect::<Result<Vec<_>>>()?;
         progress.plan(stages.iter().map(|stage| stage.table.name.as_str()));
         progress.write_mode(req.write_mode);
@@ -380,7 +394,7 @@ impl SnowflakeDestination {
             let load = (|| -> Result<()> {
                 for stage in &stages {
                     stage.prepare(client.as_mut())?;
-                    created.push(&stage.name);
+                    created.push(stage);
                     stage.load(client.as_mut(), pinned.path(), &req.source_schema)?;
                 }
                 // SQL API transactions must fit one HTTP request. Bind variables
@@ -446,13 +460,18 @@ impl SnowflakeDestination {
                 && commit_sent
                 && let Err(error) = load
             {
-                progress.stages_retained(true);
+                for stage in &created {
+                    progress.stage_retained(&stage.table.name);
+                }
                 return Err(error);
             }
-            for name in created {
-                let sql = format!("DROP TABLE IF EXISTS {name}");
+            for stage in created {
+                let sql = format!("DROP TABLE IF EXISTS {}", stage.name);
                 if client
-                    .execute(SnowflakeStatement::new(&sql, Operation::Cleanup(name)))
+                    .execute(SnowflakeStatement::new(
+                        &sql,
+                        Operation::Cleanup(&stage.name),
+                    ))
                     .is_err()
                 {
                     receipt
@@ -460,7 +479,7 @@ impl SnowflakeDestination {
                         .push("Snowflake stage cleanup failed".into());
                     // After a swap the leftover stage holds the previous table data.
                     if req.write_mode == WriteMode::Replace && load.is_ok() {
-                        progress.stages_retained(true);
+                        progress.stage_retained(&stage.table.name);
                     }
                 }
             }
@@ -580,6 +599,10 @@ impl SnowflakeTransport for InMemorySnowflakeTransport {
         let mut state = self.0.lock().unwrap();
         match statement.op {
             Operation::Setup => (),
+            // CREATE OR REPLACE empties any stage that already has this name.
+            Operation::StageDdl(name) => {
+                state.stages.insert(name.into(), 0);
+            }
             Operation::Lookup(key) => return Ok(state.journal.get(key).cloned()),
             Operation::Insert(name) => {
                 if let Some(err) = state.fail_next.take() {

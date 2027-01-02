@@ -1775,11 +1775,17 @@ impl PostgresDestination {
                 .execute_batch(&[PostgresStatement::new("ROLLBACK", PostgresOp::Rollback)]);
             result?;
         } else {
+            let replayed = receipt.replayed;
             transport
                 .execute_batch(&[PostgresStatement::new("COMMIT", PostgresOp::Commit)])
                 .map_err(|_| {
-                    for table in progress.planned().to_vec() {
-                        progress.uncertain(&table);
+                    if replayed {
+                        // The journal already proves the tables; only the view replay is unknown.
+                        progress.views_uncertain();
+                    } else {
+                        for table in progress.planned().to_vec() {
+                            progress.uncertain(&table);
+                        }
                     }
                     DestinationError::CommitUncertain {
                         publish_id: req.publish_id.clone(),
