@@ -391,13 +391,19 @@ pub fn shopify_demo_sales_sql() -> String {
 }
 
 pub fn shopify_reconcile() -> Value {
-    // Legacy refunds have no snapshot. Reject a partial snapshot, even if
-    // none of the visible adjustments affect the subtotal.
+    // Prefer the fully paginated order_adjustments child rows. Only a refund with no child
+    // rows (a legacy database) reads the embedded first-100 snapshot, and a partial
+    // snapshot is rejected even if none of the visible adjustments affect the subtotal.
     let sales = order_sales("
+        SELECT a.refund_id, a.reason, a.amount
+        FROM src_shopify.order_adjustments a JOIN src_shopify.refunds r ON r.id = a.refund_id
+        UNION ALL
         SELECT f.id AS refund_id, json_extract_string(a.value, 'reason') AS reason,
                cast(json_extract_string(a.value, '$.amountSet.shopMoney.amount') AS DECIMAL(18,4)) AS amount
         FROM (SELECT id, json_extract_string(to_json(r), '_archway_raw_json') AS raw
-              FROM src_shopify.refunds r) f
+              FROM src_shopify.refunds r
+              WHERE NOT EXISTS (SELECT 1 FROM src_shopify.order_adjustments c
+                                WHERE c.refund_id = r.id)) f
         CROSS JOIN json_each(CASE
             WHEN json_extract_string(f.raw, '$.orderAdjustments.pageInfo.hasNextPage') = 'true'
                 THEN error('incomplete adjustment snapshot')

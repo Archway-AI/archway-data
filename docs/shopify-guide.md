@@ -1,24 +1,28 @@
 # Sync a Shopify store and reconcile sales
 
-Use `shopify` for recurring syncs. It reads the Shopify Admin GraphQL API at `/admin/api/2026-10/graphql.json` and writes 18 typed tables to DuckDB. Use `shopify_bulk` for a first export of more than 10,000 orders. For installation and project setup, see the [quickstart](quickstart.md).
+Use `shopify` for recurring syncs. It reads the Shopify Admin GraphQL API at `/admin/api/2026-10/graphql.json` and writes 20 typed tables to DuckDB. Use `shopify_bulk` for a first export of more than 10,000 orders. For installation and project setup, see the [quickstart](quickstart.md).
 
 ## Authorize the Shopify app
 
 Set `SHOPIFY_SHOP_DOMAIN` to the store's `myshopify.com` hostname. Run
 `archway-data connect --manifest shop/store-manifest.json --live-probe` before the first sync.
-The probe requests `GET /admin/oauth/access_scopes.json` and compares the granted handles with the configured streams.
-If `missing_shopify_scopes` appears, inspect `probe.granted_scopes` and `probe.missing_scopes`.
+The probe requests `GET /admin/oauth/access_scopes.json` and compares the granted handles with the Shopify `2026-10` access contract of each configured stream.
+A stream can accept any one of several scopes. If `missing_shopify_scopes` appears, inspect `probe.missing_capabilities`. Each entry names the `stream`, the scopes in `required_any_of` (any one is enough), and any `admin_permission`. `probe.missing_scopes` lists the first scope of each gap for older tooling. It is empty whenever every stream has at least one granted scope. `probe.satisfied_alternatives` shows which alternative scope granted a stream.
 Update the app grants and retry the probe.
 
-| Streams | Required read scope |
-| --- | --- |
-| Orders, lines, shipping, transactions, refunds, and their children | `read_orders` |
-| Bulk orders or order history older than 60 days | `read_all_orders` in addition to `read_orders` |
-| Customers | `read_customers` |
-| Products, variants, collections | `read_products` |
-| Inventory items and levels | `read_inventory` |
-| Locations | `read_locations` |
-| Abandoned checkouts | `read_checkouts` and permission to manage abandoned checkouts |
+| Streams | Required access (any one scope) | Admin permission |
+| --- | --- | --- |
+| Orders, lines, shipping, transactions, refunds, sales agreements, and their children | `read_orders` | |
+| Bulk orders or order history older than 60 days | `read_all_orders` in addition to `read_orders` | |
+| Customers | `read_customers` | |
+| Products, variants, collections | `read_products` | |
+| Inventory items and levels | `read_inventory` | |
+| Locations (`name`, `address`) | `read_locations` or `read_markets_home` | |
+| Abandoned checkouts | `read_orders` | `manage_abandoned_checkouts` |
+
+Shopify has no `read_checkouts` scope for `abandonedCheckouts`. For `locations`, Shopify `2026-10` answers: "Required access: read_locations access scope or read_markets_home access scope."
+
+`access_scopes.json` cannot show staff permissions or field-level grants. When the scopes are satisfied and the source enables `abandoned_checkouts` or `locations`, the native `shopify` probe sends one fixed, read-only GraphQL query per root to `/admin/api/2026-10/graphql.json`: `abandonedCheckouts(first: 1) { nodes { id } }` and `locations(first: 1) { nodes { legacyResourceId name } }`. It never sends a mutation. `probe.capability_checks` records each result. If Shopify answers with a GraphQL error such as `ACCESS_DENIED` (or HTTP 401/403), the probe fails closed with `shopify_capability_denied`. Grant the admin permission, for example "Manage abandoned checkouts", and retry.
 
 The initial orders cursor defaults to 1970. Request approval for `read_all_orders` before loading this history.
 If you need only recent orders, set the orders stream's `incremental.initial_value` to a recent UTC timestamp and check any configured backfill start date.
@@ -73,11 +77,23 @@ Set the dbt variable `store_timezone` to the store's IANA timezone, for example
 Use the same variable when compiling the native DAG. The [commerce example](../examples/dbt_commerce_smoke/README.md)
 uses shop money and excludes test orders and their refunds.
 
-* `fct_shopify_financial_events` records a sale on the order's processing date and a return on the refund's processing date. Each uses its own creation timestamp if the processing timestamp is missing.
+* `fct_shopify_financial_events` records a sale on the order's processing date and a return on the refund's processing date. Each uses its own creation timestamp if the processing timestamp is missing. The `event_basis` column states where each event's date and amount come from: `provider_sales_agreement`, `estimated_legacy`, or `provider_refund` for refunds.
 * `mart_shopify_orders` shows the lifetime balance per order, including edits and returns.
 * `fct_daily_commerce` groups events by date and currency. The example's ad spend and other marketing metrics are USD only.
 
-When an order edit adds a line item, Shopify includes the added units in `quantity`, so `quantity == currentQuantity` on the new line. The model books those units once on the original sale date, with no separate `order_edit` event. Reporting additions and other edits on their actual dates requires modeling Shopify [SalesAgreement](https://shopify.dev/docs/api/admin-graphql/latest/interfaces/SalesAgreement) records and their `happenedAt` timestamps. Raising the quantity on an existing line item follows the same `quantity` semantics: Shopify includes the added units in `quantity`, and the model books them on the original sale date until `SalesAgreement` `happenedAt` is modeled.
+### Immutable sales agreements
+
+The `shopify` pack syncs `order_sales_agreements` (one row per Shopify [SalesAgreement](https://shopify.dev/docs/api/admin-graphql/2026-10/interfaces/SalesAgreement): `id`, `order_id`, `happened_at`, `reason`, `sales_has_next_page`) and its child `order_sales` (`id`, `agreement_id`, `action_type`, `line_type`, `quantity`, `line_item_id`, `currency_code`, `total_amount`, `total_discount_before_taxes`, `total_discount_after_taxes`, `total_tax_amount`). Shopify never edits or deletes an agreement, so both tables merge on the agreement and sale IDs.
+
+To stay within the 900-point query budget, each request reads one agreement and up to 89 of its sales. Agreements page by cursor. Sales nested in an agreement cannot page. If Shopify reports more sales than returned, the sync refuses the page (`partial child collection`). The model also fails if a stored agreement has `sales_has_next_page = true`.
+
+When the raw database has both tables, the model looks them up beside the orders source with `adapter.get_relation`. Orders that have agreements report their sale (`ORDER`) and each edit (`ORDER_EDIT`) on the agreement's immutable `happened_at`, with `event_basis = 'provider_sales_agreement'`. An unrelated tag or note change that advances `orders.updated_at` never moves a settled period. Refund and return agreements are skipped, because refund events already come from each refund's processing date. An agreement reason the model does not recognize fails the build. Orders without agreements, and databases without the tables, such as older projects and the offline demo, keep the estimate below with `event_basis = 'estimated_legacy'`.
+
+Sales amounts map as follows: product sales split into gross sales and `total_discount_before_taxes` discounts on an `ORDER` agreement, and into `order_edit_adjustment` on an `ORDER_EDIT` agreement. Gift card sales go to `gift_card_sales`, shipping to `shipping`, and other line types to `other_adjustments`. All amounts exclude `total_tax_amount`, which goes to `taxes`.
+
+### Legacy estimate without agreements
+
+When an order edit adds a line item, Shopify includes the added units in `quantity`, so `quantity == currentQuantity` on the new line. Without agreements, the model books those units once on the original sale date, with no separate `order_edit` event. Raising the quantity on an existing line item follows the same `quantity` semantics. Sync `order_sales_agreements` to report additions and other edits on their actual `happenedAt` dates.
 
 Shopify excludes refunded and removed units from [currentQuantity](https://shopify.dev/docs/api/admin-graphql/latest/objects/LineItem#field-LineItem.fields.currentQuantity). The staging model calculates `edited_quantity_delta` as `current_quantity - quantity`. If `currentQuantity` falls below `quantity` by more than the refunded units, the model records the remaining removal as a separate `order_edit` event. It uses `order.updated_at` as an estimate of the edit date. Later updates can move that date.
 
@@ -100,7 +116,7 @@ The model uses the dedicated shipping refund lines and accepts explicit `shippin
 
 ## Check extraction and reconcile sales
 
-A new Shopify project includes three checks. Each receipt lists the category and the source of the reference. The two `internal_consistency` checks compare line totals and the remaining order subtotal on Shopify's original subtotal basis. The net check includes signed fee adjustments from the refund snapshot. A snapshot with more than 100 adjustments triggers an error. Use the paginated adjustment table to investigate it.
+A new Shopify project includes three checks. Each receipt lists the category and the source of the reference. The two `internal_consistency` checks compare line totals and the remaining order subtotal on Shopify's original subtotal basis. The net check includes signed fee adjustments from the fully paginated `order_adjustments` table. Only a refund without any `order_adjustments` rows, as in a database synced before that stream existed, falls back to the embedded first-100 refund snapshot. A fallback snapshot with more than 100 adjustments triggers an error.
 
 The `extraction_completeness` check requires every order to have lines. Matching local counts cannot detect an order missing from both tables. To supply an independent reference, run this read-only [ordersCount query](https://shopify.dev/docs/api/admin-graphql/2026-10/queries/ordersCount) against the same store and snapshot.
 
@@ -119,6 +135,31 @@ SHOPIFY_ORDERS_COUNT=24 archway-data reconcile --manifest shop/store-manifest.js
 ```
 
 The generated manifest declares `"reference_env": ["SHOPIFY_ORDERS_COUNT"]`. The count supplements the local check. If only one of two expected orders arrived, the status is `mismatch`. Without an independent count, zero orders and zero lines produce `unverified_empty` and an overall `unverified` status. Both outcomes exit nonzero. A successful local check on a nonempty store still has `reference: local`. For `independent_parity` on money, configure a separate DuckDB reference database or BigQuery and compare the same periods and currencies.
+
+### Verification level
+
+Each reconcile receipt carries a `verification_level` that states what its passing checks prove:
+
+| `verification_level` | Requires |
+| --- | --- |
+| `financially_verified` | Every check `ok`, at least one independent count (`SHOPIFY_ORDERS_COUNT`, a separate DuckDB reference file, BigQuery, or a runner), and at least one independent money check |
+| `coverage_verified` | Every check `ok` and an independent count, with no independent money check |
+| `internally_consistent` | Every check `ok` using only local consistency checks |
+| `extracted` | Every check `ok`, and only local row counts ran |
+| `unverified` | Any other status: `mismatch`, `unverified`, `error`, or `skipped` |
+
+A DuckDB "reference" that is the raw database file itself is never independent. Library callers that need financial proof can use `run_reconcile_strict`. It reports `ok` only at `financially_verified`. Any weaker passing result becomes `unverified` with reason `financial_verification_required`. `run_reconcile` is unchanged.
+
+### Reference freshness
+
+An `ordersCount` is a snapshot. Record when you collected it:
+
+```sh
+SHOPIFY_ORDERS_COUNT=24 SHOPIFY_ORDERS_COUNT_COLLECTED_AT=2026-03-05T09:00:00Z \
+  archway-data reconcile --manifest shop/store-manifest.json
+```
+
+`SHOPIFY_ORDERS_COUNT_COLLECTED_AT` must be RFC 3339 in UTC and no more than a minute ahead of the clock. `SHOPIFY_ORDERS_COUNT_MAX_AGE_SECONDS` sets the allowed age, from 1 to 604800 seconds. The default is 86400. When the collection time is supplied, the receipt records `reference_freshness` with the `source`, `status` (`fresh`, `stale` or `malformed`), normalized `collected_at_utc`, `max_age_seconds` and `age_seconds`. Rejected values are never echoed. A stale or malformed reference fails closed. The provider count check shows `stale_reference`, the receipt status is `unverified` with reason `stale_reference`, and the level is `unverified`.
 
 The demo writes its USD query to `archway-demo/sources/shopify/sales.sql`. Run it against `archway-demo/work/duckdb/shopify_raw.duckdb`. Northwind Goods has $1,844.00 in gross sales, $43.00 in discounts, and $162.00 in merchandise returns. Net sales are $1,639.00.
 

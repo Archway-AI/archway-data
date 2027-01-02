@@ -36,6 +36,14 @@ pub type ReferenceEnv = HashMap<String, String>;
 
 /// An optional exact ordersCount from the same shop, filters and snapshot as the load.
 pub const SHOPIFY_ORDERS_COUNT: &str = "SHOPIFY_ORDERS_COUNT";
+/// Optional RFC 3339 UTC time at which [`SHOPIFY_ORDERS_COUNT`] was collected.
+pub const SHOPIFY_ORDERS_COUNT_COLLECTED_AT: &str = "SHOPIFY_ORDERS_COUNT_COLLECTED_AT";
+/// Maximum age of the collected count in seconds (`1..=604800`, default `86400`).
+pub const SHOPIFY_ORDERS_COUNT_MAX_AGE_SECONDS: &str = "SHOPIFY_ORDERS_COUNT_MAX_AGE_SECONDS";
+const DEFAULT_REFERENCE_MAX_AGE_SECONDS: u64 = 86_400;
+const MAX_REFERENCE_MAX_AGE_SECONDS: u64 = 604_800;
+// A collection time this far in the future is a clock or input error, not a fresh count.
+const REFERENCE_CLOCK_SKEW_SECONDS: i64 = 60;
 
 /// The reference runner receives only declared variables and prevalidated SQL.
 pub trait ReferenceRunner {
@@ -59,7 +67,84 @@ pub struct ReconcileReceipt {
     pub reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checked_at_utc: Option<String>,
+    /// How far the passing checks actually prove the data. Anything but `ok` is `unverified`.
+    pub verification_level: VerificationLevel,
+    /// Age of the independent reference, present when its collection time was supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_freshness: Option<ReferenceFreshness>,
     pub checks: Vec<ReconcileCheckResult>,
+}
+
+/// What a passing reconciliation proves, weakest to strongest. A receipt whose status is
+/// not `ok` is always [`VerificationLevel::Unverified`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationLevel {
+    /// Only local row counts passed: the rows were extracted.
+    Extracted,
+    /// Local consistency checks passed, with no independent count.
+    InternallyConsistent,
+    /// An independent or provider count confirmed coverage. No independent money check.
+    CoverageVerified,
+    /// An independent count and an independent money check both passed.
+    FinanciallyVerified,
+    /// A check failed, was stale or skipped, or nothing ran.
+    Unverified,
+}
+
+/// Freshness of the independent reference. Rejected input is never echoed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReferenceFreshness {
+    pub source: &'static str,
+    /// `fresh`, `stale` or `malformed`.
+    pub status: &'static str,
+    pub collected_at_utc: Option<String>,
+    pub max_age_seconds: Option<u64>,
+    pub age_seconds: Option<u64>,
+}
+
+impl ReferenceFreshness {
+    fn fresh(&self) -> bool {
+        self.status == "fresh"
+    }
+}
+
+/// Read the optional collection time of [`SHOPIFY_ORDERS_COUNT`] from `env`.
+fn orders_count_freshness(env: &ReferenceEnv) -> Option<ReferenceFreshness> {
+    let value = |key| env.get(key).map(|v| v.trim()).filter(|v| !v.is_empty());
+    let raw = value(SHOPIFY_ORDERS_COUNT_COLLECTED_AT)?;
+    let max_age = match value(SHOPIFY_ORDERS_COUNT_MAX_AGE_SECONDS) {
+        None => Some(DEFAULT_REFERENCE_MAX_AGE_SECONDS),
+        Some(text) => text
+            .parse::<u64>()
+            .ok()
+            .filter(|age| (1..=MAX_REFERENCE_MAX_AGE_SECONDS).contains(age)),
+    };
+    let now = Utc::now();
+    // RFC 3339 with a zero UTC offset, not in the future.
+    let collected = chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .filter(|at| at.offset().local_minus_utc() == 0)
+        .map(|at| at.with_timezone(&Utc))
+        .filter(|at| (*at - now).num_seconds() <= REFERENCE_CLOCK_SKEW_SECONDS);
+    let malformed = ReferenceFreshness {
+        source: SHOPIFY_ORDERS_COUNT,
+        status: "malformed",
+        collected_at_utc: None,
+        max_age_seconds: max_age,
+        age_seconds: None,
+    };
+    let (Some(collected), Some(max_age)) = (collected, max_age) else {
+        return Some(malformed);
+    };
+    let age = u64::try_from((now - collected).num_seconds()).unwrap_or(0);
+    Some(ReferenceFreshness {
+        source: SHOPIFY_ORDERS_COUNT,
+        status: if age > max_age { "stale" } else { "fresh" },
+        collected_at_utc: Some(collected.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)),
+        max_age_seconds: Some(max_age),
+        age_seconds: Some(age),
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -84,6 +169,8 @@ pub enum ReconcileCategory {
 enum Severity {
     Ok,
     UnverifiedEmpty,
+    /// The independent reference was stale or its collection time was malformed.
+    StaleReference,
     Mismatch,
     Error,
 }
@@ -91,7 +178,7 @@ impl Severity {
     fn label(self) -> &'static str {
         match self {
             Self::Ok => "ok",
-            Self::UnverifiedEmpty => "unverified",
+            Self::UnverifiedEmpty | Self::StaleReference => "unverified",
             Self::Mismatch => "mismatch",
             Self::Error => "error",
         }
@@ -100,10 +187,14 @@ impl Severity {
     fn check_label(self) -> &'static str {
         match self {
             Self::UnverifiedEmpty => "unverified_empty",
+            Self::StaleReference => "stale_reference",
             _ => self.label(),
         }
     }
 }
+
+/// A check's severity and whether its reference was independent of the raw database.
+type Outcome = (Severity, bool);
 
 /// Read-only parity connection limited to **one** DuckDB worker thread, so at most
 /// [`MAX_RECONCILE_PARALLELISM`] concurrent checks use at most that many DuckDB threads
@@ -435,7 +526,7 @@ fn run_check(
     planned: &Check<'_>,
     scoped: &ReferenceEnv,
     runner: Option<&dyn ReferenceRunner>,
-) -> Result<Severity, EngineError> {
+) -> Result<Outcome, EngineError> {
     use ReconcileReference::*;
     let check = planned.spec;
     let bigquery = manifest.reconcile.reference_kind.as_deref() == Some("bigquery");
@@ -479,12 +570,12 @@ fn run_check(
                     .parse::<u64>()
                     .map_err(|_| EngineError::InvalidInput)?;
                 if !compare(&scalar(&local)?, &expected.to_string(), "0", true)? {
-                    return Ok(Severity::Mismatch);
+                    return Ok((Severity::Mismatch, true));
                 }
             }
             if check.reference_sql.is_none() {
                 return if confirmed {
-                    Ok(Severity::Ok)
+                    Ok((Severity::Ok, true))
                 } else {
                     Err(EngineError::InvalidInput)
                 };
@@ -493,16 +584,16 @@ fn run_check(
         }
     };
     if !matches(check, &local, &reference, planned.reference == BigQuery)? {
-        return Ok(Severity::Mismatch);
+        return Ok((Severity::Mismatch, independent));
     }
     let coverage = check.kind == ReconcileCheckKind::RowCountParity
         || (local.len() == 1 && projects_count(&local_query));
     if !independent
         && (local.is_empty() || (coverage && compare(&scalar(&local)?, "0", "0", true)?))
     {
-        return Ok(Severity::UnverifiedEmpty);
+        return Ok((Severity::UnverifiedEmpty, false));
     }
-    Ok(Severity::Ok)
+    Ok((Severity::Ok, independent))
 }
 
 fn receipt_secrets(manifest: &StoreManifest, env: &ReferenceEnv) -> Vec<String> {
@@ -561,9 +652,9 @@ impl ReconcileOptions {
 
 /// Evaluate `eval` for every check on at most `max_parallel` scoped threads, returning
 /// severities indexed exactly like `checks`.
-fn evaluate_parallel<F>(checks: &[Check<'_>], max_parallel: usize, eval: F) -> Vec<Severity>
+fn evaluate_parallel<F>(checks: &[Check<'_>], max_parallel: usize, eval: F) -> Vec<Outcome>
 where
-    F: Fn(&Check<'_>) -> Severity + Sync,
+    F: Fn(&Check<'_>) -> Outcome + Sync,
 {
     let workers = max_parallel
         .clamp(1, MAX_RECONCILE_PARALLELISM)
@@ -572,7 +663,7 @@ where
         return checks.iter().map(&eval).collect();
     }
     let next = AtomicUsize::new(0);
-    let mut out = vec![Severity::Error; checks.len()];
+    let mut out = vec![(Severity::Error, false); checks.len()];
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -608,13 +699,36 @@ pub fn run_reconcile(
     ledger: Option<&SyncLedger>,
     reference_runner: Option<&dyn ReferenceRunner>,
 ) -> Result<ReconcileReceipt, EngineError> {
+    reconcile_entry(manifest, env, ledger, reference_runner, false)
+}
+
+/// [`run_reconcile`] that reports `ok` only at [`VerificationLevel::FinanciallyVerified`].
+/// A passing but weaker result becomes `unverified` with reason
+/// `financial_verification_required`, and the ledger records `unverified`.
+pub fn run_reconcile_strict(
+    manifest: &StoreManifest,
+    env: &ReferenceEnv,
+    ledger: Option<&SyncLedger>,
+    reference_runner: Option<&dyn ReferenceRunner>,
+) -> Result<ReconcileReceipt, EngineError> {
+    reconcile_entry(manifest, env, ledger, reference_runner, true)
+}
+
+fn reconcile_entry(
+    manifest: &StoreManifest,
+    env: &ReferenceEnv,
+    ledger: Option<&SyncLedger>,
+    reference_runner: Option<&dyn ReferenceRunner>,
+    strict: bool,
+) -> Result<ReconcileReceipt, EngineError> {
     match reference_runner {
         // A caller-supplied runner need not be `Sync`: evaluate it sequentially.
-        Some(runner) => reconcile(manifest, env, ledger, true, |checks, scoped| {
+        Some(runner) => reconcile(manifest, env, ledger, true, strict, |checks, scoped| {
             checks
                 .iter()
                 .map(|check| {
-                    run_check(manifest, check, scoped, Some(runner)).unwrap_or(Severity::Error)
+                    run_check(manifest, check, scoped, Some(runner))
+                        .unwrap_or((Severity::Error, false))
                 })
                 .collect()
         }),
@@ -626,7 +740,7 @@ pub fn run_reconcile(
             } else {
                 ReconcileOptions::default()
             };
-            run_reconcile_with_options(manifest, env, ledger, None, &options)
+            reconcile_with_options(manifest, env, ledger, None, &options, strict)
         }
     }
 }
@@ -638,6 +752,17 @@ pub fn run_reconcile_with_options(
     ledger: Option<&SyncLedger>,
     reference_runner: Option<&(dyn ReferenceRunner + Sync)>,
     options: &ReconcileOptions,
+) -> Result<ReconcileReceipt, EngineError> {
+    reconcile_with_options(manifest, env, ledger, reference_runner, options, false)
+}
+
+fn reconcile_with_options(
+    manifest: &StoreManifest,
+    env: &ReferenceEnv,
+    ledger: Option<&SyncLedger>,
+    reference_runner: Option<&(dyn ReferenceRunner + Sync)>,
+    options: &ReconcileOptions,
+    strict: bool,
 ) -> Result<ReconcileReceipt, EngineError> {
     // The built-in BigQuery adapter costs a process and two I/O threads per query and
     // uses remote quota: keep it one query at a time, whatever the caller asked for.
@@ -653,10 +778,11 @@ pub fn run_reconcile_with_options(
         env,
         ledger,
         reference_runner.is_some(),
+        strict,
         |checks, scoped| {
             evaluate_parallel(checks, max_parallel, |check| {
                 let runner = reference_runner.map(|r| r as &dyn ReferenceRunner);
-                run_check(manifest, check, scoped, runner).unwrap_or(Severity::Error)
+                run_check(manifest, check, scoped, runner).unwrap_or((Severity::Error, false))
             })
         },
     )
@@ -667,7 +793,8 @@ fn reconcile(
     env: &ReferenceEnv,
     ledger: Option<&SyncLedger>,
     has_runner: bool,
-    evaluate: impl FnOnce(&[Check<'_>], &ReferenceEnv) -> Vec<Severity>,
+    strict: bool,
+    evaluate: impl FnOnce(&[Check<'_>], &ReferenceEnv) -> Vec<Outcome>,
 ) -> Result<ReconcileReceipt, EngineError> {
     let spec = &manifest.reconcile;
     let mut receipt = ReconcileReceipt {
@@ -675,6 +802,8 @@ fn reconcile(
         status: "skipped",
         reason: Some("disabled"),
         checked_at_utc: None,
+        verification_level: VerificationLevel::Unverified,
+        reference_freshness: None,
         checks: Vec::new(),
     };
     if !spec.enabled {
@@ -747,14 +876,28 @@ fn reconcile(
         });
     }
     let secrets = receipt_secrets(manifest, env);
-    let severities = evaluate(&checks, &scoped);
-    debug_assert_eq!(severities.len(), checks.len());
+    // A provider count is only as good as its collection time, when one is declared.
+    if provider_count && scoped.contains_key(SHOPIFY_ORDERS_COUNT) {
+        receipt.reference_freshness = orders_count_freshness(env);
+    }
+    let stale = receipt
+        .reference_freshness
+        .as_ref()
+        .is_some_and(|freshness| !freshness.fresh());
+    let mut outcomes = evaluate(&checks, &scoped);
+    debug_assert_eq!(outcomes.len(), checks.len());
+    for (planned, outcome) in checks.iter().zip(&mut outcomes) {
+        if stale && planned.reference == ReconcileReference::ProviderCount {
+            *outcome = (Severity::StaleReference, false);
+        }
+    }
     // Deterministic receipts: sort by check name. The sort is stable, so checks that
     // share a name keep manifest declaration order. Completion order never matters.
-    let mut paired: Vec<_> = checks.into_iter().zip(severities).collect();
+    let mut paired: Vec<_> = checks.into_iter().zip(outcomes).collect();
     paired.sort_by(|(a, _), (b, _)| a.spec.name.cmp(&b.spec.name));
+    receipt.verification_level = verification_level(&paired);
     let mut statuses = HashMap::new();
-    for (planned, severity) in paired {
+    for (planned, (severity, _)) in paired {
         let check = planned.spec;
         let worst = statuses.entry(&check.connector).or_insert(Severity::Ok);
         *worst = severity.max(*worst);
@@ -767,6 +910,12 @@ fn reconcile(
             status: severity.check_label(),
         });
     }
+    let financially_verified = receipt.verification_level == VerificationLevel::FinanciallyVerified;
+    if strict && !financially_verified {
+        for status in statuses.values_mut() {
+            *status = (*status).max(Severity::UnverifiedEmpty);
+        }
+    }
     let checked = Utc::now();
     if let Some(ledger) = ledger {
         for (connector, status) in &statuses {
@@ -775,12 +924,38 @@ fn reconcile(
     }
     receipt.reason = None;
     receipt.checked_at_utc = Some(py_isoformat_utc(&checked));
-    receipt.status = statuses
-        .into_values()
-        .max()
-        .unwrap_or(Severity::Error)
-        .label();
+    let worst = statuses.into_values().max().unwrap_or(Severity::Error);
+    receipt.status = worst.label();
+    if stale {
+        receipt.reason = Some("stale_reference");
+    } else if strict && worst == Severity::UnverifiedEmpty && !financially_verified {
+        receipt.reason = Some("financial_verification_required");
+    }
     Ok(receipt)
+}
+
+/// Grade what the checks prove. Only an all-`ok` run earns more than `unverified`.
+fn verification_level(results: &[(Check<'_>, Outcome)]) -> VerificationLevel {
+    if results.is_empty() || results.iter().any(|(_, (s, _))| *s != Severity::Ok) {
+        return VerificationLevel::Unverified;
+    }
+    let count = |c: &Check<'_>| c.spec.kind == ReconcileCheckKind::RowCountParity;
+    // Independent means a provider count, BigQuery, a runner or another DuckDB file.
+    let coverage = results
+        .iter()
+        .any(|(c, (_, independent))| count(c) && *independent);
+    let money = results.iter().any(|(c, (_, independent))| {
+        !count(c) && c.category == ReconcileCategory::IndependentParity && *independent
+    });
+    if coverage && money {
+        VerificationLevel::FinanciallyVerified
+    } else if coverage {
+        VerificationLevel::CoverageVerified
+    } else if results.iter().all(|(c, _)| count(c)) {
+        VerificationLevel::Extracted
+    } else {
+        VerificationLevel::InternallyConsistent
+    }
 }
 
 #[cfg(test)]

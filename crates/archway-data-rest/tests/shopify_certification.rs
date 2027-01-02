@@ -155,6 +155,11 @@ impl Store {
                 })
                 .collect();
             json!({"order":{"shippingLines":connection(rows, 5)}})
+        } else if query.contains("agreements(") {
+            assert!(query.contains("agreements(first: 1, after: $after)"));
+            assert!(query.contains("sales(first: 89)") && query.contains("happenedAt"));
+            parent("order_id", "Order");
+            json!({"order":{"agreements":connection(vec![], 1)}})
         } else if query.contains("refunds") {
             json!({"order":{"refunds":refunds(parent("order_id","Order"))}})
         } else if query.contains("refundLineItems(") {
@@ -695,6 +700,8 @@ impl Removal {
                 })
                 .collect();
             json!({"inventoryItem":{"inventoryLevels":connection(rows)}})
+        } else if query.contains("agreements(") {
+            json!({"order":{"agreements":connection(vec![])}})
         } else {
             let root = [
                 "customers",
@@ -876,11 +883,69 @@ async fn child_reply_without_page_info_fails_and_deletes_no_child() {
 // Bind the actual demo models to the in-memory ledger. The native transform
 // comparison also exercises dbt's own renderer and catalog qualification.
 fn financial_ledger() -> Connection {
+    financial_ledger_with(|_| {})
+}
+
+/// Render a model the way dbt does for a UTC shop. `agreements` mirrors
+/// `adapter.get_relation` finding `order_sales_agreements` and `order_sales`.
+fn render_model(template: &str, agreements: bool) -> String {
+    let mut branches: Vec<bool> = Vec::new();
+    let mut lines = Vec::new();
+    for line in template.lines() {
+        let tag = line.trim();
+        if tag.starts_with("{#") || tag.starts_with("{%- set") || tag.contains("{{ config(") {
+            continue;
+        }
+        if tag.starts_with("{%") {
+            if tag.contains(" if ") {
+                branches.push(if tag.contains("agreements_relation is not none") {
+                    agreements
+                } else {
+                    tag.contains("== 'UTC'")
+                });
+            } else if tag.contains("else") {
+                let last = branches.last_mut().expect("else without if");
+                *last = !*last;
+            } else if tag.contains("endif") {
+                branches.pop().expect("endif without if");
+            } else {
+                panic!("unsupported template tag {tag}");
+            }
+            continue;
+        }
+        if branches.iter().all(|keep| *keep) {
+            lines.push(line);
+        }
+    }
+    assert!(branches.is_empty(), "unclosed template branch");
+    lines
+        .join("\n")
+        .replace(
+            "{{ agreements_relation }}",
+            "src_shopify.order_sales_agreements",
+        )
+        .replace("{{ sales_relation }}", "src_shopify.order_sales")
+        .replace("{{ source('src_shopify', '", "src_shopify.")
+        .replace("{{ ref('", "")
+        .replace("') }}", "")
+}
+
+/// The reference ledger after `seed` runs. The models see the agreements tables only
+/// when `seed` creates them, like dbt's relation lookup.
+fn financial_ledger_with(seed: impl FnOnce(&Connection)) -> Connection {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(include_str!(
         "../../../examples/dbt_commerce_smoke/financial_reference.sql"
     ))
     .unwrap();
+    seed(&db);
+    let agreements = strings(
+        &db,
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'src_shopify'
+           AND table_name IN ('order_sales_agreements', 'order_sales') ORDER BY 1",
+    )
+    .len()
+        == 2;
     macro_rules! model {
         ($folder:literal, $name:literal) => {{
             let template = include_str!(concat!(
@@ -890,21 +955,7 @@ fn financial_ledger() -> Connection {
                 $name,
                 ".sql"
             ));
-            let mut utc = true;
-            let sql = template
-                .lines()
-                .filter(|line| {
-                    if line.contains("{%") {
-                        utc = line.contains("== 'UTC'") || line.contains("endif");
-                        return false;
-                    }
-                    utc && !line.contains("{{ config(")
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-                .replace("{{ source('src_shopify', '", "src_shopify.")
-                .replace("{{ ref('", "")
-                .replace("') }}", "");
+            let sql = render_model(template, agreements);
             db.execute_batch(&format!("CREATE VIEW {} AS {sql}", $name))
                 .unwrap();
         }};
@@ -1132,4 +1183,388 @@ fn only_non_refunded_quantity_changes_create_edit_events() {
             "6|-22.5000|0.0000|0.0000|-22.5000"
         ]
     );
+}
+
+/// One order whose single refund carries 105 restocking-fee adjustments. The embedded
+/// refund snapshot stops at Shopify's first 100 with `hasNextPage = true`.
+fn adjustment_ledger(child_rows: usize) -> Connection {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE SCHEMA src_shopify;
+         CREATE TABLE src_shopify.orders (id BIGINT, currency VARCHAR, total_discounts DECIMAL(18,4),
+             subtotal_price DECIMAL(18,4), current_subtotal_price DECIMAL(18,4), test BOOLEAN);
+         CREATE TABLE src_shopify.order_line_items (order_id BIGINT, id VARCHAR,
+             price DECIMAL(18,4), quantity BIGINT);
+         CREATE TABLE src_shopify.refunds (order_id BIGINT, id VARCHAR, _archway_raw_json VARCHAR);
+         CREATE TABLE src_shopify.order_line_refunds (refund_id VARCHAR, id VARCHAR, subtotal DECIMAL(18,4));
+         CREATE TABLE src_shopify.order_adjustments (refund_id VARCHAR, id VARCHAR,
+             amount DECIMAL(18,4), tax_amount DECIMAL(18,4), reason VARCHAR);
+         -- 200.00 sold; 50.00 returned less 105 x 0.10 restocking fees leaves 160.50.
+         INSERT INTO src_shopify.orders VALUES (1, 'USD', 0, 200, 160.50, false);
+         INSERT INTO src_shopify.order_line_items VALUES (1, 'gid://shopify/LineItem/1', 200, 1);
+         INSERT INTO src_shopify.order_line_refunds VALUES ('gid://shopify/Refund/1', 'rli-1', 50);",
+    )
+    .unwrap();
+    let node = |i: usize| {
+        json!({"id":format!("gid://shopify/OrderAdjustment/{i}"),"reason":"RESTOCKING_FEE",
+            "amountSet":{"shopMoney":{"amount":"-0.10"}}})
+    };
+    let snapshot = json!({"orderAdjustments":{"nodes":(1..=100).map(node).collect::<Vec<_>>(),
+        "pageInfo":{"hasNextPage":true}}});
+    db.execute(
+        "INSERT INTO src_shopify.refunds VALUES (1, 'gid://shopify/Refund/1', ?)",
+        [snapshot.to_string()],
+    )
+    .unwrap();
+    for i in 1..=child_rows {
+        db.execute(
+            "INSERT INTO src_shopify.order_adjustments
+             VALUES ('gid://shopify/Refund/1', ?, -0.10, 0, 'RESTOCKING_FEE')",
+            [format!("gid://shopify/OrderAdjustment/{i}")],
+        )
+        .unwrap();
+    }
+    db
+}
+
+fn reconcile_discrepancies(db: &Connection) -> Result<Vec<String>, duckdb::Error> {
+    let config = archway_data_rest::shopify_reconcile();
+    config["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|check| check["kind"] == "money_parity")
+        .map(|check| {
+            let sql = check["duckdb_sql"].as_str().unwrap();
+            db.query_row(&format!("SELECT cast(({sql}) AS VARCHAR)"), [], |row| {
+                row.get(0)
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn reconcile_prefers_paginated_order_adjustments_over_a_truncated_refund_snapshot() {
+    let db = adjustment_ledger(105);
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT cast(count(*) AS VARCHAR) FROM src_shopify.order_adjustments"
+        ),
+        ["105"]
+    );
+    assert_eq!(
+        reconcile_discrepancies(&db).unwrap(),
+        ["0.0000", "0.0000"],
+        "every one of the 105 paginated adjustments must count"
+    );
+}
+
+#[test]
+fn legacy_refund_snapshot_fallback_still_fails_closed_when_truncated() {
+    // A legacy database without order_adjustments rows reads the embedded snapshot.
+    let db = adjustment_ledger(0);
+    let error = reconcile_discrepancies(&db).unwrap_err().to_string();
+    assert!(error.contains("incomplete adjustment snapshot"), "{error}");
+    // A complete legacy snapshot still reconciles from the embedded nodes.
+    db.execute_batch(
+        "UPDATE src_shopify.refunds SET _archway_raw_json = replace(_archway_raw_json,
+             '\"hasNextPage\":true', '\"hasNextPage\":false');
+         UPDATE src_shopify.orders SET current_subtotal_price = 160.00",
+    )
+    .unwrap();
+    assert_eq!(reconcile_discrepancies(&db).unwrap(), ["0.0000", "0.0000"]);
+}
+
+// Astra 6.3 counterexample. Jan 30 order +$100; Feb 2 edit removes the $20 item;
+// Mar 5 an unrelated tag/note change advances orders.updated_at.
+const AGREEMENT_PLACED: &str = "2026-01-30T10:00:00Z";
+const AGREEMENT_EDITED: &str = "2026-02-02T14:00:00Z";
+const UNRELATED_UPDATE: &str = "2026-03-05T09:00:00Z";
+
+const AGREEMENT_TABLES: &str = "
+    CREATE TABLE src_shopify.order_sales_agreements (order_id BIGINT, id VARCHAR,
+        happened_at TIMESTAMPTZ, reason VARCHAR, sales_has_next_page BOOLEAN);
+    CREATE TABLE src_shopify.order_sales (agreement_id VARCHAR, id VARCHAR, action_type VARCHAR,
+        line_type VARCHAR, quantity BIGINT, line_item_id VARCHAR, currency_code VARCHAR,
+        total_amount DECIMAL(18,4), total_discount_before_taxes DECIMAL(18,4),
+        total_discount_after_taxes DECIMAL(18,4), total_tax_amount DECIMAL(18,4));";
+
+fn seed_counterexample_order(db: &Connection) {
+    db.execute_batch(&format!(
+        "INSERT INTO src_shopify.orders VALUES
+            (9, '{AGREEMENT_PLACED}', '{AGREEMENT_PLACED}', false, 'USD', false, 0, 0, 0, 100, 80,
+             '{UNRELATED_UPDATE}');
+         INSERT INTO src_shopify.order_line_items VALUES
+            ('keep', 9, 80, 1, 1, false, 0, '[]', '[]'),
+            ('removed', 9, 20, 1, 0, false, 0, '[]', '[]');"
+    ))
+    .unwrap();
+}
+
+fn insert_counterexample_agreements(db: &Connection) {
+    db.execute_batch(&format!(
+        "INSERT INTO src_shopify.order_sales_agreements VALUES
+            (9, 'gid://shopify/OrderAgreement/91', '{AGREEMENT_PLACED}', 'ORDER', false),
+            (9, 'gid://shopify/OrderEditAgreement/92', '{AGREEMENT_EDITED}', 'ORDER_EDIT', false);
+         INSERT INTO src_shopify.order_sales VALUES
+            ('gid://shopify/OrderAgreement/91', 'gid://shopify/Sale/1', 'ORDER', 'PRODUCT', 1,
+             'keep', 'USD', 80, 0, 0, 0),
+            ('gid://shopify/OrderAgreement/91', 'gid://shopify/Sale/2', 'ORDER', 'PRODUCT', 1,
+             'removed', 'USD', 20, 0, 0, 0),
+            ('gid://shopify/OrderEditAgreement/92', 'gid://shopify/Sale/3', 'RETURN', 'PRODUCT', -1,
+             'removed', 'USD', -20, 0, 0, 0);"
+    ))
+    .unwrap();
+}
+
+/// Net sales per month for one order, including months without events.
+fn monthly_net_sales(db: &Connection, order: i64) -> Vec<String> {
+    strings(
+        db,
+        &format!(
+            "SELECT concat_ws('|', strftime(m, '%Y-%m'),
+                    cast(coalesce(sum(e.net_sales), 0) AS DECIMAL(18,4)),
+                    coalesce(string_agg(DISTINCT e.event_basis, ','), '-'))
+             FROM (VALUES (DATE '2026-01-01'), (DATE '2026-02-01'), (DATE '2026-03-01')) t(m)
+             LEFT JOIN fct_shopify_financial_events e
+               ON e.order_id = {order} AND date_trunc('month', e.event_date) = m
+             GROUP BY m ORDER BY m"
+        ),
+    )
+}
+
+#[test]
+fn sales_agreements_keep_settled_periods_when_unrelated_edits_advance_updated_at() {
+    // Without agreements the legacy estimate books the edit on orders.updated_at (March).
+    let legacy = financial_ledger_with(seed_counterexample_order);
+    assert_eq!(
+        monthly_net_sales(&legacy, 9),
+        [
+            "2026-01|100.0000|estimated_legacy",
+            "2026-02|0.0000|-",
+            "2026-03|-20.0000|estimated_legacy"
+        ],
+        "the counterexample must reproduce the legacy drift"
+    );
+
+    let db = financial_ledger_with(|db| {
+        seed_counterexample_order(db);
+        db.execute_batch(AGREEMENT_TABLES).unwrap();
+        insert_counterexample_agreements(db);
+    });
+    let settled = [
+        "2026-01|100.0000|provider_sales_agreement",
+        "2026-02|-20.0000|provider_sales_agreement",
+        "2026-03|0.0000|-",
+    ];
+    assert_eq!(monthly_net_sales(&db, 9), settled);
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT concat_ws('|', event_type, event_at = TIMESTAMPTZ '2026-02-02 14:00:00+00',
+                    line_count, order_edit_adjustment, total_sales)
+             FROM fct_shopify_financial_events WHERE order_id = 9 AND event_type = 'order_edit'"
+        ),
+        ["order_edit|true|0|-20.0000|-20.0000"]
+    );
+
+    // Repeated syncs: another unrelated edit moves updated_at again and the immutable
+    // agreements are re-merged unchanged. No settled period moves.
+    for round in 0..2 {
+        db.execute_batch(&format!(
+            "UPDATE src_shopify.orders SET updated_at = TIMESTAMPTZ '2026-0{}-10 00:00:00+00'
+                 WHERE id = 9;
+             DELETE FROM src_shopify.order_sales;
+             DELETE FROM src_shopify.order_sales_agreements;",
+            round + 3
+        ))
+        .unwrap();
+        insert_counterexample_agreements(&db);
+        assert_eq!(monthly_net_sales(&db, 9), settled, "round {round}");
+    }
+
+    // Orders without agreements keep the legacy estimate; every other period is unchanged.
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT DISTINCT event_basis FROM fct_shopify_financial_events
+             WHERE order_id <> 9 AND event_type <> 'refund'"
+        ),
+        ["estimated_legacy"]
+    );
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT DISTINCT event_basis FROM fct_shopify_financial_events WHERE event_type = 'refund'"
+        ),
+        ["provider_refund"]
+    );
+
+    // A truncated nested sales list would under-report the agreement. Fail closed.
+    db.execute_batch(
+        "UPDATE src_shopify.order_sales_agreements SET sales_has_next_page = true
+         WHERE id = 'gid://shopify/OrderEditAgreement/92'",
+    )
+    .unwrap();
+    let error = db
+        .prepare("SELECT count(*) FROM fct_shopify_financial_events")
+        .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, i64>(0)))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("sales_has_next_page = true"), "{error}");
+}
+
+/// The counterexample order as Shopify's `Order.agreements` connection returns it, one
+/// agreement per page. `truncated` reports more sales than the nested page returned.
+fn agreements_page(body: &Value, truncated: bool) -> Value {
+    let order = body["variables"]["order_id"].as_str().unwrap();
+    if order != "gid://shopify/Order/4" {
+        return json!({"order":{"agreements":{"nodes":[],
+            "pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+    }
+    let sale = |id: u32, action: &str, quantity: i64, line: u32, amount: &str| {
+        json!({"id":format!("gid://shopify/Sale/{id}"),"actionType":action,"lineType":"PRODUCT",
+            "quantity":quantity,"lineItem":{"id":format!("gid://shopify/LineItem/{line}")},
+            "totalAmount":{"shopMoney":{"amount":amount,"currencyCode":"USD"}},
+            "totalDiscountAmountBeforeTaxes":{"shopMoney":{"amount":"0.00"}},
+            "totalDiscountAmountAfterTaxes":{"shopMoney":{"amount":"0.00"}},
+            "totalTaxAmount":{"shopMoney":{"amount":"0.00"}}})
+    };
+    let (agreement, more) = if body["variables"]["after"].is_null() {
+        let sales = vec![
+            sale(1, "ORDER", 1, 401, "80.00"),
+            sale(2, "ORDER", 1, 402, "20.00"),
+        ];
+        (
+            json!({"id":"gid://shopify/OrderAgreement/41","happenedAt":AGREEMENT_PLACED,
+                "reason":"ORDER","sales":{"nodes":sales,"pageInfo":{"hasNextPage":truncated}}}),
+            true,
+        )
+    } else {
+        assert_eq!(body["variables"]["after"], "agreement-1");
+        (
+            json!({"id":"gid://shopify/OrderEditAgreement/42","happenedAt":AGREEMENT_EDITED,
+                "reason":"ORDER_EDIT","sales":{"nodes":[sale(3, "RETURN", -1, 402, "-20.00")],
+                "pageInfo":{"hasNextPage":false}}}),
+            false,
+        )
+    };
+    json!({"order":{"agreements":{"nodes":[agreement],
+        "pageInfo":{"hasNextPage":more,"endCursor":if more { "agreement-1" } else { "agreement-2" }}}}})
+}
+
+#[tokio::test]
+async fn synced_sales_agreements_survive_repeated_syncs_and_truncated_sales_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("shop.duckdb");
+    // Round 0 is the first sync, round 1 follows an unrelated Mar 5 tag/note edit on
+    // order 4, and round 2 returns a truncated nested sales list.
+    for round in 0..3 {
+        let synced = serve_and_sync(
+            move |body: Value| {
+                let query = body["query"].as_str().unwrap();
+                if query.contains("agreements(") {
+                    return Ok(Json(json!({"data":agreements_page(&body, round == 2)})));
+                }
+                let mut reply = CLEAN.graphql(body)?;
+                if round > 0
+                    && let Some(nodes) = reply.0["data"]["orders"]["nodes"].as_array_mut()
+                {
+                    for order in nodes.iter_mut().filter(|o| o["id"] == "4") {
+                        order["updatedAt"] = json!(UNRELATED_UPDATE);
+                    }
+                }
+                Ok(reply)
+            },
+            &path,
+            None,
+        )
+        .await;
+        if round == 2 {
+            // The loader refuses a nested sales page with hasNextPage = true, so a
+            // truncated agreement never lands and the settled rows below stay intact.
+            assert!(
+                matches!(synced, Err(RestError::Response("partial child collection"))),
+                "{synced:?}"
+            );
+        } else {
+            synced.unwrap();
+        }
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            strings(
+                &db,
+                &format!(
+                    "SELECT concat_ws('|', order_id, id, CASE happened_at
+                            WHEN TIMESTAMPTZ '{AGREEMENT_PLACED}' THEN 'placed'
+                            WHEN TIMESTAMPTZ '{AGREEMENT_EDITED}' THEN 'edited' END,
+                            reason, sales_has_next_page)
+                     FROM src_shopify.order_sales_agreements ORDER BY happened_at"
+                )
+            ),
+            [
+                "4|gid://shopify/OrderAgreement/41|placed|ORDER|false".to_owned(),
+                "4|gid://shopify/OrderEditAgreement/42|edited|ORDER_EDIT|false".to_owned(),
+            ],
+            "round {round}"
+        );
+        assert_eq!(
+            strings(
+                &db,
+                "SELECT concat_ws('|', agreement_id, id, action_type, line_type, quantity,
+                        line_item_id, currency_code, total_amount, total_discount_before_taxes,
+                        total_discount_after_taxes, total_tax_amount)
+                 FROM src_shopify.order_sales ORDER BY id"
+            ),
+            [
+                "gid://shopify/OrderAgreement/41|gid://shopify/Sale/1|ORDER|PRODUCT|1|gid://shopify/LineItem/401|USD|80.0000|0.0000|0.0000|0.0000",
+                "gid://shopify/OrderAgreement/41|gid://shopify/Sale/2|ORDER|PRODUCT|1|gid://shopify/LineItem/402|USD|20.0000|0.0000|0.0000|0.0000",
+                "gid://shopify/OrderEditAgreement/42|gid://shopify/Sale/3|RETURN|PRODUCT|-1|gid://shopify/LineItem/402|USD|-20.0000|0.0000|0.0000|0.0000",
+            ],
+            "round {round}"
+        );
+        // Evaluate the period totals directly from the synced tables with DuckDB.
+        let monthly = |db: &Connection| {
+            db.prepare(
+                "SELECT concat_ws('|', strftime(m, '%Y-%m'), cast(coalesce(sum(CASE
+                        WHEN a.sales_has_next_page THEN error('incomplete Shopify sales agreement')
+                        ELSE s.total_amount - s.total_tax_amount END), 0) AS DECIMAL(18,4)))
+                 FROM (VALUES (DATE '2026-01-01'), (DATE '2026-02-01'), (DATE '2026-03-01')) t(m)
+                 LEFT JOIN src_shopify.order_sales_agreements a
+                   ON a.order_id = 4 AND date_trunc('month', cast(epoch_ms(epoch_ms(a.happened_at)) AS DATE)) = m
+                 LEFT JOIN src_shopify.order_sales s ON s.agreement_id = a.id
+                 GROUP BY m ORDER BY m",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<duckdb::Result<Vec<_>>>())
+        };
+        assert_eq!(
+            monthly(&db).unwrap(),
+            ["2026-01|100.0000", "2026-02|-20.0000", "2026-03|0.0000"],
+            "round {round}"
+        );
+        assert_eq!(
+            strings(
+                &db,
+                "SELECT cast(count(*) AS VARCHAR) FROM src_shopify.orders
+                 WHERE id = 4 AND updated_at = TIMESTAMPTZ '2026-03-05 09:00:00+00'"
+            ),
+            [if round == 0 { "0" } else { "1" }],
+            "round {round}"
+        );
+        if round == 2 {
+            // Rows written by an older loader still fail closed at query time.
+            db.execute_batch(
+                "UPDATE src_shopify.order_sales_agreements SET sales_has_next_page = true",
+            )
+            .unwrap();
+            let error = monthly(&db).unwrap_err().to_string();
+            assert!(
+                error.contains("incomplete Shopify sales agreement"),
+                "{error}"
+            );
+        }
+    }
 }

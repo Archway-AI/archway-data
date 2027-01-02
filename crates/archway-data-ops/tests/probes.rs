@@ -565,22 +565,31 @@ async fn native_shopify_audits_only_selected_streams_and_reports_exact_missing_s
             probe["granted_scopes"],
             json!(["read_orders", "read_products"])
         );
+        // Missing scopes stop the check before any GraphQL capability probe.
         assert_eq!(probe["requests_made"], 1);
         assert_eq!(probe["readonly_verified"], false);
         if full {
             assert_eq!(report.status, "probe_failed");
             assert_eq!(report.exit_code(), 2);
             assert_eq!(probe["error"], "missing_shopify_scopes");
+            // abandoned_checkouts needs read_orders, never a read_checkouts scope.
             assert_eq!(
                 probe["missing_scopes"],
                 json!([
                     "read_all_orders",
-                    "read_checkouts",
                     "read_customers",
                     "read_inventory",
                     "read_locations"
                 ])
             );
+            let missing = probe["missing_capabilities"].as_array().unwrap();
+            assert!(
+                missing.contains(&json!({"stream":"locations",
+                "required_any_of":["read_locations","read_markets_home"],"admin_permission":null}))
+            );
+            assert!(missing.contains(&json!({"stream":"orders",
+                "required_any_of":["read_all_orders"],"admin_permission":null})));
+            assert!(!probe.to_string().contains("read_checkouts"));
         } else {
             assert_eq!(report.status, "ok");
             assert_eq!(probe["missing_scopes"], json!([]));
@@ -757,4 +766,172 @@ async fn async_download_cap_is_bounded_and_invalid_values_fail_before_probing() 
         "invalid_async_download_cap"
     );
     assert!(server.requests().is_empty());
+}
+
+const GRAPHQL_PATH: &str = "/admin/api/2026-10/graphql.json";
+
+fn access_denied(field: &str) -> Reply {
+    Reply::json(
+        200,
+        json!({"data":null,"errors":[{"message":format!("Access denied for {field} field."),
+            "extensions":{"code":"ACCESS_DENIED"}}]}),
+    )
+}
+
+fn empty_connection(body: &str) -> Reply {
+    let root = if body.contains("abandonedCheckouts") {
+        "abandonedCheckouts"
+    } else {
+        "locations"
+    };
+    Reply::json(200, json!({"data":{(root):{"nodes":[]}}}))
+}
+
+/// The generated native `shopify` pack cut down to `streams`, probed against a shop that
+/// grants `granted` and answers each GraphQL capability query with `graphql`.
+async fn native_capability_check(
+    granted: &'static [&'static str],
+    streams: &[&str],
+    graphql: fn(&str) -> Reply,
+) -> (archway_data_ops::ConnectReport, Vec<Seen>) {
+    let server = MockServer::start(move |req| match req.path.as_str() {
+        "/admin/oauth/access_scopes.json" => Reply::json(200, scopes(granted)),
+        GRAPHQL_PATH => graphql(&req.body),
+        other => panic!("unexpected request {other}"),
+    })
+    .await;
+    let (_tmp, root) = temp_root();
+    let mut spec = archway_data_rest::generate_erd_pack("shopify")
+        .unwrap()
+        .spec;
+    spec.base_url = server.url();
+    spec.streams.retain(|s| streams.contains(&s.name.as_str()));
+    assert_eq!(spec.streams.len(), streams.len());
+    spec.streams[0].incremental.as_mut().unwrap().initial_value =
+        Some(chrono::Utc::now().to_rfc3339());
+    let (mut manifest, credentials) =
+        native_shopify_manifest(&root, serde_json::to_value(&spec).unwrap());
+    manifest.connectors[0].backfill.start_date = Some(chrono::Utc::now().date_naive());
+    let report = connect_check(&manifest, &credentials, &live(false))
+        .await
+        .unwrap();
+    (report, server.requests())
+}
+
+fn assert_read_only_capability_queries(requests: &[Seen]) {
+    for req in requests.iter().filter(|r| r.path == GRAPHQL_PATH) {
+        assert_eq!(req.method, "POST");
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        let query = body["query"].as_str().unwrap();
+        assert!(query.trim_start().starts_with("query "), "{query}");
+        assert!(!query.contains("mutation"), "{query}");
+        assert!(
+            query.contains("abandonedCheckouts(first: 1) { nodes { id } }")
+                || query.contains("locations(first: 1) { nodes { legacyResourceId name } }"),
+            "{query}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn orders_and_locations_scopes_pass_checkouts_and_locations_without_read_checkouts() {
+    let (report, requests) = native_capability_check(
+        &["read_orders", "read_locations"],
+        &["orders", "locations", "abandoned_checkouts"],
+        empty_connection,
+    )
+    .await;
+    let probe = &report.connector("shop").unwrap()["probe"];
+    assert_eq!(report.status, "ok", "{probe}");
+    assert_eq!(probe["ok"], true);
+    assert_eq!(probe["missing_scopes"], json!([]));
+    assert_eq!(probe["missing_capabilities"], json!([]));
+    assert_eq!(
+        probe["satisfied_alternatives"],
+        json!([{"stream":"locations","required_any_of":["read_locations","read_markets_home"],
+            "satisfied_by":["read_locations"]}])
+    );
+    assert_eq!(
+        probe["capability_checks"],
+        json!([
+            {"stream":"abandoned_checkouts","query_root":"abandonedCheckouts",
+             "admin_permission":"manage_abandoned_checkouts","ok":true},
+            {"stream":"locations","query_root":"locations","admin_permission":null,"ok":true}
+        ])
+    );
+    assert_eq!(probe["requests_made"], 3);
+    assert_eq!(requests.len(), 3);
+    assert_read_only_capability_queries(&requests);
+}
+
+#[tokio::test]
+async fn markets_home_scope_satisfies_locations_without_read_locations() {
+    let (report, requests) = native_capability_check(
+        &["read_orders", "read_markets_home"],
+        &["orders", "locations", "abandoned_checkouts"],
+        empty_connection,
+    )
+    .await;
+    let probe = &report.connector("shop").unwrap()["probe"];
+    assert_eq!(report.status, "ok", "{probe}");
+    assert_eq!(probe["missing_scopes"], json!([]));
+    assert_eq!(probe["missing_capabilities"], json!([]));
+    assert_eq!(
+        probe["satisfied_alternatives"][0]["satisfied_by"],
+        json!(["read_markets_home"])
+    );
+    assert_eq!(probe["capability_checks"].as_array().unwrap().len(), 2);
+    assert_read_only_capability_queries(&requests);
+}
+
+#[tokio::test]
+async fn inventory_scope_alone_fails_locations_with_both_alternatives() {
+    let (report, requests) = native_capability_check(
+        &["read_orders", "read_inventory"],
+        &[
+            "orders",
+            "locations",
+            "abandoned_checkouts",
+            "inventory_items",
+        ],
+        |_| panic!("missing scopes must stop before any GraphQL capability probe"),
+    )
+    .await;
+    let probe = &report.connector("shop").unwrap()["probe"];
+    assert_eq!(report.status, "probe_failed");
+    assert_eq!(report.exit_code(), 2);
+    assert_eq!(probe["ok"], false);
+    assert_eq!(probe["error"], "missing_shopify_scopes");
+    assert_eq!(
+        probe["missing_capabilities"],
+        json!([{"stream":"locations","required_any_of":["read_locations","read_markets_home"],
+            "admin_permission":null}])
+    );
+    assert_eq!(probe["missing_scopes"], json!(["read_locations"]));
+    assert_eq!(probe["capability_checks"], json!([]));
+    assert_eq!(requests.len(), 1);
+}
+
+#[tokio::test]
+async fn abandoned_checkouts_access_denied_fails_the_capability_check() {
+    let (report, requests) =
+        native_capability_check(&["read_orders"], &["orders", "abandoned_checkouts"], |_| {
+            access_denied("abandonedCheckouts")
+        })
+        .await;
+    let probe = &report.connector("shop").unwrap()["probe"];
+    assert_eq!(report.status, "probe_failed", "{probe}");
+    assert_eq!(report.exit_code(), 2);
+    assert_eq!(probe["ok"], false);
+    assert_eq!(probe["error"], "shopify_capability_denied");
+    // The scope contract itself is satisfied; only the admin permission is missing.
+    assert_eq!(probe["missing_scopes"], json!([]));
+    assert_eq!(probe["missing_capabilities"], json!([]));
+    assert_eq!(
+        probe["capability_checks"],
+        json!([{"stream":"abandoned_checkouts","query_root":"abandonedCheckouts",
+            "admin_permission":"manage_abandoned_checkouts","ok":false,"error":"access_denied"}])
+    );
+    assert_eq!(requests.len(), 2);
+    assert_read_only_capability_queries(&requests);
 }
