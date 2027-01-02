@@ -254,7 +254,8 @@ function choose() {
   const titles = {
     'shopify-growth': 'Shopify Growth',
     'shopify-subs': 'Shopify Subscriptions',
-    'shopify-plus': 'Shopify Plus'
+    'shopify-plus': 'Shopify Plus',
+    'shopify-dtc': 'Shopify DTC'
   };
   for (const {name,packs} of catalog.bundles) {
     const button = node('button', titles[name] ?? nameOf(name), 'title');

@@ -161,6 +161,18 @@ fn catalog_and_initialization_match_the_native_project() {
         catalog["bundles"][1],
         json!({"name":"shopify-subs","packs":["shopify","klaviyo","meta_ads","google_ads","stripe","recharge"]})
     );
+    let bundles = catalog["bundles"].as_array().unwrap();
+    assert_eq!(bundles.len(), 4);
+    assert_eq!(bundles[3]["name"], "shopify-dtc");
+    assert_eq!(bundles[3]["packs"].as_array().unwrap().len(), 16);
+    let page = include_str!("../../archway-data-ui/src/setup.html");
+    for bundle in bundles {
+        let name = bundle["name"].as_str().unwrap();
+        assert!(
+            page.contains(&format!("'{name}': '")),
+            "{name} has no title"
+        );
+    }
     let init = json!({"merchant_id":"test-store","packs":growth});
     app.api("init", init.clone());
     app.request("/api/setup/init", Some(init), 400);

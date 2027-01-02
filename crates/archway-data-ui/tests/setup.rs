@@ -174,6 +174,35 @@ async fn self_contained_page_and_server_scoped_csrf() {
 }
 
 #[tokio::test]
+async fn bundle_titles_render_under_the_pinned_script_hash() {
+    let app = router();
+    // csrf() recomputes the inline script SHA-256 and requires it in the CSP.
+    csrf(&app).await;
+    let (_, html) = request(&app, get("/"), 200).await;
+    let titles = html
+        .split_once("const titles = {")
+        .unwrap()
+        .1
+        .split_once("};")
+        .unwrap()
+        .0;
+    let entries: Vec<_> = titles
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            "'shopify-growth': 'Shopify Growth',",
+            "'shopify-subs': 'Shopify Subscriptions',",
+            "'shopify-plus': 'Shopify Plus',",
+            "'shopify-dtc': 'Shopify DTC'",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn guards_check_single_exact_authority_origin_fetch_site_json_and_csrf() {
     let app = router();
     let token = csrf(&app).await;

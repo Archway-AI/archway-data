@@ -173,6 +173,33 @@ Sync took the most time in every run. These results describe the local
 HTTP path. The `--shopify-100k` benchmark below loads generated rows
 directly and includes Parquet export.
 
+## Operational soak and SIGKILL recovery (`--soak --markdown`)
+
+The soak mode of `archway-data-bench` runs repeated `archway-data sync` cycles against a synthetic loopback GraphQL server while the store grows and changes. It injects HTTP faults, kills the sync with `SIGKILL`, and rehearses a rollback and restore. The harness lands with a later benchmark change and is not on this branch. This section records the verified results of that harness.
+
+The server is synthetic. It runs on loopback with no TLS, Internet latency, or real Shopify quotas.
+
+### Linux release results
+
+One `--release` run on Linux completed 6 cycles.
+
+| Metric | Result |
+| --- | --- |
+| Final store size | 3,000 orders, 10,055 rows across 4 tables |
+| Mutations applied by the server | 3,016 |
+| Fault injections | 1 HTTP 429 and 5 HTTP 500 responses |
+| Consecutive `SIGKILL` recoveries | 2 of 2, each in 448 to 478 ms |
+| Production DuckDB after each kill | Byte-identical to the file before the killed sync |
+| Rollback and restore drill | 380 to 466 ms |
+| Peak child RSS (`VmHWM`) | 77.36 MiB |
+| Storage amplification | 2.675x |
+| Request amplification | 1.972x |
+| `exact_dataset_equality` | `true` for all 4 tables |
+
+### macOS quick soak
+
+A quick soak also passed on Apple Silicon. macOS has no `VmHWM`, so the harness samples child RSS with `ps -o rss=`. Sampling can miss short peaks, so these RSS figures are not comparable with the Linux value.
+
 ## Shopify-scale load benchmark
 
 This benchmark loads 100,000 synthetic Shopify orders, 200,000 line items
