@@ -667,8 +667,22 @@ class RustCommentStripping(unittest.TestCase):
         self.assertFalse(
             uc.guide_requires_read_checkouts("Shopify has no `read_checkouts` scope for `abandonedCheckouts`.\n")
         )
+        self.assertFalse(
+            uc.guide_requires_read_checkouts("Do not grant `read_checkouts`.\n")
+        )
+        self.assertFalse(
+            uc.guide_requires_read_checkouts("Shopify has no\n`read_checkouts` scope.\n")
+        )
         self.assertTrue(
             uc.guide_requires_read_checkouts("| Abandoned checkouts | `read_checkouts` |\n")
+        )
+        self.assertTrue(
+            uc.guide_requires_read_checkouts("Grant `read_checkouts` for abandoned checkouts.\n")
+        )
+        self.assertTrue(
+            uc.guide_requires_read_checkouts(
+                "Shopify has no `read_checkouts` scope. Still grant `read_checkouts`.\n"
+            )
         )
 
 

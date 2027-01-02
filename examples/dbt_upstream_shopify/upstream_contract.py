@@ -143,10 +143,11 @@ CURATED_DIFFERENCES = {
         (
             "Order edits",
             "Fivetran resyncs the mutable order and order_line rows on updated_at.",
-            "For upstream fivetran/shopify compatibility, order_line.quantity keeps the current order quantity. "
-            "Archway also models immutable Shopify SalesAgreement records (order_sales_agreement and order_sale) "
-            "with happened_at timestamps so fct_shopify_financial_events books edits and returns on their actual "
-            "event date without shifting closed periods.",
+            "For upstream fivetran/shopify compatibility, order_line keeps quantity (with current_quantity exposed "
+            "separately). Archway also models immutable Shopify SalesAgreement records (order_sales_agreement and "
+            "order_sale) with happened_at timestamps so fct_shopify_financial_events books order sales and order "
+            "edits on their agreement happened_at date without shifting closed periods, while refunds book on "
+            "refund processed_at.",
             GUIDE,
         ),
         (
@@ -537,24 +538,45 @@ def has_match_arm(tokens, pattern_key, target_value):
     return False
 
 
+NEGATED_READ_CHECKOUTS = re.compile(
+    r"\b(?:no|not|never|without|avoid|omit|drop|remove|don't|do\s+not|does\s+not|need\s+not)\b"
+    r"[^.!?;\n|]{0,60}`read_checkouts`",
+    re.IGNORECASE,
+)
+
+
 def guide_requires_read_checkouts(guide_text):
     """Return True when the Shopify guide instructs operators to grant read_checkouts."""
-    for line in guide_text.splitlines():
-        if "`read_checkouts`" not in line:
+    # Split Markdown into table rows and whitespace-collapsed prose paragraphs so line-wrapped
+    # negations like "Shopify has no\n`read_checkouts` scope." are evaluated as one unit.
+    blocks = []
+    paragraph = []
+    for raw_line in guide_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            if paragraph:
+                blocks.append(" ".join(paragraph))
+                paragraph = []
+        elif stripped.startswith("|") or stripped.startswith("#"):
+            if paragraph:
+                blocks.append(" ".join(paragraph))
+                paragraph = []
+            blocks.append(stripped)
+        else:
+            paragraph.append(stripped)
+    if paragraph:
+        blocks.append(" ".join(paragraph))
+
+    for block in blocks:
+        if "`read_checkouts`" not in block:
             continue
-        lower = line.lower()
-        if any(
-            neg in lower
-            for neg in (
-                "no `read_checkouts`",
-                "not `read_checkouts`",
-                "not require `read_checkouts`",
-                "does not have `read_checkouts`",
-                "never `read_checkouts`",
-            )
-        ):
-            continue
-        return True
+        # Evaluate each sentence/clause independently so a negated sentence cannot mask a positive one.
+        for clause in re.split(r"(?<=[.!?])\s+", block):
+            if "`read_checkouts`" not in clause:
+                continue
+            if NEGATED_READ_CHECKOUTS.search(clause):
+                continue
+            return True
     return False
 
 

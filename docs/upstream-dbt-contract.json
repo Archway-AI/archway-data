@@ -846,7 +846,7 @@
           "topic": "Locations"
         },
         {
-          "archway": "For upstream fivetran/shopify compatibility, order_line.quantity keeps the current order quantity. Archway also models immutable Shopify SalesAgreement records (order_sales_agreement and order_sale) with happened_at timestamps so fct_shopify_financial_events books edits and returns on their actual event date without shifting closed periods.",
+          "archway": "For upstream fivetran/shopify compatibility, order_line keeps quantity (with current_quantity exposed separately). Archway also models immutable Shopify SalesAgreement records (order_sales_agreement and order_sale) with happened_at timestamps so fct_shopify_financial_events books order sales and order edits on their agreement happened_at date without shifting closed periods, while refunds book on refund processed_at.",
           "evidence": "docs/shopify-guide.md",
           "fivetran": "Fivetran resyncs the mutable order and order_line rows on updated_at.",
           "topic": "Order edits"
