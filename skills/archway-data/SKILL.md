@@ -1,11 +1,11 @@
 ---
 name: archway-data
-description: Use the archway-data CLI or MCP server to load REST, GraphQL or SQL sources into DuckDB, assess migrations, verify connectors and query raw tables or Fivetran views. Covers MCP setup for Claude Code, Claude Desktop, Cursor and Codex.
+description: Use the archway-data v0.5.0 CLI or its 14-tool MCP server to load REST, GraphQL or SQL sources into DuckDB, assess and prove Fivetran migrations, verify contents and query raw tables or Fivetran views. Covers MCP setup for Claude Code, Claude Desktop, Cursor, Codex and Antigravity.
 ---
 
 # archway-data
 
-`archway-data` is a single Rust binary. It loads sources into local DuckDB files, tracks runs in a SQLite ledger and reconciles money to the cent.
+`archway-data` v0.5.0 is a single Rust binary. It loads sources into local DuckDB files, tracks runs in a SQLite ledger and reconciles money to the cent. [Agents and ecosystem guide](https://github.com/Archway-AI/archway-data/blob/v0.5.0/docs/agent-and-ecosystem.md)
 
 ## Ground rules
 
@@ -17,12 +17,13 @@ description: Use the archway-data CLI or MCP server to load REST, GraphQL or SQL
 ## Quickstart
 
 ```sh
-archway-data demo                                        # offline synthetic store, no credentials
+archway-data demo                                        # print JSON report and exit (no credentials)
+archway-data demo --open                                 # or serve dashboard and open /studio (--open implies --serve)
 archway-data init --dir shop --bundle shopify-growth     # manifest plus 5 native REST packs
 archway-data init --dir crm --pack hubspot --pack linear # or pick packs one by one
 ```
 
-Choose from 31 native packs that run without Python. For browser setup, run `archway-data setup --dir shop` instead of `init`. The wizard listens on `127.0.0.1:4120` by default.
+Run `archway-data demo` or `archway-data demo --open` as alternatives. Both write to `./archway-demo` by default, so repeat runs need a fresh `--dir` or `--force`. Choose from 31 native packs that run without Python. They include 26 `archway.rest-source/2` ERD packs and 5 `archway.rest-source/1` raw packs. Use `sql_source` for PostgreSQL or MySQL and `dlt_source` or `archway_package` for optional Python connectors. For browser setup, run `archway-data setup --dir shop` instead of `init`. The wizard listens on `127.0.0.1:4120` by default.
 
 | Bundle | Connectors | Packs |
 | --- | ---: | --- |
@@ -33,14 +34,18 @@ Choose from 31 native packs that run without Python. For browser setup, run `arc
 
 Verify preview endpoints, authentication, pagination, and response fields against a live account before production use.
 
-## Assess a migration
+## Assess and prove a migration
 
-Both commands are read-only. `migrate --assess` reports pack matches and cutover steps. Use `--from airbyte` for an Airbyte export. `estimate-savings` estimates costs from monthly active rows. Replace `--mar 5000000` with `--manifest store-manifest.json` to measure local data.
+All three commands below are read-only and print to stdout. `migrate --assess` reports pack matches and cutover steps. Use `--from airbyte` for an Airbyte export. `estimate-savings` estimates costs from monthly active rows. Replace `--mar 5000000` with `--manifest store-manifest.json` to measure local data.
 
 ```sh
 archway-data migrate --assess --from fivetran --input connectors.json --format text
 archway-data estimate-savings --mar 5000000 --format table
+archway-data shadow-diff --preset shopify-fivetran --archway-db work/duckdb/shopify_raw.duckdb \
+  --reference-db fivetran_export.duckdb --format markdown
 ```
+
+`shadow-diff` compares keys and daily money totals per currency against a reference export. Add `--out-md cutover-cert.md` when you want to write the Markdown cutover certificate to a file. Its verdict is `ready_to_cutover`, `mismatch`, `incomplete` or `unverified_empty`. Follow the [7-day runbook](https://github.com/Archway-AI/archway-data/blob/v0.5.0/docs/migrating-from-fivetran.md).
 
 ## Author a connector without Python
 
@@ -78,7 +83,22 @@ archway-data status    --manifest store-manifest.json
   - For `rest_source`, the probe and every stream must use GET. Meta Ads has a GET account probe but submits insights jobs by POST. Use `connect --live-probe` without `--require-readonly` for that pack after verifying read-only scopes.
   - Native SQL sources (`sql_source`) run their own database-side read-only check instead of the HTTP-method rule.
   - Some legacy provider adapters do not support a read-only audit. For those, `--require-readonly` proves nothing, so check their credentials by hand.
-- `reconcile` reports `ok`, `skipped`, `mismatch` or `error` and records parity in the ledger. The MCP `data_reconcile` tool runs the same checks and writes nothing.
+- `reconcile` reports receipt `status` `ok`, `skipped`, `unverified` (empty checked tables, stale or malformed reference timestamp, or strict mode without financial verification), `mismatch` or `error`. Separately, its `verification_level` enum is `financially_verified`, `coverage_verified`, `internally_consistent` or `unverified`. CLI `reconcile` opens the ledger writable to record parity status and dispatches an alert webhook if `alert_webhook_url_env` is configured. It exits 0 for `ok` or `skipped`, 1 for `mismatch` or `failed`, 2 for `unverified` or `error`, and 3 for missing required `reconcile.reference_env` variables or a disabled destination. For the DuckDB Shopify provider-count check, an absent optional `SHOPIFY_ORDERS_COUNT` falls back to local checks and can return `ok` (exit 0), so always inspect `verification_level` to confirm independent coverage. The MCP `data_reconcile` tool runs the same checks read-only, writes nothing to the ledger, and sends no webhook.
+
+## Inspect data from the CLI
+
+These commands are read-only and print JSON.
+
+```sh
+archway-data tables          --manifest store-manifest.json --format json
+archway-data sql             --manifest store-manifest.json --connector shopify --query 'SELECT count(*) FROM src_shopify.orders' --format json
+archway-data generations     --manifest store-manifest.json --connector shopify --format json
+archway-data verify-contents --manifest store-manifest.json --json
+```
+
+- `sql` accepts one guarded `SELECT`. Add `--analytics` to query the transform output.
+- `generations` lists the raw DuckDB generations the ledger recorded.
+- `verify-contents` writes `archway.content-verification/1` with row digests, key checks, SCD2 history checks and exact `DECIMAL(38,6)` money totals. It prints no row values. Exit 0 is ok, 1 is anomalies and 2 is invalid input, a missing database or an active WAL.
 
 ## Receive Shopify events and publish views
 
@@ -95,27 +115,28 @@ archway-data mcp install --client codex  --manifest store-manifest.json --write
 archway-data mcp install --client claude --desktop --manifest store-manifest.json --write
 ```
 
-- Target files: Claude Code `~/.claude.json`, Claude Desktop `claude_desktop_config.json`, Cursor `~/.cursor/mcp.json`, Codex `~/.codex/config.toml` (`[mcp_servers.archway-data]`).
+- Target files are Claude Code `~/.claude.json`, Claude Desktop `claude_desktop_config.json`, Cursor `~/.cursor/mcp.json` and Codex `~/.codex/config.toml` (`[mcp_servers.archway-data]`).
+- `mcp install` does not edit Antigravity. Add the JSON entry below through its raw MCP config view.
 - `--write` backs up the old file to a timestamped `0600` `.bak` and preserves other servers. Rerunning it reports `unchanged`. It refuses symlinked paths.
 - Use `--name` to register several stores under different names. Use `--config-path` to edit a specific file.
 - Restart the client afterwards. The server starts with the client's environment, so credentials must be exported there.
 
-For any other MCP client, register the server by hand:
+For any other MCP client, register the server by hand.
 
 ```json
 {"mcpServers": {"archway-data": {"command": "/abs/path/archway-data", "args": ["mcp", "--manifest", "/abs/path/store-manifest.json"]}}}
 ```
 
-Add `--allow-scaffold-root /abs/drafts` to the args to enable `data_scaffold_source`.
+Add `--allow-scaffold-root /abs/path/to/project/drafts` to the args to let `data_scaffold_source` and `data_generate_from_openapi` write drafts. For `data_generate_from_openapi` with `output_dir`, the output path must stay inside both the manifest directory and the configured scaffold root.
 
 ## Query data safely
 
-Every MCP tool is read-only except `data_scaffold_source`. Start by inspecting, then query:
+The server exposes 14 tools. Twelve are read-only. `data_scaffold_source` and `data_generate_from_openapi` write drafts only under `--allow-scaffold-root`. Start by inspecting, then query.
 
 1. `data_describe_schema {"target": "shopify"}` lists schemas, tables, views, columns and row counts.
 2. `data_query_analytics {"target": "shopify", "sql": "SELECT ..."}` runs one query.
 
-Query targets are names, never paths:
+Query targets are names, never paths.
 
 | target | database |
 | --- | --- |
@@ -132,7 +153,15 @@ SELECT date_trunc('day', created_at) AS day, sum(total_price) AS gross
 FROM shopify_fivetran."order" GROUP BY 1 ORDER BY 1 DESC LIMIT 30
 ```
 
-Other tools: `data_status`, `data_healthcheck`, `data_plan`, `data_validate_manifest`, `data_reconcile_summary`, `data_doctor`, `data_list_packs {"bundle"?}`, `data_reconcile {"connector"?}`. `data_scaffold_source {"name", "template"?}` takes `rest` (the default), a pack name or `dlt`. Resources: `archway://schema/<target>`, `archway://erd-audit/<connector>` and `archway://freshness`.
+Other tools:
+
+- `data_commerce_metrics {"start_date"?, "end_date"?, "currency"?, "granularity"?}` returns exact `DECIMAL(18,4)` Shopify sales, refunds, ad spend and MER per event date and currency (`archway.commerce-metrics/1`). Currencies are never summed together. When a Google Ads source is blended, `attributed_ad_revenue` and `blended_roas` include upstream `DOUBLE` `conversions_value` cast per row, and the response lists `google_ads.conversions_value` in `approximate_source_fields`.
+- `data_shadow_diff {"archway_db", "reference_db", "preset"? | "tables"?, "archway_schema"?, "reference_schema"?}` returns `archway.shadow-diff/1`. Provide `preset` (`"shopify_fivetran"`) or explicit `tables`; without `preset`, both `archway_schema` and `reference_schema` are required. Both database paths must be regular files inside `work_root`, with no symlinks and no outstanding WAL.
+- `data_generate_from_openapi {"openapi_path", "output_dir"?}` previews a native REST pack from a local OpenAPI file relative to the manifest directory. It writes only with `output_dir`, which must be a relative path inside both the manifest directory and `--allow-scaffold-root`.
+- `data_scaffold_source {"name", "template"?}` takes `rest` (the default), a pack name or `dlt`.
+- `data_status`, `data_healthcheck`, `data_plan`, `data_validate_manifest`, `data_reconcile_summary`, `data_doctor`, `data_list_packs {"bundle"?}` and `data_reconcile {"connector"?}` cover status, health, planning and parity.
+
+Resources are `archway://schema/<target>`, `archway://erd-audit/<connector>` and `archway://freshness`. The [agents and ecosystem guide](https://github.com/Archway-AI/archway-data/blob/v0.5.0/docs/agent-and-ecosystem.md) lists every argument and the safety guarantees.
 
 ## Troubleshooting
 

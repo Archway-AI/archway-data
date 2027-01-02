@@ -14,13 +14,24 @@ Open [the dashboard](http://127.0.0.1:4120). Five connectors load 557 rows from 
 
 The sample store sold $1,844.00 in merchandise. Subtract $43.00 in discounts and $162.00 in returns to get $1,639.00 in net sales. The JSON report lists shipping and tax refunds separately. [Shopify refund accounting](docs/shopify-guide.md#check-extraction-and-reconcile-sales)
 
-Omit `--serve` to print the JSON report and exit. The demo keeps its files in `./archway-demo`. Run it again with a fresh `--dir` or use `--force` to reset the previous sample.
+Run `archway-data demo --open` instead to serve the dashboard and open the `/studio` cockpit in your browser, because `--open` implies `--serve`. Run `archway-data demo` with neither `--serve` nor `--open` to print the JSON report and exit. Each run defaults to `./archway-demo`, so repeat runs need a fresh `--dir` or `--force` to reset the previous sample.
 
 To run the demo in Docker, use the following command from the repository root. Compose keeps the sample in a temporary filesystem.
 
 ```sh
 docker compose -f docker-compose.quickstart.yml up
 ```
+
+## What v0.5.0 adds
+
+- **31 native packs and 4 bundles.** The catalog has 26 v2 ERD packs and 5 v1 raw packs. `--bundle shopify-dtc` installs 16 of them. The [CHANGELOG](CHANGELOG.md) lists every change.
+- **Immutable Shopify sales accounting.** The Shopify pack loads `order_sales_agreements` and `order_sales`. Financial events book on the agreement's immutable `happened_at`, so closed periods stay stable after order edits. Live probes check Shopify `2026-10` capabilities before a sync.
+- **Graded reconciliation.** Each receipt reports one of four `verification_level` values, from `financially_verified` down to `unverified`. A stale reference count fails closed. Refund adjustments beyond the first 100 load from a paginated stream.
+- **Read-only Fivetran cutover proof.** `shadow-diff` compares keys and daily money totals against a Fivetran export. The [7-day migration runbook](docs/migrating-from-fivetran.md) uses it as the cutover gate.
+- **Destination content verification.** `verify-contents` writes `archway.content-verification/1`. It pins the database SHA-256 before and after reading and checks key uniqueness and SCD2 history for native and Fivetran layouts at UTC nanosecond precision. It totals money as `DECIMAL(38,6)` and prints no row values.
+- **Agent interface.** The MCP server has 14 tools, and the CLI adds read-only `sql`, `tables`, and `generations`. [`SKILL.md`](skills/archway-data/SKILL.md) teaches agents the workflow. [Agents and ecosystem guide](docs/agent-and-ecosystem.md)
+- **Upstream dbt contract and operational soak.** [docs/upstream-dbt-contract.json](docs/upstream-dbt-contract.json) (`archway.upstream-dbt-contract/1`) pins all 51 populated Fivetran compatibility views across Shopify, Stripe, and Klaviyo under CI drift verification. `archway-data-bench --soak --markdown` exercises multi-cycle mutations, HTTP 429 and 500 faults, two `SIGKILL` recoveries, rollback verification, and exact dataset equality ([soak results](docs/benchmarks.md#operational-soak-and-sigkill-recovery---soak---markdown)).
+- **Release supply chain.** Releases ship a deterministic SPDX 2.3 SBOM and checksums. CI runs the packaged quickstart on each target and installs the Homebrew formula through a local tap on macOS.
 
 ## Reproduce the Shopify benchmark
 
@@ -46,7 +57,7 @@ The [quick run](docs/benchmarks.md#shopify-graphql-extraction-through-the-cli) s
 
 Start with read-only provider credentials and an installed binary.
 
-- **Homebrew.** When the tap carries v0.4.0, use `brew install archway-ai/tap/archway-data`. The release workflow also builds a standalone Homebrew formula.
+- **Homebrew.** When the tap carries v0.5.0, use `brew install archway-ai/tap/archway-data`. Homebrew installs formulae only from taps. To use `archway-data.rb` from a release, run `brew tap-new --no-git "$USER/local"`, copy the file into `$(brew --repository "$USER/local")/Formula/`, and run `brew install "$USER/local/archway-data"`.
 - **macOS or Linux.** Choose the Apple Silicon, Linux x86_64, or Linux arm64 archive. Verify the archive against `SHA256SUMS.txt` before extraction. [GitHub releases](https://github.com/Archway-AI/archway-data/releases)
 - **Docker or Cargo.** Use Compose above for the demo. To install the CLI from this checkout, run `cargo install --locked --path crates/archway-data-cli`. [Installation instructions](docs/quickstart.md)
 
@@ -174,7 +185,7 @@ The importer maps source types to templates and writes disabled connectors. Supp
 
 Run `archway-data mcp install --client claude --manifest store-manifest.json` to preview the Claude Code configuration. Add `--desktop` for Claude Desktop. Use `--client cursor` or `--client codex` for Cursor or Codex. Add `--write` to back up the existing configuration and save the change.
 
-Release archives include [`skills/archway-data/SKILL.md`](skills/archway-data/SKILL.md). It covers schema discovery, read-only queries, and reconciliation. Homebrew installs `SKILL.md` under `share/archway-data`.
+The server exposes 14 tools. Twelve are read-only, and the two draft writers need `--allow-scaffold-root`. Release archives include [`skills/archway-data/SKILL.md`](skills/archway-data/SKILL.md). It covers schema discovery, read-only queries, and reconciliation. Homebrew installs `SKILL.md` under `share/archway-data`. The [agents and ecosystem guide](docs/agent-and-ecosystem.md) lists every tool, client configuration, and file contract.
 
 ## Receive Shopify webhooks
 
@@ -216,6 +227,8 @@ Run `archway-data --help` for the command list and `archway-data <command> --hel
 | `plan`, `sync`, `backfill`, `cdc` | Inspect due work, sync sources, resume chunks, or apply a logical replication cycle. |
 | `transform` | Execute a compiled DAG of table and view models in DuckDB. |
 | `reconcile`, `status`, `healthcheck`, `fleet` | Compare SQL results, inspect freshness, or check one or more manifests. |
+| `sql`, `tables`, `generations` | Query a connector's DuckDB read-only, list its tables and views, or list recorded generations. |
+| `verify-contents`, `shadow-diff` | Verify stored contents or compare two DuckDB snapshots before a cutover. |
 | `daemon`, `ui`, `mcp` | Run the scheduler, open the read-only dashboard, or serve MCP clients. |
 
 ## Workspace crates

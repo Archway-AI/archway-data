@@ -173,6 +173,43 @@ Sync took the most time in every run. These results describe the local
 HTTP path. The `--shopify-100k` benchmark below loads generated rows
 directly and includes Parquet export.
 
+## Operational soak and SIGKILL recovery (`--soak --markdown`)
+
+The soak mode of `archway-data-bench` (`archway.soak-bench/1`) runs repeated `archway-data sync` cycles against a synthetic loopback GraphQL server while the store grows and mutates between and during pages. It injects HTTP 429 and HTTP 500 faults, kills the sync subprocess with `SIGKILL` on two separate cycles (cycles 2 and 4), verifies rollback with a snapshot and ledger restore, and times a forward re-sync back to the current store state.
+
+Build both the CLI binary and the benchmark binary before running `--soak`, because the benchmark invokes a sibling `archway-data` executable (or the path given to `--binary PATH`).
+
+```sh
+cargo build --release --locked -p archway-data-cli --bin archway-data -p archway-data-bench --bin archway-data-bench
+./target/release/archway-data-bench --soak --binary ./target/release/archway-data --markdown
+./target/release/archway-data-bench --soak --binary ./target/release/archway-data --json
+```
+
+The server is synthetic. It runs on loopback with no TLS, Internet latency, or real Shopify quotas.
+
+### Linux release results (commit `4e2a53b`)
+
+Two release runs on Linux x86-64 at revision `4e2a53b` (one `--markdown` run and one `--json` run, using the release `archway-data 0.4.0` CLI binary) completed 6 cycles each. The table below reports the `--markdown` run first and the `--json` run second where timings or sampled peaks vary between runs.
+
+| Metric | Result |
+| --- | --- |
+| Final store size | 3,000 orders, 10,055 rows across 4 tables (`orders`, `order_line_items`, `refunds`, `customers`) |
+| Upstream mutations applied | 3,017 (5 subsequent cycles of 603 mutations plus 2 mid-pagination concurrent edits) |
+| Fault injections | 1 HTTP 429 recovered and 5 HTTP 500 responses |
+| `SIGKILL` recoveries (cycles 2 and 4) | 2 of 2; recovery times 461.40 ms and 578.42 ms (`--markdown`), 461.39 ms and 472.74 ms (`--json`) |
+| Production DuckDB after kills and HTTP 500 | Byte-identical before and after every kill and failed staging cycle |
+| Rollback verification | Passed (`bench snapshot and ledger restore`, 6 verified generations) |
+| Forward re-sync after rollback (`restore_drill_ms`) | 510.33 ms (`--markdown`), 422.75 ms (`--json`); timer starts after rollback verification and excludes rollback itself |
+| Total wall time and throughput | 9,723.48 ms / 1,034.10 rows/s (`--markdown`), 9,036.99 ms / 1,112.65 rows/s (`--json`) |
+| Peak child RSS (`VmHWM`) | 74.14 MiB (`--markdown`), 77.57 MiB (`--json`) |
+| Storage amplification | 2.648x (`11,833,803 / 4,468,736` bytes, `--markdown`), 2.675x (`11,953,282 / 4,468,736` bytes, `--json`) |
+| Request amplification | 1.972x (`71 / 36` requests) |
+| `exact_dataset_equality` | `true` for all 4 tables (matching row counts, unique keys, and SHA-256 digests across all 4 tables, plus exact money totals on `orders` and `refunds`) |
+
+### macOS quick soak
+
+A quick soak (`--soak --quick --markdown`) also passed on Apple Silicon. macOS has no `VmHWM`, so the benchmark samples child RSS with `ps -o rss=`. Sampling can miss short peaks, so macOS RSS figures are not comparable with the Linux value.
+
 ## Shopify-scale load benchmark
 
 This benchmark loads 100,000 synthetic Shopify orders, 200,000 line items

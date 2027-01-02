@@ -5,6 +5,112 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-02
+
+### Added
+
+- `archway-data sql`, `tables`, and `generations` query a connector's DuckDB
+  read-only, list its tables and compatibility views, and list the raw
+  generations in the ledger. The MCP tools `data_commerce_metrics` and
+  `data_generate_from_openapi` return per-currency commerce metrics (exact
+  `DECIMAL(18,4)` Shopify totals, ad spend, and MER, while
+  `attributed_ad_revenue` and `blended_roas` inherit upstream `DOUBLE`
+  precision from `google_ads.conversions_value` listed in
+  `approximate_source_fields` when Google Ads is blended)
+  and preview or write OpenAPI-generated packs. (#41)
+- The read-only dashboard serves the `/studio` commerce and migration
+  cockpit. `demo --open` serves the dashboard and opens `/studio` in the
+  default browser. (#42)
+- `archway-data shadow-diff` compares an Archway DuckDB snapshot with a
+  reference export by key and daily money total per currency. It issues an
+  `archway.shadow-diff/1` certificate bound to both file digests. The
+  [7-day runbook](docs/migrating-from-fivetran.md) covers a Shopify
+  cutover from Fivetran. (#44)
+- A warehouse test reads published Iceberg tables as a standard v2 reader
+  through `version-hint.text` and the Avro manifest list and manifests. Every
+  `archway.destination-publish/1` receipt carries spec-aware
+  `destination_capabilities` for all eight destination kinds. (#45)
+- The Stripe pack sweeps balance transactions over a configurable lookback
+  of 1 to 3,650 days (default 90). A query lists financial objects that can
+  still settle. `replace_window` streams report the effective time zone and
+  replaced days, so Google Ads and GA4 receipts show window mismatches.
+  (#45)
+- The compatibility matrix reports each pack's capabilities and pinned API
+  revision. A test runs the documented quickstart commands against the
+  built binary. (#45)
+- The Shopify pack loads immutable `order_sales_agreements` and nested
+  `order_sales`. `fct_shopify_financial_events` books `ORDER` and
+  `ORDER_EDIT` agreements on `happened_at` and fails closed on incomplete
+  agreements. (#46)
+- Shopify live probes check `2026-10` capabilities per stream.
+  `abandoned_checkouts` needs `read_orders` with
+  `manage_abandoned_checkouts`, and `locations` accepts `read_locations` or
+  `read_markets_home`. A fixed read-only GraphQL query fails closed with
+  `shopify_capability_denied` on `ACCESS_DENIED`. (#46)
+- Reconcile receipts report a `verification_level` of
+  `financially_verified`, `coverage_verified`, `internally_consistent`, or
+  `unverified`. A stale Shopify reference count fails closed. (#46)
+- Five DTC preview packs (`attentive`, `yotpo`, `okendo`, `pinterest_ads`,
+  and `snapchat_ads`) bring the native catalog to 31. The 16-pack
+  `shopify-dtc` bundle includes them. `archway-data-bench --shopify-e2e
+  --markdown` prints a Markdown report. (#47)
+- `archway-data verify-contents` writes `archway.content-verification/1`.
+  It pins the raw DuckDB SHA-256 and file metadata before and after reading.
+  Per table it reports row counts, key duplicates and NULLs, a row content
+  digest, native and Fivetran SCD2 history checks at UTC nanosecond
+  precision, and `DECIMAL(38,6)` money totals per currency. It prints no
+  row values or raw keys. (#50)
+- The MCP tool `data_shadow_diff` runs the shadow comparison on two
+  databases confined inside `work_root`, bringing the server to 14 tools.
+  (#50)
+- Release builds publish a deterministic SPDX 2.3 SBOM with checksums. On
+  macOS, CI installs, tests, and uninstalls the Homebrew formula through a
+  local tap. (#50)
+- [docs/upstream-dbt-contract.json](docs/upstream-dbt-contract.json)
+  (`archway.upstream-dbt-contract/1`) declares all 51 populated Fivetran
+  compatibility views across Shopify, Stripe, and Klaviyo and verifies them
+  against Cycle 1 and Cycle 2 dbt builds and documentation in CI. (#52)
+- `archway-data-bench --soak` (`archway.soak-bench/1`) runs multi-cycle
+  incremental Shopify syncs with upstream mutations, HTTP 429 and 500 fault
+  injection, `SIGKILL` recovery on two separate cycles, rollback verification,
+  forward re-sync timing, resource amplification reporting, and exact dataset
+  equality against a clean reference sync. (#53)
+- The `archway-data setup` wizard titles the `shopify-dtc` bundle. The
+  [agents and ecosystem guide](docs/agent-and-ecosystem.md) documents all
+  14 MCP tools, client configuration, and file contracts. `SKILL.md`
+  covers v0.5.0.
+
+### Changed
+
+- `generation.rs` owns generation promotion and recovery for sync,
+  backfill, publish, `erasure verify-legacy-key`, and the webhook flush.
+  Stage removal is strict, so an unremovable stage keeps its promotion
+  intent and fails the caller. (#43)
+- `migrate --assess` reports `blocked_history_gaps` while a Fivetran
+  history-mode table lacks an SCD2 profile.
+  `--accept-prospective-history` accepts gaps that an SCD2 profile covers
+  from cutover on. (#43)
+- Reconcile reads paginated `order_adjustments` rows, so refunds with more
+  than 100 adjustments reconcile. The embedded first-100 snapshot remains a
+  fail-closed fallback. (#46)
+- The CLI splits `migrate/` and `publish/` into modules by responsibility.
+  (#49)
+- The Homebrew formula test checks `--version`, an offline quickstart, and
+  the installed `SKILL.md` and worker files. (#50)
+
+### Fixed
+
+- `init --dir` accepts macOS temporary directories under `/var/folders`
+  and `/tmp`. Symlinks below those system roots are still refused. (#50)
+- `sql` and `tables` timeout tests run under a subprocess watchdog. (#50)
+
+### Tests
+
+- A real-subprocess test kills a Shopify `inventory_items` to
+  `inventory_levels` fan-out sync with `SIGKILL` at 12,001 parents. The
+  production file stays byte-identical, and the resumed sync loads exactly
+  12,001 items and levels. (#50)
+
 ## [0.4.0] - 2027-01-01
 
 ### Added
