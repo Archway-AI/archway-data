@@ -671,6 +671,8 @@ class RustCommentStripping(unittest.TestCase):
             "Shopify does not support `read_checkouts`.\n",
             "- Scope\n# Heading\nShopify has no `read_checkouts` scope.\n",
             "~~~~\n~~~\n~~~~\n\nShopify has no `read_checkouts` scope.\n",
+            "Shopify has no `read_checkouts` scope.\n- Orders\n",
+            "Shopify has no `read_checkouts` scope.\n> Quote\n",
         ):
             with self.subTest(exempt=exempt):
                 self.assertFalse(uc.guide_requires_read_checkouts(exempt))
@@ -692,6 +694,8 @@ class RustCommentStripping(unittest.TestCase):
             "Shopify has no `read_checkouts` scope.\n---\n",
             "> Quote\nShopify has no `read_checkouts` scope.\n",
             "- Scope\n\n  Shopify has no `read_checkouts` scope.\n",
+            "- Scope\n#\u00a0Text\nShopify has no `read_checkouts` scope.\n",
+            "~~~~\n~~~\n~~~~\u00a0\nShopify has no `read_checkouts` scope.\n~~~~\n",
         ):
             with self.subTest(flagged=flagged):
                 self.assertTrue(uc.guide_requires_read_checkouts(flagged))

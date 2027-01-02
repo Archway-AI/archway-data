@@ -549,8 +549,9 @@ EXEMPT_READ_CHECKOUTS_SENTENCE = re.compile(
 
 
 FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:\s|$)")
-NON_PROSE_STRUCT_RE = re.compile(r"^(?:>|[-*+]\s+|\d+[.)]\s+|(?:=+|-+)\s*$)")
+ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+BLOCK_START_RE = re.compile(r"^ {0,3}(?:>|[-*+][ \t]+|\d+[.)][ \t]+)")
+NON_PROSE_STRUCT_RE = re.compile(r"^(?:>|[-*+][ \t]+|\d+[.)][ \t]+|(?:=+|-+)[ \t]*$)")
 
 
 def guide_requires_read_checkouts(guide_text):
@@ -569,7 +570,7 @@ def guide_requires_read_checkouts(guide_text):
     for raw_line in guide_text.splitlines():
         if fence is not None:
             fchar, flen = fence
-            if re.match(rf"^ {{0,3}}{re.escape(fchar)}{{{flen},}}\s*$", raw_line):
+            if re.match(rf"^ {{0,3}}{re.escape(fchar)}{{{flen},}}[ \t]*$", raw_line):
                 fence = None
             elif "`read_checkouts`" in raw_line:
                 return True
@@ -583,7 +584,7 @@ def guide_requires_read_checkouts(guide_text):
                 return True
             continue
 
-        if not raw_line.strip():
+        if not raw_line.strip(" \t"):
             flush()
             continue
 
@@ -593,15 +594,18 @@ def guide_requires_read_checkouts(guide_text):
                 return True
             continue
 
+        if BLOCK_START_RE.match(raw_line):
+            flush()
+
         current.append(raw_line)
     flush()
 
     for block in blocks:
-        joined = " ".join(line.strip() for line in block)
+        joined = " ".join(line.strip(" \t") for line in block)
         if "`read_checkouts`" not in joined:
             continue
         is_plain_prose = all(
-            not line[0].isspace()
+            not line[0] in (" ", "\t")
             and "|" not in line
             and not NON_PROSE_STRUCT_RE.match(line)
             for line in block
@@ -611,7 +615,7 @@ def guide_requires_read_checkouts(guide_text):
         for sentence in re.split(r"(?<=[.!?])\s+", joined):
             if "`read_checkouts`" not in sentence:
                 continue
-            if not EXEMPT_READ_CHECKOUTS_SENTENCE.fullmatch(sentence.strip()):
+            if not EXEMPT_READ_CHECKOUTS_SENTENCE.fullmatch(sentence.strip(" \t")):
                 return True
     return False
 
