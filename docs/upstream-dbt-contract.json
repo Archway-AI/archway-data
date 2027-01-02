@@ -1,0 +1,4700 @@
+{
+  "generated_by": "examples/dbt_upstream_shopify/upstream_contract.py --update",
+  "global_semantic_differences": [
+    "No compatibility view emits _fivetran_deleted. Rows a provider stops returning stay in merge tables; compare parity on _fivetran_deleted = false on the Fivetran side.",
+    "_fivetran_synced is the Archway extraction time (_archway_extracted_at), not Fivetran's sync time, and keeps that column's varchar UTC text.",
+    "Columns marked (inferred), declared: false in JSON, have no declared type. The loader takes the type from the first values it loads (boolean, bigint, double or varchar, widening to varchar on conflict; projected *_at text stays varchar), so the listed type is what the pack's fixtures produce and live data can differ.",
+    "Default packs keep one current row per key. Fivetran HISTORY-mode tables need the scd2_history profile (or write_disposition \"scd2\" on the stream); versions start at the first scd2 sync and are bounded by extraction time.",
+    "Google Ads LAST_30_DAYS and GA4 30daysAgo..yesterday replace [local_today - 30d, local_today), including days omitted from the response. Set GOOGLE_ADS_TIMEZONE or GA4_TIMEZONE to the account or property IANA timezone. Both default to UTC."
+  ],
+  "packages": [
+    {
+      "dbt_project": "examples/dbt_upstream_shopify/klaviyo",
+      "fivetran_schema": "klaviyo_fivetran",
+      "known_semantic_differences": [
+        {
+          "archway": "Read $attributed_message and $attributed_flow from event properties. Keep $message in JSON.",
+          "evidence": "docs/compatibility-matrix.json",
+          "fivetran": "EVENT.campaign_id uses $message, which can identify a campaign message instead.",
+          "topic": "Ambiguous campaign attribution"
+        },
+        {
+          "archway": "Keep custom properties in JSON and project a stable set of profile and event fields.",
+          "evidence": "docs/compatibility-matrix.json",
+          "fivetran": "Unpacked PERSON and EVENT properties introduce new columns as properties change.",
+          "topic": "Unbounded profile and event properties"
+        },
+        {
+          "archway": "campaign_message, campaign_audience, list and segment are extra views. No upstream model reads them.",
+          "evidence": "docs/compatibility-matrix.json",
+          "fivetran": "The package reads campaign, event, flow, metric and person.",
+          "topic": "Views beyond the package"
+        }
+      ],
+      "package": {
+        "dependencies": [
+          {
+            "name": "dbt-labs/dbt_utils",
+            "version": "1.4.2"
+          },
+          {
+            "name": "dbt-labs/spark_utils",
+            "version": "0.3.5"
+          },
+          {
+            "name": "fivetran/fivetran_utils",
+            "version": "0.4.14"
+          }
+        ],
+        "lock_sha1": "b90fa361050601baad53dc62e2d5788fea1bcdd5",
+        "name": "fivetran/klaviyo",
+        "version": "1.6.0"
+      },
+      "provider": "klaviyo",
+      "relations": [
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "archived",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "audience_ids",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "builder",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "color",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "description",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "message_ids",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "scheduled",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "scheduled_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "send_settings",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "sent_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "status",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "updated",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            }
+          ],
+          "deletion_note": "Keep the archive flag on returned campaigns. Absence does not imply deletion.",
+          "deletion_semantics": "soft_delete_column",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "campaign",
+          "native_table": "campaigns",
+          "package_source": "enabled",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "soft_delete_column": "archived",
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "campaign_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "excluded_group_ids",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "included_group_ids",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "priority",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "updated",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            }
+          ],
+          "deletion_note": "Merge audiences of returned campaigns. Absence does not imply deletion.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "campaign_audience",
+          "native_table": "campaign_audiences",
+          "package_source": "not_defined",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "audience_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "campaign_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "send_strategy",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "send_time",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "send_times",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "status",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "tracking_options",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "updated",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "variation_ids",
+              "nullable": true,
+              "type": "JSON"
+            }
+          ],
+          "deletion_note": "Merge the messages of every returned campaign. Absence does not imply deletion.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "campaign_message",
+          "native_table": "campaign_messages",
+          "package_source": "not_defined",
+          "refresh": "Full read for every campaigns row",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "campaign_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "datetime",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "event_properties",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "flow_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "metric_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "occurred_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "person_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "profile_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "property_value",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "timestamp",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "uuid",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "value",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            }
+          ],
+          "deletion_note": "Keep past events by ID. The feed has no deletion marker.",
+          "deletion_semantics": "append_only_no_deletes",
+          "derived_from": null,
+          "history_semantics": "immutable_events",
+          "name": "event",
+          "native_table": "events",
+          "package_source": "enabled",
+          "refresh": "Incremental on attributes.datetime with a 300-second lookback",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "archived",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "status",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "trigger_type",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "updated",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            }
+          ],
+          "deletion_note": "Retain missing flows and surface the archive flag on returned flows.",
+          "deletion_semantics": "soft_delete_column",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "flow",
+          "native_table": "flows",
+          "package_source": "enabled",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "soft_delete_column": "archived",
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "opt_in_process",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "updated",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            }
+          ],
+          "deletion_note": "Merge retains rows absent from later responses.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "list",
+          "native_table": "lists",
+          "package_source": "not_defined",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "integration_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "integration_name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "updated",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            }
+          ],
+          "deletion_note": "Merge retains rows absent from later responses.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "metric",
+          "native_table": "metrics",
+          "package_source": "enabled",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "city",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "country",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "email",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "external_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "first_name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "last_name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "organization",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "phone_number",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "properties",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "region",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "state",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "timezone",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "title",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "updated",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "zip",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Profile removal has no list tombstone. Apply erasure requests separately.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "person",
+          "native_table": "profiles",
+          "package_source": "enabled",
+          "refresh": "Incremental on attributes.updated with a 300-second lookback",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "is_active",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "is_starred",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "updated",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            }
+          ],
+          "deletion_note": "Merge retains rows absent from later responses.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "segment",
+          "native_table": "segments",
+          "package_source": "not_defined",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        }
+      ],
+      "required_feature_flags": [
+        {
+          "name": "klaviyo_schema",
+          "set_by": "dbt_project.yml",
+          "state": "set",
+          "value": "klaviyo_fivetran"
+        }
+      ],
+      "required_provider_permissions": {
+        "auth_mechanism": "KLAVIYO_PRIVATE_KEY (private API key with read access to each scope)",
+        "scopes": [
+          {
+            "basis": "Derived from the endpoints the native pack reads. Check the name in the Klaviyo API key settings.",
+            "kind": "api_key_scope",
+            "permission": "campaigns:read",
+            "required_for": "GET /api/campaigns"
+          },
+          {
+            "basis": "Derived from the endpoints the native pack reads. Check the name in the Klaviyo API key settings.",
+            "kind": "api_key_scope",
+            "permission": "events:read",
+            "required_for": "GET /api/events"
+          },
+          {
+            "basis": "Derived from the endpoints the native pack reads. Check the name in the Klaviyo API key settings.",
+            "kind": "api_key_scope",
+            "permission": "flows:read",
+            "required_for": "GET /api/flows"
+          },
+          {
+            "basis": "Derived from the endpoints the native pack reads. Check the name in the Klaviyo API key settings.",
+            "kind": "api_key_scope",
+            "permission": "lists:read",
+            "required_for": "GET /api/lists"
+          },
+          {
+            "basis": "Derived from the endpoints the native pack reads. Check the name in the Klaviyo API key settings.",
+            "kind": "api_key_scope",
+            "permission": "metrics:read",
+            "required_for": "GET /api/metrics"
+          },
+          {
+            "basis": "Derived from the endpoints the native pack reads. Check the name in the Klaviyo API key settings.",
+            "kind": "api_key_scope",
+            "permission": "profiles:read",
+            "required_for": "GET /api/profiles"
+          },
+          {
+            "basis": "Derived from the endpoints the native pack reads. Check the name in the Klaviyo API key settings.",
+            "kind": "api_key_scope",
+            "permission": "segments:read",
+            "required_for": "GET /api/segments"
+          }
+        ]
+      },
+      "tested_cycles": [
+        1,
+        2
+      ],
+      "tested_data_tests": 20,
+      "tested_models": 18,
+      "unsupported_fivetran_tables": []
+    },
+    {
+      "dbt_project": "examples/dbt_upstream_shopify",
+      "fivetran_schema": "shopify_fivetran",
+      "known_semantic_differences": [
+        {
+          "archway": "The view needs the read_orders scope and the manage_abandoned_checkouts user permission. It omits the resume URL, which Shopify returns only with access to all four protected customer fields.",
+          "evidence": "docs/shopify-guide.md",
+          "fivetran": "ABANDONED_CHECKOUT includes abandoned_checkout_url.",
+          "topic": "Abandoned checkouts"
+        },
+        {
+          "archway": "Preserve the GraphQL ID in source tables. Expose the numeric portion as text in order_line and order_line_refund views.",
+          "evidence": "docs/compatibility-matrix.json",
+          "fivetran": "The dbt_shopify REST billing model casts the line ID to a number.",
+          "topic": "GraphQL line IDs in REST models"
+        },
+        {
+          "archway": "The locations stream needs read_locations or read_markets_home.",
+          "evidence": "docs/shopify-guide.md",
+          "fivetran": "LOCATION syncs with the connector's granted scopes.",
+          "topic": "Locations"
+        },
+        {
+          "archway": "For upstream fivetran/shopify compatibility, order_line keeps quantity (with current_quantity exposed separately). Archway also models immutable Shopify SalesAgreement records (order_sales_agreement and order_sale) with happened_at timestamps so fct_shopify_financial_events books order sales and order edits on their agreement happened_at date without shifting closed periods, while refunds book on refund processed_at.",
+          "evidence": "docs/shopify-guide.md",
+          "fivetran": "Fivetran resyncs the mutable order and order_line rows on updated_at.",
+          "topic": "Order edits"
+        },
+        {
+          "archway": "The tested contract sets shopify_api: rest. The shopify_gql__* models and their sources stay disabled.",
+          "evidence": "examples/dbt_upstream_shopify/README.md",
+          "fivetran": "The package can read the GraphQL connector schema with shopify_api: graphql.",
+          "topic": "REST models only"
+        },
+        {
+          "archway": "Use shop money for all amounts. Keep presentment currency separate and store prices as DECIMAL(18,4).",
+          "evidence": "docs/compatibility-matrix.json",
+          "fivetran": "ORDER and ORDER_LINE expose scalar prices and nested money sets.",
+          "topic": "Repeated money representations"
+        },
+        {
+          "archway": "Set SHOPIFY_SHOP_DOMAIN. Existing custom apps use SHOPIFY_ACCESS_TOKEN with shopify. To switch shopify to 2026 client credentials, use the shopify_bulk oauth2_client_credentials auth block with token_header: \"X-Shopify-Access-Token\" and token_prefix: \"\".",
+          "evidence": "docs/compatibility-matrix.json",
+          "fivetran": "The source schema describes tables independently of the shop connection.",
+          "topic": "Shop connection settings"
+        },
+        {
+          "archway": "Run a full merge refresh of inventory_items and inventory_levels on every sync. Stock changes can advance InventoryLevel.updatedAt without changing InventoryItem.updatedAt. Keep both updated_at columns as timestamps.",
+          "evidence": "docs/compatibility-matrix.json",
+          "fivetran": "Inventory items and inventory levels have separate update timestamps.",
+          "topic": "Using the inventory item timestamp to detect stock changes"
+        }
+      ],
+      "package": {
+        "dependencies": [
+          {
+            "name": "dbt-labs/dbt_utils",
+            "version": "1.4.2"
+          },
+          {
+            "name": "dbt-labs/spark_utils",
+            "version": "0.3.5"
+          },
+          {
+            "name": "fivetran/fivetran_utils",
+            "version": "0.4.14"
+          }
+        ],
+        "lock_sha1": "62a6f91db97e23ea7ca6a9b53c2d27e755c15b4c",
+        "name": "fivetran/shopify",
+        "version": "1.12.0"
+      },
+      "provider": "shopify",
+      "relations": [
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "completed_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "customer_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "subtotal_price",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "total_discounts",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "total_price",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "total_tax",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            }
+          ],
+          "deletion_note": "Merge retains rows absent from later responses.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "abandoned_checkout",
+          "native_table": "abandoned_checkouts",
+          "package_source": "enabled",
+          "refresh": "Incremental on updatedAt with a 600-second lookback",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "handle",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "title",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            }
+          ],
+          "deletion_note": "Merge retains rows absent from later responses.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "collection",
+          "native_table": "collections",
+          "package_source": "enabled",
+          "refresh": "Incremental on updatedAt with a 600-second lookback",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "email",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "email_marketing_consent_state",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "email_marketing_state",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "first_name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "last_name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "orders_count",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "phone",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "state",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "tags",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "tax_exempt",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "total_spent",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "verified_email",
+              "nullable": true,
+              "type": "BOOLEAN"
+            }
+          ],
+          "deletion_note": "Keep absent customers. Process customer erasure requests separately.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "customer",
+          "native_table": "customers",
+          "package_source": "enabled",
+          "refresh": "Incremental on updatedAt with a 600-second lookback",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "customer_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "index",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "value",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Keep absent customers. Process customer erasure requests separately.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": "customer",
+          "history_semantics": "snapshot_merge",
+          "name": "customer_tag",
+          "native_table": "customers",
+          "package_source": "enabled",
+          "refresh": "Incremental on updatedAt with a 600-second lookback",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "amount",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "amount_set_shop_money_currency_code",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "discount_application_index",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "index",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "order_line_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Replace the child set whenever the parent is refreshed.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": "order_line",
+          "history_semantics": "snapshot_merge",
+          "name": "discount_allocation",
+          "native_table": "order_line_items",
+          "package_source": "enabled",
+          "refresh": "Replace the rows of every refreshed parent",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "display_status",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "location_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "order_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "status",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "tracking_company",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "tracking_number",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "tracking_url",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            }
+          ],
+          "deletion_note": "Replace the child set whenever the parent is refreshed.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "fulfillment",
+          "native_table": "fulfillments",
+          "package_source": "enabled",
+          "refresh": "Replace the positions of each returned orders row",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "cost",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "requires_shipping",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "sku",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "tracked",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "unit_cost_amount",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "unit_cost_currency_code",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            }
+          ],
+          "deletion_note": "Merge retains rows absent from later responses.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "inventory_item",
+          "native_table": "inventory_items",
+          "package_source": "enabled",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "inventory_item_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "location_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "quantities",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            }
+          ],
+          "deletion_note": "Replace the child set whenever the parent is refreshed.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "inventory_level",
+          "native_table": "inventory_levels",
+          "package_source": "enabled",
+          "refresh": "Replace the rows of every refreshed parent",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "index",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "inventory_item_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "inventory_level_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "quantity",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            }
+          ],
+          "deletion_note": "Replace the child set whenever the parent is refreshed.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": "inventory_level",
+          "history_semantics": "snapshot_merge",
+          "name": "inventory_quantity",
+          "native_table": "inventory_levels",
+          "package_source": "enabled",
+          "refresh": "Replace the rows of every refreshed parent",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "active",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "city",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "country_code",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "is_active",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "province",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Merge retains rows absent from later responses.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "location",
+          "native_table": "locations",
+          "package_source": "enabled",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "cancel_reason",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "cancelled_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "closed_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "confirmed",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "current_subtotal_price",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "current_total_discounts",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "current_total_price",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "current_total_tax",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "customer_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "email",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "financial_status",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "fulfillment_status",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "note",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "number",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "order_number",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "presentment_currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "processed_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "source_name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "subtotal_price",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "tags",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "taxes_included",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "test",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "total_discounts",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "total_price",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "total_refunded",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "total_shipping_price",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "total_shipping_price_set",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "total_tax",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            }
+          ],
+          "deletion_note": "Keep cancellations with cancelled_at. Missing orders have no deletion signal.",
+          "deletion_semantics": "soft_delete_column",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "order",
+          "native_table": "orders",
+          "package_source": "enabled",
+          "refresh": "Incremental on updatedAt with a 600-second lookback",
+          "relation_type": "view",
+          "scd2_available": false,
+          "soft_delete_column": "cancelled_at",
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "amount",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "kind",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "order_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "reason",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "refund_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "tax_amount",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            }
+          ],
+          "deletion_note": "Replace the child set whenever the parent is refreshed.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "order_adjustment",
+          "native_table": "order_adjustments",
+          "package_source": "enabled",
+          "refresh": "Replace the rows of every refreshed parent",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "code",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "index",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "order_id",
+              "nullable": true,
+              "type": "BIGINT"
+            }
+          ],
+          "deletion_note": "Replace the child set whenever the parent is refreshed.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "order_discount_code",
+          "native_table": "order_discount_codes",
+          "package_source": "enabled",
+          "refresh": "Replace the positions of each returned orders row",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "current_quantity",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "discount_allocations",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "fulfillable_quantity",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "fulfillment_status",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "gift_card",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "index",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "order_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "price",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "product_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "quantity",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "requires_shipping",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "sku",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "tax_lines",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "taxable",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "title",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "total_discount",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "variant_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "variant_title",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "vendor",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Replace the child set whenever the parent is refreshed.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "order_line",
+          "native_table": "order_line_items",
+          "package_source": "enabled",
+          "refresh": "Replace the rows of every refreshed parent",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "order_line_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "quantity",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "refund_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "restock_type",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "subtotal",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "total_tax",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            }
+          ],
+          "deletion_note": "Replace the child set whenever the parent is refreshed.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "order_line_refund",
+          "native_table": "order_line_refunds",
+          "package_source": "enabled",
+          "refresh": "Replace the rows of every refreshed parent",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "action_type",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "agreement_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "currency_code",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "line_item_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "line_type",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "quantity",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "total_amount",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "total_discount_after_taxes",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "total_discount_before_taxes",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "total_tax_amount",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            }
+          ],
+          "deletion_note": "Shopify never edits or deletes sales agreements or their sales. Later changes add new agreements.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "order_sale",
+          "native_table": "order_sales",
+          "package_source": "not_defined",
+          "refresh": "Replace the positions of each returned order_sales_agreements row",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "happened_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "order_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "reason",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "sales_has_next_page",
+              "nullable": true,
+              "type": "BOOLEAN"
+            }
+          ],
+          "deletion_note": "Shopify never edits or deletes sales agreements or their sales. Later changes add new agreements.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "order_sales_agreement",
+          "native_table": "order_sales_agreements",
+          "package_source": "not_defined",
+          "refresh": "Full read for every orders row",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "code",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "discounted_price",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "order_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "price",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "source",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "tax_lines",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "title",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Replace the child set whenever the parent is refreshed.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "order_shipping_line",
+          "native_table": "order_shipping_lines",
+          "package_source": "enabled",
+          "refresh": "Replace the rows of every refreshed parent",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "index",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "order_shipping_line_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "price",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "rate",
+              "nullable": true,
+              "type": "DOUBLE"
+            },
+            {
+              "name": "title",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Replace the child set whenever the parent is refreshed.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": "order_shipping_line",
+          "history_semantics": "snapshot_merge",
+          "name": "order_shipping_tax_line",
+          "native_table": "order_shipping_lines",
+          "package_source": "enabled",
+          "refresh": "Replace the rows of every refreshed parent",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "index",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "order_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "value",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Keep cancellations with cancelled_at. Missing orders have no deletion signal.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": "order",
+          "history_semantics": "snapshot_merge",
+          "name": "order_tag",
+          "native_table": "orders",
+          "package_source": "enabled",
+          "refresh": "Incremental on updatedAt with a 600-second lookback",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "handle",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "product_type",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "published_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "status",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "tags",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "title",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "vendor",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Preserve archived products by status. Missing products remain stored.",
+          "deletion_semantics": "soft_delete_column",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "product",
+          "native_table": "products",
+          "package_source": "enabled",
+          "refresh": "Incremental on updatedAt with a 600-second lookback",
+          "relation_type": "view",
+          "scd2_available": false,
+          "soft_delete_column": "status",
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "index",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "product_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "value",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Preserve archived products by status. Missing products remain stored.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": "product",
+          "history_semantics": "snapshot_merge",
+          "name": "product_tag",
+          "native_table": "products",
+          "package_source": "enabled",
+          "refresh": "Incremental on updatedAt with a 600-second lookback",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "barcode",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "compare_at_price",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "inventory_item_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "inventory_quantity",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "position",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "price",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "product_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "sku",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "taxable",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "title",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            }
+          ],
+          "deletion_note": "Replace the child set whenever the parent is refreshed.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "product_variant",
+          "native_table": "product_variants",
+          "package_source": "enabled",
+          "refresh": "Replace the rows of every refreshed parent",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "note",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "order_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "processed_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "total_refunded",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            }
+          ],
+          "deletion_note": "Merge retains rows absent from later responses.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "refund",
+          "native_table": "refunds",
+          "package_source": "enabled",
+          "refresh": "Full read for every orders row",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "refund_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "shipping_line_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "subtotal",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "total_tax",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            }
+          ],
+          "deletion_note": "Replace the child set whenever the parent is refreshed.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "refund_shipping_line",
+          "native_table": "refund_shipping_lines",
+          "package_source": "not_defined",
+          "refresh": "Replace the rows of every refreshed parent",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "index",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "order_line_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "price",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "rate",
+              "nullable": true,
+              "type": "DOUBLE"
+            },
+            {
+              "name": "title",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Replace the child set whenever the parent is refreshed.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": "order_line",
+          "history_semantics": "snapshot_merge",
+          "name": "tax_line",
+          "native_table": "order_line_items",
+          "package_source": "enabled",
+          "refresh": "Replace the rows of every refreshed parent",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "amount",
+              "nullable": true,
+              "type": "DECIMAL(18,4)"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "error_code",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "gateway",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "kind",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "order_id",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "parent_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "processed_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "status",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "test",
+              "nullable": true,
+              "type": "BOOLEAN"
+            }
+          ],
+          "deletion_note": "Replace the child set whenever the parent is refreshed.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "transaction",
+          "native_table": "transactions",
+          "package_source": "enabled",
+          "refresh": "Replace the positions of each returned orders row",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        }
+      ],
+      "required_feature_flags": [
+        {
+          "name": "shopify_api",
+          "set_by": "dbt_project.yml",
+          "state": "set",
+          "value": "rest"
+        },
+        {
+          "name": "shopify_gql_using_abandoned_checkout",
+          "package_model_default": true,
+          "package_source_default": true,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "shopify_gql_using_collection_rule",
+          "package_model_default": false,
+          "package_source_default": false,
+          "set_by": "package_default",
+          "state": "disabled",
+          "value": false
+        },
+        {
+          "name": "shopify_gql_using_customer_visit",
+          "package_model_default": true,
+          "package_source_default": true,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "shopify_gql_using_discount_code_app",
+          "package_model_default": false,
+          "package_source_default": false,
+          "set_by": "package_default",
+          "state": "disabled",
+          "value": false
+        },
+        {
+          "name": "shopify_gql_using_fulfillment_event",
+          "package_model_default": false,
+          "package_source_default": true,
+          "set_by": "package_default",
+          "state": "disabled",
+          "value": false
+        },
+        {
+          "name": "shopify_gql_using_fulfillment_order_line_item",
+          "package_model_default": true,
+          "package_source_default": true,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "shopify_gql_using_fulfillment_tracking_info",
+          "package_model_default": false,
+          "package_source_default": true,
+          "set_by": "package_default",
+          "state": "disabled",
+          "value": false
+        },
+        {
+          "name": "shopify_gql_using_metafield",
+          "package_model_default": true,
+          "package_source_default": true,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "shopify_gql_using_product_variant_media",
+          "package_model_default": false,
+          "package_source_default": false,
+          "set_by": "package_default",
+          "state": "disabled",
+          "value": false
+        },
+        {
+          "name": "shopify_gql_using_return",
+          "package_model_default": false,
+          "package_source_default": false,
+          "set_by": "package_default",
+          "state": "disabled",
+          "value": false
+        },
+        {
+          "name": "shopify_schema",
+          "set_by": "dbt_project.yml",
+          "state": "set",
+          "value": "shopify_fivetran"
+        },
+        {
+          "name": "shopify_using_abandoned_checkout",
+          "package_model_default": true,
+          "package_source_default": null,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "shopify_using_all_metafields",
+          "package_model_default": true,
+          "package_source_default": null,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "shopify_using_collection_metafields",
+          "package_model_default": true,
+          "package_source_default": null,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "shopify_using_customer_metafields",
+          "package_model_default": true,
+          "package_source_default": null,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "shopify_using_discount_code_app",
+          "package_model_default": false,
+          "package_source_default": false,
+          "set_by": "package_default",
+          "state": "disabled",
+          "value": false
+        },
+        {
+          "name": "shopify_using_fulfillment_event",
+          "package_model_default": false,
+          "package_source_default": null,
+          "set_by": "package_default",
+          "state": "disabled",
+          "value": false
+        },
+        {
+          "name": "shopify_using_metafield",
+          "package_model_default": true,
+          "package_source_default": null,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "shopify_using_order_metafields",
+          "package_model_default": true,
+          "package_source_default": null,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "shopify_using_product_metafields",
+          "package_model_default": true,
+          "package_source_default": null,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "shopify_using_product_variant_media",
+          "package_model_default": false,
+          "package_source_default": false,
+          "set_by": "package_default",
+          "state": "disabled",
+          "value": false
+        },
+        {
+          "name": "shopify_using_product_variant_metafields",
+          "package_model_default": true,
+          "package_source_default": null,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "shopify_using_shop_metafields",
+          "package_model_default": true,
+          "package_source_default": null,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        }
+      ],
+      "required_provider_permissions": {
+        "api_version": "2026-10",
+        "auth_mechanism": "SHOPIFY_ACCESS_TOKEN (Admin API access token with the access scopes below)",
+        "scopes": [
+          {
+            "basis": "https://shopify.dev/docs/api/admin-graphql/2026-10/queries/abandonedCheckouts",
+            "kind": "user_permission",
+            "permission": "manage_abandoned_checkouts",
+            "required_for": "Abandoned checkouts, in addition to the read_orders access scope. It is a Shopify user permission, not an app access scope."
+          },
+          {
+            "basis": "https://shopify.dev/docs/api/usage/access-scopes",
+            "kind": "access_scope",
+            "permission": "read_all_orders",
+            "required_for": "Order history older than 60 days, in addition to read_orders"
+          },
+          {
+            "basis": "https://shopify.dev/docs/api/usage/access-scopes",
+            "kind": "access_scope",
+            "permission": "read_customers",
+            "required_for": "Customers"
+          },
+          {
+            "basis": "https://shopify.dev/docs/api/usage/access-scopes",
+            "kind": "access_scope",
+            "permission": "read_inventory",
+            "required_for": "Inventory items and levels"
+          },
+          {
+            "alternatives": [
+              "read_markets_home"
+            ],
+            "basis": "https://shopify.dev/docs/api/admin-graphql/2026-10/queries/locations",
+            "kind": "access_scope",
+            "permission": "read_locations",
+            "required_for": "Locations. Shopify accepts read_locations or read_markets_home."
+          },
+          {
+            "basis": "https://shopify.dev/docs/api/usage/access-scopes",
+            "kind": "access_scope",
+            "permission": "read_orders",
+            "required_for": "Orders, lines, shipping, transactions, refunds and their children, and abandoned checkouts"
+          },
+          {
+            "basis": "https://shopify.dev/docs/api/usage/access-scopes",
+            "kind": "access_scope",
+            "permission": "read_products",
+            "required_for": "Products, variants and collections"
+          }
+        ]
+      },
+      "tested_cycles": [
+        1,
+        2
+      ],
+      "tested_data_tests": 104,
+      "tested_models": 103,
+      "unsupported_fivetran_tables": [
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "abandoned_checkout_discount_code",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "abandoned_checkout_shipping_line",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack has no stream or view for this table."
+        },
+        {
+          "impact": "No upstream model reads it. `archway-data migrate --assess` lists it under blocking_gaps when the Fivetran export enables it. The stripe pack covers Stripe payouts and balance transactions only.",
+          "name": "balance_transaction",
+          "origin": "fivetran_connector_schema",
+          "package_source": "not_defined",
+          "reason": "Shopify Payments table in the Fivetran connector schema. The native shopify pack has no Shopify Payments stream, and the tested package defines no source for it."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "collection_product",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack has no stream or view for this table."
+        },
+        {
+          "impact": "None in the tested contract. Enabling the source needs a table the pack does not provide.",
+          "name": "collection_rule",
+          "origin": "dbt_package_source",
+          "package_source": "disabled",
+          "reason": "The tested configuration disables this source, and the native shopify pack has no stream or view for it."
+        },
+        {
+          "impact": "None in the tested contract. Enabling the source needs a table the pack does not provide.",
+          "name": "customer_address",
+          "origin": "dbt_package_source",
+          "package_source": "disabled",
+          "reason": "The tested configuration disables this source, and the native shopify pack has no stream or view for it."
+        },
+        {
+          "impact": "None in the tested contract. Enabling the source needs a table the pack does not provide.",
+          "name": "customer_visit",
+          "origin": "dbt_package_source",
+          "package_source": "disabled",
+          "reason": "The tested configuration disables this source, and the native shopify pack has no stream or view for it."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "discount_application",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack has no stream or view for this table."
+        },
+        {
+          "impact": "None in the tested contract. Enabling the source needs a table the pack does not provide.",
+          "name": "discount_code_app",
+          "origin": "dbt_package_source",
+          "package_source": "disabled",
+          "reason": "The tested configuration disables this source, and the native shopify pack has no stream or view for it."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "discount_code_basic",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "discount_code_bxgy",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "discount_code_free_shipping",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "discount_redeem_code",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "fulfillment_event",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack has no stream or view for this table."
+        },
+        {
+          "impact": "None in the tested contract. Enabling the source needs a table the pack does not provide.",
+          "name": "fulfillment_order_line_item",
+          "origin": "dbt_package_source",
+          "package_source": "disabled",
+          "reason": "The tested configuration disables this source, and the native shopify pack has no stream or view for it."
+        },
+        {
+          "impact": "None in the tested contract. Enabling the source needs a table the pack does not provide.",
+          "name": "fulfillment_tracking_info",
+          "origin": "dbt_package_source",
+          "package_source": "disabled",
+          "reason": "The tested configuration disables this source, and the native shopify pack has no stream or view for it."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "media",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "media_image",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack has no stream or view for this table."
+        },
+        {
+          "impact": "stg_shopify__metafield builds with zero rows, so the six shopify__*_metafields models add no metafield columns.",
+          "name": "metafield",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack does not extract metafields."
+        },
+        {
+          "impact": "None in the tested contract. Enabling the source needs a table the pack does not provide.",
+          "name": "order_custom_attribute",
+          "origin": "dbt_package_source",
+          "package_source": "disabled",
+          "reason": "The tested configuration disables this source, and the native shopify pack has no stream or view for it."
+        },
+        {
+          "impact": "None in the tested contract. Enabling the source needs a table the pack does not provide.",
+          "name": "order_line_tax_line",
+          "origin": "dbt_package_source",
+          "package_source": "disabled",
+          "reason": "The tested configuration disables this source, and the native shopify pack has no stream or view for it."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "order_note_attribute",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "order_url_tag",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack has no stream or view for this table."
+        },
+        {
+          "impact": "No upstream model reads it. `archway-data migrate --assess` lists it under blocking_gaps when the Fivetran export enables it. The stripe pack covers Stripe payouts and balance transactions only.",
+          "name": "payout",
+          "origin": "fivetran_connector_schema",
+          "package_source": "not_defined",
+          "reason": "Shopify Payments table in the Fivetran connector schema. The native shopify pack has no Shopify Payments stream, and the tested package defines no source for it."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "product_media",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack has no stream or view for this table."
+        },
+        {
+          "impact": "None in the tested contract. Enabling the source needs a table the pack does not provide.",
+          "name": "product_variant_media",
+          "origin": "dbt_package_source",
+          "package_source": "disabled",
+          "reason": "The tested configuration disables this source, and the native shopify pack has no stream or view for it."
+        },
+        {
+          "impact": "None in the tested contract. Enabling the source needs a table the pack does not provide.",
+          "name": "refund_line_item",
+          "origin": "dbt_package_source",
+          "package_source": "disabled",
+          "reason": "The tested configuration disables this source, and the native shopify pack has no stream or view for it."
+        },
+        {
+          "impact": "None in the tested contract. Enabling the source needs a table the pack does not provide.",
+          "name": "return",
+          "origin": "dbt_package_source",
+          "package_source": "disabled",
+          "reason": "The tested configuration disables this source, and the native shopify pack has no stream or view for it."
+        },
+        {
+          "impact": "None in the tested contract. Enabling the source needs a table the pack does not provide.",
+          "name": "return_line_item",
+          "origin": "dbt_package_source",
+          "package_source": "disabled",
+          "reason": "The tested configuration disables this source, and the native shopify pack has no stream or view for it."
+        },
+        {
+          "impact": "None in the tested contract. Enabling the source needs a table the pack does not provide.",
+          "name": "return_shipping_fee",
+          "origin": "dbt_package_source",
+          "package_source": "disabled",
+          "reason": "The tested configuration disables this source, and the native shopify pack has no stream or view for it."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "shop",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "tender_transaction",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native shopify pack has no stream or view for this table."
+        }
+      ]
+    },
+    {
+      "dbt_project": "examples/dbt_upstream_shopify/stripe",
+      "fivetran_schema": "stripe_fivetran",
+      "known_semantic_differences": [
+        {
+          "archway": "Each default sync revisits balance transactions created in the last 90 days. Older pending settlements are surfaced by stripe_unresolved_financial_objects_sql and converged in place via stripe_with_balance_lookback_days (1 to 3,650 days).",
+          "evidence": "docs/compatibility-matrix.json",
+          "fivetran": "BALANCE_TRANSACTION rows are updated whenever Fivetran sees a change.",
+          "topic": "Balance transaction lookback"
+        },
+        {
+          "archway": "Page through each invoice's lines and join prices and products by ID.",
+          "evidence": "docs/compatibility-matrix.json",
+          "fivetran": "Fivetran groups invoice, discount, tax, product and price tables for selection.",
+          "topic": "Coupled invoice tables"
+        },
+        {
+          "archway": "The credit_note view is populated. The package models default the switch to false and its source YAML defaults it to true, so the tested contract defines the source and no upstream model reads it.",
+          "evidence": "examples/dbt_upstream_shopify/README.md",
+          "fivetran": "The package builds credit note models only with stripe__using_credit_notes: true.",
+          "topic": "Credit notes"
+        },
+        {
+          "archway": "Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions uses created[gte], with a 90-day lookback for late settlement.",
+          "evidence": "docs/compatibility-matrix.json",
+          "fivetran": "Invoice and subscription records include status and line items that can change after creation.",
+          "topic": "Filtering mutable Stripe objects by creation time"
+        },
+        {
+          "archway": "subscription_history is the latest observation of each subscription. The scd2_history profile keeps versions of customers and subscriptions from its first sync onward and cannot recreate earlier ones.",
+          "evidence": "docs/fivetran-erd-packs.md",
+          "fivetran": "SUBSCRIPTION_HISTORY holds every version Fivetran transferred, including versions from before a migration.",
+          "topic": "Subscription history"
+        },
+        {
+          "archway": "The pack extracts Boolean livemode for charges and subscriptions, so the unmodified filter excludes test charges.",
+          "evidence": "examples/dbt_upstream_shopify/README.md",
+          "fivetran": "The package filters on livemode with its default stripe__using_livemode: true.",
+          "topic": "Test mode rows"
+        },
+        {
+          "archway": "Project payment amounts and accounting keys. Keep billing and shipping addresses in raw JSON.",
+          "evidence": "docs/compatibility-matrix.json",
+          "fivetran": "CHARGE flattens billing details and shipping fields alongside payment amounts.",
+          "topic": "Wide billing records"
+        }
+      ],
+      "package": {
+        "dependencies": [
+          {
+            "name": "dbt-labs/dbt_utils",
+            "version": "1.4.2"
+          },
+          {
+            "name": "dbt-labs/spark_utils",
+            "version": "0.3.5"
+          },
+          {
+            "name": "fivetran/fivetran_utils",
+            "version": "0.4.14"
+          }
+        ],
+        "lock_sha1": "dee5bba4f3c9b6e079f756255727a14ff5ad40ff",
+        "name": "fivetran/stripe",
+        "version": "1.12.0"
+      },
+      "provider": "stripe",
+      "relations": [
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "amount",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "available_on",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "description",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "fee",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "net",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "reporting_category",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "source",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "status",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "txn_type",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "type",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Revisit transactions created in the last 90 days so pending funds converge to available. A status change more than 90 days after creation needs a full resync.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "balance_transaction",
+          "native_table": "balance_transactions",
+          "package_source": "enabled",
+          "refresh": "Incremental on created with a 7776000-second lookback",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "amount",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "amount_refunded",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "balance_transaction_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "captured",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "customer_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "description",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "failure_code",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "failure_message",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "invoice_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "livemode",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "metadata",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "paid",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "payment_intent_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "refunded",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "status",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Keep refunded charges and their refunded amount.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "charge",
+          "native_table": "charges",
+          "package_source": "enabled",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "amount",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "credit_note_type",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "customer_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "invoice_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "metadata",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "number",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "reason",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "refund_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "status",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "subtotal",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "type",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Read in full every sync, so voided credit notes converge by status.",
+          "deletion_semantics": "soft_delete_column",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "credit_note",
+          "native_table": "credit_notes",
+          "package_source": "enabled",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "soft_delete_column": "status",
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "balance",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "delinquent",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "description",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "email",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "metadata",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "name",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "List results omit deleted customers. Retain the last observation.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "customer",
+          "native_table": "customers",
+          "package_source": "enabled",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": true,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "amount",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "charge_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "is_charge_refundable",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "metadata",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "payment_intent_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "reason",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "status",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Read in full every sync, so a dispute won or lost months after creation converges by id.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "dispute",
+          "native_table": "disputes",
+          "package_source": "enabled",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "amount",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "application",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "balance_transaction_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "description",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "fee_type",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "index",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "type",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Replace the fee positions of each returned balance transaction.",
+          "deletion_semantics": "replace_by_parent",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "fee",
+          "native_table": "balance_transaction_fees",
+          "package_source": "enabled",
+          "refresh": "Replace the positions of each returned balance_transactions row",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "amount_due",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "amount_paid",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "amount_remaining",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "attempt_count",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "attempted",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "billing_reason",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "charge_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "collection_method",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "customer_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "due_date",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "metadata",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "number",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "paid",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "payment_intent_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "period_end",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "period_start",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "status",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "subscription_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "subtotal",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "tax",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "total",
+              "nullable": true,
+              "type": "BIGINT"
+            }
+          ],
+          "deletion_note": "Preserve void invoices by status. Deleted drafts have no list tombstone.",
+          "deletion_semantics": "soft_delete_column",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "invoice",
+          "native_table": "invoices",
+          "package_source": "enabled",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "soft_delete_column": "status",
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "amount",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "description",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "discountable",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "invoice_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "line_type",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "period_end",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "period_start",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "price_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "proration",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "quantity",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "type",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "unique_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Merge retains rows absent from later responses.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "invoice_line_item",
+          "native_table": "invoice_line_items",
+          "package_source": "enabled",
+          "refresh": "Full read for every invoices row",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "amount",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "amount_received",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "capture_method",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "customer_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "description",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "metadata",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "status",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Merge retains rows absent from later responses.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "payment_intent",
+          "native_table": "payment_intents",
+          "package_source": "enabled",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "amount",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "arrival_date",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "automatic",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "balance_transaction_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "metadata",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "method",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "payout_type",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "status",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "type",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Read in full every sync, so in-transit payouts converge to paid or failed.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "payout",
+          "native_table": "payouts",
+          "package_source": "enabled",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "active",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "billing_scheme",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "metadata",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "price_type",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "product_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "recurring_interval",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "recurring_interval_count",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "type",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "unit_amount",
+              "nullable": true,
+              "type": "BIGINT"
+            }
+          ],
+          "deletion_note": "Merge retains rows absent from later responses.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "price",
+          "native_table": "prices",
+          "package_source": "enabled",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "active",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "description",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "metadata",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "name",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "updated",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "updated_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            }
+          ],
+          "deletion_note": "Merge retains rows absent from later responses.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "product",
+          "native_table": "products",
+          "package_source": "enabled",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "amount",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "balance_transaction_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "charge_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "metadata",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "payment_intent_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "reason",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "status",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Read in full every sync, so pending refunds converge to succeeded or failed.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "refund",
+          "native_table": "refunds",
+          "package_source": "enabled",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "cancel_at_period_end",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "canceled_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "collection_method",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "currency",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "current_period_end",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "current_period_start",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "customer_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "ended_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "livemode",
+              "nullable": true,
+              "type": "BOOLEAN"
+            },
+            {
+              "name": "metadata",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "start_date",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "status",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "trial_end",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "trial_start",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            }
+          ],
+          "deletion_note": "Include canceled subscriptions and retain their final status when observed.",
+          "deletion_semantics": "soft_delete_column",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "subscription_history",
+          "native_table": "subscriptions",
+          "package_source": "enabled",
+          "refresh": "Full read every sync",
+          "relation_type": "view",
+          "scd2_available": true,
+          "soft_delete_column": "status",
+          "status": "populated"
+        },
+        {
+          "columns": [
+            {
+              "name": "_fivetran_synced",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "created",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "created_at",
+              "nullable": true,
+              "type": "TIMESTAMP WITH TIME ZONE"
+            },
+            {
+              "name": "id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "metadata",
+              "nullable": true,
+              "type": "JSON"
+            },
+            {
+              "name": "plan_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "price_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            },
+            {
+              "name": "quantity",
+              "nullable": true,
+              "type": "BIGINT"
+            },
+            {
+              "name": "subscription_id",
+              "nullable": true,
+              "type": "VARCHAR"
+            }
+          ],
+          "deletion_note": "Merge retains rows absent from later responses.",
+          "deletion_semantics": "retained_absent_rows",
+          "derived_from": null,
+          "history_semantics": "snapshot_merge",
+          "name": "subscription_item",
+          "native_table": "subscription_items",
+          "package_source": "enabled",
+          "refresh": "Full read for every subscriptions row",
+          "relation_type": "view",
+          "scd2_available": false,
+          "status": "populated"
+        }
+      ],
+      "required_feature_flags": [
+        {
+          "name": "fivetran_using_source_casing",
+          "package_model_default": false,
+          "package_source_default": null,
+          "set_by": "package_default",
+          "state": "disabled",
+          "value": false
+        },
+        {
+          "name": "stripe__using_coupons",
+          "package_model_default": true,
+          "package_source_default": true,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "stripe__using_credit_notes",
+          "package_model_default": false,
+          "package_source_default": true,
+          "set_by": "package_default",
+          "state": "disabled",
+          "value": false
+        },
+        {
+          "name": "stripe__using_invoice_line_sub_filter",
+          "package_model_default": true,
+          "package_source_default": null,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "stripe__using_invoices",
+          "package_model_default": true,
+          "package_source_default": true,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "stripe__using_livemode",
+          "package_model_default": true,
+          "package_source_default": null,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "stripe__using_payment_method",
+          "package_model_default": true,
+          "package_source_default": true,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "stripe__using_payouts",
+          "package_model_default": true,
+          "package_source_default": true,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "stripe__using_subscription_discounts",
+          "package_model_default": true,
+          "package_source_default": true,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "stripe__using_subscription_history",
+          "set_by": "dbt_project.yml",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "stripe__using_subscriptions",
+          "package_model_default": true,
+          "package_source_default": null,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "stripe__using_transfers",
+          "package_model_default": true,
+          "package_source_default": true,
+          "set_by": "package_default",
+          "state": "enabled",
+          "value": true
+        },
+        {
+          "name": "stripe_schema",
+          "set_by": "dbt_project.yml",
+          "state": "set",
+          "value": "stripe_fivetran"
+        }
+      ],
+      "required_provider_permissions": {
+        "auth_mechanism": "STRIPE_API_KEY (standard secret key or restricted API key rk_* with Read access)",
+        "basis": "Resource names follow https://docs.stripe.com/keys/permissions-reference. A restricted API key needs Read access to each resource. A standard secret key needs nothing further. These are restricted API key resources, not Stripe Apps permissions. The endpoints are read from the native pack.",
+        "read_endpoint_resources": {
+          "/v1/balance_transactions": "Balance",
+          "/v1/charges": "Charges and Refunds",
+          "/v1/credit_notes": "Credit Notes",
+          "/v1/customers": "Customers",
+          "/v1/disputes": "Disputes",
+          "/v1/invoices": "Invoices",
+          "/v1/invoices/{invoice_id}/lines": "Invoices",
+          "/v1/payment_intents": "Payment Intents",
+          "/v1/payouts": "Payouts",
+          "/v1/prices": "Prices",
+          "/v1/products": "Products",
+          "/v1/refunds": "Charges and Refunds",
+          "/v1/subscription_items": "Subscriptions",
+          "/v1/subscriptions": "Subscriptions"
+        },
+        "read_endpoints": [
+          "/v1/balance_transactions",
+          "/v1/charges",
+          "/v1/credit_notes",
+          "/v1/customers",
+          "/v1/disputes",
+          "/v1/invoices",
+          "/v1/invoices/{invoice_id}/lines",
+          "/v1/payment_intents",
+          "/v1/payouts",
+          "/v1/prices",
+          "/v1/products",
+          "/v1/refunds",
+          "/v1/subscription_items",
+          "/v1/subscriptions"
+        ],
+        "restricted_key_read_resources": [
+          "Balance",
+          "Charges and Refunds",
+          "Credit Notes",
+          "Customers",
+          "Disputes",
+          "Invoices",
+          "Payment Intents",
+          "Payouts",
+          "Prices",
+          "Products",
+          "Subscriptions"
+        ]
+      },
+      "tested_cycles": [
+        1,
+        2
+      ],
+      "tested_data_tests": 48,
+      "tested_models": 63,
+      "unsupported_fivetran_tables": [
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "account",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native stripe pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "card",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native stripe pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "coupon",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native stripe pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "credit_note_line_item",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native stripe pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "discount",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native stripe pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "payment_method",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native stripe pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "payment_method_card",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native stripe pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "payout_balance_transaction",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native stripe pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "plan",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native stripe pack has no stream or view for this table."
+        },
+        {
+          "impact": "None in the tested contract, which sets stripe__using_subscription_history: true.",
+          "name": "subscription",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The pack exposes subscriptions as subscription_history only."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "subscription_discount",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native stripe pack has no stream or view for this table."
+        },
+        {
+          "impact": "The package builds without this table, through its missing-table fallback or a disabled model. Fields that come from this table are NULL, zero or absent downstream.",
+          "name": "transfer",
+          "origin": "dbt_package_source",
+          "package_source": "enabled",
+          "reason": "The native stripe pack has no stream or view for this table."
+        }
+      ]
+    }
+  ],
+  "schema": "archway.upstream-dbt-contract/1"
+}
