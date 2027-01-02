@@ -604,5 +604,31 @@ class Identifiers(unittest.TestCase):
                 uc.quote_ident(name)
 
 
+class RustCommentStripping(unittest.TestCase):
+    def test_locations_disclosure_respects_line_and_nested_block_comments(self):
+        probes = uc.REPO / uc.PROBES
+        real = uc.read_text
+        src = real(probes)
+        arm = '"locations" => "read_locations",'
+        self.assertIn(arm, src)
+
+        cases = [
+            ("line_comment_delimiters", src.replace(arm, f"// /*\n                {arm}\n                // */", 1), True),
+            ("nested_block_comment", src.replace(arm, f"/* /* TODO accept read_markets_home */ {arm} */", 1), False),
+            ("string_literal_markers", src.replace(arm, f'let _ = "/*";\n                {arm}\n                let _ = "*/";', 1), True),
+            ("char_literal_quote", src.replace(arm, f"let _ = '\"';\n                {arm}", 1), True),
+        ]
+        for label, mutated, expected in cases:
+            with self.subTest(case=label):
+                def fake_read(path, body=mutated):
+                    return body if path == probes else real(path)
+                with mock.patch.object(uc, "read_text", side_effect=fake_read):
+                    titles = [title for title, *_ in uc.base_discrepancies("shopify")]
+                    if expected:
+                        self.assertIn("Locations scope preflight", titles)
+                    else:
+                        self.assertNotIn("Locations scope preflight", titles)
+
+
 if __name__ == "__main__":
     unittest.main()

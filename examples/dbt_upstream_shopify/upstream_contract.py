@@ -409,12 +409,82 @@ def provider_permissions(provider):
 
 
 LOCATIONS_PREFLIGHT = re.compile(r'"locations"\s*=>\s*"read_locations"')
-RUST_LINE_COMMENT = re.compile(r"//[^\n]*")
-RUST_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
-
-
 def strip_rust_comments(source):
-    return RUST_LINE_COMMENT.sub("", RUST_BLOCK_COMMENT.sub("", source))
+    out = []
+    i = 0
+    n = len(source)
+    block_depth = 0
+    while i < n:
+        if block_depth > 0:
+            if source.startswith("/*", i):
+                block_depth += 1
+                i += 2
+            elif source.startswith("*/", i):
+                block_depth -= 1
+                i += 2
+                if block_depth == 0:
+                    out.append(" ")
+            else:
+                if source[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if source.startswith("//", i):
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        if source.startswith("/*", i):
+            block_depth = 1
+            i += 2
+            continue
+        prev_ident = i > 0 and (source[i - 1].isalnum() or source[i - 1] == "_")
+        # Preserve char/byte-char literals without eating lifetimes like 'a
+        if source[i] == "'" or (not prev_ident and source[i] == "b" and i + 1 < n and source[i + 1] == "'"):
+            q = i + (2 if source[i] == "b" else 1)
+            if q < n and source[q] == "\\" and q + 2 < n:
+                end = source.find("'", q + 2)
+                if end != -1 and end - q <= 10:
+                    out.append(source[i:end + 1])
+                    i = end + 1
+                    continue
+            elif q + 1 < n and source[q] != "\n" and source[q + 1] == "'":
+                out.append(source[i:q + 2])
+                i = q + 2
+                continue
+        # Preserve raw string literals r"...", r#"..."#, br#"..."#
+        if not prev_ident and (source[i] == "r" or (source[i] == "b" and i + 1 < n and source[i + 1] == "r")):
+            j = i + (2 if source[i] == "b" else 1)
+            hashes = 0
+            while j < n and source[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and source[j] == '"':
+                end_marker = '"' + ("#" * hashes)
+                end = source.find(end_marker, j + 1)
+                if end == -1:
+                    out.append(source[i:])
+                    break
+                end_pos = end + len(end_marker)
+                out.append(source[i:end_pos])
+                i = end_pos
+                continue
+        # Preserve normal/byte string literals "..."
+        if source[i] == '"' or (not prev_ident and source[i] == "b" and i + 1 < n and source[i + 1] == '"'):
+            j = i + (2 if source[i] == "b" else 1)
+            while j < n:
+                if source[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif source[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            out.append(source[i:j])
+            i = j
+            continue
+        out.append(source[i])
+        i += 1
+    return "".join(out)
 
 
 def base_discrepancies(provider):
