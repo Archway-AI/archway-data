@@ -85,6 +85,12 @@ The Plus bundle adds [five preview packs](connectors.md#connector-certification-
 archway-data init --dir shop --bundle shopify-plus
 ```
 
+The DTC bundle adds [five more previews](fivetran-erd-packs.md#shopify-dtc-previews) to Plus for 16 connectors. Verify each preview against a live account before production use.
+
+```sh
+archway-data init --dir shop --bundle shopify-dtc
+```
+
 For a smaller stack, pass `--pack` once per source.
 
 ```sh

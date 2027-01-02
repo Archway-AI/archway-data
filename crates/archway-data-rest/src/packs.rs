@@ -374,6 +374,27 @@ const BUNDLES: &[(&str, &[&str])] = &[
             "postscript",
         ],
     ),
+    (
+        "shopify-dtc",
+        &[
+            "shopify",
+            "klaviyo",
+            "meta_ads",
+            "google_ads",
+            "stripe",
+            "recharge",
+            "gorgias",
+            "shipbob",
+            "loop_returns",
+            "google_search_console",
+            "postscript",
+            "attentive",
+            "yotpo",
+            "okendo",
+            "pinterest_ads",
+            "snapchat_ads",
+        ],
+    ),
 ];
 
 pub fn list_bundles() -> Vec<&'static str> {

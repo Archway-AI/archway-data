@@ -1,6 +1,6 @@
 # Archway Data
 
-Archway Data loads Shopify orders, payments, and ad spend into DuckDB. One Apache-2.0 Rust binary runs 26 native REST and GraphQL packs without Python. It reconciles sales with exact decimal arithmetic and publishes tables to warehouses and object storage.
+Archway Data loads Shopify orders, payments, and ad spend into DuckDB. One Apache-2.0 Rust binary runs 31 native REST and GraphQL packs without Python. It reconciles sales with exact decimal arithmetic and publishes tables to warehouses and object storage.
 
 ## Run the offline demo
 
@@ -37,6 +37,7 @@ cargo run --release --locked -p archway-data-bench -- --shopify-100k --markdown
 ```sh
 cargo build --locked -p archway-data-cli -p archway-data-bench
 ./target/debug/archway-data-bench --shopify-e2e --quick --json
+./target/debug/archway-data-bench --shopify-e2e --quick --markdown
 ```
 
 The [quick run](docs/benchmarks.md#shopify-graphql-extraction-through-the-cli) serves 1,000 orders in ten pages (3,150 rows). Across five runs of an unoptimized build on a shared Linux x86-64 host, the median end-to-end time was 2,536 ms (1,242 rows/s), and all eight reconciliation checks passed. Do not compare this figure with the release-build `--shopify-100k` result: the two measure different work.
@@ -60,7 +61,7 @@ umask 077
 cp .env.example .env
 ```
 
-`shopify-growth` includes `shopify`, `klaviyo`, `meta_ads`, `google_ads`, and `stripe`. Use `--bundle shopify-subs` to add Recharge. Use `--bundle shopify-plus` for all six and the five preview packs, 11 connectors in total.
+`shopify-growth` includes `shopify`, `klaviyo`, `meta_ads`, `google_ads`, and `stripe`. Use `--bundle shopify-subs` to add Recharge. The `shopify-plus` bundle adds five previews for 11 packs. Use `--bundle shopify-dtc` for all 16 packs, including the [five additional DTC previews](docs/fivetran-erd-packs.md#shopify-dtc-previews).
 
 Fill in the scoped credentials and tenant IDs in your local `.env`. Quote values for your shell and keep the file out of Git.
 
@@ -85,7 +86,7 @@ Read the synced orders in `work/duckdb/shopify_raw.duckdb`. New Shopify bundles 
 | Monthly active rows (MAR) | Usage plans meter distinct active rows per connection and table each month. | No Core license fee per row. You operate the deployment. | No license fee per row. You pay for the host, storage, and operations. |
 | Upstream `dbt_shopify` | The Fivetran Shopify schema is the package's source contract. | Check the emitted schema and map source fields for the package. | Run the package with `dbt-duckdb` against `shopify_fivetran` views. |
 | Exact-decimal reconciliation | Define business checks in the destination or dbt project. | Define business checks against the loaded tables. | Configure paired SQL queries, money tolerance, and a reconciliation receipt. |
-| Running without Python | The managed connector needs no local interpreter. | The runtime depends on the connector image. | All 26 REST and GraphQL packs, SQL snapshots, and PostgreSQL CDC run in Rust. |
+| Running without Python | The managed connector needs no local interpreter. | The runtime depends on the connector image. | All 31 REST and GraphQL packs, SQL snapshots, and PostgreSQL CDC run in Rust. |
 | Network access and SSRF | The SaaS runtime connects over the network path you authorize. | Set connector egress rules in your cluster. | The REST resolver filters nonpublic addresses at connection time. Local monitoring binds to loopback. |
 
 Pick Fivetran when a fully managed service or a supported enterprise connector matters more than running the pipeline yourself. Pick Airbyte when its catalog covers a source you need and you already operate its infrastructure. Archway Data fits teams whose sources match the packs below and who want local SQL access to every load. [Fivetran pricing](https://fivetran.com/docs/core-concepts/usage-based-pricing) · [Fivetran deployment](https://fivetran.com/docs/core-concepts/deployment-models) · [Airbyte Core pricing](https://airbyte.com/pricing) · [Airbyte installation](https://github.com/airbytehq/abctl)
@@ -109,7 +110,7 @@ The [benchmark report](docs/benchmarks.md) gives the host, workloads, sample cou
 
 ## Built-in connectors
 
-All **26 native packs** run without Python. The [certification matrix](docs/connectors.md#connector-certification-matrix) lists the checks for each pack. Run `archway-data generate-source --list` to see the installed catalog.
+The **31 native packs** include 26 v2 ERD packs and 5 v1 raw packs. The [certification matrix](docs/connectors.md#connector-certification-matrix) lists the checks for each pack. Run `archway-data generate-source --list` to see the installed catalog.
 
 | Verification | Packs | Coverage |
 | --- | ---: | --- |
@@ -117,10 +118,11 @@ All **26 native packs** run without Python. The [certification matrix](docs/conn
 | Offline typed | 13 | Fixture replays and DuckDB view queries for `meta_ads`, `google_ads`, `recharge`, `ga4`, `shopify_bulk`, `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `jira`, `asana`, and `notion` |
 | Offline raw | 5 | Repeated loads and merge checks for `hubspot`, `github`, `linear`, `tiktok_ads`, and `posthog` |
 | Shopify Plus preview | 5 | Synthetic fixtures and view checks for `gorgias`, `shipbob`, `loop_returns`, `google_search_console`, and `postscript` |
+| Shopify DTC preview | 5 | Offline schema checks for `attentive`, `yotpo`, `okendo`, `pinterest_ads`, and `snapchat_ads` |
 
-The previews read the full configured range on every sync. Live merchant verification is pending. Use [`connect --live-probe`](docs/connectors.md#verify-access) with read-only credentials to check your account. Meta Ads probes the ad account with GET. Its insights job uses POST, so `--require-readonly` still exits with code 2.
+All 10 previews use synthetic fixtures. Verify the endpoints, authentication, pagination, and response fields against a live account before production use. Start with [`connect --live-probe`](docs/connectors.md#verify-access) and read-only credentials. Meta Ads probes the ad account with GET. Its insights job uses POST, so `--require-readonly` still exits with code 2.
 
-The [compatibility matrix](docs/compatibility-matrix.md) ([JSON](docs/compatibility-matrix.json)) lists all 26 built-in packs. For each table and compatibility view it gives the column names, the DuckDB column types, the primary key, the delete behavior and the incremental strategy. Types come from replaying each pack's offline fixtures in DuckDB, so live data can differ for columns marked inferred. The files also list deviations from the Fivetran schema that apply to every pack. They are generated from the packs, and a test fails when the committed files drift.
+The [compatibility matrix](docs/compatibility-matrix.md) ([JSON](docs/compatibility-matrix.json)) lists all 31 built-in packs. For each table and compatibility view it gives the column names, the DuckDB column types, the primary key, the delete behavior and the incremental strategy. Types come from replaying each pack's offline fixtures in DuckDB, so live data can differ for columns marked inferred. The files also list deviations from the Fivetran schema that apply to every pack. They are generated from the packs, and a test fails when the committed files drift.
 
 To draft a pack from a local OpenAPI 3.0 or 3.1 document, run the command below. Check the generated keys, pagination, and skipped endpoints before connecting.
 

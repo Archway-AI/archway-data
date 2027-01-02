@@ -287,6 +287,252 @@
       "opt_in_tables": []
     },
     {
+      "provider": "attentive",
+      "certification": "preview",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "v1"
+      },
+      "source_schema": "archway.rest-source/2",
+      "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/attentive",
+      "view_schema": "attentive_fivetran",
+      "scd2_history_tables": [],
+      "accepted_deviations": [
+        {
+          "anti_pattern": "Separate event tables",
+          "fivetran_behavior": "Attentive webhooks distinguish SMS and email event types.",
+          "archway_improvement": "The preview expects normalized exports. Query both channels through one event view keyed by event ID with a timestamp watermark.",
+          "compat_view_provided": true
+        },
+        {
+          "anti_pattern": "Contact details in subscriber joins",
+          "fivetran_behavior": "Subscriber attributes can contain personal details alongside phone numbers and email addresses.",
+          "archway_improvement": "Join attributes and events by subscriber ID and tag contact fields and attribute values as PII.",
+          "compat_view_provided": true
+        }
+      ],
+      "tables": [
+        {
+          "table": "subscribers",
+          "compat_view": "subscriber",
+          "derived_from": null,
+          "grain": "One SMS or email subscriber",
+          "primary_key": [
+            "id"
+          ],
+          "foreign_keys": {},
+          "columns": [
+            {
+              "name": "email",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "phone",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "updated_at",
+              "type": "timestamp with time zone",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "email",
+              "type": "varchar",
+              "source": "email"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "phone",
+              "type": "varchar",
+              "source": "phone"
+            },
+            {
+              "name": "updated_at",
+              "type": "timestamp with time zone",
+              "source": "updated_at"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Merge retains rows absent from later responses.",
+          "refresh": "Full read every sync"
+        },
+        {
+          "table": "custom_attributes",
+          "compat_view": "custom_attribute",
+          "derived_from": null,
+          "grain": "One custom attribute assigned to a subscriber",
+          "primary_key": [
+            "id"
+          ],
+          "foreign_keys": {
+            "subscriber_id": "subscribers.id"
+          },
+          "columns": [
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "name",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "subscriber_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "value",
+              "type": "varchar",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "name",
+              "type": "varchar",
+              "source": "name"
+            },
+            {
+              "name": "subscriber_id",
+              "type": "varchar",
+              "source": "subscriber_id"
+            },
+            {
+              "name": "value",
+              "type": "varchar",
+              "source": "value"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Merge retains rows absent from later responses.",
+          "refresh": "Full read every sync"
+        },
+        {
+          "table": "events",
+          "compat_view": "event",
+          "derived_from": null,
+          "grain": "One message event on a subscriber channel",
+          "primary_key": [
+            "id"
+          ],
+          "foreign_keys": {
+            "subscriber_id": "subscribers.id"
+          },
+          "columns": [
+            {
+              "name": "channel",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "event_type",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "message_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "subscriber_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "timestamp",
+              "type": "timestamp with time zone",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "channel",
+              "type": "varchar",
+              "source": "channel"
+            },
+            {
+              "name": "event_type",
+              "type": "varchar",
+              "source": "event_type"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "message_id",
+              "type": "varchar",
+              "source": "message_id"
+            },
+            {
+              "name": "subscriber_id",
+              "type": "varchar",
+              "source": "subscriber_id"
+            },
+            {
+              "name": "timestamp",
+              "type": "timestamp with time zone",
+              "source": "timestamp"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Merge retains rows absent from later responses.",
+          "refresh": "Full read every sync"
+        }
+      ],
+      "opt_in_tables": []
+    },
+    {
       "provider": "braze",
       "certification": "offline_typed",
       "capabilities": {
@@ -7076,6 +7322,708 @@
           "write_disposition": "merge",
           "history_mode": "current_state_only",
           "delete_semantics": "Keep absent users. The list omits tombstones.",
+          "refresh": "Full read every sync"
+        }
+      ],
+      "opt_in_tables": []
+    },
+    {
+      "provider": "okendo",
+      "certification": "preview",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "2025-02-01"
+      },
+      "source_schema": "archway.rest-source/2",
+      "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/okendo",
+      "view_schema": "okendo_fivetran",
+      "scd2_history_tables": [],
+      "accepted_deviations": [
+        {
+          "anti_pattern": "Repeated media",
+          "fivetran_behavior": "A review may contain multiple attachments of the same type.",
+          "archway_improvement": "Key each attachment by review and array position and refresh the set when the review changes.",
+          "compat_view_provided": true
+        },
+        {
+          "anti_pattern": "Customer details in product feedback",
+          "fivetran_behavior": "Reviews and questions include customer identity and free text.",
+          "archway_improvement": "Tag names, email addresses, free text and media URLs as PII while retaining product IDs for analysis.",
+          "compat_view_provided": true
+        }
+      ],
+      "tables": [
+        {
+          "table": "reviews",
+          "compat_view": "review",
+          "derived_from": null,
+          "grain": "One review of a Shopify product",
+          "primary_key": [
+            "id"
+          ],
+          "foreign_keys": {},
+          "columns": [
+            {
+              "name": "body",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "date_created",
+              "type": "timestamp with time zone",
+              "declared": true
+            },
+            {
+              "name": "date_updated",
+              "type": "timestamp with time zone",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "product_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "rating",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "reviewer_name",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "reviewer_email",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "is_verified",
+              "type": "boolean",
+              "declared": true
+            },
+            {
+              "name": "title",
+              "type": "varchar",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "body",
+              "type": "varchar",
+              "source": "body"
+            },
+            {
+              "name": "date_created",
+              "type": "timestamp with time zone",
+              "source": "date_created"
+            },
+            {
+              "name": "date_updated",
+              "type": "timestamp with time zone",
+              "source": "date_updated"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "is_verified",
+              "type": "boolean",
+              "source": "is_verified"
+            },
+            {
+              "name": "product_id",
+              "type": "varchar",
+              "source": "product_id"
+            },
+            {
+              "name": "rating",
+              "type": "bigint",
+              "source": "rating"
+            },
+            {
+              "name": "reviewer_email",
+              "type": "varchar",
+              "source": "reviewer_email"
+            },
+            {
+              "name": "reviewer_name",
+              "type": "varchar",
+              "source": "reviewer_name"
+            },
+            {
+              "name": "title",
+              "type": "varchar",
+              "source": "title"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Merge retains rows absent from later responses.",
+          "refresh": "Full read every sync"
+        },
+        {
+          "table": "review_media",
+          "compat_view": "review_media",
+          "derived_from": null,
+          "grain": "One attachment at its position in a review",
+          "primary_key": [
+            "review_id",
+            "_archway_array_index"
+          ],
+          "foreign_keys": {
+            "review_id": "reviews.id"
+          },
+          "columns": [
+            {
+              "name": "media_type",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "url",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "review_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "_archway_array_index",
+              "type": "bigint",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "media_type",
+              "type": "varchar",
+              "source": "media_type"
+            },
+            {
+              "name": "review_id",
+              "type": "varchar",
+              "source": "review_id"
+            },
+            {
+              "name": "url",
+              "type": "varchar",
+              "source": "url"
+            },
+            {
+              "name": "media_index",
+              "type": "bigint",
+              "source": "_archway_array_index"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Replace all media for each returned review.",
+          "refresh": "Replace the positions of each returned reviews row"
+        },
+        {
+          "table": "questions",
+          "compat_view": "question",
+          "derived_from": null,
+          "grain": "One customer question about a Shopify product",
+          "primary_key": [
+            "id"
+          ],
+          "foreign_keys": {},
+          "columns": [
+            {
+              "name": "body",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "customer_email",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "date_created",
+              "type": "timestamp with time zone",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "product_id",
+              "type": "varchar",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "body",
+              "type": "varchar",
+              "source": "body"
+            },
+            {
+              "name": "customer_email",
+              "type": "varchar",
+              "source": "customer_email"
+            },
+            {
+              "name": "date_created",
+              "type": "timestamp with time zone",
+              "source": "date_created"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "product_id",
+              "type": "varchar",
+              "source": "product_id"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Merge retains rows absent from later responses.",
+          "refresh": "Full read every sync"
+        }
+      ],
+      "opt_in_tables": []
+    },
+    {
+      "provider": "pinterest_ads",
+      "certification": "preview",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "opt_in_available",
+        "api_revision": "v5"
+      },
+      "source_schema": "archway.rest-source/2",
+      "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/pinterest-ads",
+      "view_schema": "pinterest_ads_fivetran",
+      "scd2_history_tables": [
+        "campaigns",
+        "ad_groups",
+        "ads"
+      ],
+      "accepted_deviations": [
+        {
+          "anti_pattern": "Campaign report grain",
+          "fivetran_behavior": "Campaign reports can span accounts and reporting periods.",
+          "archway_improvement": "The request omits the campaign_ids filter and date bounds. Merge by account, campaign and date without window deletes until you verify these parameters against a live account.",
+          "compat_view_provided": true
+        },
+        {
+          "anti_pattern": "Mixed measurement units",
+          "fivetran_behavior": "Campaign analytics include decimal spend and fractional conversion credit alongside integer counts.",
+          "archway_improvement": "Keep spend and conversion value as exact decimals, conversion credit as a double and bids as integer microunits.",
+          "compat_view_provided": true
+        }
+      ],
+      "tables": [
+        {
+          "table": "campaigns",
+          "compat_view": "campaign_history",
+          "derived_from": null,
+          "grain": "One Pinterest campaign",
+          "primary_key": [
+            "id"
+          ],
+          "foreign_keys": {},
+          "columns": [
+            {
+              "name": "ad_account_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "daily_spend_cap",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "name",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "objective_type",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "status",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "updated_time",
+              "type": "timestamp with time zone",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "ad_account_id",
+              "type": "varchar",
+              "source": "ad_account_id"
+            },
+            {
+              "name": "daily_spend_cap",
+              "type": "bigint",
+              "source": "daily_spend_cap"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "name",
+              "type": "varchar",
+              "source": "name"
+            },
+            {
+              "name": "objective_type",
+              "type": "varchar",
+              "source": "objective_type"
+            },
+            {
+              "name": "status",
+              "type": "varchar",
+              "source": "status"
+            },
+            {
+              "name": "updated_time",
+              "type": "timestamp with time zone",
+              "source": "updated_time"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "scd2_available",
+          "delete_semantics": "Merge retains rows absent from later responses.",
+          "refresh": "Full read every sync"
+        },
+        {
+          "table": "ad_groups",
+          "compat_view": "ad_group_history",
+          "derived_from": null,
+          "grain": "One Pinterest ad group in a campaign",
+          "primary_key": [
+            "id"
+          ],
+          "foreign_keys": {
+            "campaign_id": "campaigns.id"
+          },
+          "columns": [
+            {
+              "name": "bid_in_micro_currency",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "campaign_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "name",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "status",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "updated_time",
+              "type": "timestamp with time zone",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "bid_in_micro_currency",
+              "type": "bigint",
+              "source": "bid_in_micro_currency"
+            },
+            {
+              "name": "campaign_id",
+              "type": "varchar",
+              "source": "campaign_id"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "name",
+              "type": "varchar",
+              "source": "name"
+            },
+            {
+              "name": "status",
+              "type": "varchar",
+              "source": "status"
+            },
+            {
+              "name": "updated_time",
+              "type": "timestamp with time zone",
+              "source": "updated_time"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "scd2_available",
+          "delete_semantics": "Merge retains rows absent from later responses.",
+          "refresh": "Full read every sync"
+        },
+        {
+          "table": "ads",
+          "compat_view": "ad_history",
+          "derived_from": null,
+          "grain": "One promoted pin in an ad group",
+          "primary_key": [
+            "id"
+          ],
+          "foreign_keys": {
+            "ad_group_id": "ad_groups.id"
+          },
+          "columns": [
+            {
+              "name": "ad_group_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "creative_type",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "name",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "status",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "updated_time",
+              "type": "timestamp with time zone",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "ad_group_id",
+              "type": "varchar",
+              "source": "ad_group_id"
+            },
+            {
+              "name": "creative_type",
+              "type": "varchar",
+              "source": "creative_type"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "name",
+              "type": "varchar",
+              "source": "name"
+            },
+            {
+              "name": "status",
+              "type": "varchar",
+              "source": "status"
+            },
+            {
+              "name": "updated_time",
+              "type": "timestamp with time zone",
+              "source": "updated_time"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "scd2_available",
+          "delete_semantics": "Merge retains rows absent from later responses.",
+          "refresh": "Full read every sync"
+        },
+        {
+          "table": "campaign_analytics_daily",
+          "compat_view": "campaign_report",
+          "derived_from": null,
+          "grain": "One campaign per ad account and reported date",
+          "primary_key": [
+            "ad_account_id",
+            "campaign_id",
+            "date"
+          ],
+          "foreign_keys": {
+            "campaign_id": "campaigns.id"
+          },
+          "columns": [
+            {
+              "name": "ad_account_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "campaign_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "clicks",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "date",
+              "type": "date",
+              "declared": true
+            },
+            {
+              "name": "impressions",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "spend_in_dollar",
+              "type": "decimal(18,4)",
+              "declared": true
+            },
+            {
+              "name": "total_conversions",
+              "type": "double",
+              "declared": true
+            },
+            {
+              "name": "total_conversion_value",
+              "type": "decimal(18,4)",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "ad_account_id",
+              "type": "varchar",
+              "source": "ad_account_id"
+            },
+            {
+              "name": "campaign_id",
+              "type": "varchar",
+              "source": "campaign_id"
+            },
+            {
+              "name": "clicks",
+              "type": "bigint",
+              "source": "clicks"
+            },
+            {
+              "name": "date",
+              "type": "date",
+              "source": "date"
+            },
+            {
+              "name": "impressions",
+              "type": "bigint",
+              "source": "impressions"
+            },
+            {
+              "name": "spend_in_dollar",
+              "type": "decimal(18,4)",
+              "source": "spend_in_dollar"
+            },
+            {
+              "name": "total_conversion_value",
+              "type": "decimal(18,4)",
+              "source": "total_conversion_value"
+            },
+            {
+              "name": "total_conversions",
+              "type": "double",
+              "source": "total_conversions"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Merge by (ad_account_id, campaign_id, date). Retain rows absent from later reports.",
           "refresh": "Full read every sync"
         }
       ],
@@ -14017,6 +14965,413 @@
       "opt_in_tables": []
     },
     {
+      "provider": "snapchat_ads",
+      "certification": "preview",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "opt_in_available",
+        "api_revision": "v1"
+      },
+      "source_schema": "archway.rest-source/2",
+      "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/snapchat-ads",
+      "view_schema": "snapchat_ads_fivetran",
+      "scd2_history_tables": [
+        "campaigns",
+        "ad_squads",
+        "ads"
+      ],
+      "accepted_deviations": [
+        {
+          "anti_pattern": "Nested campaign time series",
+          "fivetran_behavior": "Snapchat groups daily intervals under each campaign.",
+          "archway_improvement": "The preview expects flattened daily rows and omits date bounds. Merge by account, campaign and date without window deletes until you verify the date parameters against a live account.",
+          "compat_view_provided": true
+        },
+        {
+          "anti_pattern": "Ambiguous spend units",
+          "fivetran_behavior": "Spend and purchase value use microunits alongside whole counts of purchases and swipes.",
+          "archway_improvement": "Expose both amounts as integer columns with a _micro suffix so queries can convert units once after aggregation.",
+          "compat_view_provided": true
+        }
+      ],
+      "tables": [
+        {
+          "table": "campaigns",
+          "compat_view": "campaign_history",
+          "derived_from": null,
+          "grain": "One Snapchat campaign",
+          "primary_key": [
+            "id"
+          ],
+          "foreign_keys": {},
+          "columns": [
+            {
+              "name": "ad_account_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "daily_budget_micro",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "name",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "objective",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "status",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "updated_at",
+              "type": "timestamp with time zone",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "ad_account_id",
+              "type": "varchar",
+              "source": "ad_account_id"
+            },
+            {
+              "name": "daily_budget_micro",
+              "type": "bigint",
+              "source": "daily_budget_micro"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "name",
+              "type": "varchar",
+              "source": "name"
+            },
+            {
+              "name": "objective",
+              "type": "varchar",
+              "source": "objective"
+            },
+            {
+              "name": "status",
+              "type": "varchar",
+              "source": "status"
+            },
+            {
+              "name": "updated_at",
+              "type": "timestamp with time zone",
+              "source": "updated_at"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "scd2_available",
+          "delete_semantics": "Merge retains rows absent from later responses.",
+          "refresh": "Full read every sync"
+        },
+        {
+          "table": "ad_squads",
+          "compat_view": "ad_squad_history",
+          "derived_from": null,
+          "grain": "One Snapchat ad squad in a campaign",
+          "primary_key": [
+            "id"
+          ],
+          "foreign_keys": {
+            "campaign_id": "campaigns.id"
+          },
+          "columns": [
+            {
+              "name": "bid_micro",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "campaign_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "name",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "status",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "updated_at",
+              "type": "timestamp with time zone",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "bid_micro",
+              "type": "bigint",
+              "source": "bid_micro"
+            },
+            {
+              "name": "campaign_id",
+              "type": "varchar",
+              "source": "campaign_id"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "name",
+              "type": "varchar",
+              "source": "name"
+            },
+            {
+              "name": "status",
+              "type": "varchar",
+              "source": "status"
+            },
+            {
+              "name": "updated_at",
+              "type": "timestamp with time zone",
+              "source": "updated_at"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "scd2_available",
+          "delete_semantics": "Merge retains rows absent from later responses.",
+          "refresh": "Full read every sync"
+        },
+        {
+          "table": "ads",
+          "compat_view": "ad_history",
+          "derived_from": null,
+          "grain": "One Snapchat ad in an ad squad",
+          "primary_key": [
+            "id"
+          ],
+          "foreign_keys": {
+            "ad_squad_id": "ad_squads.id"
+          },
+          "columns": [
+            {
+              "name": "ad_squad_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "creative_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "name",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "status",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "updated_at",
+              "type": "timestamp with time zone",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "ad_squad_id",
+              "type": "varchar",
+              "source": "ad_squad_id"
+            },
+            {
+              "name": "creative_id",
+              "type": "varchar",
+              "source": "creative_id"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "name",
+              "type": "varchar",
+              "source": "name"
+            },
+            {
+              "name": "status",
+              "type": "varchar",
+              "source": "status"
+            },
+            {
+              "name": "updated_at",
+              "type": "timestamp with time zone",
+              "source": "updated_at"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "scd2_available",
+          "delete_semantics": "Merge retains rows absent from later responses.",
+          "refresh": "Full read every sync"
+        },
+        {
+          "table": "campaign_stats_daily",
+          "compat_view": "campaign_daily_report",
+          "derived_from": null,
+          "grain": "One campaign per ad account and reported date",
+          "primary_key": [
+            "ad_account_id",
+            "campaign_id",
+            "date"
+          ],
+          "foreign_keys": {
+            "campaign_id": "campaigns.id"
+          },
+          "columns": [
+            {
+              "name": "ad_account_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "campaign_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "date",
+              "type": "date",
+              "declared": true
+            },
+            {
+              "name": "conversion_purchases",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "conversion_purchases_value_micro",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "impressions",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "spend_micro",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "swipes",
+              "type": "bigint",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "ad_account_id",
+              "type": "varchar",
+              "source": "ad_account_id"
+            },
+            {
+              "name": "campaign_id",
+              "type": "varchar",
+              "source": "campaign_id"
+            },
+            {
+              "name": "conversion_purchases",
+              "type": "bigint",
+              "source": "conversion_purchases"
+            },
+            {
+              "name": "conversion_purchases_value_micro",
+              "type": "bigint",
+              "source": "conversion_purchases_value_micro"
+            },
+            {
+              "name": "date",
+              "type": "date",
+              "source": "date"
+            },
+            {
+              "name": "impressions",
+              "type": "bigint",
+              "source": "impressions"
+            },
+            {
+              "name": "spend_micro",
+              "type": "bigint",
+              "source": "spend_micro"
+            },
+            {
+              "name": "swipes",
+              "type": "bigint",
+              "source": "swipes"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Merge by (ad_account_id, campaign_id, date). Retain rows absent from later reports.",
+          "refresh": "Full read every sync"
+        }
+      ],
+      "opt_in_tables": []
+    },
+    {
       "provider": "stripe",
       "certification": "upstream_dbt_ci",
       "capabilities": {
@@ -16393,6 +17748,307 @@
           "history_mode": "current_state_only",
           "delete_semantics": "Raw JSON rows. Merge retains rows absent from later responses.",
           "refresh": "Full read every sync"
+        }
+      ],
+      "opt_in_tables": []
+    },
+    {
+      "provider": "yotpo",
+      "certification": "preview",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "v1"
+      },
+      "source_schema": "archway.rest-source/2",
+      "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/yotpo",
+      "view_schema": "yotpo_fivetran",
+      "scd2_history_tables": [],
+      "accepted_deviations": [
+        {
+          "anti_pattern": "Inline review replies",
+          "fivetran_behavior": "The review schema includes a comment on the review itself.",
+          "archway_improvement": "Store each reply by ID with its timestamp and review ID so several replies do not duplicate a score.",
+          "compat_view_provided": true
+        },
+        {
+          "anti_pattern": "Reviewer contact details",
+          "fivetran_behavior": "The review exposes user_email alongside ratings and free text.",
+          "archway_improvement": "Tag reviewer email, review text and comments as PII while keeping the user_email alias for existing queries.",
+          "compat_view_provided": true
+        }
+      ],
+      "tables": [
+        {
+          "table": "products",
+          "compat_view": "product",
+          "derived_from": null,
+          "grain": "One catalog product",
+          "primary_key": [
+            "id"
+          ],
+          "foreign_keys": {},
+          "columns": [
+            {
+              "name": "id",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "name",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "price",
+              "type": "decimal(18,4)",
+              "declared": true
+            },
+            {
+              "name": "sku",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "updated_at",
+              "type": "timestamp with time zone",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "id",
+              "type": "bigint",
+              "source": "id"
+            },
+            {
+              "name": "name",
+              "type": "varchar",
+              "source": "name"
+            },
+            {
+              "name": "price",
+              "type": "decimal(18,4)",
+              "source": "price"
+            },
+            {
+              "name": "sku",
+              "type": "varchar",
+              "source": "sku"
+            },
+            {
+              "name": "updated_at",
+              "type": "timestamp with time zone",
+              "source": "updated_at"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Merge retains rows absent from later responses.",
+          "refresh": "Full read every sync"
+        },
+        {
+          "table": "reviews",
+          "compat_view": "review",
+          "derived_from": null,
+          "grain": "One customer review of a product",
+          "primary_key": [
+            "id"
+          ],
+          "foreign_keys": {
+            "product_id": "products.id"
+          },
+          "columns": [
+            {
+              "name": "content",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "created_at",
+              "type": "timestamp with time zone",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "product_id",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "score",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "sentiment",
+              "type": "double",
+              "declared": true
+            },
+            {
+              "name": "title",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "updated_at",
+              "type": "timestamp with time zone",
+              "declared": true
+            },
+            {
+              "name": "reviewer_email",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "verified_buyer",
+              "type": "boolean",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "content",
+              "type": "varchar",
+              "source": "content"
+            },
+            {
+              "name": "created_at",
+              "type": "timestamp with time zone",
+              "source": "created_at"
+            },
+            {
+              "name": "id",
+              "type": "bigint",
+              "source": "id"
+            },
+            {
+              "name": "product_id",
+              "type": "bigint",
+              "source": "product_id"
+            },
+            {
+              "name": "reviewer_email",
+              "type": "varchar",
+              "source": "reviewer_email"
+            },
+            {
+              "name": "score",
+              "type": "bigint",
+              "source": "score"
+            },
+            {
+              "name": "sentiment",
+              "type": "double",
+              "source": "sentiment"
+            },
+            {
+              "name": "title",
+              "type": "varchar",
+              "source": "title"
+            },
+            {
+              "name": "updated_at",
+              "type": "timestamp with time zone",
+              "source": "updated_at"
+            },
+            {
+              "name": "verified_buyer",
+              "type": "boolean",
+              "source": "verified_buyer"
+            },
+            {
+              "name": "user_email",
+              "type": "varchar",
+              "source": "reviewer_email"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Merge retains rows absent from later responses.",
+          "refresh": "Full read every sync"
+        },
+        {
+          "table": "review_comments",
+          "compat_view": "review_comment",
+          "derived_from": null,
+          "grain": "One reply to a product review",
+          "primary_key": [
+            "id"
+          ],
+          "foreign_keys": {
+            "review_id": "reviews.id"
+          },
+          "columns": [
+            {
+              "name": "content",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "created_at",
+              "type": "timestamp with time zone",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "review_id",
+              "type": "bigint",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "content",
+              "type": "varchar",
+              "source": "content"
+            },
+            {
+              "name": "created_at",
+              "type": "timestamp with time zone",
+              "source": "created_at"
+            },
+            {
+              "name": "id",
+              "type": "bigint",
+              "source": "id"
+            },
+            {
+              "name": "review_id",
+              "type": "bigint",
+              "source": "review_id"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Merge retains rows absent from later responses.",
+          "refresh": "Full read for every reviews row"
         }
       ],
       "opt_in_tables": []

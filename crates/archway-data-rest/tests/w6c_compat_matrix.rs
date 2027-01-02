@@ -219,6 +219,42 @@ fn shopify_mapping_names_supported_and_missing_fivetran_tables() {
 }
 
 #[test]
+fn dtc_preview_packs_publish_declared_types() {
+    for (provider, table, column, expected) in [
+        (
+            "attentive",
+            "events",
+            "timestamp",
+            "timestamp with time zone",
+        ),
+        ("yotpo", "products", "price", "decimal(18,4)"),
+        ("okendo", "reviews", "is_verified", "boolean"),
+        (
+            "pinterest_ads",
+            "campaign_analytics_daily",
+            "spend_in_dollar",
+            "decimal(18,4)",
+        ),
+        (
+            "snapchat_ads",
+            "campaign_stats_daily",
+            "spend_micro",
+            "bigint",
+        ),
+    ] {
+        let pack = entry(provider);
+        assert_eq!(pack.certification, "preview");
+        for t in &pack.tables {
+            for c in &t.columns {
+                assert!(c.declared, "{provider}.{}.{}", t.table, c.name);
+            }
+        }
+        let columns = canonical(pack.table(table).unwrap());
+        assert_eq!(columns[column], expected, "{provider}.{table}.{column}");
+    }
+}
+
+#[test]
 fn every_pack_reports_each_capability_from_its_closed_set() {
     let dimensions: [(&str, &[&str]); 5] = [
         ("schema_replay", &["duckdb_verified_typed", "offline_raw"]),
@@ -316,7 +352,14 @@ fn capability_claims_are_exactly_the_evidenced_packs() {
     );
     assert_eq!(
         claiming("scd2_history", "opt_in_available"),
-        ["google_ads", "meta_ads", "recharge", "stripe"]
+        [
+            "google_ads",
+            "meta_ads",
+            "pinterest_ads",
+            "recharge",
+            "snapchat_ads",
+            "stripe",
+        ]
     );
     assert_eq!(
         claiming("schema_replay", "offline_raw"),
@@ -330,6 +373,7 @@ fn capability_claims_are_exactly_the_evidenced_packs() {
 fn api_revision_is_the_version_each_pack_pins() {
     let expected = BTreeMap::from([
         ("asana", "1.0"),
+        ("attentive", "v1"),
         ("ga4", "v1beta"),
         ("github", "2022-11-28"),
         ("gong", "v2"),
@@ -342,14 +386,18 @@ fn api_revision_is_the_version_each_pack_pins() {
         ("loop_returns", "v1"),
         ("meta_ads", "v27.0"),
         ("notion", "2026-03-11"),
+        ("okendo", "2025-02-01"),
+        ("pinterest_ads", "v5"),
         ("postscript", "v2"),
         ("recharge", "2021-11"),
         ("salesforce", "v63.0"),
         ("shipbob", "1.0"),
         ("shopify", "2026-10"),
         ("shopify_bulk", "2026-10"),
+        ("snapchat_ads", "v1"),
         ("stripe", "2024-10-28.acacia"),
         ("tiktok_ads", "v1.3"),
+        ("yotpo", "v1"),
         ("zendesk", "v2"),
     ]);
     for (provider, capabilities) in capabilities(&generated_json()) {
@@ -391,6 +439,26 @@ fn api_revision_is_the_version_each_pack_pins() {
             spec.default_headers.values().any(|v| v == revision) || in_every_path,
             "{provider} does not pin {revision}"
         );
+    }
+}
+
+#[test]
+fn dtc_campaign_reports_merge_without_window_deletes() {
+    for (provider, daily, group) in [
+        ("pinterest_ads", "campaign_analytics_daily", "ad_groups"),
+        ("snapchat_ads", "campaign_stats_daily", "ad_squads"),
+    ] {
+        let pack = pack_table_mapping(provider).unwrap();
+        assert_eq!(pack.scd2_history_tables, ["campaigns", group, "ads"]);
+        for table in &pack.scd2_history_tables {
+            assert_eq!(pack.table(table).unwrap().history_mode, "scd2_available");
+        }
+        let report = pack.table(daily).unwrap();
+        assert_eq!(report.history_mode, "current_state_only");
+        assert_eq!(report.primary_key, ["ad_account_id", "campaign_id", "date"]);
+        assert_eq!(report.write_disposition, WriteDisposition::Merge);
+        assert_eq!(report.refresh, "Full read every sync");
+        assert!(report.delete_semantics.contains("Retain rows absent"));
     }
 }
 

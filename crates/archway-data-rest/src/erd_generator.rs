@@ -25,6 +25,7 @@ mod google_ga4;
 mod klaviyo_meta;
 mod reporting;
 mod shopify;
+mod shopify_dtc;
 mod shopify_plus;
 mod stripe_recharge;
 use builder::*;
@@ -200,6 +201,11 @@ registry!(
     shopify_plus::loop_returns,
     shopify_plus::google_search_console,
     shopify_plus::postscript,
+    shopify_dtc::attentive,
+    shopify_dtc::yotpo,
+    shopify_dtc::okendo,
+    shopify_dtc::pinterest_ads,
+    shopify_dtc::snapchat_ads,
 );
 
 pub fn generate_erd_pack(provider: &str) -> Result<GeneratedPack> {
@@ -229,8 +235,9 @@ pub enum HistoryProfile {
 pub fn scd2_history_tables(provider: &str) -> &'static [&'static str] {
     match provider {
         "stripe" | "recharge" => &["customers", "subscriptions"],
-        "google_ads" => &["campaigns", "ad_groups", "ads"],
+        "google_ads" | "pinterest_ads" => &["campaigns", "ad_groups", "ads"],
         "meta_ads" => &["campaigns", "ad_sets", "ads"],
+        "snapchat_ads" => &["campaigns", "ad_squads", "ads"],
         _ => &[],
     }
 }
@@ -781,6 +788,7 @@ mod matrix {
 
     const API_PINS: &[(&str, Pin)] = &[
         ("asana", Pin::Segment(1)),
+        ("attentive", Pin::Segment(0)),
         ("ga4", Pin::Segment(0)),
         ("github", Pin::Header("X-GitHub-Api-Version")),
         ("gong", Pin::Segment(0)),
@@ -793,14 +801,18 @@ mod matrix {
         ("loop_returns", Pin::Segment(1)),
         ("meta_ads", Pin::Segment(0)),
         ("notion", Pin::Header("Notion-Version")),
+        ("okendo", Pin::Header("okendo-api-version")),
+        ("pinterest_ads", Pin::Segment(0)),
         ("postscript", Pin::Segment(1)),
         ("recharge", Pin::Header("X-Recharge-Version")),
         ("salesforce", Pin::Segment(2)),
         ("shipbob", Pin::Segment(0)),
         ("shopify", Pin::Segment(2)),
         ("shopify_bulk", Pin::Segment(2)),
+        ("snapchat_ads", Pin::Segment(0)),
         ("stripe", Pin::Header("Stripe-Version")),
         ("tiktok_ads", Pin::Segment(1)),
+        ("yotpo", Pin::Segment(0)),
         ("zendesk", Pin::Segment(1)),
     ];
 

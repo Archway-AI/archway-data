@@ -1,6 +1,6 @@
 # Configure and test a connector
 
-Archway Data ships 26 native REST and GraphQL packs. Each runs in Rust and writes to DuckDB without Python. A pack defines the requests, pagination, and keys for one provider. Choose a pack for a supported API, `sql_source` for a database snapshot, or `dlt_source` for a Python connector you maintain.
+Archway Data ships 31 native REST and GraphQL packs. Each runs in Rust and writes to DuckDB without Python. A pack defines the requests, pagination, and keys for one provider. Choose a pack for a supported API, `sql_source` for a database snapshot, or `dlt_source` for a Python connector you maintain.
 
 ## Connector certification matrix
 
@@ -12,9 +12,10 @@ Both `generate-source --list` and the MCP tool `data_list_packs` report a `certi
 | Offline commerce packs (3) | `offline_typed` | `meta_ads`, `google_ads`, `recharge` | Typed DuckDB tables and compatibility views after two fixture loads. |
 | Other offline typed packs (10) | `offline_typed` | `ga4`, `shopify_bulk`, `braze`, `salesforce`, `zendesk`, `intercom`, `gong`, `jira`, `asana`, `notion` | Typed DuckDB tables and compatibility views after two fixture loads. |
 | Offline raw packs (5) | `offline_raw` | `hubspot`, `github`, `linear`, `tiktok_ads`, `posthog` | Raw DuckDB tables under `archway.rest-source/1` after two fixture loads. |
-| Preview offline typed packs (5) | `preview` | `gorgias`, `shipbob`, `loop_returns`, `google_search_console`, `postscript` | [Synthetic replays](../crates/archway-data-rest/tests/shopify_plus_packs.rs) check typed tables and views. Merchant account probes are pending. |
+| Shopify Plus previews (5) | `preview` | `gorgias`, `shipbob`, `loop_returns`, `google_search_console`, `postscript` | [Synthetic replays](../crates/archway-data-rest/tests/shopify_plus_packs.rs) check typed tables and views. Merchant account probes are pending. |
+| Shopify DTC previews (5) | `preview` | `attentive`, `yotpo`, `okendo`, `pinterest_ads`, `snapchat_ads` | [Offline fixtures](../crates/archway-data-rest/tests/shopify_dtc.rs) check the schema only. The live APIs remain unverified. |
 
-All five `preview` packs use full-refresh `merge` without incremental cursor filtering. Each sync reads the entire configured range and merges rows by primary key. `migrate --assess` skips chunked backfill recommendations for these packs until live API verification confirms incremental cursor support and the packs are promoted.
+All 10 `preview` packs merge returned rows by primary key without incremental cursor filtering. The [Pinterest and Snapchat reports](fivetran-erd-packs.md#shopify-dtc-previews) keep prior days when a response omits them. `migrate --assess` skips chunked backfill recommendations for packs without an incremental root stream.
 
 [Hosted CI](../.github/workflows/ci.yml) builds all three unmodified upstream packages against the demo views and [checks the model and test counts](../examples/dbt_upstream_shopify/check_results.py). Optional entities can be empty. See the [Shopify dbt setup](shopify-guide.md#run-the-upstream-shopify-dbt-package).
 
@@ -31,10 +32,11 @@ Each operator verifies live merchant credentials with [`connect --live-probe`](#
 | Projects and development | `jira`, `asana`, `notion`, `github`, `linear` | Issues, tasks, pages, repositories, and projects. |
 | Ads and product analytics | `tiktok_ads`, `posthog` | Ad reports, events, people, and cohorts. |
 | Shopify Plus previews | `gorgias`, `shipbob`, `loop_returns`, `google_search_console`, `postscript` | Support tickets, fulfillment, returns, organic search performance, and SMS activity. |
+| Shopify DTC previews | `attentive`, `yotpo`, `okendo`, `pinterest_ads`, `snapchat_ads` | Subscriber events, product reviews, questions, ads, and daily campaign reports. |
 
-`archway-data generate-source --list` reports stream and entity counts for each pack. One stream can produce several tables. The 26 packs include 21 v2 ERD packs and 5 v1 raw packs. Each `archway.rest-source/2` pack includes an entity relationship diagram (ERD) audit and compatibility views. The `archway.rest-source/1` packs load raw tables. See the [REST spec](declarative-rest-sources.md) and [ERD pack reference](fivetran-erd-packs.md).
+`archway-data generate-source --list` reports stream and entity counts for each pack. One stream can produce several tables. The 31 packs include 26 v2 ERD packs and 5 v1 raw packs. Each `archway.rest-source/2` pack includes an entity relationship diagram (ERD) audit and compatibility views. The `archway.rest-source/1` packs load raw tables. See the [REST spec](declarative-rest-sources.md) and [ERD pack reference](fivetran-erd-packs.md).
 
-The [compatibility matrix](compatibility-matrix.md) ([JSON](compatibility-matrix.json)) lists every table and compatibility view of all 26 packs with DuckDB column types from a replay of the pack's offline fixtures, keys, delete behavior and deviations from the Fivetran schema.
+The [compatibility matrix](compatibility-matrix.md) ([JSON](compatibility-matrix.json)) lists every table and compatibility view for all 31 packs. It shows DuckDB column types from offline fixture replays, keys, delete behavior, and deviations from the Fivetran schema.
 
 ## Create a native project
 
@@ -52,9 +54,10 @@ To select a bundle, use one of these commands in the parent directory.
 archway-data init --dir growth --bundle shopify-growth
 archway-data init --dir subscriptions --bundle shopify-subs
 archway-data init --dir plus --bundle shopify-plus
+archway-data init --dir dtc --bundle shopify-dtc
 ```
 
-`shopify-growth` selects `shopify`, `klaviyo`, `meta_ads`, `google_ads`, and `stripe`. `shopify-subs` adds `recharge`. `shopify-plus` adds the [five preview packs](fivetran-erd-packs.md#preview-offline-typed-packs-5) to `shopify-subs`. This creates 11 native connectors and enables three Shopify reconciliation checks for order lines, gross sales, and net sales.
+`shopify-growth` selects `shopify`, `klaviyo`, `meta_ads`, `google_ads`, and `stripe`. `shopify-subs` adds `recharge`. The 11-pack `shopify-plus` bundle adds the [five Plus previews](fivetran-erd-packs.md#shopify-plus-previews). The 16-pack `shopify-dtc` bundle includes all 11 plus the [five DTC previews](fivetran-erd-packs.md#shopify-dtc-previews). Each bundle enables Shopify reconciliation checks for order lines, gross sales, and net sales.
 
 Each source has a spec at `sources/<name>/source.rest.json`. For ERD packs the same directory contains `compat_views.sql` and `erd-audit.json`.
 

@@ -1,6 +1,6 @@
 # Fivetran-informed REST packs
 
-Archway Data has 26 native packs. `list_erd_packs()` returns the 21 v2 ERD packs. Each compiles a Fivetran schema or a provider API contract into typed tables under `archway.rest-source/2`. The 5 v1 raw packs use `archway.rest-source/1` and share the same registry. They are `hubspot`, `github`, `linear`, `tiktok_ads`, and `posthog`. See the [certification matrix](connectors.md#connector-certification-matrix) for the evidence behind each tier. The [compatibility matrix](compatibility-matrix.md) ([JSON](compatibility-matrix.json)) lists every table, view, column, key, delete rule, refresh rule, and history mode, and a test keeps it in sync with the code. Its column types come from a real DuckDB replay of each pack's offline fixtures, for canonical tables and compatibility views alike. A view column that differs from its table column, such as Klaviyo's epoch `timestamp`, carries a `compat_type`. A column with `declared: false` has no declared type, so its type follows the first values loaded.
+Archway Data has 31 native packs. `list_erd_packs()` returns the 26 v2 ERD packs. Each compiles a Fivetran schema or a provider API contract into typed tables under `archway.rest-source/2`. The 5 v1 raw packs use `archway.rest-source/1` and share the same registry. They are `hubspot`, `github`, `linear`, `tiktok_ads`, and `posthog`. See the [certification matrix](connectors.md#connector-certification-matrix) for the evidence behind each tier. The [compatibility matrix](compatibility-matrix.md) ([JSON](compatibility-matrix.json)) lists every table, view, column, key, delete rule, refresh rule, and history mode, and a test keeps it in sync with the code. Its column types come from a real DuckDB replay of each pack's offline fixtures, for canonical tables and compatibility views alike. A view column that differs from its table column, such as Klaviyo's epoch `timestamp`, carries a `compat_type`. A column with `declared: false` has no declared type, so its type follows the first values loaded.
 
 Fivetran is a trademark of Fivetran Inc. Archway Data is an independent open-source project. Its canonical tables use normalized Archway schemas and `_archway_*` metadata. Each generated pack installs compatibility views after all streams sync successfully. Set `compat_views.enabled` to `false` in the source to disable installation.
 
@@ -49,6 +49,8 @@ To pre-enable history on the mutable tables of a pack, call `generate_erd_pack_w
 | `recharge` | `customers`, `subscriptions` |
 | `google_ads` | `campaigns`, `ad_groups`, `ads` |
 | `meta_ads` | `campaigns`, `ad_sets`, `ads` |
+| `pinterest_ads` | `campaigns`, `ad_groups`, `ads` |
+| `snapchat_ads` | `campaigns`, `ad_squads`, `ads` |
 
 Other providers return an error for `Scd2History`. `HistoryProfile::CurrentState` is the default and matches `generate_erd_pack`. Version bounds use extraction time, while the provider's own update column, such as `updated_at` or `updated_time`, stays a separate column. To read the state that was current at a reporting instant `t`, filter `_fivetran_start <= t AND (_fivetran_end IS NULL OR _fivetran_end > t)`.
 
@@ -149,11 +151,15 @@ Google Ads and GA4 exchange a refresh token for access tokens. Bind `GOOGLE_ADS_
 
 When replacing an older GA4 pack, sync into a fresh dataset before switching consumers. The traffic acquisition report now groups by channel and campaign as well as source and medium. Rows saved at the old grain cannot be split into those dimensions. The ecommerce items report keys each row by date, item ID, name, brand, and category. The same item can contribute revenue in several categories on one day.
 
-## Preview offline typed packs (5)
+## Preview packs
 
-`archway-data init --dir plus --bundle shopify-plus` creates the six `shopify-subs` connectors and these five previews. Each preview has a GET probe, synthetic fixtures and a `<provider>_fivetran` view schema. The tests execute DuckDB views and render PostgreSQL, BigQuery, and Snowflake SQL. These packs still need live merchant probes. Confirm the endpoints, response fields and pagination before using the data.
+The 26 v2 ERD packs include 10 previews. Offline fixtures check the table and view schemas. Before production use, verify each endpoint, authentication method, response format, and pagination rule against a live account. A successful [GET probe](connectors.md#verify-access) checks only the probe endpoint.
 
-All five `preview` packs use full-refresh `merge`. Each sync reads the entire configured range without incremental cursor filtering and merges rows by primary key. `migrate --assess` skips chunked backfill recommendations for these packs until live API verification confirms incremental cursor support and the packs are promoted.
+### Shopify Plus previews
+
+`archway-data init --dir plus --bundle shopify-plus` creates the six `shopify-subs` connectors and these five previews. Each preview has a GET probe, synthetic fixtures, and a `<provider>_fivetran` view schema. The tests execute DuckDB views and render PostgreSQL, BigQuery, and Snowflake SQL.
+
+The five Plus previews use full-refresh `merge`. Each sync reads the entire configured range without incremental cursor filtering and merges rows by primary key. `migrate --assess` skips chunked backfill recommendations for these packs because they lack an incremental root stream.
 
 | Pack and baseline | Canonical tables | Connection settings and limits |
 | --- | --- | --- |
@@ -166,6 +172,22 @@ All five `preview` packs use full-refresh `merge`. Each sync reads the entire co
 Use one Search Console property per dataset. Set `GSC_SITE_URL` to the property encoded as one URL segment, such as `https%3A%2F%2Fshop.example%2F` or `sc-domain%3Ashop.example`. Set `GSC_START_DATE` and `GSC_END_DATE` to inclusive Pacific dates in `YYYY-MM-DD` format. Advance these dates for later runs. The [Search Analytics API](https://developers.google.com/webmaster-tools/v1/searchanalytics/query) can omit lower-ranked rows. The loader expects a `rows` array and integer values for clicks and impressions. Google declares both counts as doubles. Check that the API returns whole numbers without a decimal point. An omitted array or a count such as `3.0` fails the sync.
 
 The `keyword_page_report` view includes the report date, query, page, device and country. It exposes the date as both `report_date` and `date`.
+
+### Shopify DTC previews
+
+`archway-data init --dir dtc --bundle shopify-dtc` creates 16 connectors. It adds the five previews below to the 11 packs in `shopify-plus`.
+
+The [DTC tests](../crates/archway-data-rest/tests/shopify_dtc.rs) use offline fixtures only. These requests remain unverified against live APIs. Set the variables listed in `.env.example` and check the generated specs against your accounts before production use.
+
+| Pack | Required variables | What to verify on a live account |
+| --- | --- | --- |
+| `attentive` | `ATTENTIVE_API_KEY` | Check bearer authentication and support for the subscriber, custom attribute, and event list endpoints. The probe reads webhooks. |
+| `yotpo` | `YOTPO_ACCESS_TOKEN`, `YOTPO_APP_KEY` | Check whether each endpoint accepts bearer authentication or requires `utoken`. Verify `page` and `per_page` for products, reviews, and review comments. |
+| `okendo` | `OKENDO_API_KEY`, `OKENDO_SUBSCRIBER_ID` | Check the `X-Api-Key` header and API version. Test pagination through a second page, especially if `nextUrl` is relative. |
+| `pinterest_ads` | `PINTEREST_ACCESS_TOKEN`, `PINTEREST_AD_ACCOUNT_ID` | Use a numeric account ID. Check which date bounds and `campaign_ids` the analytics endpoint requires. The preview sends neither. |
+| `snapchat_ads` | `SNAPCHAT_ACCESS_TOKEN`, `SNAPCHAT_AD_ACCOUNT_ID` | Check the required date bounds and nested campaign breakdowns. The preview omits date bounds and expects one row per campaign and day in `timeseries_stats`. |
+
+Pinterest and Snapchat merge daily reports by `(ad_account_id, campaign_id, date)`. A repeat sync updates matching rows and keeps days the provider omits. Neither pack deletes a reporting window. Missing days can retain stale values until the provider returns them again.
 
 ## Use the views
 
@@ -187,6 +209,7 @@ Compatibility covers the listed fields and grains. A history-named view over a c
 cargo test --locked -p archway-data-rest --test erd_packs -- --nocapture
 cargo test --locked -p archway-data-rest --test shopify_certification
 cargo test --locked -p archway-data-rest --test shopify_plus_packs
+cargo test --locked -p archway-data-rest --test shopify_dtc
 ```
 
 The verifier validates the contracts and regenerates the expected SQL before running it. Studio probes a loopback HTTP server and replays the exported responses twice into one temporary DuckDB file. It checks stable counts and merge keys for streams and children. The verifier then checks natural keys and fixture joins, executes the exported SQL for the default DuckDB dialect, and counts rows with a non-null sync time in every view. The report contains counts and scrubbed receipts. No live account, downstream dbt model, or publishing destination participates in this test.

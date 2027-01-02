@@ -304,7 +304,8 @@ pub fn cli_main(
                     "{}\n",
                     serde_json::to_string_pretty(&report).map_err(fixtures::err)?
                 ),
-                Format::Text | Format::Markdown => report.summary(),
+                Format::Text => report.summary(),
+                Format::Markdown => markdown::shopify_e2e_markdown(&report),
             };
             Ok((
                 text,

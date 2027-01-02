@@ -190,7 +190,7 @@ fn documented_quickstart_commands_run_offline_with_stable_json() {
     assert_eq!(packs["command"], "generate-source");
     assert_eq!(packs["status"], "ok");
     let certifications = names(&packs["providers"], "certification");
-    assert_eq!(certifications.len(), 26);
+    assert_eq!(certifications.len(), 31);
     assert_eq!(
         certifications
             .iter()

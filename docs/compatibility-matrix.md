@@ -15,6 +15,7 @@ Generated from the built-in packs (`archway.compatibility-matrix/1`). Do not edi
 | Pack | Certification | Schema | Compatibility views | Tables | SCD2 profile |
 | --- | --- | --- | --- | --- | --- |
 | [asana](#asana) | offline_typed | `archway.rest-source/2` | `asana_fivetran` | 3 | - |
+| [attentive](#attentive) | preview | `archway.rest-source/2` | `attentive_fivetran` | 3 | - |
 | [braze](#braze) | offline_typed | `archway.rest-source/2` | `braze_fivetran` | 4 | - |
 | [ga4](#ga4) | offline_typed | `archway.rest-source/2` | `ga4_fivetran` | 4 | - |
 | [github](#github) | offline_raw | `archway.rest-source/1` | - | 4 | - |
@@ -30,6 +31,8 @@ Generated from the built-in packs (`archway.compatibility-matrix/1`). Do not edi
 | [loop_returns](#loop_returns) | preview | `archway.rest-source/2` | `loop_returns_fivetran` | 3 | - |
 | [meta_ads](#meta_ads) | offline_typed | `archway.rest-source/2` | `meta_ads_fivetran` | 6 | `campaigns`, `ad_sets`, `ads` |
 | [notion](#notion) | offline_typed | `archway.rest-source/2` | `notion_fivetran` | 3 | - |
+| [okendo](#okendo) | preview | `archway.rest-source/2` | `okendo_fivetran` | 3 | - |
+| [pinterest_ads](#pinterest_ads) | preview | `archway.rest-source/2` | `pinterest_ads_fivetran` | 4 | `campaigns`, `ad_groups`, `ads` |
 | [posthog](#posthog) | offline_raw | `archway.rest-source/1` | - | 3 | - |
 | [postscript](#postscript) | preview | `archway.rest-source/2` | `postscript_fivetran` | 4 | - |
 | [recharge](#recharge) | offline_typed | `archway.rest-source/2` | `recharge_fivetran` | 9 | `customers`, `subscriptions` |
@@ -37,8 +40,10 @@ Generated from the built-in packs (`archway.compatibility-matrix/1`). Do not edi
 | [shipbob](#shipbob) | preview | `archway.rest-source/2` | `shipbob_fivetran` | 5 | - |
 | [shopify](#shopify) | upstream_dbt_ci | `archway.rest-source/2` | `shopify_fivetran` | 27 | - |
 | [shopify_bulk](#shopify_bulk) | offline_typed | `archway.rest-source/2` | `shopify_bulk_fivetran` | 8 | - |
+| [snapchat_ads](#snapchat_ads) | preview | `archway.rest-source/2` | `snapchat_ads_fivetran` | 4 | `campaigns`, `ad_squads`, `ads` |
 | [stripe](#stripe) | upstream_dbt_ci | `archway.rest-source/2` | `stripe_fivetran` | 15 | `customers`, `subscriptions` |
 | [tiktok_ads](#tiktok_ads) | offline_raw | `archway.rest-source/1` | - | 4 | - |
+| [yotpo](#yotpo) | preview | `archway.rest-source/2` | `yotpo_fivetran` | 3 | - |
 | [zendesk](#zendesk) | offline_typed | `archway.rest-source/2` | `zendesk_fivetran` | 4 | - |
 
 ## Capabilities
@@ -48,6 +53,7 @@ A `duckdb_verified_typed` pack replays its fixtures into typed DuckDB tables and
 | Pack | Schema replay | Provider contract | Complete extraction | Upstream dbt | SCD2 history | API revision |
 | --- | --- | --- | --- | --- | --- | --- |
 | [asana](#asana) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `1.0` |
+| [attentive](#attentive) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v1` |
 | [braze](#braze) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | - |
 | [ga4](#ga4) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v1beta` |
 | [github](#github) | offline_raw | offline_fixture | offline_only | not_applicable | current_state_only | `2022-11-28` |
@@ -63,6 +69,8 @@ A `duckdb_verified_typed` pack replays its fixtures into typed DuckDB tables and
 | [loop_returns](#loop_returns) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v1` |
 | [meta_ads](#meta_ads) | duckdb_verified_typed | live_verified | live_preview_verified | not_applicable | opt_in_available | `v27.0` |
 | [notion](#notion) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `2026-03-11` |
+| [okendo](#okendo) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `2025-02-01` |
+| [pinterest_ads](#pinterest_ads) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | opt_in_available | `v5` |
 | [posthog](#posthog) | offline_raw | offline_fixture | offline_only | not_applicable | current_state_only | - |
 | [postscript](#postscript) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v2` |
 | [recharge](#recharge) | duckdb_verified_typed | live_verified | live_preview_verified | not_applicable | opt_in_available | `2021-11` |
@@ -70,8 +78,10 @@ A `duckdb_verified_typed` pack replays its fixtures into typed DuckDB tables and
 | [shipbob](#shipbob) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `1.0` |
 | [shopify](#shopify) | duckdb_verified_typed | live_verified | offline_only | ci_2cycle_verified | current_state_only | `2026-10` |
 | [shopify_bulk](#shopify_bulk) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `2026-10` |
+| [snapchat_ads](#snapchat_ads) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | opt_in_available | `v1` |
 | [stripe](#stripe) | duckdb_verified_typed | live_verified | live_uncapped_verified | ci_2cycle_verified | opt_in_available | `2024-10-28.acacia` |
 | [tiktok_ads](#tiktok_ads) | offline_raw | offline_fixture | offline_only | not_applicable | current_state_only | `v1.3` |
+| [yotpo](#yotpo) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v1` |
 | [zendesk](#zendesk) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v2` |
 
 ## asana
@@ -86,6 +96,19 @@ Baseline: <https://fivetran.com/docs/connectors/applications/asana/connector-sch
 | `projects` | `project` | `id` | owner_id → users.id | current_state_only | Track archived. Keep absent projects. | Full read every sync | archived boolean (inferred), created_at varchar (inferred), id varchar (inferred), modified_at varchar (inferred), name varchar (inferred), owner_id varchar (inferred) | _fivetran_synced varchar from _archway_extracted_at |
 | `tasks` | `task` | `project_id`, `id` | assignee_id → users.id, project_id → projects.id | current_state_only | Retain absent tasks. Reconcile removals separately. | Full read for every projects row | assignee_id varchar (inferred), completed boolean (inferred), created_at varchar (inferred), due_on varchar (inferred), id varchar (inferred), modified_at varchar (inferred), name varchar (inferred), project_id varchar (inferred) | _fivetran_synced varchar from _archway_extracted_at |
 | `users` | `user` | `id` | - | current_state_only | Keep absent users despite visibility changes. | Full read every sync | email varchar (inferred), id varchar (inferred), name varchar (inferred) | _fivetran_synced varchar from _archway_extracted_at |
+
+## attentive
+
+Baseline: <https://fivetran.com/docs/connectors/applications/attentive>
+
+- Accepted deviation, separate event tables: Attentive webhooks distinguish SMS and email event types. The preview expects normalized exports. Query both channels through one event view keyed by event ID with a timestamp watermark.
+- Accepted deviation, contact details in subscriber joins: Subscriber attributes can contain personal details alongside phone numbers and email addresses. Join attributes and events by subscriber ID and tag contact fields and attribute values as PII.
+
+| Table | View | Primary key | Foreign keys | History | Deletes | Refresh | Columns | View-only and retyped columns |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `subscribers` | `subscriber` | `id` | - | current_state_only | Merge retains rows absent from later responses. | Full read every sync | email varchar, id varchar, phone varchar, updated_at timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at |
+| `custom_attributes` | `custom_attribute` | `id` | subscriber_id → subscribers.id | current_state_only | Merge retains rows absent from later responses. | Full read every sync | id varchar, name varchar, subscriber_id varchar, value varchar | _fivetran_synced varchar from _archway_extracted_at |
+| `events` | `event` | `id` | subscriber_id → subscribers.id | current_state_only | Merge retains rows absent from later responses. | Full read every sync | channel varchar, event_type varchar, id varchar, message_id varchar, subscriber_id varchar, timestamp timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at |
 
 ## braze
 
@@ -290,6 +313,33 @@ Baseline: <https://fivetran.com/docs/connectors/applications/notion/connector-sc
 | `pages` | `page` | `id` | created_by → users.id, last_edited_by → users.id, parent_data_source_id → databases.data_source_id, parent_database_id → databases.database_id, parent_page_id → pages.id | current_state_only | Track in_trash if available. Retain absent records. | Full read every sync | created_by varchar (inferred), created_at varchar (inferred), id varchar (inferred), in_trash boolean (inferred), last_edited_by varchar (inferred), updated_at varchar (inferred), parent_data_source_id varchar (inferred), parent_database_id varchar (inferred), parent_page_id varchar (inferred), parent_type varchar (inferred), url varchar (inferred) | _fivetran_synced varchar from _archway_extracted_at, created_time varchar from created_at, last_edited_time varchar from updated_at |
 | `users` | `users` | `id` | - | current_state_only | Keep absent users. The list omits tombstones. | Full read every sync | id varchar (inferred), name varchar (inferred), email varchar (inferred), type varchar (inferred) | _fivetran_synced varchar from _archway_extracted_at |
 
+## okendo
+
+Baseline: <https://fivetran.com/docs/connectors/applications/okendo>
+
+- Accepted deviation, repeated media: A review may contain multiple attachments of the same type. Key each attachment by review and array position and refresh the set when the review changes.
+- Accepted deviation, customer details in product feedback: Reviews and questions include customer identity and free text. Tag names, email addresses, free text and media URLs as PII while retaining product IDs for analysis.
+
+| Table | View | Primary key | Foreign keys | History | Deletes | Refresh | Columns | View-only and retyped columns |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `reviews` | `review` | `id` | - | current_state_only | Merge retains rows absent from later responses. | Full read every sync | body varchar, date_created timestamp with time zone, date_updated timestamp with time zone, id varchar, product_id varchar, rating bigint, reviewer_name varchar, reviewer_email varchar, is_verified boolean, title varchar | _fivetran_synced varchar from _archway_extracted_at |
+| `review_media` | `review_media` | `review_id`, `_archway_array_index` | review_id → reviews.id | current_state_only | Replace all media for each returned review. | Replace the positions of each returned reviews row | media_type varchar, url varchar, review_id varchar, _archway_array_index bigint | _fivetran_synced varchar from _archway_extracted_at, media_index bigint from _archway_array_index |
+| `questions` | `question` | `id` | - | current_state_only | Merge retains rows absent from later responses. | Full read every sync | body varchar, customer_email varchar, date_created timestamp with time zone, id varchar, product_id varchar | _fivetran_synced varchar from _archway_extracted_at |
+
+## pinterest_ads
+
+Baseline: <https://fivetran.com/docs/connectors/applications/pinterest-ads>
+
+- Accepted deviation, campaign report grain: Campaign reports can span accounts and reporting periods. The request omits the campaign_ids filter and date bounds. Merge by account, campaign and date without window deletes until you verify these parameters against a live account.
+- Accepted deviation, mixed measurement units: Campaign analytics include decimal spend and fractional conversion credit alongside integer counts. Keep spend and conversion value as exact decimals, conversion credit as a double and bids as integer microunits.
+
+| Table | View | Primary key | Foreign keys | History | Deletes | Refresh | Columns | View-only and retyped columns |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `campaigns` | `campaign_history` | `id` | - | scd2_available | Merge retains rows absent from later responses. | Full read every sync | ad_account_id varchar, daily_spend_cap bigint, id varchar, name varchar, objective_type varchar, status varchar, updated_time timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at |
+| `ad_groups` | `ad_group_history` | `id` | campaign_id → campaigns.id | scd2_available | Merge retains rows absent from later responses. | Full read every sync | bid_in_micro_currency bigint, campaign_id varchar, id varchar, name varchar, status varchar, updated_time timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at |
+| `ads` | `ad_history` | `id` | ad_group_id → ad_groups.id | scd2_available | Merge retains rows absent from later responses. | Full read every sync | ad_group_id varchar, creative_type varchar, id varchar, name varchar, status varchar, updated_time timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at |
+| `campaign_analytics_daily` | `campaign_report` | `ad_account_id`, `campaign_id`, `date` | campaign_id → campaigns.id | current_state_only | Merge by (ad_account_id, campaign_id, date). Retain rows absent from later reports. | Full read every sync | ad_account_id varchar, campaign_id varchar, clicks bigint, date date, impressions bigint, spend_in_dollar decimal(18,4), total_conversions double, total_conversion_value decimal(18,4) | _fivetran_synced varchar from _archway_extracted_at |
+
 ## posthog
 
 | Table | View | Primary key | Foreign keys | History | Deletes | Refresh | Columns | View-only and retyped columns |
@@ -418,6 +468,20 @@ Baseline: <https://fivetran.com/docs/connectors/applications/shopify/connector-s
 | `order_adjustments` | `order_adjustment` | `refund_id`, `id` | order_id → orders.id, refund_id → refunds.id | current_state_only | Replace the child set whenever the parent is refreshed. | Replace the positions of each returned orders row | amount decimal(18,4), id varchar, reason varchar, refund_id varchar, tax_amount decimal(18,4), order_id bigint, _archway_array_index bigint | _fivetran_synced varchar from _archway_extracted_at, kind varchar computed |
 | `refund_shipping_lines` | `refund_shipping_line` | `refund_id`, `id` | order_id → orders.id, refund_id → refunds.id, shipping_line_id → order_shipping_lines.id | current_state_only | Replace the child set whenever the parent is refreshed. | Replace the positions of each returned orders row | created_at timestamp with time zone, id varchar, refund_id varchar, shipping_line_id varchar, subtotal decimal(18,4), total_tax decimal(18,4), order_id bigint, _archway_array_index bigint | _fivetran_synced varchar from _archway_extracted_at |
 
+## snapchat_ads
+
+Baseline: <https://fivetran.com/docs/connectors/applications/snapchat-ads>
+
+- Accepted deviation, nested campaign time series: Snapchat groups daily intervals under each campaign. The preview expects flattened daily rows and omits date bounds. Merge by account, campaign and date without window deletes until you verify the date parameters against a live account.
+- Accepted deviation, ambiguous spend units: Spend and purchase value use microunits alongside whole counts of purchases and swipes. Expose both amounts as integer columns with a _micro suffix so queries can convert units once after aggregation.
+
+| Table | View | Primary key | Foreign keys | History | Deletes | Refresh | Columns | View-only and retyped columns |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `campaigns` | `campaign_history` | `id` | - | scd2_available | Merge retains rows absent from later responses. | Full read every sync | ad_account_id varchar, daily_budget_micro bigint, id varchar, name varchar, objective varchar, status varchar, updated_at timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at |
+| `ad_squads` | `ad_squad_history` | `id` | campaign_id → campaigns.id | scd2_available | Merge retains rows absent from later responses. | Full read every sync | bid_micro bigint, campaign_id varchar, id varchar, name varchar, status varchar, updated_at timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at |
+| `ads` | `ad_history` | `id` | ad_squad_id → ad_squads.id | scd2_available | Merge retains rows absent from later responses. | Full read every sync | ad_squad_id varchar, creative_id varchar, id varchar, name varchar, status varchar, updated_at timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at |
+| `campaign_stats_daily` | `campaign_daily_report` | `ad_account_id`, `campaign_id`, `date` | campaign_id → campaigns.id | current_state_only | Merge by (ad_account_id, campaign_id, date). Retain rows absent from later reports. | Full read every sync | ad_account_id varchar, campaign_id varchar, date date, conversion_purchases bigint, conversion_purchases_value_micro bigint, impressions bigint, spend_micro bigint, swipes bigint | _fivetran_synced varchar from _archway_extracted_at |
+
 ## stripe
 
 Baseline: <https://fivetran.com/docs/connectors/applications/stripe/connector-schema.md>
@@ -452,6 +516,19 @@ Baseline: <https://fivetran.com/docs/connectors/applications/stripe/connector-sc
 | `adgroups` | - | `adgroup_id` | - | current_state_only | Raw JSON rows. Merge retains rows absent from later responses. | Full read every sync | raw JSON | - |
 | `ads` | - | `ad_id` | - | current_state_only | Raw JSON rows. Merge retains rows absent from later responses. | Full read every sync | raw JSON | - |
 | `integrated_reports` | - | `dimensions.campaign_id` | - | current_state_only | Raw JSON rows. Merge retains rows absent from later responses. | Full read every sync | raw JSON | - |
+
+## yotpo
+
+Baseline: <https://fivetran.com/docs/connectors/applications/yotpo>
+
+- Accepted deviation, inline review replies: The review schema includes a comment on the review itself. Store each reply by ID with its timestamp and review ID so several replies do not duplicate a score.
+- Accepted deviation, reviewer contact details: The review exposes user_email alongside ratings and free text. Tag reviewer email, review text and comments as PII while keeping the user_email alias for existing queries.
+
+| Table | View | Primary key | Foreign keys | History | Deletes | Refresh | Columns | View-only and retyped columns |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `products` | `product` | `id` | - | current_state_only | Merge retains rows absent from later responses. | Full read every sync | id bigint, name varchar, price decimal(18,4), sku varchar, updated_at timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at |
+| `reviews` | `review` | `id` | product_id → products.id | current_state_only | Merge retains rows absent from later responses. | Full read every sync | content varchar, created_at timestamp with time zone, id bigint, product_id bigint, score bigint, sentiment double, title varchar, updated_at timestamp with time zone, reviewer_email varchar, verified_buyer boolean | _fivetran_synced varchar from _archway_extracted_at, user_email varchar from reviewer_email |
+| `review_comments` | `review_comment` | `id` | review_id → reviews.id | current_state_only | Merge retains rows absent from later responses. | Full read for every reviews row | content varchar, created_at timestamp with time zone, id bigint, review_id bigint | _fivetran_synced varchar from _archway_extracted_at |
 
 ## zendesk
 

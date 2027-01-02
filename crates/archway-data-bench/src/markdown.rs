@@ -1,4 +1,9 @@
-use crate::{Report, shopify_100k::ShopifyReport, stats::Stats};
+use crate::{
+    Report,
+    shopify_100k::{RowCounts, ShopifyReport},
+    shopify_e2e,
+    stats::Stats,
+};
 use std::fmt::Write;
 
 /// GitHub table of end-to-end timings. JSON retains the full breakdown and samples.
@@ -105,6 +110,22 @@ fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / 1_048_576.0)
 }
 
+fn shopify_verdict(parity_ok: bool) -> &'static str {
+    if parity_ok {
+        "Exact-decimal parity passed"
+    } else {
+        "**Parity failed**"
+    }
+}
+
+fn shopify_counts(out: &mut String, rows: &RowCounts) {
+    out.push_str("| Metric | Value |\n| --- | ---: |\n");
+    let _ = writeln!(out, "| Orders | {} |", rows.orders);
+    let _ = writeln!(out, "| Line items | {} |", rows.line_items);
+    let _ = writeln!(out, "| Refunds | {} |", rows.refunds);
+    let _ = writeln!(out, "| Total rows | {} |", rows.total_rows);
+}
+
 /// GitHub tables for the Shopify-scale load benchmark. JSON keeps every run.
 pub fn shopify_markdown(r: &ShopifyReport) -> String {
     let h = &r.host;
@@ -119,21 +140,12 @@ pub fn shopify_markdown(r: &ShopifyReport) -> String {
         h.available_parallelism,
         h.profile,
         r.config.runs,
-        if r.parity_ok {
-            "Exact-decimal parity passed"
-        } else {
-            "**Parity failed**"
-        }
+        shopify_verdict(r.parity_ok),
     );
-    out.push_str("| Metric | Value |\n| --- | ---: |\n");
-    let rows = &r.rows;
+    shopify_counts(&mut out, &r.rows);
     let mut row = |k: &str, v: String| {
         let _ = writeln!(out, "| {k} | {v} |");
     };
-    row("Orders", rows.orders.to_string());
-    row("Line items", rows.line_items.to_string());
-    row("Refunds", rows.refunds.to_string());
-    row("Total rows", rows.total_rows.to_string());
     row(
         "Wall time p50 / min / max (ms)",
         format!(
@@ -188,4 +200,154 @@ pub fn shopify_markdown(r: &ShopifyReport) -> String {
         let _ = writeln!(out, "\nFailed checks: {}", r.parity_failures.join("; "));
     }
     out
+}
+
+/// GitHub tables for one loopback Shopify sync and reconciliation.
+pub(super) fn shopify_e2e_markdown(r: &shopify_e2e::Report) -> String {
+    let h = &r.host;
+    let mut out = format!(
+        "## Shopify GraphQL end-to-end sync and reconciliation benchmark\n\n\
+         {} {} ({}) · {} logical CPUs · {} profile · {}\n\n",
+        h.os,
+        h.arch,
+        h.cpu.as_deref().unwrap_or("CPU unavailable"),
+        h.available_parallelism,
+        h.profile,
+        shopify_verdict(r.parity_ok),
+    );
+    shopify_counts(&mut out, &r.rows);
+    let _ = writeln!(out, "| GraphQL pages served | {} |", r.pages);
+    let _ = writeln!(out, "| HTTP 429 retries recovered | {} |", r.http_429s);
+    let _ = writeln!(out, "| Sync wall time (ms) | {:.3} |", r.sync_ms);
+    let _ = writeln!(out, "| Reconcile wall time (ms) | {:.3} |", r.reconcile_ms);
+    let _ = writeln!(out, "| Total wall time (ms) | {:.3} |", r.wall_ms);
+    let _ = writeln!(out, "| Throughput (rows/sec) | {:.3} |", r.rows_per_sec);
+    let _ = writeln!(
+        out,
+        "| Peak CLI RSS | {} (`{}`) |",
+        mib(r.peak_rss_bytes),
+        r.peak_rss_method,
+    );
+    let _ = writeln!(
+        out,
+        "| Parity | {} |",
+        if r.parity_ok { "ok" } else { "FAILED" }
+    );
+
+    out.push_str("\n| Exact expected total | Amount |\n| --- | ---: |\n");
+    let t = &r.expected_totals;
+    for (name, amount) in [
+        ("Gross sales", &t.gross_sales),
+        ("Discounts", &t.discounts),
+        ("Net sales", &t.net_sales),
+        ("Total refunds", &t.total_refunds),
+        ("Total price", &t.total_price),
+    ] {
+        let _ = writeln!(out, "| {name} | {amount} |");
+    }
+
+    out.push_str("\n### Reconciliation checks\n\n| Name | Kind | Status |\n| --- | --- | --- |\n");
+    for check in &r.checks {
+        let field = |key: &str| check[key].as_str().unwrap_or("unknown");
+        let _ = writeln!(
+            out,
+            "| `{}` | `{}` | {} |",
+            field("name"),
+            field("kind"),
+            field("status")
+        );
+    }
+    out.push_str(
+        "\nA local loopback HTTP/1.1 GraphQL server returns synthetic orders and injects HTTP 429 throttling on page two. \
+         The timer covers `archway-data sync --force` and `archway-data reconcile`, including the retry and exact decimal reconciliation with zero tolerance. \
+         Throughput divides all rows by the combined wall time.\n",
+    );
+    let quick = if r.rows.orders == shopify_e2e::QUICK_ORDERS as u64 {
+        " --quick"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "\nReproduce with `archway-data-bench --shopify-e2e{quick} --markdown` beside `archway-data`."
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shopify_100k::{MoneyTotals, ShopifyHost};
+
+    #[test]
+    fn shopify_e2e_markdown_preserves_decimal_precision_and_failed_checks() {
+        let mut report = shopify_e2e::Report {
+            schema: "archway.bench-shopify-e2e/1",
+            host: ShopifyHost {
+                os: "linux",
+                arch: "x86_64",
+                cpu: Some("Test CPU".into()),
+                available_parallelism: 4,
+                profile: "release",
+            },
+            rows: RowCounts::for_orders(1_000),
+            pages: 10,
+            http_429s: 1,
+            sync_ms: 150.125,
+            reconcile_ms: 99.875,
+            wall_ms: 250.0,
+            rows_per_sec: 12_600.0,
+            peak_rss_bytes: 1_572_864,
+            peak_rss_method: "cli_vmhwm_sampled",
+            expected_totals: MoneyTotals {
+                gross_sales: "12345678901234.0001".into(),
+                discounts: "0.0001".into(),
+                net_sales: "12345678901233.0000".into(),
+                total_refunds: "1.0000".into(),
+                total_price: "12345678901234.0000".into(),
+                ..MoneyTotals::default()
+            },
+            checks: vec![
+                serde_json::json!({"name":"orders","kind":"row_count_parity","status":"ok"}),
+                serde_json::json!({"name":"net_sales","kind":"money_parity","status":"mismatch"}),
+            ],
+            parity_ok: false,
+            parity_failures: vec!["net_sales".into()],
+        };
+        let md = shopify_e2e_markdown(&report);
+        for expected in [
+            "## Shopify GraphQL end-to-end sync and reconciliation benchmark",
+            "linux x86_64 (Test CPU) · 4 logical CPUs · release profile · **Parity failed**",
+            "| Sync wall time (ms) | 150.125 |",
+            "| Reconcile wall time (ms) | 99.875 |",
+            "| Total wall time (ms) | 250.000 |",
+            "| Throughput (rows/sec) | 12600.000 |",
+            "| Peak CLI RSS | 1.5 MiB (`cli_vmhwm_sampled`) |",
+            "| Parity | FAILED |",
+            "| Gross sales | 12345678901234.0001 |",
+            "| Discounts | 0.0001 |",
+            "| Net sales | 12345678901233.0000 |",
+            "| Total refunds | 1.0000 |",
+            "| Total price | 12345678901234.0000 |",
+            "| `orders` | `row_count_parity` | ok |",
+            "| `net_sales` | `money_parity` | mismatch |",
+            "local loopback HTTP/1.1 GraphQL",
+            "HTTP 429 throttling",
+            "exact decimal reconciliation",
+            "`archway-data-bench --shopify-e2e --quick --markdown`",
+        ] {
+            assert!(md.contains(expected), "missing {expected}: {md}");
+        }
+        report.checks[1]["status"] = "ok".into();
+        report.parity_ok = true;
+        report.parity_failures.clear();
+        report.rows = RowCounts::for_orders(10_000);
+        report.host.cpu = None;
+        let md = shopify_e2e_markdown(&report);
+        assert!(md.contains("Exact-decimal parity passed"));
+        assert!(md.contains("| Parity | ok |"));
+        assert!(!md.contains("mismatch"));
+        assert!(md.contains("CPU unavailable"));
+        assert!(md.contains("`archway-data-bench --shopify-e2e --markdown`"));
+    }
 }

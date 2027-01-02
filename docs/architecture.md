@@ -6,12 +6,12 @@ The `archway-data` Rust binary schedules connectors, loads local DuckDB files, b
 
 | Input | Execution path | Durable progress |
 | --- | --- | --- |
-| REST and GraphQL | Rust executes the request and pagination rules in a `rest_source` spec. All 26 built-in packs use this path. | Incremental streams track their cursors in the raw DuckDB dataset. |
+| REST and GraphQL | Rust executes the request and pagination rules in a `rest_source` spec for all 31 packs, including 26 v2 ERD packs and 5 v1 raw packs. | Incremental streams track their cursors in the raw DuckDB dataset. |
 | PostgreSQL, MySQL, MariaDB | `sql_source` checks database permissions and snapshots selected tables. PostgreSQL uses `COPY`. MySQL and MariaDB use the MySQL wire protocol. | A spec can select cursor columns for incremental extraction. |
 | PostgreSQL logical replication | `archway-data cdc` connects to a publication and slot, applies `pgoutput` transactions, and returns a receipt after one cycle. | DuckDB commits source changes and their log sequence number in one transaction. The consumer acknowledges that position after commit. |
 | Custom Python | `dlt_source` uses a Python interpreter and connector dependencies that the operator installs. | The scheduler records sync results and resumable backfill chunks in the ledger. |
 
-The `shopify-growth`, `shopify-subs`, and `shopify-plus` bundles select packs from the same registry as `init --pack`. `migrate` generates disabled connectors from a Fivetran or Airbyte inventory. `demo` uses local fixture responses to exercise the native sync, Parquet publisher, reconciliation, and doctor checks. None of the native sources requires a Python worker. See the [connector catalog](connectors.md) and [CDC snapshot and resume protocol](sql-sources.md#snapshot-and-resume).
+The `shopify-growth`, `shopify-subs`, `shopify-plus`, and `shopify-dtc` bundles select packs from the same registry as `init --pack`. The 16-pack `shopify-dtc` bundle includes all 10 [preview packs](connectors.md#connector-certification-matrix). `migrate` generates disabled connectors from a Fivetran or Airbyte inventory. `demo` uses local fixture responses to exercise the native sync, Parquet publisher, reconciliation, and doctor checks. None of the native sources requires a Python worker. See the [connector catalog](connectors.md) and [CDC snapshot and resume protocol](sql-sources.md#snapshot-and-resume).
 
 ## Manifest and ledger
 

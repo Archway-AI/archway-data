@@ -128,7 +128,14 @@ and uses a new DuckDB database.
 export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 cargo build --locked -p archway-data-cli -p archway-data-bench
 ./target/debug/archway-data-bench --shopify-e2e --quick --json
+./target/debug/archway-data-bench --shopify-e2e --quick --markdown
 ```
+
+Use `--markdown` for tables of timings, exact expected totals, and individual
+reconciliation checks. The JSON schema `archway.bench-shopify-e2e/1` adds a
+backward-compatible `host` object with `os`, `arch`, `cpu`, `available_parallelism`,
+and the build `profile`. The `cpu` value is `null` if the model is unavailable.
+Readers of older reports should allow `host` to be absent.
 
 The quick run serves 1,000 orders in ten GraphQL pages, including 2,000
 line items and 150 refunds. The server returns HTTP 429 once on page two

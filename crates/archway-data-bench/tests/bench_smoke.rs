@@ -1,4 +1,3 @@
-//! Both report formats run every section end to end with the quick workload.
 use serde_json::Value;
 use std::process::Command;
 
@@ -349,4 +348,43 @@ fn shopify_flags_are_validated_before_running() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("require --shopify-100k"));
+}
+
+#[test]
+fn quick_shopify_e2e_markdown_with_sibling_cli() {
+    let bench = std::path::Path::new(env!("CARGO_BIN_EXE_archway-data-bench"));
+    if !bench.with_file_name("archway-data").is_file() {
+        eprintln!(
+            "SKIP quick_shopify_e2e_markdown_with_sibling_cli: build archway-data binary first (cargo build -p archway-data-cli)"
+        );
+        return;
+    }
+    let out = Command::new(bench)
+        .args(["--shopify-e2e", "--quick", "--markdown"])
+        .env_remove("PYTHONPATH")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let md = String::from_utf8(out.stdout).unwrap();
+    assert!(md.starts_with("## Shopify GraphQL end-to-end sync and reconciliation benchmark"));
+    for expected in [
+        "Exact-decimal parity passed",
+        "| Orders | 1000 |",
+        "| Line items | 2000 |",
+        "| Refunds | 150 |",
+        "| Total rows | 3150 |",
+        "| GraphQL pages served | 10 |",
+        "| HTTP 429 retries recovered | 1 |",
+        "| Parity | ok |",
+        "| Net sales | 363555.6200 |",
+        "| Total refunds | 13922.5100 |",
+    ] {
+        assert!(md.contains(expected), "missing {expected}: {md}");
+    }
+    assert_eq!(md.matches("| `row_count_parity` | ok |").count(), 3, "{md}");
+    assert_eq!(md.matches("| `money_parity` | ok |").count(), 5, "{md}");
 }

@@ -113,7 +113,7 @@ fn generate_source_lists_all_providers_with_counts_in_name_order() {
     let report = cli(root, &["generate-source", "--list"], &[], 0);
     let providers = report["providers"].as_array().unwrap();
     let mut expected = archway_data_rest::list_builtin_packs();
-    assert_eq!(expected.len(), 26);
+    assert_eq!(expected.len(), 31);
     assert_eq!(providers.len(), expected.len());
     expected.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     for (pack, summary) in providers.iter().zip(expected) {
@@ -344,11 +344,17 @@ fn named_bundles_write_complete_native_projects_and_distinguish_optional_credent
         "loop_returns",
         "google_search_console",
         "postscript",
+        "attentive",
+        "yotpo",
+        "okendo",
+        "pinterest_ads",
+        "snapchat_ads",
     ];
     for (bundle, count) in [
         ("shopify-growth", 5),
         ("shopify-subs", 6),
         ("shopify-plus", 11),
+        ("shopify-dtc", 16),
     ] {
         cli(
             &root,
@@ -367,6 +373,16 @@ fn named_bundles_write_complete_native_projects_and_distinguish_optional_credent
             "GOOGLE_ADS_LOGIN_CUSTOMER_ID= # optional",
         ] {
             assert!(env.lines().any(|s| s == line), "missing {line}");
+        }
+        if bundle == "shopify-dtc" {
+            for line in [
+                "YOTPO_APP_KEY=",
+                "OKENDO_SUBSCRIBER_ID=",
+                "PINTEREST_AD_ACCOUNT_ID=",
+                "SNAPCHAT_AD_ACCOUNT_ID=",
+            ] {
+                assert!(env.lines().any(|s| s == line), "missing {line}");
+            }
         }
     }
 }
