@@ -581,12 +581,20 @@ def guide_requires_read_checkouts(guide_text):
 
     for block in blocks:
         for match in re.finditer(r"`read_checkouts`", block):
-            prefix = block[: match.start()]
+            # Include the opening backtick so the comma lookahead sees `, `read_checkouts`` as a list item.
+            prefix = block[: match.start() + 1]
+            after = block[match.end() :]
             # Restrict negation lookback to the current clause without breaking shared negations
-            # like "Do not grant `write_orders` or `read_checkouts`."
+            # like "Do not grant `write_orders`, `read_checkouts`, or `read_customers`."
             tail = CLAUSE_SPLIT_RE.split(prefix)[-1]
             if "," in tail and re.match(r"^\s*(?:if|when|unless)\b", tail, re.IGNORECASE):
-                tail = tail.rsplit(",", 1)[-1]
+                after_comma = tail.rsplit(",", 1)[-1]
+                continues_list = bool(
+                    re.match(r"^\s*(?:or|nor)\b", after_comma, re.IGNORECASE)
+                    or re.match(r"^\s*(?:,\s*(?:`|(?:or|nor)\b)|(?:or|nor)\b)", after, re.IGNORECASE)
+                )
+                if not continues_list:
+                    tail = after_comma
             if CLAUSE_NEGATION_RE.search(tail):
                 continue
             return True

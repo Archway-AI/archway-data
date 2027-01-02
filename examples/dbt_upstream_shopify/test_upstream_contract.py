@@ -679,6 +679,21 @@ class RustCommentStripping(unittest.TestCase):
         self.assertFalse(
             uc.guide_requires_read_checkouts("Shopify does not support\n`read_checkouts`.\n")
         )
+        self.assertFalse(
+            uc.guide_requires_read_checkouts(
+                "Do not grant `write_orders`, `read_checkouts`, or `read_customers`.\n"
+            )
+        )
+        self.assertFalse(
+            uc.guide_requires_read_checkouts(
+                "If you do not have `write_orders`, `read_products`, or `read_checkouts`, contact support.\n"
+            )
+        )
+        self.assertFalse(
+            uc.guide_requires_read_checkouts(
+                "If you do not have `write_orders`, `read_checkouts`, or `read_products`, contact support.\n"
+            )
+        )
         self.assertTrue(
             uc.guide_requires_read_checkouts("| Abandoned checkouts | `read_checkouts` |\n")
         )
