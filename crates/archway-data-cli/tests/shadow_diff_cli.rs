@@ -325,3 +325,30 @@ fn missing_or_nonregular_sources_take_precedence_over_output_errors() {
         assert!(!dir.path().join(out).exists());
     }
 }
+
+#[test]
+fn absolute_tempdir_paths_work_and_nested_symlinks_remain_refused() {
+    let dir = pair("");
+    let path = dir.path();
+    let archway = path.join("a.db");
+    let reference = path.join("r.db");
+    let cert = path.join("cert.md");
+    let ok = invoke(
+        path,
+        archway.to_str().unwrap(),
+        reference.to_str().unwrap(),
+        &[PRESET, &["--out-md", cert.to_str().unwrap()]].concat(),
+    );
+    assert_eq!(ok.status.code(), Some(0), "{ok:?}");
+    assert!(cert.is_file());
+
+    symlink(".", path.join("nested")).unwrap();
+    let bad_cert = path.join("nested").join("cert.md");
+    let bad = invoke(
+        path,
+        archway.to_str().unwrap(),
+        reference.to_str().unwrap(),
+        &[PRESET, &["--out-md", bad_cert.to_str().unwrap()]].concat(),
+    );
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+}

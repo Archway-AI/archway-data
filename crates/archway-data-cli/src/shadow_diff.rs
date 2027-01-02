@@ -102,6 +102,28 @@ fn table_specs(
     Ok(tables.into_values().collect())
 }
 
+// Expand only the two macOS system links. Leave all user components for symlink checks.
+#[cfg(any(target_os = "macos", test))]
+fn macos_system_root(path: &Path) -> PathBuf {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.starts_with(b"/tmp/") || bytes.starts_with(b"/var/") {
+        let mut expanded = std::ffi::OsString::from("/private");
+        expanded.push(path);
+        return expanded.into();
+    }
+    path.to_path_buf()
+}
+
+#[cfg(target_os = "macos")]
+fn trusted_system_root(path: &Path) -> PathBuf {
+    macos_system_root(path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn trusted_system_root(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 fn check_output(path: &Path, options: &ShadowDiffOptions) -> Result<(), CliError> {
     let source_path = |flag: &str, db: &Path| {
         let invalid = || {
@@ -142,10 +164,11 @@ pub fn run(args: Args) -> Result<i32, CliError> {
     let preset = args.preset.map(|p| match p {
         Preset::ShopifyFivetran => ShadowDiffPreset::ShopifyFivetran,
     });
+    let out_md = args.out_md.as_deref().map(trusted_system_root);
     let mut options = ShadowDiffOptions {
         tables: table_specs(&args, preset)?,
-        archway_db: args.archway_db,
-        reference_db: args.reference_db,
+        archway_db: trusted_system_root(&args.archway_db),
+        reference_db: trusted_system_root(&args.reference_db),
         archway_schema: args
             .archway_schema
             .unwrap_or_else(|| "shopify_fivetran".into()),
@@ -157,13 +180,13 @@ pub fn run(args: Args) -> Result<i32, CliError> {
     options
         .set_tolerance(&args.tolerance)
         .map_err(|_| CliError::failure("expected a nonnegative decimal tolerance"))?;
-    if let Some(path) = &args.out_md {
+    if let Some(path) = &out_md {
         check_output(path, &options)?;
     }
     let report = shadow_diff(&options).map_err(cli_error)?;
-    if args.out_md.is_some() || matches!(args.format, Format::Markdown) {
+    if out_md.is_some() || matches!(args.format, Format::Markdown) {
         let md = render_shadow_diff_markdown(&report);
-        if let Some(path) = args.out_md {
+        if let Some(path) = out_md {
             atomic_write_0600(&path, md.as_bytes())
                 .map_err(|_| CliError::failure("cannot write certificate"))?;
         }
@@ -175,4 +198,24 @@ pub fn run(args: Args) -> Result<i32, CliError> {
         print(&serde_json::to_value(&report).map_err(cli_error)?);
     }
     Ok(i32::from(report.verdict != "ready_to_cutover"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_system_root_preserves_every_component_below_the_system_root() {
+        for root in ["/tmp", "/var"] {
+            let input = format!("{root}/link/../cert.md");
+            assert_eq!(
+                macos_system_root(Path::new(&input)),
+                PathBuf::from(format!("/private{input}"))
+            );
+        }
+        assert_eq!(
+            macos_system_root(Path::new("/private/var/cert.md")),
+            PathBuf::from("/private/var/cert.md")
+        );
+    }
 }

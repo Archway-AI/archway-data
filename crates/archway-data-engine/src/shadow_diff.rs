@@ -210,6 +210,28 @@ pub struct ShadowMoneyComparison {
     pub within_tolerance: bool,
 }
 
+// Expand only the two macOS system links. Leave all user components for symlink checks.
+#[cfg(any(target_os = "macos", test))]
+fn macos_system_root(path: &Path) -> PathBuf {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.starts_with(b"/tmp/") || bytes.starts_with(b"/var/") {
+        let mut expanded = std::ffi::OsString::from("/private");
+        expanded.push(path);
+        return expanded.into();
+    }
+    path.to_path_buf()
+}
+
+#[cfg(target_os = "macos")]
+fn trusted_system_root(path: &Path) -> PathBuf {
+    macos_system_root(path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn trusted_system_root(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 fn file_digest(path: &Path) -> Result<(String, Metadata), EngineError> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -600,10 +622,12 @@ pub fn shadow_diff(options: &ShadowDiffOptions) -> Result<ShadowDiffReport, Engi
             return Err(EngineError::InvalidInput);
         }
     }
-    check_source(&options.archway_db)?;
-    check_source(&options.reference_db)?;
-    let a = options.archway_db.canonicalize()?;
-    let r = options.reference_db.canonicalize()?;
+    let archway_db = trusted_system_root(&options.archway_db);
+    let reference_db = trusted_system_root(&options.reference_db);
+    check_source(&archway_db)?;
+    check_source(&reference_db)?;
+    let a = archway_db.canonicalize()?;
+    let r = reference_db.canonicalize()?;
     if wal_path(&a).try_exists()? || wal_path(&r).try_exists()? {
         return Err(EngineError::ActiveWal);
     }
@@ -771,4 +795,24 @@ pub fn render_shadow_diff_markdown(report: &ShadowDiffReport) -> String {
     }
     md.push_str("\nThe certificate excludes customer rows and raw keys. JSON key samples contain only SHA-256 hashes.\n");
     md
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_system_root_preserves_every_component_below_the_system_root() {
+        for root in ["/tmp", "/var"] {
+            let input = format!("{root}/link/../data.duckdb");
+            assert_eq!(
+                macos_system_root(Path::new(&input)),
+                PathBuf::from(format!("/private{input}"))
+            );
+        }
+        assert_eq!(
+            macos_system_root(Path::new("/private/tmp/data.duckdb")),
+            PathBuf::from("/private/tmp/data.duckdb")
+        );
+    }
 }
