@@ -426,8 +426,11 @@ pub fn shopify_reconcile() -> Value {
             WHEN (r.truncated = 'true' OR json_extract_string(r.raw, '$.orderAdjustments.pageInfo.hasNextPage') = 'true')
                 AND (n <= 100 OR expected IS NULL)
                 THEN error('incomplete normalized adjustments')
-            WHEN json_extract_string(r.raw, '$.orderAdjustments.pageInfo.hasNextPage') = 'false'
+            WHEN expected IS NULL
+                AND json_extract_string(r.raw, '$.orderAdjustments.pageInfo.hasNextPage') = 'false'
                 AND n <> json_array_length(r.raw, '$.orderAdjustments.nodes')
+                THEN error('incomplete normalized adjustments')
+            WHEN coalesce(json_array_length(r.raw, '$.orderAdjustments.nodes'), 0) > n
                 THEN error('incomplete normalized adjustments')
             ELSE a.reason END AS reason, a.amount
         FROM src_shopify.order_adjustments a JOIN snapshots r ON r.id = a.refund_id
