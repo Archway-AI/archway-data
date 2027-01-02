@@ -605,61 +605,63 @@ class Identifiers(unittest.TestCase):
 
 
 class RustCommentStripping(unittest.TestCase):
-    def test_locations_disclosure_respects_line_and_nested_block_comments(self):
+    def _topics_for_probes(self, probes_source):
         probes = uc.REPO / uc.PROBES
         real = uc.read_text
-        src = real(probes)
+        def fake_read(path):
+            return probes_source if path == probes else real(path)
+        with mock.patch.object(uc, "read_text", side_effect=fake_read):
+            return [title for title, *_ in uc.base_discrepancies("shopify")]
+
+    def test_locations_disclosure_respects_comments_and_literals(self):
         arm = '"locations" => "read_locations",'
-        self.assertIn(arm, src)
-
+        wrap = lambda body: f"fn scope(s: &str) -> &str {{\n    match s {{\n        {body}\n        _ => \"read_orders\",\n    }}\n}}\n"
         cases = [
-            ("line_comment_delimiters", src.replace(arm, f"// /*\n                {arm}\n                // */", 1), True),
-            ("nested_block_comment", src.replace(arm, f"/* /* TODO accept read_markets_home */ {arm} */", 1), False),
-            ("string_literal_markers", src.replace(arm, f'let _ = "/*";\n                {arm}\n                let _ = "*/";', 1), True),
-            ("char_literal_quote", src.replace(arm, f"let _ = '\"';\n                {arm}", 1), True),
-            ("raw_string_fake_arm", src.replace(arm, 'let _ = r#"// "locations" => "read_locations","#;', 1), False),
-            ("raw_c_string_block_open", src.replace(arm, f'let _ = cr#"" /*"#;\n                {arm}', 1), True),
-            ("inline_block_comment_in_locations_arm", src.replace(arm, '"locations" =>/* legacy */ "read_locations",', 1), True),
-            ("raw_string_pattern_arm", src.replace(arm, 'r"locations" => "read_locations",', 1), True),
+            ("active_arm", wrap(arm), True),
+            ("line_comment_delimiters", wrap(f"// /*\n        {arm}\n        // */"), True),
+            ("nested_block_comment", wrap(f"/* /* TODO accept read_markets_home */ {arm} */"), False),
+            ("string_literal_markers", wrap(f'let _ = "/*";\n        {arm}\n        let _ = "*/";'), True),
+            ("char_literal_quote", wrap(f"let _ = '\"';\n        {arm}"), True),
+            ("raw_string_fake_arm", wrap('let _ = r#"// "locations" => "read_locations","#;'), False),
+            ("raw_c_string_block_open", wrap(f'let _ = cr#"" /*"#;\n        {arm}'), True),
+            ("inline_block_comment_in_locations_arm", wrap('"locations" =>/* legacy */ "read_locations",'), True),
+            ("raw_string_pattern_arm", wrap('r"locations" => "read_locations",'), True),
+            ("alternative_scopes_arm", wrap('"locations" => &["read_locations", "read_markets_home"],'), False),
         ]
-        for label, mutated, expected in cases:
+        for label, fixture, expected in cases:
             with self.subTest(case=label):
-                def fake_read(path, body=mutated):
-                    return body if path == probes else real(path)
-                with mock.patch.object(uc, "read_text", side_effect=fake_read):
-                    titles = [title for title, *_ in uc.base_discrepancies("shopify")]
-                    if expected:
-                        self.assertIn("Locations scope preflight", titles)
-                    else:
-                        self.assertNotIn("Locations scope preflight", titles)
+                titles = self._topics_for_probes(fixture)
+                if expected:
+                    self.assertIn("Locations scope preflight", titles)
+                else:
+                    self.assertNotIn("Locations scope preflight", titles)
 
-    def test_checkout_disclosure_survives_inline_block_comment_and_raw_c_string(self):
-        probes = uc.REPO / uc.PROBES
-        real = uc.read_text
-        src = real(probes)
-        needle = '=> "read_checkouts"'
-        self.assertIn(needle, src)
-        mutated = src.replace(needle, '=>/* legacy */ "read_checkouts"', 1)
-        mutated = 'let _ = cr#"" /*"#;\n' + mutated
-        def fake_read(path):
-            return mutated if path == probes else real(path)
-        with mock.patch.object(uc, "read_text", side_effect=fake_read):
-            titles = [title for title, *_ in uc.base_discrepancies("shopify")]
-            self.assertIn("Abandoned checkout scope preflight", titles)
-
-    def test_split_checkout_arms_drop_abandoned_checkouts_disclosure(self):
-        probes = uc.REPO / uc.PROBES
-        real = uc.read_text
-        src = real(probes)
-        combined = '"abandoned_checkouts" | "checkouts" => "read_checkouts",'
-        self.assertIn(combined, src)
-        split = '"abandoned_checkouts" => "read_orders",\n                "checkouts" => "read_checkouts",'
-        mutated = src.replace(combined, split, 1)
-        def fake_read(path):
-            return mutated if path == probes else real(path)
-        with mock.patch.object(uc, "read_text", side_effect=fake_read):
-            titles = [title for title, *_ in uc.base_discrepancies("shopify")]
-            self.assertNotIn("Abandoned checkout scope preflight", titles)
+    def test_checkout_disclosure_respects_comments_literals_and_split_arms(self):
+        wrap = lambda body: f"fn scope(s: &str) -> &str {{\n    match s {{\n        {body}\n        _ => \"read_orders\",\n    }}\n}}\n"
+        cases = [
+            (
+                "inline_block_comment_and_raw_c_string",
+                'let _ = cr#"" /*"#;\n' + wrap('"abandoned_checkouts" | "checkouts" =>/* legacy */ "read_checkouts",'),
+                True,
+            ),
+            (
+                "split_checkout_arms",
+                wrap('"abandoned_checkouts" => "read_orders",\n        "checkouts" => "read_checkouts",'),
+                False,
+            ),
+            (
+                "fixed_orders_scope",
+                wrap('"abandoned_checkouts" => "read_orders",'),
+                False,
+            ),
+        ]
+        for label, fixture, expected in cases:
+            with self.subTest(case=label):
+                titles = self._topics_for_probes(fixture)
+                if expected:
+                    self.assertIn("Abandoned checkout scope preflight", titles)
+                else:
+                    self.assertNotIn("Abandoned checkout scope preflight", titles)
 
 
 if __name__ == "__main__":
