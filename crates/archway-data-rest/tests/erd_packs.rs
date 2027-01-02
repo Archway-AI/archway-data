@@ -17,7 +17,7 @@ const PACKS: &[(&str, &str)] = &[
     (
         "shopify",
         "orders order_line_items order_shipping_lines order_discount_codes transactions fulfillments \
-         refunds order_line_refunds order_adjustments refund_shipping_lines customers products product_variants locations \
+         order_sales_agreements order_sales refunds order_line_refunds order_adjustments refund_shipping_lines customers products product_variants locations \
          inventory_items inventory_levels collections abandoned_checkouts",
     ),
     ("shopify_bulk", "orders order_line_items"),
@@ -227,7 +227,8 @@ async fn shopify_resumes_orders_and_preserves_net_sales_and_inventory_joins() {
                             | "order_line_refunds"
                             | "order_adjustments"
                             | "refund_shipping_lines"
-                            | "order_shipping_lines" => {
+                            | "order_shipping_lines"
+                            | "order_sales_agreements" => {
                                 assert!(!query.contains("updated_at:"))
                             }
                             _ => assert!(query.contains(&format!("updated_at:>={since}"))),

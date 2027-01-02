@@ -254,14 +254,45 @@ async fn shopify(Json(body): Json<Value>) -> Result<Json<Value>, StatusCode> {
     if vars.get("order_id").is_some() {
         let order = order()?;
         let id = order.id;
-        let row = match root {
-            "lineItems" => order.line(),
-            "shippingLines" => json!({"id":format!("gid://shopify/ShippingLine/{id}"),
+        let rows = match root {
+            "lineItems" => vec![order.line()],
+            "shippingLines" => vec![json!({"id":format!("gid://shopify/ShippingLine/{id}"),
                 "title":"Standard","code":"STD","source":"shopify","taxLines":zero_rate_tax(),
-                "originalPriceSet":money(500),"discountedPriceSet":money(500)}),
+                "originalPriceSet":money(500),"discountedPriceSet":money(500)})],
+            "agreements" => vec![json!({
+                "id": format!("gid://shopify/OrderAgreement/{id}"),
+                "happenedAt": timestamp(order.day),
+                "reason": "ORDER",
+                "sales": {
+                    "nodes": [
+                        {
+                            "id": format!("gid://shopify/Sale/{id}01"),
+                            "actionType": "ORDER",
+                            "lineType": "PRODUCT",
+                            "quantity": order.quantity,
+                            "totalAmount": money(order.subtotal),
+                            "totalDiscountAmountBeforeTaxes": money(order.discount),
+                            "totalDiscountAmountAfterTaxes": money(order.discount),
+                            "totalTaxAmount": money(0),
+                            "lineItem": {"id": format!("gid://shopify/LineItem/{id}")}
+                        },
+                        {
+                            "id": format!("gid://shopify/Sale/{id}02"),
+                            "actionType": "ORDER",
+                            "lineType": "SHIPPING",
+                            "quantity": 1,
+                            "totalAmount": money(500),
+                            "totalDiscountAmountBeforeTaxes": money(0),
+                            "totalDiscountAmountAfterTaxes": money(0),
+                            "totalTaxAmount": money(0)
+                        }
+                    ],
+                    "pageInfo": {"hasNextPage": false}
+                }
+            })],
             _ => return Err(StatusCode::NOT_FOUND),
         };
-        return Ok(Json(json!({"data":{"order":connection(vec![row])}})));
+        return Ok(Json(json!({"data":{"order":connection(rows)}})));
     }
     if vars.get("refund_id").is_some() {
         let id = parent("refund_id", "Refund")?;

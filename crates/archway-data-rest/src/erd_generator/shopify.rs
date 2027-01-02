@@ -48,6 +48,8 @@ fn pack(provider: &str, auth: AuthSpec, streams: Vec<StreamBlueprint>) -> ErdBlu
         records_path: "access_scopes".into(),
         ..Default::default()
     });
+    // Shopify 2026-10 gates abandonedCheckouts on read_orders (plus the
+    // manage_abandoned_checkouts admin permission). There is no read_checkouts scope.
     let mut scopes = vec!["read_orders", "read_all_orders"];
     if provider == "shopify" {
         scopes.extend([
@@ -55,7 +57,6 @@ fn pack(provider: &str, auth: AuthSpec, streams: Vec<StreamBlueprint>) -> ErdBlu
             "read_products",
             "read_inventory",
             "read_locations",
-            "read_checkouts",
         ]);
     }
     blueprint.probe_fixture = Some(json!({"access_scopes":scopes.into_iter()
@@ -75,6 +76,7 @@ pub(super) fn shopify() -> ErdBlueprint {
             orders(),
             order_line_items(),
             order_shipping_lines(),
+            order_sales_agreements(),
             refunds(),
             order_line_refunds(),
             order_adjustments(),
@@ -642,6 +644,99 @@ fn order_shipping_lines() -> StreamBlueprint {
         shipping_line(),
         shipping_fixture(),
     ))
+}
+
+// Nested sales cannot paginate, so one agreement per page leaves the 900-point budget
+// to the sales list. A truncated list sets sales_has_next_page, and reports fail closed.
+const IMMUTABLE_AGREEMENTS: &str = "Shopify never edits or deletes sales agreements or their sales. Later changes add new agreements.";
+const SALES_PER_AGREEMENT: u32 = 89;
+const SALE_FIELDS: &str = "id actionType lineType quantity
+    totalAmount { shopMoney { amount currencyCode } }
+    totalDiscountAmountBeforeTaxes { shopMoney { amount } }
+    totalDiscountAmountAfterTaxes { shopMoney { amount } }
+    totalTaxAmount { shopMoney { amount } }
+    ... on ProductSale { lineItem { id } }";
+
+/// Shopify's immutable financial record. Each agreement keeps its original `happenedAt`,
+/// so later order edits or tag changes never move a settled period. Shopify never edits
+/// or deletes an agreement or its sales, so a merge on the agreement GID is complete.
+/// (replace_by_parent cannot cascade into the nested `order_sales` child table.)
+fn order_sales_agreements() -> StreamBlueprint {
+    let fields = format!(
+        "id happenedAt reason
+         sales(first: {SALES_PER_AGREEMENT}) {{ nodes {{ {SALE_FIELDS} }} pageInfo {{ hasNextPage }} }}"
+    );
+    let sale = json!({
+        "id":"gid://shopify/Sale/801","actionType":"ORDER","lineType":"PRODUCT","quantity":5,
+        "totalAmount":{"shopMoney":{"amount":"105.25","currencyCode":"USD"}},
+        "totalDiscountAmountBeforeTaxes":money("10.125"),
+        "totalDiscountAmountAfterTaxes":money("10.125"),
+        "totalTaxAmount":money("5.00"),
+        "lineItem":{"id":"gid://shopify/LineItem/102"}
+    });
+    child_connection(
+        "order_sales_agreements",
+        Parent::Order,
+        "agreements",
+        1,
+        &fields,
+        typed(
+            "order_sales_agreement",
+            "One immutable sales agreement (order, edit, refund or return) per order",
+            &["id"],
+            &[
+                ("id", "id", Varchar),
+                ("happenedAt", "happened_at", Timestamptz),
+                ("reason", "reason", Varchar),
+                ("sales.pageInfo.hasNextPage", "sales_has_next_page", Boolean),
+            ],
+        )
+        .types(&[("order_id", Bigint)])
+        .deletes(IMMUTABLE_AGREEMENTS),
+        json!({"id":"gid://shopify/OrderAgreement/800","happenedAt":CREATED,"reason":"ORDER",
+               "sales":{"nodes":[sale],"pageInfo":{"hasNextPage":false}}}),
+    )
+    .child(
+        "sales.nodes",
+        "agreement_id",
+        typed(
+            "order_sale",
+            "One itemized sale record per sales agreement",
+            &["id"],
+            &[
+                ("id", "id", Varchar),
+                ("actionType", "action_type", Varchar),
+                ("lineType", "line_type", Varchar),
+                ("quantity", "quantity", Bigint),
+                ("lineItem.id", "line_item_id", Varchar),
+                (
+                    "totalAmount.shopMoney.currencyCode",
+                    "currency_code",
+                    Varchar,
+                ),
+                ("totalAmount.shopMoney.amount", "total_amount", Decimal),
+                (
+                    "totalDiscountAmountBeforeTaxes.shopMoney.amount",
+                    "total_discount_before_taxes",
+                    Decimal,
+                ),
+                (
+                    "totalDiscountAmountAfterTaxes.shopMoney.amount",
+                    "total_discount_after_taxes",
+                    Decimal,
+                ),
+                (
+                    "totalTaxAmount.shopMoney.amount",
+                    "total_tax_amount",
+                    Decimal,
+                ),
+            ],
+        )
+        .types(&[("agreement_id", Varchar)])
+        .table("order_sales")
+        .fk("line_item_id", "order_line_items.id")
+        .deletes(IMMUTABLE_AGREEMENTS),
+    )
 }
 
 fn refunds() -> StreamBlueprint {

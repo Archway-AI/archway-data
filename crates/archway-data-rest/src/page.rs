@@ -478,6 +478,33 @@ impl Page {
     }
 }
 
+/// Classify a GraphQL `errors` value by its `extensions.code` values against a static
+/// allowlist. Returns a fixed label, never a message, so no raw response text or customer
+/// data reaches the error. Only errors that all carry one allowlisted code get its label.
+fn graphql_error_class(errors: &Value) -> &'static str {
+    let codes: Option<Vec<&str>> = errors.as_array().and_then(|errors| {
+        errors
+            .iter()
+            .map(|error| error.pointer("/extensions/code").and_then(Value::as_str))
+            .collect()
+    });
+    let all = |allowed: &[&str]| {
+        codes.as_ref().is_some_and(|codes| {
+            !codes.is_empty()
+                && codes
+                    .iter()
+                    .all(|code| allowed.iter().any(|name| code.eq_ignore_ascii_case(name)))
+        })
+    };
+    if all(&["ACCESS_DENIED"]) {
+        "GraphQL ACCESS_DENIED"
+    } else if all(&["THROTTLED", "RATELIMITED", "RATE_LIMITED"]) {
+        "GraphQL THROTTLED"
+    } else {
+        "API returned errors"
+    }
+}
+
 pub(crate) struct Reply {
     headers: HeaderMap,
     json: Value,
@@ -488,11 +515,13 @@ pub(crate) struct Reply {
 
 impl Reply {
     pub fn extract(headers: HeaderMap, mut json: Value, path: &str, v2: bool) -> Result<Self> {
-        if crate::http::has_errors(&json)
-            || json
-                .get("code")
-                .and_then(Value::as_i64)
-                .is_some_and(|n| n != 0 && path == "data.list")
+        if crate::http::has_errors(&json) {
+            return Err(Response(graphql_error_class(&json["errors"])));
+        }
+        if json
+            .get("code")
+            .and_then(Value::as_i64)
+            .is_some_and(|n| n != 0 && path == "data.list")
         {
             return Err(Response("API returned errors"));
         }

@@ -10981,6 +10981,222 @@
           "refresh": "Replace the rows of every refreshed parent"
         },
         {
+          "table": "order_sales_agreements",
+          "compat_view": "order_sales_agreement",
+          "derived_from": null,
+          "grain": "One immutable sales agreement (order, edit, refund or return) per order",
+          "primary_key": [
+            "id"
+          ],
+          "foreign_keys": {
+            "order_id": "orders.id"
+          },
+          "columns": [
+            {
+              "name": "happened_at",
+              "type": "timestamp with time zone",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "reason",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "sales_has_next_page",
+              "type": "boolean",
+              "declared": true
+            },
+            {
+              "name": "order_id",
+              "type": "bigint",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "happened_at",
+              "type": "timestamp with time zone",
+              "source": "happened_at"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "order_id",
+              "type": "bigint",
+              "source": "order_id"
+            },
+            {
+              "name": "reason",
+              "type": "varchar",
+              "source": "reason"
+            },
+            {
+              "name": "sales_has_next_page",
+              "type": "boolean",
+              "source": "sales_has_next_page"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Shopify never edits or deletes sales agreements or their sales. Later changes add new agreements.",
+          "refresh": "Full read for every orders row"
+        },
+        {
+          "table": "order_sales",
+          "compat_view": "order_sale",
+          "derived_from": null,
+          "grain": "One itemized sale record per sales agreement",
+          "primary_key": [
+            "id"
+          ],
+          "foreign_keys": {
+            "agreement_id": "order_sales_agreements.id",
+            "line_item_id": "order_line_items.id"
+          },
+          "columns": [
+            {
+              "name": "action_type",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "line_item_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "line_type",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "quantity",
+              "type": "bigint",
+              "declared": true
+            },
+            {
+              "name": "total_amount",
+              "type": "decimal(18,4)",
+              "declared": true
+            },
+            {
+              "name": "currency_code",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "total_discount_after_taxes",
+              "type": "decimal(18,4)",
+              "declared": true
+            },
+            {
+              "name": "total_discount_before_taxes",
+              "type": "decimal(18,4)",
+              "declared": true
+            },
+            {
+              "name": "total_tax_amount",
+              "type": "decimal(18,4)",
+              "declared": true
+            },
+            {
+              "name": "agreement_id",
+              "type": "varchar",
+              "declared": true
+            },
+            {
+              "name": "_archway_array_index",
+              "type": "bigint",
+              "declared": true
+            }
+          ],
+          "view_columns": [
+            {
+              "name": "_fivetran_synced",
+              "type": "varchar",
+              "source": "_archway_extracted_at"
+            },
+            {
+              "name": "action_type",
+              "type": "varchar",
+              "source": "action_type"
+            },
+            {
+              "name": "agreement_id",
+              "type": "varchar",
+              "source": "agreement_id"
+            },
+            {
+              "name": "currency_code",
+              "type": "varchar",
+              "source": "currency_code"
+            },
+            {
+              "name": "id",
+              "type": "varchar",
+              "source": "id"
+            },
+            {
+              "name": "line_item_id",
+              "type": "varchar",
+              "source": "line_item_id"
+            },
+            {
+              "name": "line_type",
+              "type": "varchar",
+              "source": "line_type"
+            },
+            {
+              "name": "quantity",
+              "type": "bigint",
+              "source": "quantity"
+            },
+            {
+              "name": "total_amount",
+              "type": "decimal(18,4)",
+              "source": "total_amount"
+            },
+            {
+              "name": "total_discount_after_taxes",
+              "type": "decimal(18,4)",
+              "source": "total_discount_after_taxes"
+            },
+            {
+              "name": "total_discount_before_taxes",
+              "type": "decimal(18,4)",
+              "source": "total_discount_before_taxes"
+            },
+            {
+              "name": "total_tax_amount",
+              "type": "decimal(18,4)",
+              "source": "total_tax_amount"
+            }
+          ],
+          "write_disposition": "merge",
+          "history_mode": "current_state_only",
+          "delete_semantics": "Shopify never edits or deletes sales agreements or their sales. Later changes add new agreements.",
+          "refresh": "Replace the positions of each returned order_sales_agreements row"
+        },
+        {
           "table": "refunds",
           "compat_view": "refund",
           "derived_from": null,

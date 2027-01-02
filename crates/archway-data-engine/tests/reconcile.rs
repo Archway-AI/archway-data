@@ -103,6 +103,7 @@ fn worst_severity_and_receipt_privacy() {
         duckdb_sql: format!("SELECT {local}"),
         reference_sql: Some(format!("SELECT {reference}")),
         tolerance: None,
+        fallback_if_table_missing: None,
     };
     use ReconcileCheckKind::{RowCountParity, SqlEquality};
     m.reconcile.checks = vec![
@@ -275,6 +276,7 @@ fn unconfirmed_empty_counts_never_pass_or_mask_failures() {
         duckdb_sql: "SELECT count(*) FROM totals WHERE false".into(),
         reference_sql: Some("SELECT 0.00".into()),
         tolerance: None,
+        fallback_if_table_missing: None,
     };
     let env = ReferenceEnv::new();
     m.reconcile.checks.push(count);
