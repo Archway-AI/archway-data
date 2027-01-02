@@ -36,7 +36,7 @@ fn stderr_tail(mut file: fs::File) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&tail).into_owned())
 }
 
-fn bytes(dir: &Path) -> std::io::Result<u64> {
+pub(super) fn bytes(dir: &Path) -> std::io::Result<u64> {
     let mut total = 0;
     let entries = match fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -58,8 +58,9 @@ fn bytes(dir: &Path) -> std::io::Result<u64> {
 }
 
 pub(super) struct Cli {
-    binary: PathBuf,
+    pub(super) binary: PathBuf,
     pub(super) peak_rss: u64,
+    pub(super) cycle_rss: u64,
     pub(super) peak_disk: u64,
 }
 
@@ -80,6 +81,7 @@ impl Cli {
         Ok(Self {
             binary,
             peak_rss: 0,
+            cycle_rss: 0,
             peak_disk: 0,
         })
     }
@@ -115,13 +117,13 @@ impl Cli {
         let status = loop {
             #[cfg(target_os = "linux")]
             if let Some(rss) = crate::shopify_100k::linux_vmhwm(child.0.id()) {
-                self.peak_rss = self.peak_rss.max(rss);
+                self.cycle_rss = self.cycle_rss.max(rss);
             }
             // Avoid spawning ps on every pagination barrier poll.
             #[cfg(target_os = "macos")]
             if Instant::now() >= next_sample {
                 if let Some(rss) = crate::shopify_100k::ps_rss(child.0.id()) {
-                    self.peak_rss = self.peak_rss.max(rss);
+                    self.cycle_rss = self.cycle_rss.max(rss);
                 }
                 next_sample = Instant::now() + Duration::from_millis(25);
             }
@@ -152,6 +154,7 @@ impl Cli {
             }
             std::thread::sleep(Duration::from_millis(3));
         };
+        self.peak_rss = self.peak_rss.max(self.cycle_rss);
         let stderr = stderr_tail(stderr).map_err(err)?;
         #[cfg(unix)]
         if gate.is_some() {

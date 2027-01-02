@@ -1,7 +1,8 @@
+use archway_data_core::pyfmt::sha256_hex;
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 const BENCH: &str = env!("CARGO_BIN_EXE_archway-data-bench");
 static SOAK_LOCK: Mutex<()> = Mutex::new(());
@@ -15,6 +16,11 @@ fn invalid_options_fail_before_starting_a_child() {
     let _guard = soak_lock();
     for args in [
         &["--cycles", "4"][..],
+        &["--extended"],
+        &["--shopify-e2e", "--extended"],
+        &["--soak", "--extended", "--quick"],
+        &["--soak", "--extended", "--cycles", "4"],
+        &["--soak", "--extended", "--orders-per-cycle", "20"],
         &["--orders-per-cycle", "10"],
         &["--binary", "missing"],
         &["--soak", "--binary"],
@@ -55,7 +61,7 @@ fn quick(args: &[&str], explicit: bool) -> Option<String> {
     if !cli.is_file() {
         if std::env::var("ARCHWAY_BENCH_ALLOW_SKIP_MISSING_CLI").as_deref() == Ok("1") {
             eprintln!(
-                "Skipping soak by explicit opt-in. Missing {}",
+                "Skipping benchmark by explicit opt-in. Missing {}",
                 cli.display()
             );
             return None;
@@ -66,7 +72,7 @@ fn quick(args: &[&str], explicit: bool) -> Option<String> {
         );
     }
     let mut command = Command::new(BENCH);
-    command.args(["--soak", "--quick"]).args(args);
+    command.arg("--quick").args(args);
     if explicit {
         command.arg("--binary").arg(cli);
     }
@@ -80,15 +86,69 @@ fn quick(args: &[&str], explicit: bool) -> Option<String> {
     Some(String::from_utf8(out.stdout).unwrap())
 }
 
+fn assert_provenance(report: &Value, workload: &str) {
+    static HASHES: LazyLock<[String; 2]> = LazyLock::new(|| {
+        let bench = Path::new(BENCH);
+        [bench.to_owned(), bench.with_file_name("archway-data")]
+            .map(|path| sha256_hex(&std::fs::read(path).unwrap()))
+    });
+    let provenance = &report["provenance"];
+    assert_eq!(provenance["workload_id"], workload);
+    assert_eq!(provenance["bench_binary_sha256"], HASHES[0]);
+    assert_eq!(provenance["cli_binary_sha256"], HASHES[1]);
+    let commit = provenance["git_commit"].as_str().unwrap();
+    assert_eq!(commit, env!("ARCHWAY_BENCH_GIT_COMMIT"));
+    assert!(
+        commit == "unknown"
+            || (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()))
+    );
+    let dirty = &provenance["git_dirty"];
+    assert!(dirty.is_boolean() || dirty == "unknown");
+    let recorded = provenance["recorded_at_utc"].as_str().unwrap();
+    assert!(recorded.ends_with('Z') || recorded.ends_with("+00:00"));
+    assert!(archway_data_ledger::parse_iso_utc(recorded).is_some());
+}
+
+#[test]
+fn quick_shopify_e2e_identifies_both_executables() {
+    let _guard = soak_lock();
+    let Some(output) = quick(&["--shopify-e2e", "--json"], false) else {
+        return;
+    };
+    let report: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(report["schema"], "archway.bench-shopify-e2e/1");
+    assert_provenance(&report, "shopify-e2e-1000");
+}
+
 #[test]
 fn quick_json_proves_real_recovery_and_exact_parity() {
     let _guard = soak_lock();
-    let Some(output) = quick(&["--json"], false) else {
+    let Some(output) = quick(&["--soak", "--json"], false) else {
         return;
     };
     let report: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(report["bench_build_profile"], report["build_profile"]);
     assert_eq!(report["schema"], "archway.soak-bench/1");
+    assert_provenance(&report, "shopify-soak-quick-4c");
+    assert_eq!(report["disk_pressure_drill_passed"], true);
+    let budgets = &report["resource_budgets"];
+    assert_eq!(budgets["disk_pressure_drill_passed"], true);
+    assert_eq!(budgets["all_budgets_passed"], true);
+    let metrics = report["cycle_metrics"].as_array().unwrap();
+    assert_eq!(metrics.len(), 4);
+    for (cycle, sample) in (1..).zip(metrics) {
+        assert_eq!(sample["cycle"], cycle);
+        assert_eq!(sample["orders"], 60 * cycle);
+        for key in [
+            "wall_ms",
+            "child_rss_mib",
+            "db_bytes",
+            "ledger_bytes",
+            "work_dir_bytes",
+        ] {
+            assert!(sample[key].as_f64().unwrap() > 0., "{key} at cycle {cycle}");
+        }
+    }
     assert_eq!(
         report["build_profile"],
         if cfg!(debug_assertions) {
@@ -184,7 +244,7 @@ fn quick_json_proves_real_recovery_and_exact_parity() {
 #[test]
 fn quick_markdown_labels_the_profile_and_rollback_method() {
     let _guard = soak_lock();
-    let Some(md) = quick(&["--markdown"], true) else {
+    let Some(md) = quick(&["--soak", "--markdown"], true) else {
         return;
     };
     let ratio = md
@@ -197,6 +257,9 @@ fn quick_markdown_labels_the_profile_and_rollback_method() {
     assert!((1.0..=5.0).contains(&ratio));
     for row in [
         "## Shopify operational soak",
+        "| Git commit | ",
+        "| CLI SHA-256 | ",
+        "| Workload ID | shopify-soak-quick-4c |",
         "| Cycles | 4 |",
         "| Final orders / rows | 240 / 807 |",
         "| SIGKILL recovered / injected | 2 / 2 |",
@@ -218,7 +281,14 @@ fn quick_markdown_labels_the_profile_and_rollback_method() {
 fn custom_smallest_cycle_schedule_still_interrupts_two_different_cycles() {
     let _guard = soak_lock();
     let Some(output) = quick(
-        &["--cycles", "3", "--orders-per-cycle", "2", "--json"],
+        &[
+            "--soak",
+            "--cycles",
+            "3",
+            "--orders-per-cycle",
+            "2",
+            "--json",
+        ],
         true,
     ) else {
         return;

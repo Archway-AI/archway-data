@@ -245,80 +245,78 @@ impl Server {
                 .set_write_timeout(Some(Duration::from_secs(10)))
                 .map_err(err)?;
             socket.set_nodelay(true).map_err(err)?;
-            while socket.peek(&mut [0]).map_err(err)? != 0 {
-                let body = request(&socket)?;
-                traffic.requests += 1;
-                let query = if orders { ORDERS } else { CUSTOMERS };
-                let after = (offset > 0).then(|| offset.to_string());
-                if body
-                    != json!({"query":query,"variables":{"first":self.page,"after":after,"filter":filter}})
-                {
-                    return Err(format!(
-                        "unexpected GraphQL request at offset {offset}, expected watermark {since}"
-                    ));
-                }
-                if orders && offset == self.page {
-                    match attempt {
-                        Attempt::Kill => {
-                            blocked.send(()).map_err(err)?;
-                            stop.recv_timeout(Duration::from_secs(30)).map_err(err)?;
-                            return Ok(traffic);
-                        }
-                        Attempt::Fail => {
-                            traffic.failures += 1;
-                            reply(&mut socket, "500 Internal Server Error", b"")?;
-                            continue;
-                        }
-                        Attempt::Initial if traffic.throttles == 0 => {
-                            traffic.throttles += 1;
-                            reply(&mut socket, "429 Too Many Requests\r\nRetry-After: 0", b"")?;
-                            continue;
-                        }
-                        Attempt::Initial => {
-                            let mut store = self.store.write().map_err(err)?;
-                            store.orders[0].edit(timestamp(1) + 1);
-                            store.mutations += 1;
-                        }
-                        Attempt::EditUnserved => {
-                            // Refresh the first unserved node in this snapshot. The edit
-                            // lands in the same second, preserving the cycle watermark.
-                            let mut store = self.store.write().map_err(err)?;
-                            let id = nodes[offset]["id"].as_u64().ok_or("missing order id")?;
-                            let order = &mut store.orders[id as usize - 1];
-                            order.edit(order.updated);
-                            nodes[offset] = order.node();
-                            store.mutations += 1;
-                        }
-                        Attempt::Normal => {}
-                    }
-                }
-                let end = (offset + self.page).min(nodes.len());
-                let more = end < nodes.len();
-                let name = if orders { "orders" } else { "customers" };
-                let data = json!({"data":{(name):{"nodes":&nodes[offset..end],
-                    "pageInfo":{"hasNextPage":more,"endCursor":end.to_string()}}}});
-                reply(
-                    &mut socket,
-                    "200 OK",
-                    &serde_json::to_vec(&data).map_err(err)?,
-                )?;
-                traffic.rows += end - offset;
-                offset = end;
-                if !more {
-                    if orders {
+            let body = request(&socket)?;
+            traffic.requests += 1;
+            let query = if orders { ORDERS } else { CUSTOMERS };
+            let after = (offset > 0).then(|| offset.to_string());
+            if body
+                != json!({"query":query,"variables":{"first":self.page,"after":after,"filter":filter}})
+            {
+                return Err(format!(
+                    "unexpected GraphQL request at offset {offset}, expected watermark {since}"
+                ));
+            }
+            if orders && offset == self.page {
+                match attempt {
+                    Attempt::Kill => {
+                        blocked.send(()).map_err(err)?;
+                        stop.recv_timeout(Duration::from_secs(30)).map_err(err)?;
                         return Ok(traffic);
                     }
-                    orders = true;
-                    offset = 0;
-                    nodes = self.store.read().map_err(err)?.nodes(true, since);
+                    Attempt::Fail => {
+                        traffic.failures += 1;
+                        reply(&mut socket, "500 Internal Server Error", b"")?;
+                        continue;
+                    }
+                    Attempt::Initial | Attempt::Throttle if traffic.throttles == 0 => {
+                        traffic.throttles += 1;
+                        reply(&mut socket, "429 Too Many Requests\r\nRetry-After: 0", b"")?;
+                        continue;
+                    }
+                    Attempt::Initial => {
+                        let mut store = self.store.write().map_err(err)?;
+                        store.orders[0].edit(timestamp(1) + 1);
+                        store.mutations += 1;
+                    }
+                    Attempt::EditUnserved => {
+                        // Refresh the first unserved node in this snapshot. The edit
+                        // lands in the same second, preserving the cycle watermark.
+                        let mut store = self.store.write().map_err(err)?;
+                        let id = nodes[offset]["id"].as_u64().ok_or("missing order id")?;
+                        let order = &mut store.orders[id as usize - 1];
+                        order.edit(order.updated);
+                        nodes[offset] = order.node();
+                        store.mutations += 1;
+                    }
+                    Attempt::Normal | Attempt::Throttle => {}
                 }
+            }
+            let end = (offset + self.page).min(nodes.len());
+            let more = end < nodes.len();
+            let name = if orders { "orders" } else { "customers" };
+            let data = json!({"data":{(name):{"nodes":&nodes[offset..end],
+                    "pageInfo":{"hasNextPage":more,"endCursor":end.to_string()}}}});
+            reply(
+                &mut socket,
+                "200 OK",
+                &serde_json::to_vec(&data).map_err(err)?,
+            )?;
+            traffic.rows += end - offset;
+            offset = end;
+            if !more {
+                if orders {
+                    return Ok(traffic);
+                }
+                orders = true;
+                offset = 0;
+                nodes = self.store.read().map_err(err)?.nodes(true, since);
             }
         }
     }
 }
 
 fn reply(socket: &mut impl Write, status: &str, data: &[u8]) -> Result<(), String> {
-    write!(socket,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",data.len()).map_err(err)?;
+    write!(socket,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",data.len()).map_err(err)?;
     socket.write_all(data).map_err(err)
 }
 

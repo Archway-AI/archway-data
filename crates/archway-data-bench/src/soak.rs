@@ -1,14 +1,18 @@
 //! Deterministic, forced scheduler ticks against one evolving loopback source.
+mod disk;
 mod mock;
 mod parity;
 mod process;
+mod resources;
 
 use crate::fixtures::{err, scratch};
+use crate::provenance::Provenance;
 use crate::stats::{ms_since, round3};
 use archway_data_core::pyfmt::sha256_hex;
 use archway_data_ledger::{RawGeneration, SyncLedger};
 use mock::{MockStore, Server, Traffic, timestamp};
 use process::Cli;
+use resources::{CycleMetrics, ResourceBudgets};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -22,9 +26,54 @@ const DB: &str = "work/duckdb/shopify.duckdb";
 const MAX_AMPLIFICATION: f64 = 5.0;
 type Totals = BTreeMap<String, (i64, i64)>;
 
+pub(super) struct Profile {
+    pub cycles: usize,
+    pub batch: usize,
+    workload_id: String,
+    kills: Vec<usize>,
+    failures: &'static [usize],
+    throttles: &'static [usize],
+}
+
+impl Profile {
+    pub(super) fn new(
+        quick: bool,
+        extended: bool,
+        cycles: Option<usize>,
+        batch: Option<usize>,
+    ) -> Self {
+        if extended {
+            return Self {
+                cycles: 24,
+                batch: 500,
+                workload_id: "shopify-soak-extended-24c".into(),
+                kills: vec![4, 10, 16, 22],
+                failures: &[3, 9, 15, 21],
+                throttles: &[1, 7, 13, 19],
+            };
+        }
+        let cycles = cycles.unwrap_or(if quick { 4 } else { 6 });
+        let batch = batch.unwrap_or(if quick { 60 } else { 500 });
+        let workload_id = match (cycles, batch) {
+            (4, 60) => "shopify-soak-quick-4c".into(),
+            (6, 500) => "shopify-soak-standard-6c".into(),
+            _ => format!("shopify-soak-custom-{cycles}c-{batch}"),
+        };
+        Self {
+            cycles,
+            batch,
+            workload_id,
+            kills: vec![2, cycles.min(4)],
+            failures: &[3],
+            throttles: &[1],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Attempt {
     Initial,
+    Throttle,
     EditUnserved,
     Kill,
     Fail,
@@ -139,23 +188,25 @@ impl Cli {
 // This CLI records only the current raw generation. Keep the previous verified
 // bytes and ledger row together, without rewinding the sync history.
 struct Checkpoint {
-    file: tempfile::NamedTempFile,
+    bytes: Vec<u8>,
     generation: RawGeneration,
 }
 
 impl Checkpoint {
     fn save(root: &Path, generation: RawGeneration) -> Result<Self, String> {
-        let file = tempfile::NamedTempFile::new_in(root.join("work")).map_err(err)?;
-        fs::copy(root.join(DB), file.path()).map_err(err)?;
-        file.as_file().sync_all().map_err(err)?;
-        Ok(Self { file, generation })
+        Ok(Self {
+            bytes: fs::read(root.join(DB)).map_err(err)?,
+            generation,
+        })
     }
 
-    fn restore(self, root: &Path) -> Result<(), String> {
-        if production_sha(self.file.path())? != self.generation.generation_sha256 {
+    fn restore(self, root: &Path, cli: &mut Cli) -> Result<(), String> {
+        if sha256_hex(&self.bytes) != self.generation.generation_sha256 {
             return Err("corrupt rollback snapshot".into());
         }
-        self.file.persist(root.join(DB)).map_err(err)?;
+        let work_bytes = process::bytes(&root.join("work")).map_err(err)?;
+        cli.peak_disk = cli.peak_disk.max(work_bytes + self.bytes.len() as u64);
+        archway_data_core::fs_safe::atomic_write_0600(&root.join(DB), &self.bytes).map_err(err)?;
         SyncLedger::open(root.join("state"))
             .map_err(err)?
             .record_raw_generation(&self.generation)
@@ -170,6 +221,12 @@ pub(super) struct Report {
     build_profile: &'static str,
     bench_build_profile: &'static str,
     binary_version: String,
+    provenance: Provenance,
+    cycle_metrics: Vec<CycleMetrics>,
+    resource_budgets: ResourceBudgets,
+    /// Read-only staging and blocked-directory write failures, not literal ENOSPC.
+    disk_pressure_drill_passed: bool,
+    http_500_cycles: &'static [usize],
     cycles_completed: usize,
     orders_final: usize,
     total_rows_final: usize,
@@ -202,6 +259,10 @@ pub(super) struct Report {
 }
 
 impl Report {
+    pub(super) fn budget_failure(&self) -> Option<&str> {
+        self.resource_budgets.failure.as_deref()
+    }
+
     pub(super) fn failures(&self) -> Vec<String> {
         self.table_parity
             .iter()
@@ -214,6 +275,7 @@ impl Report {
         use std::fmt::Write;
         let mut out =
             String::from("## Shopify operational soak\n\n| Metric | Result |\n| --- | --- |\n");
+        self.provenance.markdown(&mut out);
         let mut row = |label: &str, value: &dyn std::fmt::Display| {
             let _ = writeln!(out, "| {label} | {value} |");
         };
@@ -226,6 +288,10 @@ impl Report {
         );
         row("Upstream mutations", &self.mutations_applied);
         row("HTTP 429 recovered", &self.http_429_recovered);
+        row(
+            "HTTP 500 cycles",
+            &format_args!("{:?}", self.http_500_cycles),
+        );
         row("HTTP 500 responses", &self.http_500_responses);
         row(
             "SIGKILL recovered / injected",
@@ -282,7 +348,51 @@ impl Report {
             "Storage amplification",
             &format_args!("{:.3}x", self.storage_amplification_ratio),
         );
+        row(
+            "Disk pressure drill passed",
+            &self.disk_pressure_drill_passed,
+        );
+        let b = &self.resource_budgets;
+        row("Peak RSS limit (MiB)", &b.max_rss_mib_budget);
+        row(
+            "Late / early mean RSS and limit",
+            &format_args!(
+                "{:.3}x / {}x",
+                b.rss_growth_ratio, b.rss_growth_ratio_budget
+            ),
+        );
+        row(
+            "Storage amplification limit",
+            &format_args!("{}x", b.storage_amplification_budget),
+        );
+        row(
+            "Largest ledger increase / limit (bytes per cycle)",
+            &format_args!(
+                "{} / {}",
+                b.max_ledger_growth_bytes, b.ledger_bytes_per_cycle_budget
+            ),
+        );
+        row("Ledger size limit (bytes)", &b.max_ledger_bytes_budget);
+        row(
+            "Longest recovery / limit (ms)",
+            &format_args!("{} / {}", b.max_recovery_ms, b.max_recovery_ms_budget),
+        );
+        row("All budgets passed", &b.all_budgets_passed);
         row("Exact dataset equality", &self.exact_dataset_equality);
+        out.push_str("\n| Cycle | Orders | Wall (ms) | Child RSS (MiB) | DB bytes | Ledger bytes | Work bytes |\n| ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+        for m in &self.cycle_metrics {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | {} | {} |",
+                m.cycle,
+                m.orders,
+                m.wall_ms,
+                m.child_rss_mib,
+                m.db_bytes,
+                m.ledger_bytes,
+                m.work_dir_bytes
+            );
+        }
         out.push_str("\n| Table | Soaked rows | Reference rows | Unique keys | Equal SHA-256 | Money matches store |\n| --- | ---: | ---: | --- | --- | --- |\n");
         for t in &self.table_parity {
             let _ = writeln!(
@@ -297,7 +407,7 @@ impl Report {
                     .map_or_else(|| "n/a".to_string(), |ok| ok.to_string())
             );
         }
-        out.push_str("\nForced incremental syncs use synthetic loopback data. Wall time includes fault injection, restore, the clean sync and verification. Disk samples cover the soak work directory, including staged files and any rollback snapshot.\n");
+        out.push_str("\nForced incremental syncs use synthetic loopback data. Wall time includes fault injection, restore, the clean sync and verification. Disk usage covers the soak work directory and the atomic restore. The fallback rollback snapshot uses benchmark memory outside child RSS. A staging write failure preserves the verified generation. A blocked directory at preflight preserves both DuckDB and SQLite bytes.\n");
         out
     }
 }
@@ -306,12 +416,15 @@ pub(super) fn page_size(orders: usize) -> usize {
     100.min(orders.div_ceil(2))
 }
 
-pub(super) fn run(cycles: usize, n: usize, binary: Option<PathBuf>) -> Result<Report, String> {
+pub(super) fn run(profile: Profile, binary: Option<PathBuf>) -> Result<Report, String> {
+    let cycles = profile.cycles;
+    let n = profile.batch;
+    let mut cli = Cli::new(binary)?;
+    let provenance = Provenance::record(&cli.binary, profile.workload_id)?;
     let start = Instant::now();
     let dir = scratch()?;
     let root = &dir.root;
     let db = root.join(DB);
-    let mut cli = Cli::new(binary)?;
     let binary_version = cli.successful(root, &["--version"])?.trim().to_owned();
     let native_rollback = cli
         .successful(root, &["--help"])?
@@ -328,25 +441,38 @@ pub(super) fn run(cycles: usize, n: usize, binary: Option<PathBuf>) -> Result<Re
     let mut requests = 0;
     let mut throttles = 0;
     let mut http_500_responses = 0;
-    let mut stage_preserved = false;
+    let mut preserved_failure_cycles = Vec::new();
+    let mut read_only_stage_passed = false;
+    let mut cycle_metrics = Vec::with_capacity(cycles);
+    let mut max_recovery_ms: f64 = 0.;
     let mut sigkill_cycles = Vec::new();
     let mut recovery_ms = Vec::new();
     let mut generations: Vec<RawGeneration> = Vec::new();
     let mut checkpoint = None;
     let mut since = 0;
     for cycle in 1..=cycles {
+        let cycle_start = Instant::now();
+        cli.cycle_rss = 0;
         server.store.write().map_err(err)?.advance(cycle, n);
-        if cycle == 3 {
+        let disk_failure = cycle == 2;
+        if disk_failure {
+            // Native sync copies production to the resume stage before making
+            // any HTTP request, so this failure queues nothing on the listener.
+            cli.verify_stage_failure_preserves_generation(root)?;
+            read_only_stage_passed = true;
+        }
+        let failed_stage = profile.failures.contains(&cycle);
+        if failed_stage {
             let before = cli.generation(root)?;
             let failed = cli.sync(root, &server, Attempt::Fail, since)?;
             requests += failed.requests;
-            http_500_responses = failed.failures;
-            stage_preserved = cli.generation(root)? == before;
-            if !stage_preserved {
+            http_500_responses += failed.failures;
+            if cli.generation(root)? != before {
                 return Err("failed stage changed production generation".into());
             }
+            preserved_failure_cycles.push(cycle);
         }
-        let kill = cycle == 2 || cycle == cycles.min(4);
+        let kill = profile.kills.contains(&cycle);
         if kill {
             requests += cli.sync(root, &server, Attempt::Kill, since)?.requests;
             let active = ledger_generation(root)?;
@@ -360,6 +486,7 @@ pub(super) fn run(cycles: usize, n: usize, binary: Option<PathBuf>) -> Result<Re
         let attempt = match cycle {
             1 => Attempt::Initial,
             3 => Attempt::EditUnserved,
+            _ if profile.throttles.contains(&cycle) => Attempt::Throttle,
             _ => Attempt::Normal,
         };
         let recovery_start = Instant::now();
@@ -384,21 +511,34 @@ pub(super) fn run(cycles: usize, n: usize, binary: Option<PathBuf>) -> Result<Re
         if count as usize != cycle * n || first != (timestamp(1) + u64::from(cycle > 1)) as i64 {
             return Err(format!("cycle {cycle} lost an order or concurrent edit"));
         }
+        if kill || failed_stage || disk_failure || traffic.throttles > 0 {
+            max_recovery_ms = max_recovery_ms.max(elapsed);
+        }
         if kill {
             recovery_ms.push(round3(elapsed));
         }
         if cycle == cycles - 1 && !native_rollback {
             checkpoint = Some(Checkpoint::save(root, generation.clone())?);
         }
+        cycle_metrics.push(CycleMetrics::sample(
+            root,
+            &cli,
+            cycle,
+            count as usize,
+            cycle_start,
+        )?);
         generations.push(generation);
         since = timestamp(cycle);
     }
-    if sigkill_cycles.len() != 2 || recovery_ms.len() != sigkill_cycles.len() || throttles != 1 {
+    if sigkill_cycles != profile.kills
+        || recovery_ms.len() != sigkill_cycles.len()
+        || throttles != profile.throttles.len()
+    {
         return Err("fault schedule did not complete".into());
     }
     let previous = &generations[cycles - 2];
     let rollback_method = if let Some(snapshot) = checkpoint {
-        snapshot.restore(root)?;
+        snapshot.restore(root, &mut cli)?;
         "bench snapshot and ledger restore"
     } else {
         cli.successful(
@@ -417,14 +557,30 @@ pub(super) fn run(cycles: usize, n: usize, binary: Option<PathBuf>) -> Result<Re
     if !rolled_back {
         return Err("rollback did not restore the previous verified bytes".into());
     }
+    let blocked_directory_passed = cli.preflight_preserves_files(root)?;
+    if !blocked_directory_passed {
+        return Err("disk pressure changed production DuckDB or SQLite ledger".into());
+    }
     let restore_start = Instant::now();
     requests += cli
         .sync(root, &server, Attempt::Normal, timestamp(cycles - 1))?
         .requests;
-    let restore_drill_ms = round3(ms_since(restore_start));
-    if cli.generation(root)?.generation_sha256 == previous.generation_sha256 {
-        return Err("restore did not advance production".into());
-    }
+    let restore_ms = ms_since(restore_start);
+    let restore_drill_ms = round3(restore_ms);
+    let restored = cli.generation(root)?;
+    let forward_restore_passed = restored.generation_sha256 != previous.generation_sha256
+        && parity::open(&db)?
+            .query_row("SELECT count(*) FROM src_shopify.orders", [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .map_err(err)?
+            == cycles * n;
+    let disk_pressure_drill_passed =
+        read_only_stage_passed && blocked_directory_passed && forward_restore_passed;
+    SyncLedger::open_read_only(root.join("state"))
+        .map_err(err)?
+        .quick_check()
+        .map_err(err)?;
     let peak_disk_bytes = cli.peak_disk;
     let steady_state_db_bytes = db.metadata().map_err(err)?.len();
     let reference = scratch()?;
@@ -450,6 +606,15 @@ pub(super) fn run(cycles: usize, n: usize, binary: Option<PathBuf>) -> Result<Re
     )?;
     let total_rows_final = table_parity.iter().map(|t| t.soaked_rows).sum::<usize>();
     let wall = ms_since(start);
+    let peak_rss_mib = cli.peak_rss as f64 / 1048576.;
+    let storage_amplification_ratio = peak_disk_bytes as f64 / steady_state_db_bytes as f64;
+    let resource_budgets = ResourceBudgets::check(
+        &cycle_metrics,
+        peak_rss_mib,
+        storage_amplification_ratio,
+        max_recovery_ms.max(restore_ms),
+        disk_pressure_drill_passed,
+    );
     let bench_build_profile = if cfg!(debug_assertions) {
         "debug"
     } else {
@@ -460,6 +625,11 @@ pub(super) fn run(cycles: usize, n: usize, binary: Option<PathBuf>) -> Result<Re
         build_profile: bench_build_profile,
         bench_build_profile,
         binary_version,
+        provenance,
+        cycle_metrics,
+        resource_budgets,
+        disk_pressure_drill_passed,
+        http_500_cycles: profile.failures,
         cycles_completed: cycles,
         orders_final: cycles * n,
         total_rows_final,
@@ -468,9 +638,10 @@ pub(super) fn run(cycles: usize, n: usize, binary: Option<PathBuf>) -> Result<Re
         http_500_responses,
         sigkills_injected: sigkill_cycles.len(),
         sigkills_recovered: recovery_ms.len(),
-        production_preserved_on_kill: sigkill_cycles.len() == 2,
+        production_preserved_on_kill: sigkill_cycles == profile.kills,
         sigkill_cycles,
-        failed_stage_preserved_production: stage_preserved,
+        failed_stage_preserved_production: read_only_stage_passed
+            && preserved_failure_cycles == profile.failures,
         verified_generations: generations.len(),
         rollback_drill_passed: rolled_back,
         rollback_method,
@@ -483,11 +654,11 @@ pub(super) fn run(cycles: usize, n: usize, binary: Option<PathBuf>) -> Result<Re
         upstream_requests_total: requests,
         upstream_requests_clean_reference: clean,
         request_amplification_ratio: ratio,
-        peak_rss_mib: round3(cli.peak_rss as f64 / 1048576.),
+        peak_rss_mib: round3(peak_rss_mib),
         rss_method: process::RSS_METHOD,
         peak_disk_bytes,
         steady_state_db_bytes,
-        storage_amplification_ratio: peak_disk_bytes as f64 / steady_state_db_bytes as f64,
+        storage_amplification_ratio,
         table_parity,
     })
 }
@@ -495,6 +666,15 @@ pub(super) fn run(cycles: usize, n: usize, binary: Option<PathBuf>) -> Result<Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_profile_keeps_its_fault_schedule() {
+        let profile = Profile::new(false, true, None, None);
+        assert_eq!((profile.cycles, profile.batch), (24, 500));
+        assert_eq!(profile.kills, [4, 10, 16, 22]);
+        assert_eq!(profile.failures, [3, 9, 15, 21]);
+        assert_eq!(profile.throttles, [1, 7, 13, 19]);
+    }
 
     #[test]
     fn a_wal_fails_preservation_even_when_database_bytes_match() {
