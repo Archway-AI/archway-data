@@ -237,26 +237,26 @@ fn cpu_model() -> Option<String> {
 }
 
 #[derive(Debug, Serialize)]
-pub struct Report {
-    pub schema: &'static str,
-    pub host: ShopifyHost,
-    pub rows: RowCounts,
-    pub pages: usize,
-    pub http_429s: usize,
-    pub sync_ms: f64,
-    pub reconcile_ms: f64,
-    pub wall_ms: f64,
-    pub rows_per_sec: f64,
-    pub peak_rss_bytes: u64,
-    pub peak_rss_method: &'static str,
-    pub expected_totals: MoneyTotals,
-    pub checks: Vec<Value>,
-    pub parity_ok: bool,
-    pub parity_failures: Vec<String>,
+pub(super) struct Report {
+    pub(super) schema: &'static str,
+    pub(super) host: ShopifyHost,
+    pub(super) rows: RowCounts,
+    pub(super) pages: usize,
+    pub(super) http_429s: usize,
+    pub(super) sync_ms: f64,
+    pub(super) reconcile_ms: f64,
+    pub(super) wall_ms: f64,
+    pub(super) rows_per_sec: f64,
+    pub(super) peak_rss_bytes: u64,
+    pub(super) peak_rss_method: &'static str,
+    pub(super) expected_totals: MoneyTotals,
+    pub(super) checks: Vec<Value>,
+    pub(super) parity_ok: bool,
+    pub(super) parity_failures: Vec<String>,
 }
 
 impl Report {
-    pub fn summary(&self) -> String {
+    pub(super) fn summary(&self) -> String {
         format!(
             "Shopify GraphQL sync and reconcile | {} pages, {} HTTP 429 | {} rows in {} ms | {} rows/s | peak CLI RSS {} bytes ({}) | parity {}\n",
             self.pages,
@@ -271,7 +271,7 @@ impl Report {
     }
 }
 
-pub fn run(quick: bool) -> Result<Report, String> {
+pub(super) fn run(quick: bool) -> Result<Report, String> {
     let dir = scratch()?;
     let orders = if quick { QUICK_ORDERS } else { 10_000 };
     let rows = RowCounts::for_orders(orders);

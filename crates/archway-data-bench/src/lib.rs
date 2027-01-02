@@ -10,10 +10,10 @@ pub mod fixtures;
 pub mod iceberg;
 pub mod manifest_scale;
 mod markdown;
-pub use markdown::{markdown, shopify_e2e_markdown, shopify_markdown};
+pub use markdown::{markdown, shopify_markdown};
 pub mod parity;
 pub mod shopify_100k;
-pub mod shopify_e2e;
+mod shopify_e2e;
 pub mod stats;
 pub mod store;
 pub mod worker;
@@ -305,7 +305,7 @@ pub fn cli_main(
                     serde_json::to_string_pretty(&report).map_err(fixtures::err)?
                 ),
                 Format::Text => report.summary(),
-                Format::Markdown => shopify_e2e_markdown(&report),
+                Format::Markdown => markdown::shopify_e2e_markdown(&report),
             };
             Ok((
                 text,

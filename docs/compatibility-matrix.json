@@ -7493,7 +7493,7 @@
         {
           "anti_pattern": "Campaign report grain",
           "fivetran_behavior": "Campaign reports can span accounts and reporting periods.",
-          "archway_improvement": "The preview expects a complete daily export keyed by account, campaign and date. The loader replaces 30 complete local days per returned account. The request does not supply campaign IDs or date bounds.",
+          "archway_improvement": "The request omits the campaign_ids filter and date bounds. Merge by account, campaign and date without window deletes until you verify these parameters against a live account.",
           "compat_view_provided": true
         },
         {
@@ -7771,7 +7771,7 @@
           "table": "campaign_analytics_daily",
           "compat_view": "campaign_report",
           "derived_from": null,
-          "grain": "One campaign per ad account and completed local day",
+          "grain": "One campaign per ad account and reported date",
           "primary_key": [
             "ad_account_id",
             "campaign_id",
@@ -7871,8 +7871,8 @@
           ],
           "write_disposition": "merge",
           "history_mode": "current_state_only",
-          "delete_semantics": "Replace the previous 30 complete local days for accounts in the daily report. Retain accounts absent from the report.",
-          "refresh": "Replace rows with date in [local_today - 30d, local_today) per ad_account_id"
+          "delete_semantics": "Merge by (ad_account_id, campaign_id, date). Retain rows absent from later reports.",
+          "refresh": "Full read every sync"
         }
       ],
       "opt_in_tables": []
@@ -14555,7 +14555,7 @@
         {
           "anti_pattern": "Nested campaign time series",
           "fivetran_behavior": "Snapchat groups daily intervals under each campaign.",
-          "archway_improvement": "The preview expects one flattened row per account, campaign and local day. The loader replaces 30 complete local days per returned account. The request does not supply date bounds.",
+          "archway_improvement": "The preview expects flattened daily rows and omits date bounds. Merge by account, campaign and date without window deletes until you verify the date parameters against a live account.",
           "compat_view_provided": true
         },
         {
@@ -14833,7 +14833,7 @@
           "table": "campaign_stats_daily",
           "compat_view": "campaign_daily_report",
           "derived_from": null,
-          "grain": "One campaign per ad account and completed local day",
+          "grain": "One campaign per ad account and reported date",
           "primary_key": [
             "ad_account_id",
             "campaign_id",
@@ -14933,8 +14933,8 @@
           ],
           "write_disposition": "merge",
           "history_mode": "current_state_only",
-          "delete_semantics": "Replace the previous 30 complete local days for accounts in the daily report. Retain accounts absent from the report.",
-          "refresh": "Replace rows with date in [local_today - 30d, local_today) per ad_account_id"
+          "delete_semantics": "Merge by (ad_account_id, campaign_id, date). Retain rows absent from later reports.",
+          "refresh": "Full read every sync"
         }
       ],
       "opt_in_tables": []

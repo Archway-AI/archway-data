@@ -292,7 +292,7 @@ Baseline: <https://fivetran.com/docs/connectors/applications/okendo>
 
 Baseline: <https://fivetran.com/docs/connectors/applications/pinterest-ads>
 
-- Accepted deviation, campaign report grain: Campaign reports can span accounts and reporting periods. The preview expects a complete daily export keyed by account, campaign and date. The loader replaces 30 complete local days per returned account. The request does not supply campaign IDs or date bounds.
+- Accepted deviation, campaign report grain: Campaign reports can span accounts and reporting periods. The request omits the campaign_ids filter and date bounds. Merge by account, campaign and date without window deletes until you verify these parameters against a live account.
 - Accepted deviation, mixed measurement units: Campaign analytics include decimal spend and fractional conversion credit alongside integer counts. Keep spend and conversion value as exact decimals, conversion credit as a double and bids as integer microunits.
 
 | Table | View | Primary key | Foreign keys | History | Deletes | Refresh | Columns | View-only and retyped columns |
@@ -300,7 +300,7 @@ Baseline: <https://fivetran.com/docs/connectors/applications/pinterest-ads>
 | `campaigns` | `campaign_history` | `id` | - | scd2_available | Merge retains rows absent from later responses. | Full read every sync | ad_account_id varchar, daily_spend_cap bigint, id varchar, name varchar, objective_type varchar, status varchar, updated_time timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at |
 | `ad_groups` | `ad_group_history` | `id` | campaign_id → campaigns.id | scd2_available | Merge retains rows absent from later responses. | Full read every sync | bid_in_micro_currency bigint, campaign_id varchar, id varchar, name varchar, status varchar, updated_time timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at |
 | `ads` | `ad_history` | `id` | ad_group_id → ad_groups.id | scd2_available | Merge retains rows absent from later responses. | Full read every sync | ad_group_id varchar, creative_type varchar, id varchar, name varchar, status varchar, updated_time timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at |
-| `campaign_analytics_daily` | `campaign_report` | `ad_account_id`, `campaign_id`, `date` | campaign_id → campaigns.id | current_state_only | Replace the previous 30 complete local days for accounts in the daily report. Retain accounts absent from the report. | Replace rows with date in [local_today - 30d, local_today) per ad_account_id | ad_account_id varchar, campaign_id varchar, clicks bigint, date date, impressions bigint, spend_in_dollar decimal(18,4), total_conversions double, total_conversion_value decimal(18,4) | _fivetran_synced varchar from _archway_extracted_at |
+| `campaign_analytics_daily` | `campaign_report` | `ad_account_id`, `campaign_id`, `date` | campaign_id → campaigns.id | current_state_only | Merge by (ad_account_id, campaign_id, date). Retain rows absent from later reports. | Full read every sync | ad_account_id varchar, campaign_id varchar, clicks bigint, date date, impressions bigint, spend_in_dollar decimal(18,4), total_conversions double, total_conversion_value decimal(18,4) | _fivetran_synced varchar from _archway_extracted_at |
 
 ## posthog
 
@@ -432,7 +432,7 @@ Baseline: <https://fivetran.com/docs/connectors/applications/shopify/connector-s
 
 Baseline: <https://fivetran.com/docs/connectors/applications/snapchat-ads>
 
-- Accepted deviation, nested campaign time series: Snapchat groups daily intervals under each campaign. The preview expects one flattened row per account, campaign and local day. The loader replaces 30 complete local days per returned account. The request does not supply date bounds.
+- Accepted deviation, nested campaign time series: Snapchat groups daily intervals under each campaign. The preview expects flattened daily rows and omits date bounds. Merge by account, campaign and date without window deletes until you verify the date parameters against a live account.
 - Accepted deviation, ambiguous spend units: Spend and purchase value use microunits alongside whole counts of purchases and swipes. Expose both amounts as integer columns with a _micro suffix so queries can convert units once after aggregation.
 
 | Table | View | Primary key | Foreign keys | History | Deletes | Refresh | Columns | View-only and retyped columns |
@@ -440,7 +440,7 @@ Baseline: <https://fivetran.com/docs/connectors/applications/snapchat-ads>
 | `campaigns` | `campaign_history` | `id` | - | scd2_available | Merge retains rows absent from later responses. | Full read every sync | ad_account_id varchar, daily_budget_micro bigint, id varchar, name varchar, objective varchar, status varchar, updated_at timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at |
 | `ad_squads` | `ad_squad_history` | `id` | campaign_id → campaigns.id | scd2_available | Merge retains rows absent from later responses. | Full read every sync | bid_micro bigint, campaign_id varchar, id varchar, name varchar, status varchar, updated_at timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at |
 | `ads` | `ad_history` | `id` | ad_squad_id → ad_squads.id | scd2_available | Merge retains rows absent from later responses. | Full read every sync | ad_squad_id varchar, creative_id varchar, id varchar, name varchar, status varchar, updated_at timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at |
-| `campaign_stats_daily` | `campaign_daily_report` | `ad_account_id`, `campaign_id`, `date` | campaign_id → campaigns.id | current_state_only | Replace the previous 30 complete local days for accounts in the daily report. Retain accounts absent from the report. | Replace rows with date in [local_today - 30d, local_today) per ad_account_id | ad_account_id varchar, campaign_id varchar, date date, conversion_purchases bigint, conversion_purchases_value_micro bigint, impressions bigint, spend_micro bigint, swipes bigint | _fivetran_synced varchar from _archway_extracted_at |
+| `campaign_stats_daily` | `campaign_daily_report` | `ad_account_id`, `campaign_id`, `date` | campaign_id → campaigns.id | current_state_only | Merge by (ad_account_id, campaign_id, date). Retain rows absent from later reports. | Full read every sync | ad_account_id varchar, campaign_id varchar, date date, conversion_purchases bigint, conversion_purchases_value_micro bigint, impressions bigint, spend_micro bigint, swipes bigint | _fivetran_synced varchar from _archway_extracted_at |
 
 ## stripe
 

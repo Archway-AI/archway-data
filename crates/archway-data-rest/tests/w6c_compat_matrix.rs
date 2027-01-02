@@ -198,7 +198,7 @@ fn shopify_mapping_names_supported_and_missing_fivetran_tables() {
 }
 
 #[test]
-fn dtc_preview_packs_publish_declared_types_and_exact_refresh_boundaries() {
+fn dtc_preview_packs_publish_declared_types() {
     for (provider, table, column, expected) in [
         (
             "attentive",
@@ -231,21 +231,25 @@ fn dtc_preview_packs_publish_declared_types_and_exact_refresh_boundaries() {
         let columns = canonical(pack.table(table).unwrap());
         assert_eq!(columns[column], expected, "{provider}.{table}.{column}");
     }
+}
+
+#[test]
+fn dtc_campaign_reports_merge_without_window_deletes() {
     for (provider, daily, group) in [
         ("pinterest_ads", "campaign_analytics_daily", "ad_groups"),
         ("snapchat_ads", "campaign_stats_daily", "ad_squads"),
     ] {
-        let pack = entry(provider);
+        let pack = pack_table_mapping(provider).unwrap();
         assert_eq!(pack.scd2_history_tables, ["campaigns", group, "ads"]);
         for table in &pack.scd2_history_tables {
             assert_eq!(pack.table(table).unwrap().history_mode, "scd2_available");
         }
         let report = pack.table(daily).unwrap();
         assert_eq!(report.history_mode, "current_state_only");
-        assert_eq!(
-            report.refresh,
-            "Replace rows with date in [local_today - 30d, local_today) per ad_account_id"
-        );
+        assert_eq!(report.primary_key, ["ad_account_id", "campaign_id", "date"]);
+        assert_eq!(report.write_disposition, WriteDisposition::Merge);
+        assert_eq!(report.refresh, "Full read every sync");
+        assert!(report.delete_semantics.contains("Retain rows absent"));
     }
 }
 

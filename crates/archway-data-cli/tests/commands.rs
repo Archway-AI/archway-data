@@ -374,6 +374,16 @@ fn named_bundles_write_complete_native_projects_and_distinguish_optional_credent
         ] {
             assert!(env.lines().any(|s| s == line), "missing {line}");
         }
+        if bundle == "shopify-dtc" {
+            for line in [
+                "YOTPO_APP_KEY=",
+                "OKENDO_SUBSCRIBER_ID=",
+                "PINTEREST_AD_ACCOUNT_ID=",
+                "SNAPCHAT_AD_ACCOUNT_ID=",
+            ] {
+                assert!(env.lines().any(|s| s == line), "missing {line}");
+            }
+        }
     }
 }
 

@@ -150,47 +150,32 @@ fn subscriber_and_review_audits_identify_contacts_and_parent_keys() {
 }
 
 #[test]
-fn ads_replace_exactly_thirty_complete_local_days_per_account() {
-    for (provider, daily, account_env, timezone_env) in [
+fn daily_ads_merge_by_account_campaign_and_date_without_window_deletes() {
+    for (provider, daily, group, account_env) in [
         (
             "pinterest_ads",
             "campaign_analytics_daily",
+            "ad_groups",
             "PINTEREST_AD_ACCOUNT_ID",
-            "PINTEREST_ADS_TIMEZONE",
         ),
         (
             "snapchat_ads",
             "campaign_stats_daily",
+            "ad_squads",
             "SNAPCHAT_AD_ACCOUNT_ID",
-            "SNAPCHAT_ADS_TIMEZONE",
         ),
     ] {
         let pack = generate_erd_pack(provider).unwrap();
-        assert_eq!(pack.spec.vars["ad_account_id"].env, account_env);
-        let timezone = &pack.spec.vars["timezone"];
-        assert_eq!(timezone.env, timezone_env);
-        assert!(!timezone.required);
-        assert_eq!(timezone.default.as_deref(), Some("UTC"));
         let stream = pack.spec.streams.iter().find(|s| s.name == daily).unwrap();
         assert_eq!(stream.primary_key, ["ad_account_id", "campaign_id", "date"]);
-        let mut window = stream.replace_window.clone().unwrap();
-        assert_eq!(window.date_column, "date");
-        assert_eq!(window.partition_columns, ["ad_account_id"]);
-        assert_eq!(window.timezone.as_deref(), Some("{{var.timezone}}"));
-        assert_eq!(window.lookback_days, 30);
-        assert_eq!(window.exact_window_days, Some(30));
-        assert!(!window.include_today);
-
-        // Local midnight after the spring DST change is 07:00 UTC in Los Angeles.
-        window.timezone = Some("America/Los_Angeles".into());
-        for (instant, start, end) in [
-            ("2026-03-09T06:59:59Z", "2026-02-06", "2026-03-08"),
-            ("2026-03-09T07:00:00Z", "2026-02-07", "2026-03-09"),
-        ] {
-            assert_eq!(
-                window.date_range(instant.parse().unwrap()).unwrap(),
-                (start.parse().unwrap(), end.parse().unwrap()),
-                "{provider} at {instant}"
+        assert_eq!(stream.write_disposition, WriteDisposition::Merge);
+        assert!(stream.replace_window.is_none(), "{provider}.{daily}");
+        assert_eq!(pack.spec.vars["ad_account_id"].env, account_env);
+        assert!(!pack.spec.vars.contains_key("timezone"));
+        for table in ["campaigns", group, "ads"] {
+            assert!(
+                !entity(&pack, table).pii_columns.iter().any(|c| c == "name"),
+                "{provider}.{table}.name"
             );
         }
     }
@@ -236,7 +221,7 @@ fn ad_history_replays_without_new_versions_and_keeps_daily_reports_on_merge() {
         for stream in &history.spec.streams {
             if stream.name == daily {
                 assert_eq!(stream.write_disposition, WriteDisposition::Merge);
-                assert!(stream.replace_window.is_some());
+                assert!(stream.replace_window.is_none());
             } else {
                 assert_eq!(stream.write_disposition, WriteDisposition::Scd2);
             }
@@ -246,22 +231,16 @@ fn ad_history_replays_without_new_versions_and_keeps_daily_reports_on_merge() {
 }
 
 #[tokio::test]
-async fn daily_refresh_only_clears_completed_days_of_the_returned_account() {
+async fn partial_daily_reports_update_only_matching_keys_on_replay() {
     use archway_data_rest::{ExecutionOptions, RestSourceExecutor};
     use axum::{Json, Router, routing::get};
-    use chrono::{Days, Timelike, Utc};
+    use chrono::{Days, Utc};
     use serde_json::json;
     use std::collections::BTreeMap;
 
-    // Keep both syncs well away from local midnight, on a different day from UTC.
-    let now = Utc::now();
-    let zone = if now.hour() < 10 {
-        "Etc/GMT+12"
-    } else {
-        "Pacific/Kiritimati"
-    };
-    let tz = archway_data_core::parse_iana_timezone(zone).unwrap();
-    let today = now.with_timezone(&tz).date_naive();
+    let today = Utc::now().date_naive();
+    let prior = (today - Days::new(2)).to_string();
+    let latest = (today - Days::new(1)).to_string();
     for (provider, daily) in [
         ("pinterest_ads", "campaign_analytics_daily"),
         ("snapchat_ads", "campaign_stats_daily"),
@@ -269,25 +248,26 @@ async fn daily_refresh_only_clears_completed_days_of_the_returned_account() {
         let mut spec = generate_erd_pack(provider).unwrap().spec;
         spec.auth = AuthSpec::None;
         spec.streams.retain(|s| s.name == daily);
-        let env = BTreeMap::from([
-            (spec.vars["ad_account_id"].env.clone(), "101".into()),
-            (spec.vars["timezone"].env.clone(), zone.into()),
-        ]);
+        let env = BTreeMap::from([(spec.vars["ad_account_id"].env.clone(), "101".into())]);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("report.duckdb");
-        let row = |account: &str, days, impressions| {
-            let date = (today - Days::new(days)).to_string();
+        let row = |account: &str, campaign: &str, date: &str, impressions| {
             if provider == "pinterest_ads" {
-                json!({"AD_ACCOUNT_ID":account, "CAMPAIGN_ID":"201", "DATE":date,
+                json!({"AD_ACCOUNT_ID":account, "CAMPAIGN_ID":campaign, "DATE":date,
                     "IMPRESSION_1":impressions})
             } else {
-                json!({"ad_account_id":account, "campaign_id":"201", "start_time":date,
+                json!({"ad_account_id":account, "campaign_id":campaign, "start_time":date,
                     "stats":{"impressions":impressions}})
             }
         };
-        let mut history: Vec<_> = (0..=31).map(|day| row("101", day, 1)).collect();
-        history.push(row("102", 1, 1));
-        for rows in [history, vec![row("101", 15, 2)]] {
+        let history = vec![
+            row("101", "201", &prior, 10),
+            row("101", "201", &latest, 20),
+            row("101", "202", &latest, 30),
+            row("102", "201", &latest, 40),
+        ];
+        let update = vec![row("101", "201", &latest, 25)];
+        for rows in [history, update.clone(), update] {
             let page = if provider == "pinterest_ads" {
                 json!(rows)
             } else {
@@ -315,14 +295,15 @@ async fn daily_refresh_only_clears_completed_days_of_the_returned_account() {
         let db = duckdb::Connection::open(path).unwrap();
         let rows = db
             .prepare(&format!(
-                "SELECT ad_account_id, date::VARCHAR, impressions FROM raw.{daily} ORDER BY 1, 2"
+                "SELECT ad_account_id, campaign_id, date::VARCHAR, impressions FROM raw.{daily} ORDER BY 1, 2, 3"
             ))
             .unwrap()
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
                 ))
             })
             .unwrap()
@@ -331,10 +312,10 @@ async fn daily_refresh_only_clears_completed_days_of_the_returned_account() {
         assert_eq!(
             rows,
             [
-                ("101".into(), (today - Days::new(31)).to_string(), 1),
-                ("101".into(), (today - Days::new(15)).to_string(), 2),
-                ("101".into(), today.to_string(), 1),
-                ("102".into(), (today - Days::new(1)).to_string(), 1),
+                ("101".into(), "201".into(), prior.clone(), 10),
+                ("101".into(), "201".into(), latest.clone(), 25),
+                ("101".into(), "202".into(), latest.clone(), 30),
+                ("102".into(), "201".into(), latest.clone(), 40),
             ],
             "{provider}"
         );

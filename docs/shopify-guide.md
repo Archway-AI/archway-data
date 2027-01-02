@@ -165,7 +165,9 @@ Some staging models can be empty when the source omits an optional table. The [`
 
 ## Combine shop sales and marketing spend
 
-`shopify-growth` adds Klaviyo, Meta Ads, Google Ads, and Stripe to Shopify. `shopify-subs` also includes Recharge. To include GA4 in a new subscription project, pass all seven pack names to `init`.
+`shopify-growth` adds Klaviyo, Meta Ads, Google Ads, and Stripe to Shopify. `shopify-subs` also includes Recharge. The 11-pack `shopify-plus` bundle adds five previews. The 16-pack `shopify-dtc` bundle adds [five more previews](fivetran-erd-packs.md#shopify-dtc-previews), including Pinterest Ads and Snapchat Ads.
+
+To include GA4 in a new subscription project, pass all seven pack names to `init`.
 
 ```sh
 archway-data init --dir commerce --pack shopify --pack klaviyo --pack meta_ads \

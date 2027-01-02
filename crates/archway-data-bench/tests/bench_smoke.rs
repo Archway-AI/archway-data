@@ -1,7 +1,3 @@
-use archway_data_bench::{
-    shopify_100k::{MoneyTotals, RowCounts, ShopifyHost},
-    shopify_e2e, shopify_e2e_markdown,
-};
 use serde_json::Value;
 use std::process::Command;
 
@@ -355,82 +351,12 @@ fn shopify_flags_are_validated_before_running() {
 }
 
 #[test]
-fn shopify_e2e_markdown_preserves_decimal_precision_and_failed_checks() {
-    let mut report = shopify_e2e::Report {
-        schema: "archway.bench-shopify-e2e/1",
-        host: ShopifyHost {
-            os: "linux",
-            arch: "x86_64",
-            cpu: Some("Test CPU".into()),
-            available_parallelism: 4,
-            profile: "release",
-        },
-        rows: RowCounts::for_orders(1_000),
-        pages: 10,
-        http_429s: 1,
-        sync_ms: 150.125,
-        reconcile_ms: 99.875,
-        wall_ms: 250.0,
-        rows_per_sec: 12_600.0,
-        peak_rss_bytes: 1_572_864,
-        peak_rss_method: "cli_vmhwm_sampled",
-        expected_totals: MoneyTotals {
-            gross_sales: "12345678901234.0001".into(),
-            discounts: "0.0001".into(),
-            net_sales: "12345678901233.0000".into(),
-            total_refunds: "1.0000".into(),
-            total_price: "12345678901234.0000".into(),
-            ..MoneyTotals::default()
-        },
-        checks: vec![
-            serde_json::json!({"name":"orders","kind":"row_count_parity","status":"ok"}),
-            serde_json::json!({"name":"net_sales","kind":"money_parity","status":"mismatch"}),
-        ],
-        parity_ok: false,
-        parity_failures: vec!["net_sales".into()],
-    };
-    let md = shopify_e2e_markdown(&report);
-    for expected in [
-        "## Shopify GraphQL end-to-end sync and reconciliation benchmark",
-        "linux x86_64 (Test CPU) · 4 logical CPUs · release profile · **Parity failed**",
-        "| Sync wall time (ms) | 150.125 |",
-        "| Reconcile wall time (ms) | 99.875 |",
-        "| Total wall time (ms) | 250.000 |",
-        "| Throughput (rows/sec) | 12600.000 |",
-        "| Peak CLI RSS | 1.5 MiB (`cli_vmhwm_sampled`) |",
-        "| Parity | FAILED |",
-        "| Gross sales | 12345678901234.0001 |",
-        "| Discounts | 0.0001 |",
-        "| Net sales | 12345678901233.0000 |",
-        "| Total refunds | 1.0000 |",
-        "| Total price | 12345678901234.0000 |",
-        "| `orders` | `row_count_parity` | ok |",
-        "| `net_sales` | `money_parity` | mismatch |",
-        "local loopback HTTP/1.1 GraphQL",
-        "HTTP 429 throttling",
-        "exact decimal reconciliation",
-        "`archway-data-bench --shopify-e2e --quick --markdown`",
-    ] {
-        assert!(md.contains(expected), "missing {expected}: {md}");
-    }
-    report.checks[1]["status"] = "ok".into();
-    report.parity_ok = true;
-    report.parity_failures.clear();
-    report.rows = RowCounts::for_orders(10_000);
-    report.host.cpu = None;
-    let md = shopify_e2e_markdown(&report);
-    assert!(md.contains("Exact-decimal parity passed"));
-    assert!(md.contains("| Parity | ok |"));
-    assert!(!md.contains("mismatch"));
-    assert!(md.contains("CPU unavailable"));
-    assert!(md.contains("`archway-data-bench --shopify-e2e --markdown`"));
-}
-
-#[test]
 fn quick_shopify_e2e_markdown_with_sibling_cli() {
     let bench = std::path::Path::new(env!("CARGO_BIN_EXE_archway-data-bench"));
     if !bench.with_file_name("archway-data").is_file() {
-        // A standalone test of archway-data-bench builds only the benchmark binary.
+        eprintln!(
+            "SKIP quick_shopify_e2e_markdown_with_sibling_cli: build archway-data binary first (cargo build -p archway-data-cli)"
+        );
         return;
     }
     let out = Command::new(bench)

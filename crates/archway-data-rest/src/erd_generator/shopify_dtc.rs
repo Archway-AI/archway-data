@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ReplaceWindowSpec, VarFormat, VarNormalizer};
+use crate::{VarFormat, VarNormalizer};
 use ColumnType::{Bigint, Boolean, Date, Decimal, Double, Timestamptz, Varchar};
 
 fn typed(
@@ -338,18 +338,6 @@ pub(super) fn okendo() -> ErdBlueprint {
     )
 }
 
-fn report_timezone(env: &str) -> SourceVarSpec {
-    SourceVarSpec {
-        env: env.into(),
-        required: false,
-        default: Some("UTC".into()),
-        example: Some("UTC".into()),
-        format: VarFormat::HeaderValue,
-        normalizers: vec![VarNormalizer::Trim],
-        secret: false,
-    }
-}
-
 fn campaign_report(
     name: &str,
     view: &str,
@@ -358,32 +346,23 @@ fn campaign_report(
     columns: &[(&str, &str, ColumnType)],
     fixture: Value,
 ) -> StreamBlueprint {
-    let mut report = stream(
+    stream(
         name,
         path,
         records,
         typed(
             view,
-            "One campaign per ad account and completed local day",
+            "One campaign per ad account and reported date",
             &["ad_account_id", "campaign_id", "date"],
             columns,
         )
         .fk("campaign_id", "campaigns.id")
         .cursor("date")
         .deletes(
-            "Replace the previous 30 complete local days for accounts in the daily report. Retain accounts absent from the report.",
+            "Merge by (ad_account_id, campaign_id, date). Retain rows absent from later reports.",
         ),
         fixture,
-    );
-    report.spec.replace_window = Some(ReplaceWindowSpec {
-        date_column: "date".into(),
-        lookback_days: 30,
-        partition_columns: vec!["ad_account_id".into()],
-        timezone: Some("{{var.timezone}}".into()),
-        exact_window_days: Some(30),
-        include_today: false,
-    });
-    report
+    )
 }
 
 pub(super) fn pinterest_ads() -> ErdBlueprint {
@@ -406,7 +385,6 @@ pub(super) fn pinterest_ads() -> ErdBlueprint {
                 ("updated_time", "updated_time", Timestamptz),
             ],
         )
-        .pii(&["name"])
         .cursor("updated_time"),
         json!({"items":[{"id":"201","ad_account_id":"101","name":"Winter collection",
             "status":"ACTIVE","objective_type":"CONVERSIONS","daily_spend_cap":100000000,
@@ -431,7 +409,6 @@ pub(super) fn pinterest_ads() -> ErdBlueprint {
             ],
         )
         .fk("campaign_id", "campaigns.id")
-        .pii(&["name"])
         .cursor("updated_time"),
         json!({"items":[{"id":"301","campaign_id":"201","name":"Gift ideas",
             "status":"ACTIVE","bid_in_micro_currency":1200000,"updated_time":1767355500}],"bookmark":null}),
@@ -455,7 +432,6 @@ pub(super) fn pinterest_ads() -> ErdBlueprint {
             ],
         )
         .fk("ad_group_id", "ad_groups.id")
-        .pii(&["name"])
         .cursor("updated_time"),
         json!({"items":[{"id":"401","ad_group_id":"301","name":"Navy travel mug",
             "status":"ACTIVE","creative_type":"REGULAR","updated_time":1767355800}],"bookmark":null}),
@@ -494,7 +470,7 @@ pub(super) fn pinterest_ads() -> ErdBlueprint {
             improvement(
                 "Campaign report grain",
                 "Campaign reports can span accounts and reporting periods.",
-                "The preview expects a complete daily export keyed by account, campaign and date. The loader replaces 30 complete local days per returned account. The request does not supply campaign IDs or date bounds.",
+                "The request omits the campaign_ids filter and date bounds. Merge by account, campaign and date without window deletes until you verify these parameters against a live account.",
             ),
             improvement(
                 "Mixed measurement units",
@@ -507,7 +483,6 @@ pub(super) fn pinterest_ads() -> ErdBlueprint {
         format: VarFormat::Digits,
         ..path_var("PINTEREST_AD_ACCOUNT_ID", "101")
     })
-    .var("timezone", report_timezone("PINTEREST_ADS_TIMEZONE"))
     .probe(
         "/v5/ad_accounts/{{var.ad_account_id}}/campaigns",
         &[("page_size", "1")],
@@ -538,7 +513,6 @@ pub(super) fn snapchat_ads() -> ErdBlueprint {
                 ("campaign.updated_at", "updated_at", Timestamptz),
             ],
         )
-        .pii(&["name"])
         .cursor("updated_at"),
         json!({"campaigns":[{"sub_request_status":"SUCCESS","campaign":{
             "id":"cmp-201","ad_account_id":"acct-101","name":"New arrivals","status":"ACTIVE",
@@ -564,7 +538,6 @@ pub(super) fn snapchat_ads() -> ErdBlueprint {
             ],
         )
         .fk("campaign_id", "campaigns.id")
-        .pii(&["name"])
         .cursor("updated_at"),
         json!({"adsquads":[{"sub_request_status":"SUCCESS","adsquad":{
             "id":"squad-301","campaign_id":"cmp-201","name":"Prospecting","status":"ACTIVE",
@@ -589,7 +562,6 @@ pub(super) fn snapchat_ads() -> ErdBlueprint {
             ],
         )
         .fk("ad_squad_id", "ad_squads.id")
-        .pii(&["name"])
         .cursor("updated_at"),
         json!({"ads":[{"sub_request_status":"SUCCESS","ad":{
             "id":"ad-401","ad_squad_id":"squad-301","name":"Travel mug video","status":"ACTIVE",
@@ -631,7 +603,7 @@ pub(super) fn snapchat_ads() -> ErdBlueprint {
             improvement(
                 "Nested campaign time series",
                 "Snapchat groups daily intervals under each campaign.",
-                "The preview expects one flattened row per account, campaign and local day. The loader replaces 30 complete local days per returned account. The request does not supply date bounds.",
+                "The preview expects flattened daily rows and omits date bounds. Merge by account, campaign and date without window deletes until you verify the date parameters against a live account.",
             ),
             improvement(
                 "Ambiguous spend units",
@@ -641,7 +613,6 @@ pub(super) fn snapchat_ads() -> ErdBlueprint {
         ],
     )
     .var("ad_account_id", path_var("SNAPCHAT_AD_ACCOUNT_ID", "acct-101"))
-    .var("timezone", report_timezone("SNAPCHAT_ADS_TIMEZONE"))
     .probe(
         "/v1/adaccounts/{{var.ad_account_id}}/campaigns",
         &[("limit", "1")],

@@ -22,13 +22,16 @@ archway-data init --dir shop --bundle shopify-growth     # manifest plus 5 nativ
 archway-data init --dir crm --pack hubspot --pack linear # or pick packs one by one
 ```
 
-Choose from 26 native packs that run without Python. For browser setup, run `archway-data setup --dir shop` instead of `init`. The wizard listens on `127.0.0.1:4120` by default.
+Choose from 31 native packs that run without Python. For browser setup, run `archway-data setup --dir shop` instead of `init`. The wizard listens on `127.0.0.1:4120` by default.
 
 | Bundle | Connectors | Packs |
 | --- | ---: | --- |
 | `shopify-growth` | 5 | Shopify, Klaviyo, Meta Ads, Google Ads and Stripe |
 | `shopify-subs` | 6 | Growth plus Recharge |
 | `shopify-plus` | 11 | Subscriptions plus five previews (Gorgias, ShipBob, Loop Returns, Google Search Console and Postscript) |
+| `shopify-dtc` | 16 | Shopify Plus with five more previews for Attentive, Yotpo, Okendo, Pinterest Ads, and Snapchat Ads |
+
+Verify preview endpoints, authentication, pagination, and response fields against a live account before production use.
 
 ## Assess a migration
 
