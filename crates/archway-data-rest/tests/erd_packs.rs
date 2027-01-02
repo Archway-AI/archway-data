@@ -61,6 +61,17 @@ const PACKS: &[(&str, &str)] = &[
     ("loop_returns", "returns return_line_items return_exchanges"),
     ("google_search_console", "search_analytics"),
     ("postscript", "subscribers campaigns automations events"),
+    ("attentive", "subscribers custom_attributes events"),
+    ("yotpo", "products reviews review_comments"),
+    ("okendo", "reviews review_media questions"),
+    (
+        "pinterest_ads",
+        "campaigns ad_groups ads campaign_analytics_daily",
+    ),
+    (
+        "snapchat_ads",
+        "campaigns ad_squads ads campaign_stats_daily",
+    ),
 ];
 
 #[test]

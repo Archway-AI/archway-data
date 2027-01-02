@@ -197,6 +197,58 @@ fn shopify_mapping_names_supported_and_missing_fivetran_tables() {
     }
 }
 
+#[test]
+fn dtc_preview_packs_publish_declared_types_and_exact_refresh_boundaries() {
+    for (provider, table, column, expected) in [
+        (
+            "attentive",
+            "events",
+            "timestamp",
+            "timestamp with time zone",
+        ),
+        ("yotpo", "products", "price", "decimal(18,4)"),
+        ("okendo", "reviews", "is_verified", "boolean"),
+        (
+            "pinterest_ads",
+            "campaign_analytics_daily",
+            "spend_in_dollar",
+            "decimal(18,4)",
+        ),
+        (
+            "snapchat_ads",
+            "campaign_stats_daily",
+            "spend_micro",
+            "bigint",
+        ),
+    ] {
+        let pack = entry(provider);
+        assert_eq!(pack.certification, "preview");
+        for t in &pack.tables {
+            for c in &t.columns {
+                assert!(c.declared, "{provider}.{}.{}", t.table, c.name);
+            }
+        }
+        let columns = canonical(pack.table(table).unwrap());
+        assert_eq!(columns[column], expected, "{provider}.{table}.{column}");
+    }
+    for (provider, daily, group) in [
+        ("pinterest_ads", "campaign_analytics_daily", "ad_groups"),
+        ("snapchat_ads", "campaign_stats_daily", "ad_squads"),
+    ] {
+        let pack = entry(provider);
+        assert_eq!(pack.scd2_history_tables, ["campaigns", group, "ads"]);
+        for table in &pack.scd2_history_tables {
+            assert_eq!(pack.table(table).unwrap().history_mode, "scd2_available");
+        }
+        let report = pack.table(daily).unwrap();
+        assert_eq!(report.history_mode, "current_state_only");
+        assert_eq!(
+            report.refresh,
+            "Replace rows with date in [local_today - 30d, local_today) per ad_account_id"
+        );
+    }
+}
+
 /// `(name, lowercased type)` of every column DuckDB's `DESCRIBE` reports, in order.
 fn describe(db: &duckdb::Connection, schema: &str, relation: &str) -> Vec<(String, String)> {
     db.prepare(&format!("DESCRIBE \"{schema}\".\"{relation}\""))

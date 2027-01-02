@@ -1,6 +1,8 @@
 //! Loopback GraphQL extraction through the sibling archway-data binary.
 use crate::fixtures::{err, manifest_document, scratch};
-use crate::shopify_100k::{Cents, MoneyTotals, RowCounts, linux_vmhwm, order, ps_rss, totals};
+use crate::shopify_100k::{
+    Cents, MoneyTotals, RowCounts, ShopifyHost, linux_vmhwm, order, ps_rss, totals,
+};
 use crate::stats::{ms_since, round3};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -12,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const PAGE_SIZE: usize = 100;
+pub(super) const QUICK_ORDERS: usize = 1_000;
 const CLI_TIMEOUT: Duration = Duration::from_secs(120);
 const QUERY: &str = "query Orders($first: Int!, $after: String) {
   orders(first: $first, after: $after) {
@@ -214,20 +217,40 @@ fn cli(root: &Path, args: &[&str], peak: &mut u64) -> Result<Value, String> {
     Ok(receipt)
 }
 
-#[derive(Serialize)]
-pub(super) struct Report {
-    schema: &'static str,
-    rows: RowCounts,
-    pages: usize,
-    http_429s: usize,
-    sync_ms: f64,
-    reconcile_ms: f64,
-    wall_ms: f64,
-    rows_per_sec: f64,
-    peak_rss_bytes: u64,
-    peak_rss_method: &'static str,
-    expected_totals: MoneyTotals,
-    checks: Vec<Value>,
+fn cpu_model() -> Option<String> {
+    if cfg!(target_os = "macos") {
+        let output = Command::new("/usr/sbin/sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .env_clear()
+            .output()
+            .ok()?;
+        let model = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+        return (!model.is_empty()).then_some(model);
+    }
+    std::fs::read_to_string("/proc/cpuinfo")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            (key.trim() == "model name").then(|| value.trim().to_owned())
+        })
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub schema: &'static str,
+    pub host: ShopifyHost,
+    pub rows: RowCounts,
+    pub pages: usize,
+    pub http_429s: usize,
+    pub sync_ms: f64,
+    pub reconcile_ms: f64,
+    pub wall_ms: f64,
+    pub rows_per_sec: f64,
+    pub peak_rss_bytes: u64,
+    pub peak_rss_method: &'static str,
+    pub expected_totals: MoneyTotals,
+    pub checks: Vec<Value>,
     pub parity_ok: bool,
     pub parity_failures: Vec<String>,
 }
@@ -248,9 +271,9 @@ impl Report {
     }
 }
 
-pub(super) fn run(quick: bool) -> Result<Report, String> {
+pub fn run(quick: bool) -> Result<Report, String> {
     let dir = scratch()?;
-    let orders = if quick { 1_000 } else { 10_000 };
+    let orders = if quick { QUICK_ORDERS } else { 10_000 };
     let rows = RowCounts::for_orders(orders);
     let mut cents = Cents::default();
     let mut pages = Vec::new();
@@ -328,6 +351,18 @@ pub(super) fn run(quick: bool) -> Result<Report, String> {
         .collect();
     Ok(Report {
         schema: "archway.bench-shopify-e2e/1",
+        host: ShopifyHost {
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            cpu: cpu_model(),
+            available_parallelism: thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get),
+            profile: if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            },
+        },
         rows,
         pages: pages.len(),
         http_429s,
