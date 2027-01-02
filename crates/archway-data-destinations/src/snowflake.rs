@@ -467,19 +467,21 @@ impl SnowflakeDestination {
             }
             for stage in created {
                 let sql = format!("DROP TABLE IF EXISTS {}", stage.name);
-                if client
-                    .execute(SnowflakeStatement::new(
-                        &sql,
-                        Operation::Cleanup(&stage.name),
-                    ))
-                    .is_err()
-                {
-                    receipt
-                        .warnings
-                        .push("Snowflake stage cleanup failed".into());
-                    // After a swap the leftover stage holds the previous table data.
-                    if req.write_mode == WriteMode::Replace && load.is_ok() {
+                let Err(err) = client.execute(SnowflakeStatement::new(
+                    &sql,
+                    Operation::Cleanup(&stage.name),
+                )) else {
+                    continue;
+                };
+                receipt
+                    .warnings
+                    .push("Snowflake stage cleanup failed".into());
+                // After a swap the leftover stage holds the previous table data.
+                if req.write_mode == WriteMode::Replace && load.is_ok() {
+                    if drop_rejected_before_execution(err.code) {
                         progress.stage_retained(&stage.table.name);
+                    } else {
+                        progress.stage_cleanup_uncertain(&stage.table.name);
                     }
                 }
             }
@@ -513,6 +515,22 @@ impl SnowflakeDestination {
         }
         receipt.wall_ms = started.elapsed().as_millis() as u64;
         Ok(receipt)
+    }
+}
+
+/// True when Snowflake refused a statement before running it, so a failed `DROP TABLE`
+/// left its stage in place. Any other failure may have arrived after the drop executed.
+fn drop_rejected_before_execution(code: TransportErrorCode) -> bool {
+    match code {
+        TransportErrorCode::AuthFailed | TransportErrorCode::PermissionDenied => true,
+        TransportErrorCode::ConnectionFailed
+        | TransportErrorCode::ConstraintViolation
+        | TransportErrorCode::TableNotFound
+        | TransportErrorCode::CommitUncertain
+        | TransportErrorCode::Timeout
+        | TransportErrorCode::IoFailed
+        | TransportErrorCode::InvalidResponse
+        | TransportErrorCode::TransportFailed => false,
     }
 }
 

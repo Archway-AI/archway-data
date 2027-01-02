@@ -117,6 +117,7 @@ impl PostPublishVerification {
             write_mode: progress.write_mode,
             planned: progress.planned.clone(),
             retained_stage_tables: progress.retained_stage_tables.clone(),
+            uncertain_stage_tables: progress.uncertain_stage_tables.clone(),
             views_uncertain: progress.views_uncertain,
         };
         let partial = outcome.visible || outcome.uncertain;
@@ -230,30 +231,52 @@ struct FailureOutcome {
     planned: Vec<String>,
     /// Snowflake tables whose replacement stage still exists and can hold the previous data.
     retained_stage_tables: Vec<String>,
+    /// Snowflake tables whose stage `DROP TABLE` outcome is unknown: the stage may be gone.
+    uncertain_stage_tables: Vec<String>,
     /// Only the commit of a compatibility view replay over committed tables is unknown.
     views_uncertain: bool,
 }
 
 fn kind_recovery_steps(kind: &str, o: &FailureOutcome) -> Vec<String> {
-    if kind == "snowflake" && !o.retained_stage_tables.is_empty() {
+    if kind == "snowflake"
+        && (!o.retained_stage_tables.is_empty() || !o.uncertain_stage_tables.is_empty())
+    {
         let dropped: Vec<&str> = o
             .planned
             .iter()
-            .filter(|t| !o.retained_stage_tables.contains(t))
+            .filter(|t| {
+                !o.retained_stage_tables.contains(t) && !o.uncertain_stage_tables.contains(t)
+            })
             .map(String::as_str)
             .collect();
-        let mut steps = vec![
-            "replacement swaps commit independently: a swapped table holds the new data and its retained stage holds the previous data".to_string(),
-            format!(
+        let mut steps = Vec::new();
+        if o.retained_stage_tables.is_empty() {
+            steps.push("the tables committed and hold the new data; previous table data survives only where a replacement stage still exists".to_string());
+        } else {
+            steps.push("replacement swaps commit independently: a swapped table holds the new data and its retained stage holds the previous data".to_string());
+            steps.push(format!(
                 "stages are retained for {}; keep them until those tables are reconciled, then retry with the same publish_id and input, or swap the retained stages back to restore the previous tables",
                 o.retained_stage_tables.join(", ")
-            ),
-        ];
+            ));
+        }
+        if !o.uncertain_stage_tables.is_empty() {
+            steps.push(format!(
+                "DROP TABLE cleanup of the stages for {} had an uncertain outcome: Snowflake may have dropped them before the acknowledgement was lost; inspect Snowflake to verify whether those stage tables still exist before assuming their previous data is available for restoration, and drop any leftover stages after reconciling",
+                o.uncertain_stage_tables.join(", ")
+            ));
+        }
         if !dropped.is_empty() {
             steps.push(format!(
                 "no stage is retained for {}: those stages were dropped and their previous data is not retained",
                 dropped.join(", ")
             ));
+        }
+        if o.retained_stage_tables.is_empty() {
+            steps.push(if o.visible {
+                "retry with the same publish_id and input: the journal replays the committed tables and the views are reapplied".to_string()
+            } else {
+                "retry with the same publish_id and input".to_string()
+            });
         }
         return steps;
     }
@@ -339,6 +362,7 @@ pub struct PublishProgress {
     commit_point_passed: bool,
     write_mode: Option<WriteMode>,
     retained_stage_tables: Vec<String>,
+    uncertain_stage_tables: Vec<String>,
     views_uncertain: bool,
 }
 
@@ -394,6 +418,14 @@ impl PublishProgress {
     pub fn stage_retained(&mut self, table: &str) {
         if !self.retained_stage_tables.iter().any(|t| t == table) {
             self.retained_stage_tables.push(table.to_string());
+        }
+    }
+
+    /// The `DROP TABLE` of the replacement stage of `table` failed in a way that may have
+    /// run on the server: the stage may or may not still hold the previous data.
+    pub fn stage_cleanup_uncertain(&mut self, table: &str) {
+        if !self.uncertain_stage_tables.iter().any(|t| t == table) {
+            self.uncertain_stage_tables.push(table.to_string());
         }
     }
 

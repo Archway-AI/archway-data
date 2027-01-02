@@ -757,9 +757,12 @@ fn snowflake_failed_replace_commit_retains_every_stage_for_reconciliation() {
 }
 
 /// Fails the `DROP TABLE` of the second stage and every compatibility view statement.
+/// With `executed`, the drop runs before its acknowledgement is lost.
 struct SecondStageDropAndViewsFail {
     inner: InMemorySnowflakeTransport,
     drops: usize,
+    code: TransportErrorCode,
+    executed: bool,
 }
 
 impl SnowflakeTransport for SecondStageDropAndViewsFail {
@@ -770,7 +773,10 @@ impl SnowflakeTransport for SecondStageDropAndViewsFail {
         if s.sql.starts_with("DROP TABLE") {
             self.drops += 1;
             if self.drops == 2 {
-                return Err(TransportError::new(TransportErrorCode::TransportFailed));
+                if self.executed {
+                    self.inner.execute(s)?;
+                }
+                return Err(TransportError::new(self.code));
             }
         }
         if s.is_compat_view() {
@@ -780,8 +786,10 @@ impl SnowflakeTransport for SecondStageDropAndViewsFail {
     }
 }
 
-#[test]
-fn snowflake_recovery_names_only_the_tables_whose_stage_was_retained() {
+fn publish_with_failing_second_drop(
+    code: TransportErrorCode,
+    executed: bool,
+) -> (InMemorySnowflakeTransport, PostPublishVerification) {
     let s = scratch();
     let source = s.root.join("shop.duckdb");
     shop_db(&source);
@@ -792,6 +800,8 @@ fn snowflake_recovery_names_only_the_tables_whose_stage_was_retained() {
         Some(Box::new(SecondStageDropAndViewsFail {
             inner: sf.clone(),
             drops: 0,
+            code,
+            executed,
         })),
     )
     .unwrap();
@@ -807,15 +817,22 @@ fn snowflake_recovery_names_only_the_tables_whose_stage_was_retained() {
     };
     let req = DestinationPublishRequest::new("shop", &source).with_compat_views(Some(plan));
     dest.publish(&req).unwrap_err();
+    let v = verification(&dest);
+    assert_eq!(v.verification_mode, MODE_UNVERIFIED_PARTIAL);
+    assert_eq!(v.visible_before_failure, strings(&["line_items", "orders"]));
+    assert!(v.uncommitted_or_pending.is_empty());
+    (sf, v)
+}
+
+#[test]
+fn snowflake_recovery_names_only_the_tables_whose_stage_was_retained() {
+    // A permission rejection means the drop never ran: the orders stage is confirmed kept.
+    let (sf, v) = publish_with_failing_second_drop(TransportErrorCode::PermissionDenied, false);
     assert_eq!(
         sf.stages().len(),
         1,
         "only the orders stage survived cleanup"
     );
-    let v = verification(&dest);
-    assert_eq!(v.verification_mode, MODE_UNVERIFIED_PARTIAL);
-    assert_eq!(v.visible_before_failure, strings(&["line_items", "orders"]));
-    assert!(v.uncommitted_or_pending.is_empty());
     assert_eq!(
         v.recovery_steps,
         strings(&[
@@ -825,6 +842,31 @@ fn snowflake_recovery_names_only_the_tables_whose_stage_was_retained() {
             "stages are retained for orders; keep them until those tables are reconciled, then retry with the same publish_id and input, or swap the retained stages back to restore the previous tables",
             "no stage is retained for line_items: those stages were dropped and their previous data is not retained",
         ])
+    );
+}
+
+#[test]
+fn snowflake_lost_stage_drop_acknowledgement_never_promises_previous_data() {
+    // The orders stage drop runs on the server, then its acknowledgement is lost.
+    let (sf, v) = publish_with_failing_second_drop(TransportErrorCode::CommitUncertain, true);
+    assert!(sf.stages().is_empty(), "the server dropped both stages");
+    assert_eq!(
+        v.recovery_steps,
+        strings(&[
+            "tables line_items, orders are visible in the destination from this publish; do not assume the destination is unchanged",
+            "compatibility view statements may be partially applied; a retry with the same publish_id reapplies every view",
+            "the tables committed and hold the new data; previous table data survives only where a replacement stage still exists",
+            "DROP TABLE cleanup of the stages for orders had an uncertain outcome: Snowflake may have dropped them before the acknowledgement was lost; inspect Snowflake to verify whether those stage tables still exist before assuming their previous data is available for restoration, and drop any leftover stages after reconciling",
+            "no stage is retained for line_items: those stages were dropped and their previous data is not retained",
+            "retry with the same publish_id and input: the journal replays the committed tables and the views are reapplied",
+        ])
+    );
+    assert!(
+        !v.recovery_steps
+            .iter()
+            .any(|s| s.contains("stages are retained")
+                || s.contains("swap the retained stages back")),
+        "no step promises an uncertain stage still exists"
     );
 }
 

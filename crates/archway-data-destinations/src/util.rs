@@ -273,34 +273,41 @@ pub(crate) fn atomic_replace_0600_then(
     tmp_name.push(name);
     tmp_name.push(format!(".tmp-{}", derive_uuid("atomic_replace")));
     let tmp = parent.join(tmp_name);
+    rename_through_new_temp(&tmp, path, data)?;
+    replaced()?;
+    fsync_dir(parent)
+}
+
+/// Write `data` to the new file `tmp`, then rename it over `path`. `tmp` is removed on
+/// failure only after `create_new` succeeded, so a preexisting file there is never touched.
+fn rename_through_new_temp(tmp: &Path, path: &Path, data: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(tmp)
+        .map_err(|e| {
+            let parent = tmp.parent().unwrap_or(Path::new("."));
+            io_err(
+                format!("cannot create temp file in {}", parent.display()),
+                &e,
+            )
+        })?;
     let staged = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)
-            .map_err(|e| {
-                io_err(
-                    format!("cannot create temp file in {}", parent.display()),
-                    &e,
-                )
-            })?;
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|e| io_err("cannot chmod temp file", &e))?;
         file.write_all(data)
             .map_err(|e| io_err("cannot write temp file", &e))?;
         file.sync_all()
             .map_err(|e| io_err("cannot fsync temp file", &e))?;
-        fs::rename(&tmp, path)
+        fs::rename(tmp, path)
             .map_err(|e| io_err(format!("cannot rename into {}", path.display()), &e))
     })();
     if staged.is_err() {
-        let _ = fs::remove_file(&tmp);
-        return staged;
+        let _ = fs::remove_file(tmp);
     }
-    replaced()?;
-    fsync_dir(parent)
+    staged
 }
 
 /// Write a new immutable `0600` file atomically; refuses to replace an existing path.
@@ -716,6 +723,30 @@ pub(crate) fn scrub_publish<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temp_cleanup_never_removes_a_preexisting_file() {
+        let dir = std::env::temp_dir().join(derive_uuid("util_temp_cleanup_test"));
+        fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join(".target.tmp");
+        let target = dir.join("target");
+        fs::write(&tmp, b"foreign").unwrap();
+        rename_through_new_temp(&tmp, &target, b"new").unwrap_err();
+        assert_eq!(
+            fs::read(&tmp).unwrap(),
+            b"foreign",
+            "a file the helper did not create stays"
+        );
+        assert!(!target.exists());
+
+        // A temp file the helper created is removed when a later step fails.
+        let fresh = dir.join(".fresh.tmp");
+        let blocked = dir.join("blocked");
+        fs::create_dir_all(blocked.join("child")).unwrap();
+        rename_through_new_temp(&fresh, &blocked, b"new").unwrap_err();
+        assert!(!fresh.exists(), "the helper's own temp file is cleaned up");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn identifiers_and_locations() {
