@@ -71,7 +71,7 @@ fn offline_demo_syncs_publishes_and_reconciles_real_databases() {
     assert_eq!(k["attributed_ad_revenue"], 1350.75);
     assert_eq!(k["blended_roas"], 3.86);
     assert_eq!(k["blended_mer"], 4.68);
-    assert_eq!(k["total_rows"], 564);
+    assert_eq!(k["total_rows"], 588);
     assert_eq!(k["parquet_files"], 59);
     assert!(k["sync_wall_ms"].as_f64().unwrap() > 0.0);
     assert_eq!(k["connectors_ok"], 5);

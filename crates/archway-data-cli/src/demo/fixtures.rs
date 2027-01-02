@@ -259,8 +259,37 @@ async fn shopify(Json(body): Json<Value>) -> Result<Json<Value>, StatusCode> {
             "shippingLines" => vec![json!({"id":format!("gid://shopify/ShippingLine/{id}"),
                 "title":"Standard","code":"STD","source":"shopify","taxLines":zero_rate_tax(),
                 "originalPriceSet":money(500),"discountedPriceSet":money(500)})],
-            // Like a store synced before sales agreements existed: reports use the legacy estimate.
-            "agreements" => vec![],
+            "agreements" => vec![json!({
+                "id": format!("gid://shopify/OrderAgreement/{id}"),
+                "happenedAt": timestamp(order.day),
+                "reason": "ORDER",
+                "sales": {
+                    "nodes": [
+                        {
+                            "id": format!("gid://shopify/Sale/{id}01"),
+                            "actionType": "ORDER",
+                            "lineType": "PRODUCT",
+                            "quantity": order.quantity,
+                            "totalAmount": money(order.subtotal),
+                            "totalDiscountAmountBeforeTaxes": money(order.discount),
+                            "totalDiscountAmountAfterTaxes": money(order.discount),
+                            "totalTaxAmount": money(0),
+                            "lineItem": {"id": format!("gid://shopify/LineItem/{id}")}
+                        },
+                        {
+                            "id": format!("gid://shopify/Sale/{id}02"),
+                            "actionType": "ORDER",
+                            "lineType": "SHIPPING",
+                            "quantity": 1,
+                            "totalAmount": money(500),
+                            "totalDiscountAmountBeforeTaxes": money(0),
+                            "totalDiscountAmountAfterTaxes": money(0),
+                            "totalTaxAmount": money(0)
+                        }
+                    ],
+                    "pageInfo": {"hasNextPage": false}
+                }
+            })],
             _ => return Err(StatusCode::NOT_FOUND),
         };
         return Ok(Json(json!({"data":{"order":connection(rows)}})));
