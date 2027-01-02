@@ -687,7 +687,7 @@ async fn graphql_only_retries_throttling_and_refreshes_expired_tokens() {
         if code == "ACCESS_DENIED" {
             assert!(matches!(
                 result,
-                Err(RestError::Response("API returned errors"))
+                Err(RestError::Response("GraphQL ACCESS_DENIED"))
             ));
             assert_eq!(calls.load(Ordering::SeqCst), 1);
         } else {
