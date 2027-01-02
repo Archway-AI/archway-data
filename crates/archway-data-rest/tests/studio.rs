@@ -342,6 +342,20 @@ fn shopify_projects_enable_three_working_reconcile_checks() {
             assert_eq!(scalar(&check[key]), expected);
         }
     }
+    // A pre-stream raw database has no order_adjustments table; the money checks carry a
+    // fallback that reconciles it without naming that table.
+    db.execute_batch("DROP TABLE src_shopify.order_adjustments")
+        .unwrap();
+    for check in &checks[1..] {
+        let fallback = &check["fallback_if_table_missing"];
+        assert_eq!(fallback["schema"], "src_shopify");
+        assert_eq!(fallback["table"], "order_adjustments");
+        assert_eq!(scalar(&fallback["duckdb_sql"]), 0);
+    }
+    db.execute_batch(
+        "CREATE TABLE src_shopify.order_adjustments (refund_id BIGINT, reason VARCHAR, amount DECIMAL(18,4))",
+    )
+    .unwrap();
     // Equal and opposite errors in different currencies must not cancel.
     db.execute_batch(
         "UPDATE src_shopify.orders SET subtotal_price = subtotal_price

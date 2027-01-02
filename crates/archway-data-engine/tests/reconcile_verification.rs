@@ -47,6 +47,7 @@ fn count_check() -> ReconcileCheckSpec {
         duckdb_sql: "SELECT count(*) FROM orders".into(),
         reference_sql: Some("SELECT count(DISTINCT id) FROM orders".into()),
         tolerance: None,
+        fallback_if_table_missing: None,
     }
 }
 
@@ -58,6 +59,7 @@ fn money_check() -> ReconcileCheckSpec {
         duckdb_sql: "SELECT sum(amount) FROM orders".into(),
         reference_sql: Some("SELECT sum(amount) FROM orders".into()),
         tolerance: None,
+        fallback_if_table_missing: None,
     }
 }
 
@@ -382,6 +384,7 @@ fn order_ids_check() -> ReconcileCheckSpec {
         duckdb_sql: "SELECT id FROM orders ORDER BY id".into(),
         reference_sql: Some("SELECT id FROM orders ORDER BY id".into()),
         tolerance: None,
+        fallback_if_table_missing: None,
     }
 }
 
@@ -490,4 +493,262 @@ fn blank_orders_count_freshness_values_fail_closed() {
         assert_eq!(value["reference_freshness"]["status"], "malformed");
         assert_eq!(value["checks"][0]["status"], "stale_reference");
     }
+}
+
+// Shopify-shaped legacy reconcile with the same primary/fallback structure as
+// `archway_data_rest::shopify_reconcile()`: the primary query reads the paginated
+// `src_shopify.order_adjustments` child rows (and the embedded snapshot only for refunds
+// without children); the fallback reads only the embedded refund snapshot. Both fail
+// closed when Shopify truncated the snapshot. The engine crate alone builds DuckDB
+// without the `json` extension (the binary gets it from `archway-data-rest`), so this
+// replica reads the snapshot with core string functions; `shopify_certification.rs`
+// runs the real JSON SQL.
+fn snapshot_adjustments(refunds: &str) -> String {
+    format!(
+        "SELECT refund_id, reason, cast(amount AS DECIMAL(18,4)) AS amount FROM (\
+            SELECT f.id AS refund_id, \
+                unnest(regexp_extract_all(f.raw, '\"reason\":\"([^\"]*)\"', 1)) AS reason, \
+                unnest(regexp_extract_all(f.raw, '\"amount\":\"([^\"]*)\"', 1)) AS amount \
+            FROM (SELECT r.id, CASE \
+                WHEN contains(r._archway_raw_json, '\"hasNextPage\":true') \
+                    THEN error('incomplete adjustment snapshot') \
+                ELSE r._archway_raw_json END AS raw \
+                FROM {refunds}) f) AS snapshot"
+    )
+}
+
+fn order_sales_primary() -> String {
+    let snapshot = snapshot_adjustments(
+        "src_shopify.refunds r WHERE NOT EXISTS (SELECT 1 FROM src_shopify.order_adjustments c \
+         WHERE c.refund_id = r.id)",
+    );
+    format!(
+        "SELECT a.refund_id, a.reason, a.amount \
+         FROM src_shopify.order_adjustments a JOIN src_shopify.refunds r ON r.id = a.refund_id \
+         UNION ALL {snapshot}"
+    )
+}
+
+fn order_sales_fallback() -> String {
+    snapshot_adjustments("src_shopify.refunds r")
+}
+
+fn net_sales_sql(adjustments: &str) -> String {
+    format!(
+        "SELECT coalesce(max(abs(o.subtotal_price - coalesce(r.merchandise, 0) \
+            - o.current_subtotal_price)), 0) AS internal_consistency \
+         FROM src_shopify.orders o LEFT JOIN (\
+            SELECT r.order_id, sum(c.merchandise) AS merchandise FROM src_shopify.refunds r \
+            JOIN (SELECT refund_id, subtotal AS merchandise FROM src_shopify.order_line_refunds \
+                  UNION ALL SELECT refund_id, amount FROM ({adjustments}) AS adjustments \
+                  WHERE lower(replace(reason, ' ', '_')) IN ('restock','restocking_fee','return_fee')) c \
+            ON c.refund_id = r.id GROUP BY r.order_id) r ON r.order_id = o.id"
+    )
+}
+
+fn legacy_check(fallback: Value) -> Value {
+    json!({
+        "name": "shopify_net_sales_parity", "connector": "shop", "kind": "money_parity",
+        "duckdb_sql": net_sales_sql(&order_sales_primary()), "reference_sql": "SELECT 0",
+        "fallback_if_table_missing": fallback
+    })
+}
+
+fn shopify_fallback() -> Value {
+    json!({"schema": "src_shopify", "table": "order_adjustments",
+           "duckdb_sql": net_sales_sql(&order_sales_fallback())})
+}
+
+/// A Shopify manifest parsed from JSON (so the fallback goes through manifest validation)
+/// whose raw database holds one order and one refund with 105 restocking-fee adjustments.
+/// The embedded snapshot holds the first 100 with `hasNextPage = truncated`. With
+/// `child_rows = None` the `src_shopify.order_adjustments` table does not exist at all.
+fn legacy_shopify(
+    checks: Value,
+    child_rows: Option<usize>,
+    truncated: bool,
+) -> Result<(tempfile::TempDir, StoreManifest, PathBuf), archway_data_manifest::ManifestError> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let doc = json!({
+        "schema": "archway.sync-manifest/2", "merchant_id": "test",
+        "work_root": root.join("work"), "state_root": root.join("state"),
+        "receipt_dir": root.join("receipts"),
+        "connectors": [{
+            "name":"shop", "provider":"shopify", "consumer_id":"test",
+            "account_id":"example", "pipeline_name":"shopify", "dataset_name":"shop",
+            "database_filename":"shop_raw.duckdb","venv_python":std::env::current_exe().unwrap(),
+            "required_env":["SHOPIFY_ADMIN_ACCESS_TOKEN"],
+            "schedule":{"interval_seconds":600},
+            "incremental":{"shop_id":"test","shop_url":"https://example.myshopify.com","admin_api_version":"2026-01"}
+        }],
+        "reconcile":{"enabled":true,"reference_kind":"duckdb",
+                     "reference_env":["SHOPIFY_ORDERS_COUNT"],"checks":checks}
+    });
+    let manifest = parse_manifest_bytes(&serde_json::to_vec(&doc).unwrap())?;
+    let raw = connector_db_path(&manifest, &manifest.connectors[0]).unwrap();
+    fs::create_dir_all(raw.parent().unwrap()).unwrap();
+    let db = Connection::open(&raw).unwrap();
+    // 200.00 sold; 50.00 returned less 105 x 0.10 restocking fees leaves 160.50. The
+    // first 100 embedded adjustments alone leave 160.00.
+    let current = match (child_rows, truncated) {
+        (Some(_), _) | (None, true) => "160.50",
+        (None, false) => "160.00",
+    };
+    db.execute_batch(&format!(
+        "CREATE SCHEMA src_shopify;
+         CREATE TABLE src_shopify.orders (id BIGINT, subtotal_price DECIMAL(18,4),
+             current_subtotal_price DECIMAL(18,4));
+         CREATE TABLE src_shopify.refunds (order_id BIGINT, id VARCHAR, _archway_raw_json VARCHAR);
+         CREATE TABLE src_shopify.order_line_refunds (refund_id VARCHAR, subtotal DECIMAL(18,4));
+         INSERT INTO src_shopify.orders VALUES (1, 200, {current});
+         INSERT INTO src_shopify.order_line_refunds VALUES ('gid://shopify/Refund/1', 50);"
+    ))
+    .unwrap();
+    let node = |i: usize| {
+        json!({"id":format!("gid://shopify/OrderAdjustment/{i}"),"reason":"RESTOCKING_FEE",
+            "amountSet":{"shopMoney":{"amount":"-0.10"}}})
+    };
+    let snapshot = json!({"orderAdjustments":{"nodes":(1..=100).map(node).collect::<Vec<_>>(),
+        "pageInfo":{"hasNextPage":truncated}}});
+    db.execute(
+        "INSERT INTO src_shopify.refunds VALUES (1, 'gid://shopify/Refund/1', ?)",
+        [snapshot.to_string()],
+    )
+    .unwrap();
+    if let Some(rows) = child_rows {
+        db.execute_batch(
+            "CREATE TABLE src_shopify.order_adjustments (refund_id VARCHAR, id VARCHAR,
+                 amount DECIMAL(18,4), reason VARCHAR)",
+        )
+        .unwrap();
+        for i in 1..=rows {
+            db.execute(
+                "INSERT INTO src_shopify.order_adjustments
+                 VALUES ('gid://shopify/Refund/1', ?, -0.10, 'RESTOCKING_FEE')",
+                [format!("gid://shopify/OrderAdjustment/{i}")],
+            )
+            .unwrap();
+        }
+    }
+    drop(db);
+    Ok((dir, manifest, raw))
+}
+
+fn check_statuses(receipt: &ReconcileReceipt) -> Vec<&'static str> {
+    receipt.checks.iter().map(|c| c.status).collect()
+}
+
+#[test]
+fn pre_stream_database_without_order_adjustments_table_uses_the_snapshot_fallback() {
+    let checks = json!([legacy_check(shopify_fallback())]);
+    // Truncated embedded snapshot and no order_adjustments table: fail closed.
+    let (_dir, m, _) = legacy_shopify(checks.clone(), None, true).unwrap();
+    let receipt = run_reconcile(&m, &ReferenceEnv::new(), None, None).unwrap();
+    assert_eq!(check_statuses(&receipt), ["error"]);
+    assert_eq!(receipt.status, "error");
+    assert_eq!(receipt.verification_level, VerificationLevel::Unverified);
+
+    // Complete embedded snapshot and no order_adjustments table: reconciles cleanly.
+    let (_dir, m, _) = legacy_shopify(checks.clone(), None, false).unwrap();
+    let receipt = run_reconcile(&m, &ReferenceEnv::new(), None, None).unwrap();
+    assert_eq!(check_statuses(&receipt), ["ok"]);
+    assert_eq!(receipt.status, "ok");
+    assert_eq!(
+        receipt.verification_level,
+        VerificationLevel::InternallyConsistent
+    );
+
+    // Without the fallback, the same pre-stream database cannot even bind the check.
+    let (_dir, mut m, _) = legacy_shopify(checks.clone(), None, false).unwrap();
+    m.reconcile.checks[0].fallback_if_table_missing = None;
+    let receipt = run_reconcile(&m, &ReferenceEnv::new(), None, None).unwrap();
+    assert_eq!(check_statuses(&receipt), ["error"]);
+
+    // The table exists with all 105 paginated rows while the snapshot is truncated: the
+    // primary query runs and counts every adjustment.
+    let (_dir, m, _) = legacy_shopify(checks.clone(), Some(105), true).unwrap();
+    let receipt = run_reconcile(&m, &ReferenceEnv::new(), None, None).unwrap();
+    assert_eq!(check_statuses(&receipt), ["ok"]);
+    assert_eq!(
+        receipt.verification_level,
+        VerificationLevel::InternallyConsistent
+    );
+
+    // An existing table never falls back, even when the primary query fails at runtime:
+    // an empty order_adjustments table leaves the truncated snapshot failing closed.
+    let (_dir, m, _) = legacy_shopify(checks, Some(0), true).unwrap();
+    let receipt = run_reconcile(&m, &ReferenceEnv::new(), None, None).unwrap();
+    assert_eq!(check_statuses(&receipt), ["error"]);
+    assert_eq!(receipt.verification_level, VerificationLevel::Unverified);
+}
+
+#[test]
+fn fallback_if_table_missing_sql_passes_the_readonly_guard() {
+    for sql in [
+        "DELETE FROM src_shopify.refunds",
+        "SELECT 0; DROP TABLE src_shopify.refunds",
+        "CREATE TABLE src_shopify.order_adjustments AS SELECT 1",
+    ] {
+        let fallback = json!({"schema":"src_shopify","table":"order_adjustments","duckdb_sql":sql});
+        let (_dir, m, raw) = legacy_shopify(json!([legacy_check(fallback)]), None, false).unwrap();
+        let receipt = run_reconcile(&m, &ReferenceEnv::new(), None, None).unwrap();
+        assert_eq!(check_statuses(&receipt), ["error"], "{sql}");
+        assert_eq!(receipt.verification_level, VerificationLevel::Unverified);
+        // The raw database is untouched and still has no order_adjustments table.
+        let db = Connection::open(&raw).unwrap();
+        let tables: i64 = db
+            .query_row(
+                "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'src_shopify'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 3, "{sql}");
+        let refunds: i64 = db
+            .query_row("SELECT count(*) FROM src_shopify.refunds", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(refunds, 1, "{sql}");
+    }
+    // A non-readonly fallback is rejected even when the table exists and the
+    // fallback would not be selected.
+    let fallback = json!({"schema":"src_shopify","table":"order_adjustments",
+                          "duckdb_sql":"DELETE FROM src_shopify.refunds"});
+    let (_dir, m, _) = legacy_shopify(json!([legacy_check(fallback)]), Some(105), true).unwrap();
+    let receipt = run_reconcile(&m, &ReferenceEnv::new(), None, None).unwrap();
+    assert_eq!(check_statuses(&receipt), ["error"]);
+}
+
+#[test]
+fn manifest_rejects_invalid_fallback_if_table_missing() {
+    let sql = net_sales_sql(&order_sales_fallback());
+    for fallback in [
+        json!({"schema":"src shopify","table":"order_adjustments","duckdb_sql":sql}),
+        json!({"schema":"src_shopify","table":"order_adjustments;--","duckdb_sql":sql}),
+        json!({"schema":"","table":"order_adjustments","duckdb_sql":sql}),
+        json!({"schema":"src_shopify","table":"order_adjustments","duckdb_sql":"   "}),
+        json!({"schema":"src_shopify","table":"order_adjustments","duckdb_sql":""}),
+        json!({"schema":"src_shopify","table":"order_adjustments"}),
+        json!({"schema":"src_shopify","table":"order_adjustments","duckdb_sql":sql,"extra":1}),
+        json!("src_shopify.order_adjustments"),
+        Value::Null,
+    ] {
+        assert!(
+            legacy_shopify(json!([legacy_check(fallback.clone())]), None, false).is_err(),
+            "{fallback}"
+        );
+    }
+    // A valid fallback round-trips; a check without one serializes without the key.
+    let (_dir, m, _) =
+        legacy_shopify(json!([legacy_check(shopify_fallback())]), None, false).unwrap();
+    let fallback = m.reconcile.checks[0]
+        .fallback_if_table_missing
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        (fallback.schema.as_str(), fallback.table.as_str()),
+        ("src_shopify", "order_adjustments")
+    );
+    let plain = serde_json::to_value(money_check()).unwrap();
+    assert!(plain.get("fallback_if_table_missing").is_none());
 }

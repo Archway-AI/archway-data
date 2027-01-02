@@ -214,6 +214,16 @@ fn open_readonly_parity_db(path: &Path) -> Result<Connection, EngineError> {
     Ok(Connection::open_with_flags(path, config)?)
 }
 
+fn table_exists(path: &Path, schema: &str, table: &str) -> Result<bool, EngineError> {
+    let db = open_readonly_parity_db(path)?;
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
+        [schema, table],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
 /// Read one aggregate row (counts or scaled integers) from a connector's raw database.
 /// Apply the same SQL and connection restrictions as local parity checks.
 pub fn read_integer_totals<const N: usize>(
@@ -537,8 +547,14 @@ fn run_check(
     let bigquery = manifest.reconcile.reference_kind.as_deref() == Some("bigquery");
     let sql = check.reference_sql.as_ref().unwrap_or(&check.duckdb_sql);
     // DuckDB prepares and executes intermediate statements in a batch. Give it
-    // only the single query reconstructed from the verified AST.
-    let local_query = parse_readonly_query(&check.duckdb_sql, Dialect::DuckDb)?;
+    // only the single query reconstructed from the verified AST. A fallback query is
+    // verified up front whether or not it is selected.
+    let primary_query = parse_readonly_query(&check.duckdb_sql, Dialect::DuckDb)?;
+    let fallback = check
+        .fallback_if_table_missing
+        .as_ref()
+        .map(|f| parse_readonly_query(&f.duckdb_sql, Dialect::DuckDb).map(|q| (f, q)))
+        .transpose()?;
     let reference_query = parse_readonly_query(
         sql,
         if bigquery {
@@ -551,6 +567,12 @@ fn run_check(
         .connector(&check.connector)
         .ok_or(EngineError::InvalidInput)?;
     let path = connector_db_path(manifest, connector)?;
+    // Only a genuinely absent table selects the fallback; a primary query that fails at
+    // runtime stays a failure.
+    let local_query = match fallback {
+        Some((f, query)) if !table_exists(&path, &f.schema, &f.table)? => query,
+        _ => primary_query,
+    };
     let local = duckdb_rows(&path, &local_query.to_string())?;
     let (reference, independent) = match planned.reference {
         Runner => (

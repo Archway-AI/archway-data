@@ -502,6 +502,32 @@ fn parse_store_views(
     })
 }
 
+fn parse_table_fallback(value: Option<&Value>) -> Result<ReconcileTableFallback, ManifestError> {
+    let f = closed_object(
+        value,
+        "reconcile check fallback_if_table_missing",
+        &["schema", "table", "duckdb_sql"],
+    )?;
+    let schema = req_str(f, "schema", 256, false)?;
+    let table = req_str(f, "table", 256, false)?;
+    if !is_safe_identifier(&schema) || !is_safe_identifier(&table) {
+        return Err(err(
+            "reconcile check fallback_if_table_missing requires a safe schema and table",
+        ));
+    }
+    let duckdb_sql = req_str(f, "duckdb_sql", MAX_MANIFEST_BYTES, false)?;
+    if duckdb_sql.trim().is_empty() {
+        return Err(err(
+            "reconcile check fallback_if_table_missing.duckdb_sql must not be blank",
+        ));
+    }
+    Ok(ReconcileTableFallback {
+        schema,
+        table,
+        duckdb_sql,
+    })
+}
+
 fn parse_reconcile(
     raw: Option<&Value>,
     names: &HashSet<String>,
@@ -545,6 +571,7 @@ fn parse_reconcile(
                 "duckdb_sql",
                 "reference_sql",
                 "tolerance",
+                "fallback_if_table_missing",
             ],
         )?;
         let name = req_str(c, "name", 256, false)?;
@@ -582,6 +609,10 @@ fn parse_reconcile(
                 }
             },
         };
+        let fallback_if_table_missing = match c.get("fallback_if_table_missing") {
+            None => None,
+            fallback => Some(parse_table_fallback(fallback)?),
+        };
         parsed.push(ReconcileCheckSpec {
             name,
             connector,
@@ -589,6 +620,7 @@ fn parse_reconcile(
             duckdb_sql,
             reference_sql,
             tolerance,
+            fallback_if_table_missing,
         });
     }
     let schedule = match obj.get("schedule") {

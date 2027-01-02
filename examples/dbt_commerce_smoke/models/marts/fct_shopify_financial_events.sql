@@ -7,28 +7,48 @@
 {%- set sales_relation = adapter.get_relation(database=orders_source.database, schema=orders_source.schema, identifier='order_sales') if execute else none %}
 
 with
-{% if agreements_relation is not none and sales_relation is not none %}
+{# Look up each relation on its own. An agreement whose `order_sales` table is missing
+    must reach the fail-closed checks below, never silently restore the legacy estimate. #}
+{% if agreements_relation is not none %}
+raw_order_sales_agreements as (
+    select order_id, id, happened_at, reason, sales_has_next_page
+    from {{ agreements_relation }}
+),
+{% else %}
+raw_order_sales_agreements as (
+    select
+        cast(null as bigint) as order_id, cast(null as varchar) as id,
+        cast(null as timestamptz) as happened_at, cast(null as varchar) as reason,
+        cast(null as boolean) as sales_has_next_page
+    where 1 = 0
+),
+{% endif %}
+{% if sales_relation is not none %}
+raw_order_sales as (
+    select agreement_id, id, line_type, total_amount, total_tax_amount,
+        total_discount_before_taxes
+    from {{ sales_relation }}
+),
+{% else %}
+raw_order_sales as (
+    select
+        cast(null as varchar) as agreement_id, cast(null as varchar) as id,
+        cast(null as varchar) as line_type, cast(null as decimal(18,4)) as total_amount,
+        cast(null as decimal(18,4)) as total_tax_amount,
+        cast(null as decimal(18,4)) as total_discount_before_taxes
+    where 1 = 0
+),
+{% endif %}
+
 agreement_sales as (
     select
         a.order_id, a.id as agreement_id, a.happened_at, upper(a.reason) as reason,
         coalesce(a.sales_has_next_page, false) as sales_has_next_page,
         s.id as sale_id, upper(s.line_type) as line_type, s.total_amount, s.total_tax_amount,
         s.total_discount_before_taxes
-    from {{ agreements_relation }} a
-    left join {{ sales_relation }} s on s.agreement_id = a.id
+    from raw_order_sales_agreements a
+    left join raw_order_sales s on s.agreement_id = a.id
 ),
-{% else %}
-agreement_sales as (
-    select
-        cast(null as bigint) as order_id, cast(null as varchar) as agreement_id,
-        cast(null as timestamptz) as happened_at, cast(null as varchar) as reason,
-        cast(null as boolean) as sales_has_next_page, cast(null as varchar) as sale_id,
-        cast(null as varchar) as line_type,
-        cast(null as decimal(18,4)) as total_amount, cast(null as decimal(18,4)) as total_tax_amount,
-        cast(null as decimal(18,4)) as total_discount_before_taxes
-    where false
-),
-{% endif %}
 
 -- Orders with any agreement report placement and edits only from agreements.
 provider_orders as (

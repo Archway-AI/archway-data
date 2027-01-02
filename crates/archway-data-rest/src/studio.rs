@@ -391,23 +391,51 @@ pub fn shopify_demo_sales_sql() -> String {
 }
 
 pub fn shopify_reconcile() -> Value {
-    // Prefer the fully paginated order_adjustments child rows. Only a refund with no child
-    // rows (a legacy database) reads the embedded first-100 snapshot, and a partial
-    // snapshot is rejected even if none of the visible adjustments affect the subtotal.
-    let sales = order_sales("
-        SELECT a.refund_id, a.reason, a.amount
-        FROM src_shopify.order_adjustments a JOIN src_shopify.refunds r ON r.id = a.refund_id
-        UNION ALL
-        SELECT f.id AS refund_id, json_extract_string(a.value, 'reason') AS reason,
+    // The embedded first-100 refund snapshot, rejected when partial even if none of the
+    // visible adjustments affect the subtotal.
+    let snapshot = |refunds: &str| {
+        format!(
+            "SELECT f.id AS refund_id, json_extract_string(a.value, 'reason') AS reason,
                cast(json_extract_string(a.value, '$.amountSet.shopMoney.amount') AS DECIMAL(18,4)) AS amount
         FROM (SELECT id, json_extract_string(to_json(r), '_archway_raw_json') AS raw
-              FROM src_shopify.refunds r
-              WHERE NOT EXISTS (SELECT 1 FROM src_shopify.order_adjustments c
-                                WHERE c.refund_id = r.id)) f
+              FROM src_shopify.refunds r{refunds}) f
         CROSS JOIN json_each(CASE
             WHEN json_extract_string(f.raw, '$.orderAdjustments.pageInfo.hasNextPage') = 'true'
                 THEN error('incomplete adjustment snapshot')
-            ELSE json_extract(f.raw, '$.orderAdjustments.nodes') END) a").replace('\n', " ");
+            ELSE json_extract(f.raw, '$.orderAdjustments.nodes') END) a"
+        )
+    };
+    // Prefer the fully paginated order_adjustments child rows. Only a refund with no child
+    // rows reads the embedded snapshot.
+    let sales = order_sales(&format!(
+        "SELECT a.refund_id, a.reason, a.amount
+        FROM src_shopify.order_adjustments a JOIN src_shopify.refunds r ON r.id = a.refund_id
+        UNION ALL
+        {}",
+        snapshot(
+            "
+              WHERE NOT EXISTS (SELECT 1 FROM src_shopify.order_adjustments c
+                                WHERE c.refund_id = r.id)"
+        )
+    ))
+    .replace('\n', " ");
+    // A raw database that predates the order_adjustments stream has no such table, so the
+    // primary query cannot bind. The engine runs this snapshot-only query instead, and
+    // only when the table is genuinely absent.
+    let legacy_sales = order_sales(&snapshot("")).replace('\n', " ");
+    let gross = |sales: &str| {
+        format!(
+            "SELECT coalesce(max(abs(gross_sales - subtotal - discounts)), 0) \
+            AS internal_consistency FROM ({sales}) AS sales"
+        )
+    };
+    let net = |sales: &str| {
+        format!(
+            "SELECT coalesce(max(abs(net_sales - current_subtotal_price)), 0) \
+            AS internal_consistency FROM ({sales}) AS sales"
+        )
+    };
+    let fallback = |sql: String| json!({"schema": "src_shopify", "table": "order_adjustments", "duckdb_sql": sql});
     json!({
         "enabled": true, "reference_kind": "duckdb", "reference_env": ["SHOPIFY_ORDERS_COUNT"],
         "checks": [
@@ -419,15 +447,15 @@ pub fn shopify_reconcile() -> Value {
             },
             {
                 "name": "shopify_gross_sales_parity", "connector": "shopify", "kind": "money_parity",
-                "duckdb_sql": format!("SELECT coalesce(max(abs(gross_sales - subtotal - discounts)), 0) \
-                    AS internal_consistency FROM ({sales}) AS sales"),
-                "reference_sql": "SELECT 0"
+                "duckdb_sql": gross(&sales),
+                "reference_sql": "SELECT 0",
+                "fallback_if_table_missing": fallback(gross(&legacy_sales))
             },
             {
                 "name": "shopify_net_sales_parity", "connector": "shopify", "kind": "money_parity",
-                "duckdb_sql": format!("SELECT coalesce(max(abs(net_sales - current_subtotal_price)), 0) \
-                    AS internal_consistency FROM ({sales}) AS sales"),
-                "reference_sql": "SELECT 0"
+                "duckdb_sql": net(&sales),
+                "reference_sql": "SELECT 0",
+                "fallback_if_table_missing": fallback(net(&legacy_sales))
             }
         ]
     })

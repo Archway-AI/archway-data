@@ -886,15 +886,16 @@ fn financial_ledger() -> Connection {
     financial_ledger_with(|_| {})
 }
 
-/// Render a model the way dbt's Jinja2 does for a UTC shop. `agreements` mirrors
-/// `adapter.get_relation` finding `order_sales_agreements` and `order_sales`.
+/// Render a model the way dbt's Jinja2 does for a UTC shop. `has_agreements` and
+/// `has_sales` mirror `adapter.get_relation` finding `order_sales_agreements` and
+/// `order_sales` independently.
 ///
 /// This follows Jinja2's default whitespace rules, which dbt keeps (no `trim_blocks`,
 /// no `lstrip_blocks`, no `keep_trailing_newline`): text is copied verbatim, a `-` inside
 /// a tag delimiter strips **all** adjacent whitespace on that side, newlines included, and
 /// the template's final newline is dropped. Tags are never removed line by line, so a
 /// whitespace bug that splices SQL into a `--` comment survives into the rendered SQL.
-fn render_model(template: &str, agreements: bool) -> String {
+fn render_model(template: &str, has_agreements: bool, has_sales: bool) -> String {
     let expression = |body: &str| -> String {
         let args = |call: &str| -> Vec<String> {
             let inner = body
@@ -916,7 +917,8 @@ fn render_model(template: &str, agreements: bool) -> String {
         }
     };
     let condition = |body: &str| match body {
-        "agreements_relation is not none and sales_relation is not none" => agreements,
+        "agreements_relation is not none" => has_agreements,
+        "sales_relation is not none" => has_sales,
         "var('store_timezone', 'UTC') == 'UTC'" => true,
         "var('store_timezone', 'UTC') != 'UTC'" => false,
         _ => panic!("unsupported condition {body}"),
@@ -993,13 +995,13 @@ fn financial_ledger_with(seed: impl FnOnce(&Connection)) -> Connection {
     ))
     .unwrap();
     seed(&db);
-    let agreements = strings(
+    let tables = strings(
         &db,
         "SELECT table_name FROM information_schema.tables WHERE table_schema = 'src_shopify'
            AND table_name IN ('order_sales_agreements', 'order_sales') ORDER BY 1",
-    )
-    .len()
-        == 2;
+    );
+    let has_agreements = tables.iter().any(|t| t == "order_sales_agreements");
+    let has_sales = tables.iter().any(|t| t == "order_sales");
     macro_rules! model {
         ($folder:literal, $name:literal) => {{
             let template = include_str!(concat!(
@@ -1009,7 +1011,7 @@ fn financial_ledger_with(seed: impl FnOnce(&Connection)) -> Connection {
                 $name,
                 ".sql"
             ));
-            let sql = render_model(template, agreements);
+            let sql = render_model(template, has_agreements, has_sales);
             if $name == "fct_shopify_financial_events" {
                 assert!(
                     sql.contains("\nwith\n"),
@@ -1248,6 +1250,26 @@ fn only_non_refunded_quantity_changes_create_edit_events() {
 /// One order whose single refund carries 105 restocking-fee adjustments. The embedded
 /// refund snapshot stops at Shopify's first 100 with `hasNextPage = true`.
 fn adjustment_ledger(child_rows: usize) -> Connection {
+    let db = pre_stream_adjustment_ledger();
+    db.execute_batch(
+        "CREATE TABLE src_shopify.order_adjustments (refund_id VARCHAR, id VARCHAR,
+             amount DECIMAL(18,4), tax_amount DECIMAL(18,4), reason VARCHAR);",
+    )
+    .unwrap();
+    for i in 1..=child_rows {
+        db.execute(
+            "INSERT INTO src_shopify.order_adjustments
+             VALUES ('gid://shopify/Refund/1', ?, -0.10, 0, 'RESTOCKING_FEE')",
+            [format!("gid://shopify/OrderAdjustment/{i}")],
+        )
+        .unwrap();
+    }
+    db
+}
+
+/// The same order in a raw database that predates the `order_adjustments` stream: the
+/// table does not exist at all.
+fn pre_stream_adjustment_ledger() -> Connection {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(
         "CREATE SCHEMA src_shopify;
@@ -1257,8 +1279,6 @@ fn adjustment_ledger(child_rows: usize) -> Connection {
              price DECIMAL(18,4), quantity BIGINT);
          CREATE TABLE src_shopify.refunds (order_id BIGINT, id VARCHAR, _archway_raw_json VARCHAR);
          CREATE TABLE src_shopify.order_line_refunds (refund_id VARCHAR, id VARCHAR, subtotal DECIMAL(18,4));
-         CREATE TABLE src_shopify.order_adjustments (refund_id VARCHAR, id VARCHAR,
-             amount DECIMAL(18,4), tax_amount DECIMAL(18,4), reason VARCHAR);
          -- 200.00 sold; 50.00 returned less 105 x 0.10 restocking fees leaves 160.50.
          INSERT INTO src_shopify.orders VALUES (1, 'USD', 0, 200, 160.50, false);
          INSERT INTO src_shopify.order_line_items VALUES (1, 'gid://shopify/LineItem/1', 200, 1);
@@ -1276,14 +1296,6 @@ fn adjustment_ledger(child_rows: usize) -> Connection {
         [snapshot.to_string()],
     )
     .unwrap();
-    for i in 1..=child_rows {
-        db.execute(
-            "INSERT INTO src_shopify.order_adjustments
-             VALUES ('gid://shopify/Refund/1', ?, -0.10, 0, 'RESTOCKING_FEE')",
-            [format!("gid://shopify/OrderAdjustment/{i}")],
-        )
-        .unwrap();
-    }
     db
 }
 
@@ -1295,7 +1307,21 @@ fn reconcile_discrepancies(db: &Connection) -> Result<Vec<String>, duckdb::Error
         .iter()
         .filter(|check| check["kind"] == "money_parity")
         .map(|check| {
-            let sql = check["duckdb_sql"].as_str().unwrap();
+            // Select the query exactly like the engine: the fallback only when its table
+            // is genuinely absent from the raw database.
+            let fallback = &check["fallback_if_table_missing"];
+            let absent = fallback.is_object()
+                && db.query_row(
+                    "SELECT count(*) FROM information_schema.tables
+                     WHERE table_schema = ? AND table_name = ?",
+                    [fallback["schema"].as_str(), fallback["table"].as_str()],
+                    |row| row.get::<_, i64>(0),
+                )? == 0;
+            let sql = if absent {
+                fallback["duckdb_sql"].as_str().unwrap()
+            } else {
+                check["duckdb_sql"].as_str().unwrap()
+            };
             db.query_row(&format!("SELECT cast(({sql}) AS VARCHAR)"), [], |row| {
                 row.get(0)
             })
@@ -1374,6 +1400,15 @@ fn insert_counterexample_agreements(db: &Connection) {
              'removed', 'USD', 20, 0, 0, 0),
             ('gid://shopify/OrderEditAgreement/92', 'gid://shopify/Sale/3', 'RETURN', 'PRODUCT', -1,
              'removed', 'USD', -20, 0, 0, 0);"
+    ))
+    .unwrap();
+}
+
+fn insert_counterexample_agreements_only(db: &Connection) {
+    db.execute_batch(&format!(
+        "INSERT INTO src_shopify.order_sales_agreements VALUES
+            (9, 'gid://shopify/OrderAgreement/91', '{AGREEMENT_PLACED}', 'ORDER', false),
+            (9, 'gid://shopify/OrderEditAgreement/92', '{AGREEMENT_EDITED}', 'ORDER_EDIT', false);"
     ))
     .unwrap();
 }
@@ -1636,21 +1671,26 @@ async fn synced_sales_agreements_survive_repeated_syncs_and_truncated_sales_fail
 fn financial_events_render_valid_sql_with_jinja_whitespace_rules() {
     // The renderer itself keeps Jinja2's rules: `{%-`/`-%}` eat newlines, `{% %}` keeps them.
     assert_eq!(
-        render_model("-- note\n{%- set x = 1 -%}\n\nwith\n", true),
+        render_model("-- note\n{%- set x = 1 -%}\n\nwith\n", true, true),
         "-- notewith"
     );
     assert_eq!(
-        render_model("{# note #}\n{%- set x = 1 %}\n\nwith\n", true),
+        render_model("{# note #}\n{%- set x = 1 %}\n\nwith\n", true, true),
         "\n\nwith"
     );
-    for agreements in [true, false] {
-        let sql = render_model(FINANCIAL_EVENTS, agreements);
-        assert!(sql.contains("\nwith\n"), "agreements={agreements}:\n{sql}");
+    for (has_agreements, has_sales) in [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let agreements = (has_agreements, has_sales);
+        let sql = render_model(FINANCIAL_EVENTS, has_agreements, has_sales);
+        assert!(
+            sql.contains("\nwith\n"),
+            "agreements={agreements:?}:\n{sql}"
+        );
         // A spliced line would be a comment that is not in the template source.
         for line in sql.lines().filter(|l| l.trim_start().starts_with("--")) {
             assert!(
                 FINANCIAL_EVENTS.lines().any(|source| source == line),
-                "agreements={agreements}: SQL spliced into a comment: {line}"
+                "agreements={agreements:?}: SQL spliced into a comment: {line}"
             );
         }
         assert!(!sql.contains("{%") && !sql.contains("{#") && !sql.contains("{{"));
@@ -1668,8 +1708,21 @@ fn financial_events_render_valid_sql_with_jinja_whitespace_rules() {
         db.execute_batch(AGREEMENT_TABLES).unwrap();
         insert_counterexample_agreements(db);
     });
+    // Each relation is looked up on its own; every combination binds and runs in DuckDB.
+    let parent_only = financial_ledger_with(|db| {
+        db.execute_batch(AGREEMENT_TABLES).unwrap();
+        db.execute_batch("DROP TABLE src_shopify.order_sales")
+            .unwrap();
+    });
+    let sales_only = financial_ledger_with(|db| {
+        db.execute_batch(AGREEMENT_TABLES).unwrap();
+        db.execute_batch("DROP TABLE src_shopify.order_sales_agreements")
+            .unwrap();
+    });
     // Empty agreement tables change nothing; the populated ledger adds order 9's two events.
     assert_eq!(count(&empty), count(&missing));
+    assert_eq!(count(&parent_only), count(&missing));
+    assert_eq!(count(&sales_only), count(&missing));
     let base: i64 = count(&missing)[0].parse().unwrap();
     assert_eq!(count(&populated), [(base + 2).to_string()]);
 }
@@ -1698,6 +1751,38 @@ fn agreement_without_order_sales_children_fails_closed() {
     assert!(
         error.contains("incomplete sales agreement: missing order_sales children"),
         "{error}"
+    );
+
+    // Parent-only: agreements synced but the `order_sales` table is genuinely absent. The
+    // agreement-backed order must fail closed, never fall back to the legacy estimate.
+    let db = financial_ledger_with(|db| {
+        seed_counterexample_order(db);
+        db.execute_batch(AGREEMENT_TABLES).unwrap();
+        db.execute_batch("DROP TABLE src_shopify.order_sales")
+            .unwrap();
+        insert_counterexample_agreements_only(db);
+    });
+    let error = financial_events_error(&db);
+    assert!(
+        error.contains("incomplete sales agreement: missing order_sales children"),
+        "{error}"
+    );
+
+    // An empty agreements table without `order_sales` keeps every legacy estimate.
+    let db = financial_ledger_with(|db| {
+        seed_counterexample_order(db);
+        db.execute_batch(AGREEMENT_TABLES).unwrap();
+        db.execute_batch("DROP TABLE src_shopify.order_sales")
+            .unwrap();
+    });
+    assert!(financial_events_error(&db).starts_with("query succeeded"));
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT DISTINCT event_basis FROM fct_shopify_financial_events
+             WHERE event_type = 'sale'"
+        ),
+        ["estimated_legacy"]
     );
 
     // A child sale without its required amount fails closed too.
@@ -1732,4 +1817,49 @@ fn agreement_without_order_sales_children_fails_closed() {
         ),
         ["estimated_legacy"]
     );
+}
+
+#[test]
+fn pre_stream_database_without_order_adjustments_table_reads_the_refund_snapshot() {
+    // Both money checks carry an explicit fallback that never names order_adjustments.
+    let config = archway_data_rest::shopify_reconcile();
+    for check in config["checks"].as_array().unwrap() {
+        let fallback = &check["fallback_if_table_missing"];
+        if check["kind"] != "money_parity" {
+            assert!(fallback.is_null(), "{check}");
+            continue;
+        }
+        assert_eq!(fallback["schema"], "src_shopify");
+        assert_eq!(fallback["table"], "order_adjustments");
+        let sql = fallback["duckdb_sql"].as_str().unwrap();
+        assert!(!sql.contains("order_adjustments "), "{sql}");
+        assert!(!sql.contains("src_shopify.order_adjustments"), "{sql}");
+        assert!(sql.contains("src_shopify.refunds"), "{sql}");
+        assert!(
+            sql.contains("THEN error('incomplete adjustment snapshot')"),
+            "{sql}"
+        );
+        assert!(!sql.contains(char::is_control), "{sql}");
+    }
+
+    // No order_adjustments table and a truncated snapshot: fail closed.
+    let db = pre_stream_adjustment_ledger();
+    assert!(
+        strings(
+            &db,
+            "SELECT table_name FROM information_schema.tables WHERE table_name = 'order_adjustments'"
+        )
+        .is_empty()
+    );
+    let error = reconcile_discrepancies(&db).unwrap_err().to_string();
+    assert!(error.contains("incomplete adjustment snapshot"), "{error}");
+
+    // A complete snapshot reconciles from the embedded nodes alone.
+    db.execute_batch(
+        "UPDATE src_shopify.refunds SET _archway_raw_json = replace(_archway_raw_json,
+             '\"hasNextPage\":true', '\"hasNextPage\":false');
+         UPDATE src_shopify.orders SET current_subtotal_price = 160.00",
+    )
+    .unwrap();
+    assert_eq!(reconcile_discrepancies(&db).unwrap(), ["0.0000", "0.0000"]);
 }
