@@ -514,6 +514,13 @@ pub(crate) struct Reply {
 }
 
 impl Reply {
+    pub fn property_timezone(&self) -> Result<Option<&str>> {
+        self.json
+            .pointer("/metadata/timeZone")
+            .map(|z| z.as_str().ok_or(Response("invalid property timezone")))
+            .transpose()
+    }
+
     pub fn extract(headers: HeaderMap, mut json: Value, path: &str, v2: bool) -> Result<Self> {
         if crate::http::has_errors(&json) {
             return Err(Response(graphql_error_class(&json["errors"])));

@@ -199,6 +199,8 @@ pub struct RestSyncReceipt {
     pub wall_ms: u64,
     pub streams: Vec<StreamSyncReceipt>,
     pub compat_views_applied: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stripe_sweep_freshness: Option<StripeSweepFreshness>,
     /// `complete` only when no stream stopped at a cap; `preview` when requested.
     pub outcome: LoadOutcome,
 }
@@ -218,107 +220,11 @@ pub struct StreamSyncReceipt {
     pub warnings: Vec<String>,
 }
 
-/// The half-open local report days `[window_start, window_end)` a `replace_window` stream
-/// replaced, and the time zone they were computed in.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ReplaceWindowReceipt {
-    /// The configured IANA time zone, or `UTC` when none is configured.
-    pub effective_timezone: String,
-    #[serde(serialize_with = "display")]
-    pub window_start: chrono::NaiveDate,
-    #[serde(serialize_with = "display")]
-    pub window_end: chrono::NaiveDate,
-    pub include_today: bool,
-    /// The single time zone in `<dataset>.accounts.time_zone`, when that column exists
-    /// and names exactly one zone.
-    pub discovered_account_timezone: Option<String>,
-    /// The account's days differ from the replaced days: the discovered zone keeps other
-    /// UTC offsets than the effective zone, or the accounts name several zones.
-    pub timezone_mismatch: bool,
-}
-
-fn display<S: serde::Serializer>(
-    date: &chrono::NaiveDate,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    serializer.collect_str(date)
-}
-
-/// Whether two zones keep the same UTC offset for every hour of the 400 days around `now`.
-fn same_offsets(a: &str, b: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
-    use chrono::{Offset, TimeZone};
-    let (Ok(a), Ok(b)) = (
-        archway_data_core::parse_iana_timezone(a),
-        archway_data_core::parse_iana_timezone(b),
-    ) else {
-        return false;
-    };
-    (-400 * 24..=400 * 24).all(|hour| {
-        let at = (now + chrono::Duration::hours(hour)).naive_utc();
-        a.offset_from_utc_datetime(&at).fix() == b.offset_from_utc_datetime(&at).fix()
-    })
-}
-
-impl ReplaceWindowReceipt {
-    /// The window `stream` replaces as of `now`, before any account time zone is
-    /// discovered. `None` when the stream has no `replace_window`.
-    pub fn at(stream: &RestStreamSpec, now: chrono::DateTime<chrono::Utc>) -> Result<Option<Self>> {
-        let Some(window) = &stream.replace_window else {
-            return Ok(None);
-        };
-        let (window_start, window_end) = stream.window_dates(window, now)?;
-        // A `{{var.timezone}}` window is bound through a query entry no request sends.
-        let sent = stream.request_query();
-        let effective_timezone = stream
-            .query_params
-            .iter()
-            .find(|(key, _)| !sent.contains_key(*key))
-            .map(|(_, zone)| zone.clone())
-            .or_else(|| window.timezone.clone())
-            .unwrap_or_else(|| "UTC".into());
-        Ok(Some(Self {
-            effective_timezone,
-            window_start,
-            window_end,
-            include_today: window.include_today,
-            discovered_account_timezone: None,
-            timezone_mismatch: false,
-        }))
-    }
-
-    /// Compare against the distinct time zones the dataset's `accounts` table holds and
-    /// return the warning for a mismatch.
-    fn check_accounts(
-        &mut self,
-        zones: Vec<String>,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Option<String> {
-        let effective = &self.effective_timezone;
-        match <[String; 1]>::try_from(zones) {
-            Ok([account]) => {
-                self.timezone_mismatch = !same_offsets(effective, &account, now);
-                let warning = self.timezone_mismatch.then(|| {
-                    format!(
-                        "replace_window uses {effective} calendar days but accounts.time_zone \
-                         is {account}; set the replace_window timezone to {account} so the \
-                         replaced days match the account's report days"
-                    )
-                });
-                self.discovered_account_timezone = Some(account);
-                warning
-            }
-            Err(zones) if zones.is_empty() => None,
-            Err(_) => {
-                self.timezone_mismatch = true;
-                Some(format!(
-                    "replace_window uses {effective} calendar days but accounts.time_zone \
-                     lists several time zones; sync each account with its own replace_window \
-                     timezone"
-                ))
-            }
-        }
-    }
-}
+mod shopify;
+mod stripe_sweep;
+pub(crate) mod timezone;
+pub use stripe_sweep::StripeSweepFreshness;
+pub use timezone::ReplaceWindowReceipt;
 
 #[derive(Debug, Serialize)]
 pub struct RestProbeReport {
@@ -582,7 +488,7 @@ impl<'a> Session<'a> {
             .run(&mut self.http, &mut self.auth, page, first, emit)
             .await;
         }
-        let (headers, mut json) = self
+        let (response_headers, mut json) = self
             .http
             .request(
                 &mut self.auth,
@@ -608,12 +514,15 @@ impl<'a> Session<'a> {
                     .or_insert_with(|| Value::Array(vec![]));
             }
         }
-        Reply::extract(
-            headers,
+        let mut reply = Reply::extract(
+            response_headers,
             json,
             &stream.records_path,
             self.spec.schema == SOURCE_SCHEMA_V2,
-        )
+        )?;
+        self.complete_sales(stream, page, &headers, &mut reply.records)
+            .await?;
+        Ok(reply)
     }
 
     async fn stream(
@@ -698,12 +607,14 @@ impl<'a> Session<'a> {
             .filter(|_| !skip_children)
             .map(Some)
             .chain(stream.parent_stream.is_none().then_some(None));
+        let mut property_zone = None;
         'parents: for parent in parents {
             if window.exhausted() {
                 truncated = true;
                 break;
             }
             let mut page = Page::new(base, stream, bounds, 0, None, parent)?;
+            let mut adjustment_count = HashSet::new();
             let mut finished = false;
             for index in 1..=stream.max_pages {
                 // One async download is one page, even if it emits many batches.
@@ -727,6 +638,17 @@ impl<'a> Session<'a> {
                             .map_err(|_| RestError::Database)
                     })
                     .await?;
+                if stream.replace_window.is_some()
+                    && stream.path.ends_with(":runReport")
+                    && let Some(zone) = reply.property_timezone()?
+                {
+                    if property_zone.as_deref().is_some_and(|old| old != zone) {
+                        return Err(RestError::Response(
+                            "property timezone changed between pages",
+                        ));
+                    }
+                    property_zone = Some(zone.to_owned());
+                }
                 let unfiltered = if windowed {
                     Some(page.next(base, stream, bounds, index, &reply, parent)?)
                 } else {
@@ -739,6 +661,12 @@ impl<'a> Session<'a> {
                     Some(next) => next,
                     None => page.next(base, stream, bounds, index, &reply, parent)?,
                 };
+                shopify::mark_adjustments(
+                    stream,
+                    &mut reply.records,
+                    &mut adjustment_count,
+                    !sliced && next.is_none(),
+                )?;
                 tx.send(Batch::Page(reply.records))
                     .await
                     .map_err(|_| RestError::Database)?;
@@ -806,7 +734,7 @@ impl<'a> Session<'a> {
         } else {
             window.high
         };
-        tx.send(Batch::Commit(saved))
+        tx.send(Batch::Commit(saved, property_zone))
             .await
             .map_err(|_| RestError::Database)?;
         Ok((window.pages, truncated, candidate, inputs.resumed))
@@ -882,17 +810,20 @@ impl RestSourceExecutor {
             .filter(|s| s.parent_stream.is_some())
             .map(|s| s.name.clone())
             .collect();
-        let (mut db, worklists) = tokio::task::spawn_blocking(move || {
-            let db = loader::open(&path, &dataset)?;
-            let mut worklists = BTreeMap::new();
-            for name in children {
-                let list = loader::worklist(&db, &dataset, &name)?;
-                worklists.insert(name, list);
-            }
-            Ok::<_, RestError>((db, worklists))
-        })
-        .await
-        .map_err(|_| RestError::Database)??;
+        let sweep = stripe_sweep::plan(spec, backfill_window.is_some());
+        let (mut db, worklists, mut stripe_sweep_freshness) =
+            tokio::task::spawn_blocking(move || {
+                let db = loader::open(&path, &dataset)?;
+                let freshness = sweep.map(|s| s.inspect(&db, &dataset)).transpose()?;
+                let mut worklists = BTreeMap::new();
+                for name in children {
+                    let list = loader::worklist(&db, &dataset, &name)?;
+                    worklists.insert(name, list);
+                }
+                Ok::<_, RestError>((db, worklists, freshness))
+            })
+            .await
+            .map_err(|_| RestError::Database)??;
         session.worklists = worklists;
         let mut streams = Vec::new();
         let selected = selected_streams(spec, backfill_window)?;
@@ -909,18 +840,15 @@ impl RestSourceExecutor {
             let writer = tokio::task::spawn_blocking(move || {
                 let saved = loader::cursor(&db, &dataset, &target.name)?;
                 resume.send(saved).map_err(|_| RestError::Database)?;
-                let (rows, bytes, started_at) =
+                let (rows, bytes, window) =
                     loader::load(&mut db, &dataset, &target, rx, v2, legacy)?;
-                let mut window = ReplaceWindowReceipt::at(&target, started_at)?;
-                let warning = match &mut window {
-                    Some(window) => window
-                        .check_accounts(loader::account_time_zones(&db, &dataset)?, started_at),
-                    None => None,
-                };
-                Ok::<_, RestError>((db, (rows, bytes), window, warning))
+                Ok::<_, RestError>((db, (rows, bytes), window))
             });
             let saved = cursor.await.map_err(|_| RestError::Database)?;
-            let result = session.stream(stream, saved, tx).await;
+            let adjusted = stripe_sweep::adjusted(stream, stripe_sweep_freshness.as_ref());
+            let result = session
+                .stream(adjusted.as_ref().unwrap_or(stream), saved, tx)
+                .await;
             let loaded = writer.await.map_err(|_| RestError::Database)?;
             let (pages_fetched, truncated, candidate, resumed) = match result {
                 Err(RestError::Database) => {
@@ -928,7 +856,10 @@ impl RestSourceExecutor {
                 }
                 other => other?,
             };
-            let (conn, (rows_loaded, bytes_written), replace_window, warning) = loaded?;
+            let (conn, (rows_loaded, bytes_written), replace_window) = loaded?;
+            let warning = replace_window
+                .as_ref()
+                .and_then(ReplaceWindowReceipt::warning);
             db = conn;
             any_resumed |= resumed;
             if let Some(cursor) = candidate {
@@ -974,35 +905,41 @@ impl RestSourceExecutor {
         drop(session);
         let dataset = dataset_name.to_owned();
         let backfill = backfill_window.is_some();
-        let compat_views_applied = tokio::task::spawn_blocking(move || {
-            let tx = db.transaction()?;
-            if complete {
-                let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
-                loader::prune_worklists(&tx, &dataset, &keep)?;
-            }
-            for (name, cursor) in deferred {
-                if backfill {
-                    let stream = source.spec.streams.iter().find(|s| s.name == name);
-                    let inc = stream.and_then(|s| s.incremental.as_ref());
-                    hold_backfill_cursor(&tx, &dataset, inc, &name, &cursor)?;
-                } else {
-                    loader::set_cursor(&tx, &dataset, &name, &cursor)?;
+        let (compat_views_applied, stripe_sweep_freshness) =
+            tokio::task::spawn_blocking(move || {
+                let tx = db.transaction()?;
+                if complete {
+                    let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
+                    loader::prune_worklists(&tx, &dataset, &keep)?;
                 }
-            }
-            // A backfill window loads a subset of streams, so views over the others could
-            // reference tables that do not exist yet. The next regular sync installs them.
-            let count = if backfill {
-                0
-            } else {
-                apply_compat_views(&tx, &source.spec, dataset)?
-            };
-            tx.commit()?;
-            db.execute_batch("CHECKPOINT;")?;
-            db.close().map_err(|_| RestError::Database)?;
-            Ok::<_, RestError>(count)
-        })
-        .await
-        .map_err(|_| RestError::Database)??;
+                for (name, cursor) in deferred {
+                    if backfill {
+                        let stream = source.spec.streams.iter().find(|s| s.name == name);
+                        let inc = stream.and_then(|s| s.incremental.as_ref());
+                        hold_backfill_cursor(&tx, &dataset, inc, &name, &cursor)?;
+                    } else {
+                        loader::set_cursor(&tx, &dataset, &name, &cursor)?;
+                    }
+                }
+                // A backfill window loads a subset of streams, so views over the others could
+                // reference tables that do not exist yet. The next regular sync installs them.
+                if outcome == LoadOutcome::Complete
+                    && let Some(sweep) = &mut stripe_sweep_freshness
+                {
+                    sweep.record_success(&tx, &dataset)?;
+                }
+                let count = if backfill {
+                    0
+                } else {
+                    apply_compat_views(&tx, &source.spec, dataset)?
+                };
+                tx.commit()?;
+                db.execute_batch("CHECKPOINT;")?;
+                db.close().map_err(|_| RestError::Database)?;
+                Ok::<_, RestError>((count, stripe_sweep_freshness))
+            })
+            .await
+            .map_err(|_| RestError::Database)??;
         Ok(RestSyncReceipt {
             schema: "archway.rest-sync/1",
             source_name,
@@ -1014,6 +951,7 @@ impl RestSourceExecutor {
             wall_ms: start.elapsed().as_millis() as u64,
             streams,
             compat_views_applied,
+            stripe_sweep_freshness,
             outcome,
         })
     }

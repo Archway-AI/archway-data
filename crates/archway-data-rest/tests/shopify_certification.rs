@@ -423,6 +423,15 @@ async fn paginated_catalog_and_sales_reconcile_by_currency() {
         WHERE r.order_id = 1 AND lr.subtotal = l.price - l.total_discount
         ORDER BY lr.order_line_id::BIGINT"), ["49|9.5100|0.9800|return|1", "50|9.5000|1.0000|return|1", "101|8.9900|2.0200|return|1"]);
     assert_eq!(sales(&db), FINAL_SALES);
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT json_extract_string(_archway_raw_json, '$._archway_complete_adjustments')
+         FROM src_shopify.order_adjustments WHERE refund_id = 'gid://shopify/Refund/4'
+           AND json_exists(_archway_raw_json, '$._archway_complete_adjustments')"
+        ),
+        ["2"]
+    );
     for (reason, kind) in [
         ("REFUND_DISCREPANCY", "refund_discrepancy"),
         ("SHIPPING_REFUND", "shipping_refund"),
@@ -995,8 +1004,20 @@ fn financial_ledger_with(seed: impl FnOnce(&Connection)) -> Connection {
     ))
     .unwrap();
     seed(&db);
+    install_shopify_models(&db);
+    let daily = render_model(
+        include_str!("../../../examples/dbt_commerce_smoke/models/marts/fct_daily_commerce.sql"),
+        false,
+        false,
+    );
+    db.execute_batch(&format!("CREATE TEMP VIEW fct_daily_commerce AS {daily}"))
+        .unwrap();
+    db
+}
+
+fn install_shopify_models(db: &Connection) {
     let tables = strings(
-        &db,
+        db,
         "SELECT table_name FROM information_schema.tables WHERE table_schema = 'src_shopify'
            AND table_name IN ('order_sales_agreements', 'order_sales') ORDER BY 1",
     );
@@ -1018,7 +1039,7 @@ fn financial_ledger_with(seed: impl FnOnce(&Connection)) -> Connection {
                     "`with` lost to whitespace control:\n{sql}"
                 );
             }
-            db.execute_batch(&format!("CREATE VIEW {} AS {sql}", $name))
+            db.execute_batch(&format!("CREATE TEMP VIEW {} AS {sql}", $name))
                 .unwrap();
         }};
     }
@@ -1027,8 +1048,6 @@ fn financial_ledger_with(seed: impl FnOnce(&Connection)) -> Connection {
     model!("staging", "stg_shopify_refunds");
     model!("marts", "fct_shopify_financial_events");
     model!("marts", "mart_shopify_orders");
-    model!("marts", "fct_daily_commerce");
-    db
 }
 
 #[test]
@@ -1253,14 +1272,22 @@ fn adjustment_ledger(child_rows: usize) -> Connection {
     let db = pre_stream_adjustment_ledger();
     db.execute_batch(
         "CREATE TABLE src_shopify.order_adjustments (refund_id VARCHAR, id VARCHAR,
-             amount DECIMAL(18,4), tax_amount DECIMAL(18,4), reason VARCHAR);",
+             amount DECIMAL(18,4), tax_amount DECIMAL(18,4), reason VARCHAR, _archway_raw_json VARCHAR);",
     )
     .unwrap();
     for i in 1..=child_rows {
         db.execute(
             "INSERT INTO src_shopify.order_adjustments
-             VALUES ('gid://shopify/Refund/1', ?, -0.10, 0, 'RESTOCKING_FEE')",
-            [format!("gid://shopify/OrderAdjustment/{i}")],
+             VALUES ('gid://shopify/Refund/1', ?, -0.10, 0, 'RESTOCKING_FEE', ?)",
+            [
+                format!("gid://shopify/OrderAdjustment/{i}"),
+                if i == 105 {
+                    json!({"_archway_complete_adjustments":105})
+                } else {
+                    json!({})
+                }
+                .to_string(),
+            ],
         )
         .unwrap();
     }
@@ -1344,6 +1371,22 @@ fn reconcile_prefers_paginated_order_adjustments_over_a_truncated_refund_snapsho
         ["0.0000", "0.0000"],
         "every one of the 105 paginated adjustments must count"
     );
+}
+
+#[test]
+fn nonempty_unverified_or_damaged_adjustment_sets_fail_closed() {
+    for n in [1, 100, 104, 105] {
+        let db = adjustment_ledger(n);
+        if n == 105 {
+            // Lose a non-terminal row. The remaining 104 still exceed the snapshot.
+            db.execute_batch("DELETE FROM src_shopify.order_adjustments WHERE id = 'gid://shopify/OrderAdjustment/1'").unwrap();
+        }
+        let error = reconcile_discrepancies(&db).unwrap_err().to_string();
+        assert!(
+            error.contains("incomplete normalized adjustments"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -1547,6 +1590,102 @@ fn agreements_page(body: &Value, truncated: bool) -> Value {
     };
     json!({"order":{"agreements":{"nodes":[agreement],
         "pageInfo":{"hasNextPage":more,"endCursor":if more { "agreement-1" } else { "agreement-2" }}}}})
+}
+
+#[tokio::test]
+async fn agreement_with_150_sales_preserves_closed_month_and_fails_closed_on_page_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("shop.duckdb");
+    for round in 0..3 {
+        let result = serve_and_sync(
+            move |body| {
+                let query = body["query"].as_str().unwrap();
+                let sale = |n: i32| {
+                    json!({
+                        "id":format!("gid://shopify/Sale/{}", n + 1000),
+                        "actionType":"ORDER","lineType":"PRODUCT","quantity":1,
+                        "totalAmount":{"shopMoney":{"amount":"1.12","currencyCode":"USD"}},
+                        "totalTaxAmount":money(9),
+                        "totalDiscountAmountBeforeTaxes":money(0),
+                        "totalDiscountAmountAfterTaxes":money(0)
+                    })
+                };
+                if query.contains("node(id: $agreement_id)") {
+                    assert!(query.contains("after: $cursor"));
+                    assert_eq!(body["variables"]["cursor"], "sale-89");
+                    assert_eq!(
+                        body["variables"]["agreement_id"],
+                        "gid://shopify/OrderAgreement/41"
+                    );
+                    if round == 2 {
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                    return Ok(Json(
+                        json!({"data":{"node":{"id":body["variables"]["agreement_id"],
+                        "sales":{"nodes":(90..=150).map(sale).collect::<Vec<_>>(),
+                        "pageInfo":{"hasNextPage":false,"endCursor":"sale-150"}}}}}),
+                    ));
+                }
+                if query.contains("agreements(") {
+                    assert!(
+                        query.contains("sales(first: 89)")
+                            && query.matches("hasNextPage endCursor").count() == 2
+                    );
+                    let mut data = agreements_page(&body, false);
+                    if body["variables"]["order_id"] == "gid://shopify/Order/4"
+                        && body["variables"]["after"].is_null()
+                    {
+                        let agreements = &mut data["order"]["agreements"];
+                        agreements["nodes"][0]["sales"] = json!({
+                            "nodes":(1..=89).map(sale).collect::<Vec<_>>(),
+                            "pageInfo":{"hasNextPage":true,"endCursor":"sale-89"}
+                        });
+                        agreements["pageInfo"]["hasNextPage"] = json!(round > 0);
+                    }
+                    return Ok(Json(json!({"data":data})));
+                }
+                let mut reply = CLEAN.graphql(body)?;
+                if round > 0
+                    && let Some(nodes) = reply.0["data"]["orders"]["nodes"].as_array_mut()
+                {
+                    for order in nodes.iter_mut().filter(|o| o["id"] == "4") {
+                        order["updatedAt"] = json!(UNRELATED_UPDATE);
+                    }
+                }
+                Ok(reply)
+            },
+            &path,
+            None,
+        )
+        .await;
+        if round == 2 {
+            assert!(matches!(result, Err(RestError::Http(500))), "{result:?}");
+        } else {
+            assert!(result.unwrap().streams.iter().all(|s| !s.truncated));
+        }
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            strings(
+                &db,
+                "SELECT concat_ws('|', count(*), count(DISTINCT id))
+             FROM src_shopify.order_sales WHERE agreement_id = 'gid://shopify/OrderAgreement/41'"
+            ),
+            ["150|150"]
+        );
+        install_shopify_models(&db);
+        assert_eq!(
+            monthly_net_sales(&db, 4),
+            [
+                "2026-01|154.5000|provider_sales_agreement",
+                if round == 0 {
+                    "2026-02|0.0000|-"
+                } else {
+                    "2026-02|-20.0000|provider_sales_agreement"
+                },
+                "2026-03|0.0000|-",
+            ]
+        );
+    }
 }
 
 #[tokio::test]

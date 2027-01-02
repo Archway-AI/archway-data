@@ -646,8 +646,8 @@ fn order_shipping_lines() -> StreamBlueprint {
     ))
 }
 
-// Nested sales cannot paginate, so one agreement per page leaves the 900-point budget
-// to the sales list. A truncated list sets sales_has_next_page, and reports fail closed.
+// One agreement per page keeps the inline sales list under the 900-point budget.
+// The executor follows remaining sales by agreement GID before loading the row.
 const IMMUTABLE_AGREEMENTS: &str = "Shopify never edits or deletes sales agreements or their sales. Later changes add new agreements.";
 const SALES_PER_AGREEMENT: u32 = 89;
 const SALE_FIELDS: &str = "id actionType lineType quantity
@@ -657,6 +657,18 @@ const SALE_FIELDS: &str = "id actionType lineType quantity
     totalTaxAmount { shopMoney { amount } }
     ... on ProductSale { lineItem { id } }";
 
+pub(crate) fn agreement_sales_query() -> String {
+    format!(
+        "query AgreementSales($agreement_id: ID!, $cursor: String!) {{
+            node(id: $agreement_id) {{ ... on SalesAgreement {{
+                id sales(first: {SALES_PER_AGREEMENT}, after: $cursor) {{
+                    nodes {{ {SALE_FIELDS} }} pageInfo {{ hasNextPage endCursor }}
+                }}
+            }} }}
+        }}"
+    )
+}
+
 /// Shopify's immutable financial record. Each agreement keeps its original `happenedAt`,
 /// so later order edits or tag changes never move a settled period. Shopify never edits
 /// or deletes an agreement or its sales, so a merge on the agreement GID is complete.
@@ -664,7 +676,7 @@ const SALE_FIELDS: &str = "id actionType lineType quantity
 fn order_sales_agreements() -> StreamBlueprint {
     let fields = format!(
         "id happenedAt reason
-         sales(first: {SALES_PER_AGREEMENT}) {{ nodes {{ {SALE_FIELDS} }} pageInfo {{ hasNextPage }} }}"
+         sales(first: {SALES_PER_AGREEMENT}) {{ nodes {{ {SALE_FIELDS} }} pageInfo {{ hasNextPage endCursor }} }}"
     );
     let sale = json!({
         "id":"gid://shopify/Sale/801","actionType":"ORDER","lineType":"PRODUCT","quantity":5,
@@ -751,7 +763,10 @@ fn refunds() -> StreamBlueprint {
     }}"
     );
     let mut row = refund_fixture();
-    row["orderAdjustments"] = json!({"nodes":[], "pageInfo":{"hasNextPage":false}});
+    row["orderAdjustments"] = json!({
+        "nodes":[{"reason":"REFUND_DISCREPANCY","amountSet":money("0")}],
+        "pageInfo":{"hasNextPage":false}
+    });
     let fixture = json!({"data":{"order":{"refunds":[row]}}});
     let mut source = stream(
         "refunds",

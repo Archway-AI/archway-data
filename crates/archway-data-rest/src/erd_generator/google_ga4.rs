@@ -191,6 +191,7 @@ fn report_window(partition_columns: Vec<String>) -> ReplaceWindowSpec {
         lookback_days: 30,
         partition_columns,
         timezone: Some("{{var.timezone}}".into()),
+        timezone_mismatch_policy: Default::default(),
         exact_window_days: Some(30),
         include_today: false,
     }

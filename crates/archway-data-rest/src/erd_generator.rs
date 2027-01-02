@@ -25,6 +25,7 @@ mod google_ga4;
 mod klaviyo_meta;
 mod reporting;
 mod shopify;
+pub(crate) use shopify::agreement_sales_query;
 mod shopify_dtc;
 mod shopify_plus;
 mod stripe_recharge;

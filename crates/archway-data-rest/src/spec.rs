@@ -404,6 +404,21 @@ pub struct ProjectionSpec {
     pub cursor_field: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimezoneMismatchPolicy {
+    #[default]
+    FailClosed,
+    UseDiscovered,
+    WarnOnly,
+}
+
+impl TimezoneMismatchPolicy {
+    fn is_default(&self) -> bool {
+        *self == Self::FailClosed
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplaceWindowSpec {
@@ -415,6 +430,8 @@ pub struct ReplaceWindowSpec {
     /// are computed, matching the request's date bounds. `None` keeps UTC dates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "TimezoneMismatchPolicy::is_default")]
+    pub timezone_mismatch_policy: TimezoneMismatchPolicy,
     /// Replace exactly this many report days, overriding the lookback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_window_days: Option<u32>,
@@ -465,7 +482,7 @@ impl ReplaceWindowSpec {
         self.date_range_in(now, self.timezone.as_deref())
     }
 
-    fn date_range_in(
+    pub(crate) fn date_range_in(
         &self,
         now: chrono::DateTime<chrono::Utc>,
         timezone: Option<&str>,
@@ -1582,7 +1599,14 @@ impl RestStreamSpec {
         window: &ReplaceWindowSpec,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(chrono::NaiveDate, chrono::NaiveDate)> {
-        let timezone = match window.timezone.as_deref() {
+        window.date_range_in(now, self.window_timezone(window)?)
+    }
+
+    pub(crate) fn window_timezone<'a>(
+        &'a self,
+        window: &'a ReplaceWindowSpec,
+    ) -> Result<Option<&'a str>> {
+        Ok(match window.timezone.as_deref() {
             Some(TIMEZONE_VAR) => Some(
                 self.query_params
                     .get(WINDOW_TIMEZONE)
@@ -1590,8 +1614,7 @@ impl RestStreamSpec {
                     .as_str(),
             ),
             literal => literal,
-        };
-        window.date_range_in(now, timezone)
+        })
     }
 
     pub(crate) fn validate(&self, allow_local: bool) -> Result<()> {
