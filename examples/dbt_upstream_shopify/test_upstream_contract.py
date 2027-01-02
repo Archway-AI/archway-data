@@ -109,7 +109,7 @@ class CommittedContract(unittest.TestCase):
         differences = package(self.contract, "shopify")["known_semantic_differences"]
         disclosed = [entry for entry in differences if entry["topic"] == "Abandoned checkout scope preflight"]
         # The disclosure exists exactly while the scope preflight still asks for read_checkouts.
-        self.assertEqual(bool(disclosed), '=> "read_checkouts"' in probes)
+        self.assertEqual(bool(disclosed), uc.has_match_arm(uc.rust_tokens(probes), "abandoned_checkouts", "read_checkouts"))
         for entry in disclosed:
             self.assertIn("read_checkouts", entry["archway"])
             self.assertIn("read_orders", entry["archway"])
@@ -121,7 +121,7 @@ class CommittedContract(unittest.TestCase):
         differences = package(self.contract, "shopify")["known_semantic_differences"]
         disclosed = [entry for entry in differences if entry["topic"] == "Locations scope preflight"]
         # The disclosure exists exactly while the scope preflight asks for read_locations alone.
-        strict = uc.has_token_sequence(uc.rust_tokens(probes), (("STR", "locations"), ("ARROW", "=>"), ("STR", "read_locations")))
+        strict = uc.has_match_arm(uc.rust_tokens(probes), "locations", "read_locations")
         self.assertEqual(len(disclosed), int(strict))
         for entry in disclosed:
             self.assertEqual(entry["evidence"], uc.PROBES)
@@ -620,6 +620,7 @@ class RustCommentStripping(unittest.TestCase):
             ("raw_string_fake_arm", src.replace(arm, 'let _ = r#"// "locations" => "read_locations","#;', 1), False),
             ("raw_c_string_block_open", src.replace(arm, f'let _ = cr#"" /*"#;\n                {arm}', 1), True),
             ("inline_block_comment_in_locations_arm", src.replace(arm, '"locations" =>/* legacy */ "read_locations",', 1), True),
+            ("raw_string_pattern_arm", src.replace(arm, 'r"locations" => "read_locations",', 1), True),
         ]
         for label, mutated, expected in cases:
             with self.subTest(case=label):
@@ -645,6 +646,20 @@ class RustCommentStripping(unittest.TestCase):
         with mock.patch.object(uc, "read_text", side_effect=fake_read):
             titles = [title for title, *_ in uc.base_discrepancies("shopify")]
             self.assertIn("Abandoned checkout scope preflight", titles)
+
+    def test_split_checkout_arms_drop_abandoned_checkouts_disclosure(self):
+        probes = uc.REPO / uc.PROBES
+        real = uc.read_text
+        src = real(probes)
+        combined = '"abandoned_checkouts" | "checkouts" => "read_checkouts",'
+        self.assertIn(combined, src)
+        split = '"abandoned_checkouts" => "read_orders",\n                "checkouts" => "read_checkouts",'
+        mutated = src.replace(combined, split, 1)
+        def fake_read(path):
+            return mutated if path == probes else real(path)
+        with mock.patch.object(uc, "read_text", side_effect=fake_read):
+            titles = [title for title, *_ in uc.base_discrepancies("shopify")]
+            self.assertNotIn("Abandoned checkout scope preflight", titles)
 
 
 if __name__ == "__main__":

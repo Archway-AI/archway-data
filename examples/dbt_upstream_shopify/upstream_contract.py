@@ -454,10 +454,11 @@ def rust_tokens(source):
                 if j < n and source[j] == '"':
                     end_marker = '"' + ("#" * hashes)
                     end = source.find(end_marker, j + 1)
+                    raw_kind = "STR" if raw_prefix == 1 else "PREFIXED_STR"
                     if end == -1:
-                        tokens.append(("RAW_STR", source[j + 1:]))
+                        tokens.append((raw_kind, source[j + 1:]))
                         break
-                    tokens.append(("RAW_STR", source[j + 1:end]))
+                    tokens.append((raw_kind, source[j + 1:end]))
                     i = end + len(end_marker)
                     continue
         # Normal, byte, or C string literals: "...", b"...", c"..."
@@ -513,11 +514,21 @@ def rust_tokens(source):
     return tokens
 
 
-def has_token_sequence(tokens, pattern):
-    plen = len(pattern)
-    for idx in range(len(tokens) - plen + 1):
-        if tuple(tokens[idx:idx + plen]) == pattern:
-            return True
+def has_match_arm(tokens, pattern_key, target_value):
+    """Return True when a Rust match arm maps a |-separated string pattern containing pattern_key to target_value."""
+    for idx in range(1, len(tokens) - 1):
+        if tokens[idx] != ("ARROW", "=>") or tokens[idx + 1] != ("STR", target_value):
+            continue
+        j = idx - 1
+        while j >= 0:
+            if tokens[j][0] != "STR":
+                break
+            if tokens[j][1] == pattern_key:
+                return True
+            if j >= 1 and tokens[j - 1] == ("PUNCT", "|"):
+                j -= 2
+            else:
+                break
     return False
 
 
@@ -528,10 +539,7 @@ def base_discrepancies(provider):
     requirement = "read_orders with the manage_abandoned_checkouts user permission"
     entries = []
     probe_tokens = rust_tokens(read_text(REPO / PROBES))
-    if has_token_sequence(
-        probe_tokens,
-        (("STR", "locations"), ("ARROW", "=>"), ("STR", "read_locations")),
-    ):
+    if has_match_arm(probe_tokens, "locations", "read_locations"):
         entries.append(
             (
                 "Locations scope preflight",
@@ -543,7 +551,7 @@ def base_discrepancies(provider):
                 PROBES,
             )
         )
-    if has_token_sequence(probe_tokens, (("ARROW", "=>"), ("STR", "read_checkouts"))):
+    if has_match_arm(probe_tokens, "abandoned_checkouts", "read_checkouts"):
         entries.append(
             (
                 "Abandoned checkout scope preflight",
