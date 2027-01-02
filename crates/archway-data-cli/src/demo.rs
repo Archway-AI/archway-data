@@ -29,6 +29,10 @@ pub struct Args {
     /// Keep the read-only dashboard running until SIGINT or SIGTERM.
     #[arg(long)]
     serve: bool,
+    /// Serve the dashboard and open the Studio cockpit in the default browser (implies
+    /// --serve). Set ARCHWAY_NO_BROWSER=1 to skip launching a browser.
+    #[arg(long)]
+    open: bool,
     #[arg(long, default_value = archway_data_ui::DEFAULT_UI_ADDR)]
     addr: SocketAddr,
     /// Permit the dashboard to listen on a non-loopback interface.
@@ -44,11 +48,13 @@ const DIRS: [&str; 5] = ["work", "state", "receipts", "sources", "lake"];
 const MARKER: &[u8] = b"archway-data demo\n";
 
 fn private_dir(path: &Path) -> Result<(), CliError> {
-    refuse_symlink_components(path).map_err(cli_error)?;
+    // Only the OS root links (/tmp and /var on macOS) are expanded. Any other symlink fails.
+    let path = serve::trusted_system_root(path);
+    refuse_symlink_components(&path).map_err(cli_error)?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(path)
+        .create(&path)
         .map_err(cli_error)
 }
 
@@ -276,8 +282,65 @@ fn commerce(manifest: &StoreManifest) -> Result<Value, CliError> {
     }))
 }
 
+/// Studio URL that is safe to hand to a browser opener: the listener's own loopback address
+/// (an explicit `127.0.0.2` stays `127.0.0.2`), or loopback for an unspecified bind.
+fn browser_url(addr: SocketAddr) -> Option<String> {
+    (addr.ip().is_loopback() || addr.ip().is_unspecified())
+        .then(|| format!("{}/studio", serve::dashboard_url(addr)))
+}
+
+fn browser_opener() -> Option<&'static str> {
+    if cfg!(target_os = "macos") {
+        Some("open")
+    } else if cfg!(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )) {
+        Some("xdg-open")
+    } else {
+        None
+    }
+}
+
+/// Launch the platform opener without waiting for it. A missing opener or GUI never fails
+/// the server; the outcome is reported in the summary instead.
+fn open_browser(addr: SocketAddr, disabled: bool) -> &'static str {
+    if disabled {
+        return "disabled";
+    }
+    match browser_opener() {
+        Some(opener) => launch_opener(std::ffi::OsStr::new(opener), addr),
+        None => "unsupported",
+    }
+}
+
+fn launch_opener(opener: &std::ffi::OsStr, addr: SocketAddr) -> &'static str {
+    let Some(url) = browser_url(addr) else {
+        return "unsupported";
+    };
+    match std::process::Command::new(opener)
+        .arg(&url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            // Reap the opener in the background so it never becomes a zombie.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            "launched"
+        }
+        Err(_) => "unavailable",
+    }
+}
+
 pub fn run(args: Args) -> Result<i32, CliError> {
-    if args.serve && !args.addr.ip().is_loopback() && !args.allow_non_loopback {
+    let serve_dashboard = args.serve || args.open;
+    if serve_dashboard && !args.addr.ip().is_loopback() && !args.allow_non_loopback {
         return Err(CliError::failure(
             "non-loopback dashboard requires --allow-non-loopback",
         ));
@@ -345,20 +408,24 @@ pub fn run(args: Args) -> Result<i32, CliError> {
         "{} connectors synced, {} parity checks passed, doctor {}",
         kpis["connectors_ok"], kpis["reconcile_checks_passed"], doctor.status
     );
-    if args.serve {
+    if serve_dashboard {
+        let open = args.open;
+        let no_browser = std::env::var_os("ARCHWAY_NO_BROWSER").is_some_and(|v| v == "1");
         serve::dashboard(
             manifest,
             HealthOptions::default(),
             args.addr,
             args.allow_non_loopback,
             |addr| {
-                let url = if addr.ip().is_unspecified() {
-                    format!("http://127.0.0.1:{}", addr.port())
-                } else {
-                    format!("http://{addr}")
-                };
+                let url = serve::dashboard_url(addr);
+                let studio = format!("{url}/studio");
                 eprintln!("Dashboard  {url}");
+                eprintln!("Studio     {studio}");
                 summary["ui_url"] = json!(url);
+                summary["studio_url"] = json!(studio);
+                if open {
+                    summary["browser"] = json!(open_browser(addr, no_browser));
+                }
                 print(&summary);
             },
         )?;
@@ -370,4 +437,71 @@ pub fn run(args: Args) -> Result<i32, CliError> {
         print(&summary);
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn browser_url_keeps_an_explicit_loopback_bind() {
+        for (bind, url) in [
+            ("127.0.0.2:4120", Some("http://127.0.0.2:4120/studio")),
+            ("127.0.0.1:4120", Some("http://127.0.0.1:4120/studio")),
+            ("0.0.0.0:4120", Some("http://127.0.0.1:4120/studio")),
+            ("[::1]:4120", Some("http://[::1]:4120/studio")),
+            ("[::]:4120", Some("http://[::1]:4120/studio")),
+            ("192.0.2.10:4120", None),
+        ] {
+            assert_eq!(browser_url(addr(bind)).as_deref(), url, "{bind}");
+        }
+    }
+
+    #[test]
+    fn opener_receives_the_exact_url_and_never_blocks_the_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let args = tmp.path().join("args");
+        let done = tmp.path().join("done");
+        let opener = tmp.path().join("fake-open");
+        fs::write(
+            &opener,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.tmp'\n/bin/mv '{0}.tmp' '{0}'\n/bin/sleep 5\n: > '{1}'\n",
+                args.display(),
+                done.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            launch_opener(opener.as_os_str(), addr("127.0.0.2:4120")),
+            "launched"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!done.exists());
+        while !args.exists() {
+            assert!(started.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            fs::read_to_string(&args).unwrap(),
+            "http://127.0.0.2:4120/studio\n"
+        );
+        assert_eq!(
+            launch_opener(tmp.path().join("missing").as_os_str(), addr("127.0.0.1:1")),
+            "unavailable"
+        );
+        assert_eq!(
+            launch_opener(opener.as_os_str(), addr("192.0.2.10:4120")),
+            "unsupported"
+        );
+        assert_eq!(open_browser(addr("127.0.0.1:1"), true), "disabled");
+    }
 }
