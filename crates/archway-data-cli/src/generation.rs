@@ -606,7 +606,7 @@ pub(crate) fn install(
         .map_err(|_| abort("cannot write the promotion intent".into()))?;
     // The intent's directory entry must be durable before production is replaced, or a
     // crash could leave a renamed generation with no intent to reconcile it.
-    sync_parent_dir(&path).map_err(&abort)?;
+    sync_parent_dir(&path).map_err(abort)?;
     fs::rename(staged, prod).map_err(|_| abort("cannot promote staged raw database".into()))?;
     File::open(prod.parent().ok_or("missing raw directory")?)
         .and_then(|d| d.sync_all())
