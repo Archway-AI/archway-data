@@ -268,3 +268,139 @@ fn unknown_arguments_and_missing_tables_are_refused() {
     );
     assert_eq!(error["error"], "invalid_arguments", "{error}");
 }
+
+fn preset_snapshot(path: &Path, schema: &str, order: &str, others: bool) {
+    let others = if others {
+        r#"CREATE TABLE order_line (id VARCHAR); CREATE TABLE refund (id VARCHAR);
+           CREATE TABLE customer (id VARCHAR); CREATE TABLE product (id VARCHAR);
+           CREATE TABLE "transaction" (id VARCHAR);"#
+    } else {
+        ""
+    };
+    duckdb::Connection::open(path)
+        .unwrap()
+        .execute_batch(&format!(
+            r#"CREATE SCHEMA {schema}; SET schema='{schema}';
+               CREATE TABLE "order" AS SELECT 1 AS id{order}; {others} CHECKPOINT;"#
+        ))
+        .unwrap();
+}
+
+fn preset_args(archway: &str, reference: &str) -> Value {
+    json!({"archway_db": archway, "reference_db": reference, "preset": "shopify_fivetran"})
+}
+
+#[test]
+fn preset_coverage_gates_the_cutover_verdict() {
+    let fx = fixture();
+    let dir = fx.root.join("work/shadow");
+    preset_snapshot(
+        &dir.join("full_a.duckdb"),
+        "shopify_fivetran",
+        ", 5.00 AS total_price",
+        true,
+    );
+    preset_snapshot(
+        &dir.join("full_r.duckdb"),
+        "shopify",
+        ", 5.00 AS total_price",
+        true,
+    );
+    preset_snapshot(
+        &dir.join("taxed_r.duckdb"),
+        "shopify",
+        ", 5.00 AS total_price, 1.00 AS total_tax",
+        true,
+    );
+    preset_snapshot(&dir.join("order_a.duckdb"), "shopify_fivetran", "", false);
+    preset_snapshot(&dir.join("order_r.duckdb"), "shopify", "", false);
+    let before = tree(&fx.root);
+
+    // The full matching preset is the only ready_to_cutover.
+    let (report, is_error) = call(
+        &fx.server,
+        preset_args("shadow/full_a.duckdb", "shadow/full_r.duckdb"),
+    );
+    assert!(!is_error, "{report}");
+    assert_eq!(report["verdict"], "ready_to_cutover");
+    assert_eq!(report["coverage"]["mode"], "full_preset");
+    assert_eq!(report["coverage"]["complete"], true);
+    assert_eq!(report["coverage"]["one_sided_money_columns"], json!([]));
+
+    // A money column on one side only is incomplete.
+    let (report, _) = call(
+        &fx.server,
+        preset_args("shadow/full_a.duckdb", "shadow/taxed_r.duckdb"),
+    );
+    assert_eq!(report["verdict"], "incomplete");
+    assert_eq!(
+        report["coverage"]["one_sided_money_columns"],
+        json!([{"table": "order", "column": "total_tax", "present_on": "reference_only"}])
+    );
+
+    // Missing preset tables are incomplete unless partial results are allowed.
+    let mut partial = preset_args("shadow/order_a.duckdb", "shadow/order_r.duckdb");
+    let (report, _) = call(&fx.server, partial.clone());
+    assert_eq!(report["verdict"], "incomplete");
+    assert_eq!(
+        report["coverage"]["omitted_tables"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    partial["allow_partial"] = json!(true);
+    let (report, _) = call(&fx.server, partial.clone());
+    assert_eq!(report["verdict"], "ready_to_cutover_partial");
+    partial["allow_partial"] = json!("yes");
+    let (error, is_error) = call(&fx.server, partial);
+    assert!(is_error);
+    assert_eq!(error["error"], "invalid_arguments");
+
+    // A custom subset says so.
+    let (report, _) = call(&fx.server, args("shadow/same.duckdb"));
+    assert_eq!(report["coverage"]["mode"], "custom_tables");
+    assert_eq!(report["coverage"]["complete"], true);
+    assert_eq!(tree(&fx.root), before, "the tool wrote or changed a file");
+}
+
+#[test]
+fn an_explicit_one_sided_money_column_goes_through_the_coverage_policy() {
+    let fx = fixture();
+    duckdb::Connection::open(fx.root.join("work/shadow/extra.duckdb"))
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE SCHEMA legacy; SET schema='legacy';
+             CREATE TABLE payments AS SELECT * FROM (VALUES
+               ('{PII}', DATE '2026-03-04', 'USD', 14.9900::DECIMAL(18,4), 1.00::DECIMAL(18,2)),
+               ('second@example.invalid', DATE '2026-03-04', 'EUR', 1.0000::DECIMAL(18,4), 0.00::DECIMAL(18,2))
+             ) AS t(id, paid_at, currency, amount, fee);
+             CHECKPOINT;"
+        ))
+        .unwrap();
+    let before = tree(&fx.root);
+    let mut request = args("shadow/extra.duckdb");
+    request["tables"][0]["money_columns"] = json!(["amount", "fee"]);
+    let (report, is_error) = call(&fx.server, request.clone());
+    assert!(!is_error, "{report}");
+    assert_eq!(report["schema"], "archway.shadow-diff/1");
+    assert_eq!(report["verdict"], "incomplete", "{report}");
+    assert_eq!(report["coverage"]["complete"], false);
+    assert_eq!(
+        report["coverage"]["one_sided_money_columns"],
+        json!([{"table": "payments", "column": "fee", "present_on": "reference_only"}])
+    );
+    assert_eq!(report["tables"][0]["status"], "match");
+    assert_eq!(report["tables"][0]["money_columns"], json!(["amount"]));
+
+    request["allow_partial"] = json!(true);
+    let (report, is_error) = call(&fx.server, request.clone());
+    assert!(!is_error, "{report}");
+    assert_eq!(report["verdict"], "ready_to_cutover_partial", "{report}");
+
+    // A money column on neither side is still refused as invalid input.
+    request["tables"][0]["money_columns"] = json!(["amount", "no_such_amount"]);
+    let (_, is_error) = call(&fx.server, request);
+    assert!(is_error);
+    assert_eq!(tree(&fx.root), before, "the tool wrote or changed a file");
+}

@@ -1,8 +1,10 @@
 # Move Shopify reporting from Fivetran to Archway in seven days
 
 Keep Fivetran and the production dbt job running until the new reports pass their checks.
-This plan requires four consecutive daily `ready_to_cutover` certificates.
+Dual-run for 7 days. Days 1 and 2 connect and backfill. Days 3 through 6 run four consecutive daily shadow-diff parity gates. Day 7 is cutover.
+This plan requires four consecutive daily `ready_to_cutover` certificates with `coverage.complete` set to `true`.
 Extend the comparison period if a day fails or a snapshot is stale.
+`archway-data migrate --assess` prints the same schedule in its cutover checklist.
 
 ## Day 1. Assess the inventory and create the project
 
@@ -75,10 +77,13 @@ The preset compares `id` values. It uses the digits in `gid://shopify/<Type>/<di
 For example, `gid://shopify/Refund/501` matches numeric ID `501`. Custom comparisons without the preset keep the original keys.
 Use distinct snapshots or distinct tables or schemas in one file. The command rejects a table or view compared with itself.
 
-Check `skipped_preset_tables` for tables absent from both snapshots.
-The preset compares only shared money columns and lists other candidates in `one_sided_money_columns`.
-Markdown lists both types of omission. A passing certificate covers only the comparisons shown.
-The example requires orders and their daily totals even if both snapshots lack them.
+Read the `coverage` object before you count the day.
+It lists `requested_tables`, `compared_tables`, `omitted_tables`, and `one_sided_money_columns`, each with the side that holds the column.
+`mode` is `full_preset` when the preset ran and `custom_tables` for a custom subset.
+The verdict is `incomplete` whenever a requested table is missing from either snapshot or a preset money column exists on only one side.
+Only a complete comparison can return `ready_to_cutover`.
+Use `--allow-partial` (MCP `allow_partial`) to accept a matching subset for investigation. That run returns `ready_to_cutover_partial` and exit code 0, and it never counts toward the four days.
+Markdown lists every omission. The example requires orders and their daily totals even if both snapshots lack them.
 Repeat `--table` and `--money-col` for every other table and amount your models require.
 For a renamed table with a composite key, use `--table order_line=lines:order_id,id`.
 
@@ -94,8 +99,8 @@ Keep the default zero tolerance. Test other fields in dbt.
 
 | Exit code | Action |
 | --- | --- |
-| 0 | Archive the `ready_to_cutover` certificate with the cutoff and both database digests. Count one result per distinct daily snapshot. |
-| 1 | For `unverified_empty`, check why both exports have no rows. For `mismatch` or `incomplete`, check delayed updates, missing tables, and currency mapping. Restart the four-day count after the fix. |
+| 0 | Archive the `ready_to_cutover` certificate with the cutoff and both database digests. Count one result per distinct daily snapshot. A `ready_to_cutover_partial` result from `--allow-partial` does not count. |
+| 1 | For `unverified_empty`, check why both exports have no rows. For `mismatch` or `incomplete`, check delayed updates, `coverage.omitted_tables`, `coverage.one_sided_money_columns`, and currency mapping. Restart the four-day count after the fix. |
 | 2 | Fix the arguments, permissions, or snapshot files. Repeat the check before counting that day. |
 
 The report excludes customer rows and raw keys. Treat SHA-256 key samples as sensitive because someone can guess short IDs.
@@ -104,7 +109,7 @@ The default is 10 samples per side per table. The maximum is 50.
 
 ## Day 7. Switch the dbt source without downtime
 
-1. Confirm four consecutive daily passes and a current Archway sync. Keep serving the existing production models.
+1. Confirm four consecutive daily passes from Days 3 through 6 and a current Archway sync. Keep serving the existing production models.
 2. Configure a separate `shadow` dbt target with its own output schema. For [dbt-duckdb](shopify-guide.md#run-the-upstream-shopify-dbt-package), point it at a private reporting copy of the checkpointed Archway file.
 3. In the dbt project, build the replacement models against the compatibility views.
 

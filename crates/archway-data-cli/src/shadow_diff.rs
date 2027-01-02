@@ -54,6 +54,10 @@ pub struct Args {
     /// Also write a private Markdown certificate.
     #[arg(long, value_name = "PATH")]
     out_md: Option<PathBuf>,
+    /// Accept a matching comparison with omitted tables or one-sided money columns as
+    /// `ready_to_cutover_partial` (exit 0). Without it such a run is `incomplete` (exit 1).
+    #[arg(long)]
+    allow_partial: bool,
 }
 
 fn table_specs(
@@ -153,6 +157,7 @@ pub fn run(args: Args) -> Result<i32, CliError> {
         reference_schema: args.reference_schema.unwrap_or_else(|| "shopify".into()),
         preset,
         sample_limit: args.sample_limit,
+        allow_partial: args.allow_partial,
         ..Default::default()
     };
     options
@@ -175,5 +180,10 @@ pub fn run(args: Args) -> Result<i32, CliError> {
     if matches!(args.format, Format::Json) {
         print(&serde_json::to_value(&report).map_err(cli_error)?);
     }
-    Ok(i32::from(report.verdict != "ready_to_cutover"))
+    let passed = match report.verdict {
+        "ready_to_cutover" => true,
+        "ready_to_cutover_partial" => args.allow_partial,
+        _ => false,
+    };
+    Ok(i32::from(!passed))
 }

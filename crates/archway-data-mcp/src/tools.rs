@@ -13,7 +13,7 @@ use archway_data_core::{
     read_regular_file_bounded, refuse_symlink, refuse_symlink_components, scrub_json,
     secret_variants,
 };
-use archway_data_engine::{EngineError, run_reconcile};
+use archway_data_engine::{EngineError, run_reconcile, run_reconcile_strict};
 use archway_data_ledger::{
     ConnectorState, LEDGER_FILENAME, SyncLedger, parse_iso_utc, plan_backfill_chunks,
 };
@@ -155,8 +155,11 @@ pub fn descriptors(config: &McpServerConfig) -> Vec<Value> {
         }),
         json!({
             "name": "data_reconcile",
-            "description": "Run the manifest's configured parity checks live against read-only DuckDB (or the configured reference) and return the archway.reconcile-receipt/1 document. Never records results in the ledger and never writes files.",
-            "inputSchema": {"type": "object", "properties": {"connector": connector_arg_schema()}, "additionalProperties": false}
+            "description": "Run the manifest's configured parity checks live against read-only DuckDB (or the configured reference) and return the archway.reconcile-receipt/1 document. With strict true, the receipt is ok only at verification_level financially_verified (independent period_currency_money_parity and identity_coverage_parity against a reference with fresh reference_metadata and, for a DuckDB reference file, a matching reference_sha256 digest); anything weaker, or a disabled reconcile, is unverified with reason financial_verification_required and financial_certification_gaps. Never records results in the ledger, never sends a webhook and never writes files.",
+            "inputSchema": {"type": "object", "properties": {
+                "connector": connector_arg_schema(),
+                "strict": {"type": "boolean", "description": "Require financially_verified for an ok receipt (default false)."}
+            }, "additionalProperties": false}
         }),
         json!({
             "name": "data_scaffold_source",
@@ -788,7 +791,7 @@ fn data_reconcile_summary(manifest: &StoreManifest, arguments: &Value) -> ToolRe
         .checks
         .iter()
         .filter(|c| names.contains(&c.connector.as_str()))
-        .map(|c| json!({"name": c.name, "connector": c.connector, "kind": c.kind.as_str(), "tolerance": c.tolerance}))
+        .map(|c| json!({"name": c.name, "connector": c.connector, "kind": c.kind.as_str(), "tolerance": c.tolerance.map(|t| t.normalize().to_string().parse::<serde_json::Number>().ok())}))
         .collect();
     let scan = newest_receipt(&manifest.receipt_dir, MAX_RECEIPT_ENTRIES)?;
     let latest = scan
@@ -894,8 +897,9 @@ fn data_reconcile(
     env: &HashMap<String, String>,
     arguments: &Value,
 ) -> ToolResult {
-    let args = Args::new(arguments, &["connector"])?;
+    let args = Args::new(arguments, &["connector", "strict"])?;
     let selected = args.opt_str("connector", MAX_NAME_LEN)?;
+    let strict = args.opt_bool("strict")?.unwrap_or(false);
     let mut scoped = manifest.clone();
     if let Some(name) = selected {
         select_connectors(manifest, Some(name))?;
@@ -905,13 +909,19 @@ fn data_reconcile(
                 "contract": AGENT_SURFACE_CONTRACT,
                 "tool": "data_reconcile",
                 "connector": name,
-                "receipt": {"schema": "archway.reconcile-receipt/1", "status": "skipped", "reason": "no_checks_for_connector", "checked_at_utc": null, "checks": []},
+                "receipt": {"schema": "archway.reconcile-receipt/1", "status": if strict { "unverified" } else { "skipped" }, "reason": "no_checks_for_connector", "checked_at_utc": null, "verification_level": "unverified", "checks": []},
+                "strict": strict,
                 "ledger_written": false,
             }));
         }
     }
     // `ledger: None`: results are returned only, never recorded.
-    let receipt = run_reconcile(&scoped, env, None, None).map_err(|e| match e {
+    let run = if strict {
+        run_reconcile_strict
+    } else {
+        run_reconcile
+    };
+    let receipt = run(&scoped, env, None, None).map_err(|e| match e {
         EngineError::MissingReferenceEnv => ToolError::new(
             "missing_reference_env",
             "a reconcile reference_env variable is missing or empty in the server environment",
@@ -922,12 +932,14 @@ fn data_reconcile(
         ),
         other => ToolError::new("reconcile_failed", other.to_string()),
     })?;
+    // The engine reports a disabled strict reconcile as unverified itself.
     let receipt = serde_json::to_value(&receipt)
         .map_err(|_| ToolError::new("reconcile_failed", "cannot encode the reconcile receipt"))?;
     Ok(json!({
         "contract": AGENT_SURFACE_CONTRACT,
         "tool": "data_reconcile",
         "connector": selected,
+        "strict": strict,
         "receipt": receipt,
         "ledger_written": false,
     }))

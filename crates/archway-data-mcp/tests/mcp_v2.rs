@@ -545,6 +545,31 @@ fn reconcile_runs_live_checks_without_writing_the_ledger() {
 
     let v = call_ok(&s, "data_reconcile", json!({"connector": "sales"}));
     assert_eq!(v["receipt"]["status"], "ok");
+    // Strict mode: local checks are internally consistent, never financially verified.
+    let v = call_ok(&s, "data_reconcile", json!({"strict": true}));
+    assert_eq!(v["strict"], true);
+    assert_eq!(v["ledger_written"], false);
+    assert_eq!(v["receipt"]["status"], "unverified", "{v}");
+    assert_eq!(v["receipt"]["reason"], "financial_verification_required");
+    assert_eq!(v["receipt"]["verification_level"], "internally_consistent");
+    assert_eq!(
+        v["receipt"]["financial_certification_gaps"],
+        json!([
+            "missing_period_currency_parity",
+            "missing_identity_coverage_parity",
+            "missing_reference_provenance"
+        ])
+    );
+    let v = call_ok(
+        &s,
+        "data_reconcile",
+        json!({"connector": "billing", "strict": true}),
+    );
+    assert_eq!(v["receipt"]["status"], "unverified");
+    assert_eq!(
+        call_err(&s, "data_reconcile", json!({"strict": "yes"}))["error"],
+        "invalid_arguments"
+    );
     let v = call_ok(&s, "data_reconcile", json!({"connector": "billing"}));
     assert_eq!(v["receipt"]["status"], "skipped");
     assert_eq!(v["receipt"]["reason"], "no_checks_for_connector");

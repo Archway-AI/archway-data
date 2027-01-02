@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use crate::{ClickHouseConfig, ParquetLakeConfig, PublishWriteMode, SnowflakeConfig};
 use chrono::NaiveDate;
+use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -245,6 +246,10 @@ pub enum ReconcileCheckKind {
     MoneyParity,
     /// Result-set equality.
     SqlEquality,
+    /// Exact-decimal money parity for every `(period_key, currency)` bucket.
+    PeriodCurrencyMoneyParity,
+    /// Exact symmetric equality of the entity ID sets.
+    IdentityCoverageParity,
 }
 
 impl ReconcileCheckKind {
@@ -254,6 +259,8 @@ impl ReconcileCheckKind {
             ReconcileCheckKind::RowCountParity => "row_count_parity",
             ReconcileCheckKind::MoneyParity => "money_parity",
             ReconcileCheckKind::SqlEquality => "sql_equality",
+            ReconcileCheckKind::PeriodCurrencyMoneyParity => "period_currency_money_parity",
+            ReconcileCheckKind::IdentityCoverageParity => "identity_coverage_parity",
         }
     }
 }
@@ -271,12 +278,31 @@ pub struct ReconcileCheckSpec {
     pub duckdb_sql: String,
     /// Reference-side SQL.
     pub reference_sql: Option<String>,
-    /// Finite non-negative tolerance (always a float, as in Python).
-    pub tolerance: Option<f64>,
+    /// Exact non-negative tolerance, from a JSON number's literal text or a decimal
+    /// string. Serialized back as an exact JSON number.
+    #[serde(serialize_with = "serialize_exact_decimal")]
+    pub tolerance: Option<Decimal>,
     /// Read-only query to run instead of `duckdb_sql` only when the named raw table is
     /// genuinely absent. Errors from `duckdb_sql` never trigger it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_if_table_missing: Option<ReconcileTableFallback>,
+}
+
+/// Write an exact decimal as a JSON number without rounding through `f64`.
+fn serialize_exact_decimal<S: serde::Serializer>(
+    value: &Option<Decimal>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::Serialize as _;
+    match value {
+        None => serializer.serialize_none(),
+        Some(d) => d
+            .normalize()
+            .to_string()
+            .parse::<serde_json::Number>()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer),
+    }
 }
 
 /// Alternate local query for a raw database that predates `schema.table`.
@@ -303,6 +329,46 @@ pub struct ReconcileSpec {
     pub reference_env: Vec<String>,
     /// Checks (at most 128).
     pub checks: Vec<ReconcileCheckSpec>,
+    /// Provenance of an independent reference: who produced it, what it covers and when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_metadata: Option<ReferenceMetadataSpec>,
+}
+
+/// When the independent reference was collected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceCollectedAt {
+    /// An RFC 3339 UTC time written in the manifest.
+    Utc(String),
+    /// Environment variable holding an RFC 3339 UTC time at reconcile time.
+    Env(String),
+}
+
+/// Identity, scope and freshness window of an independent reconcile reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReferenceMetadataSpec {
+    /// Stable label of the reference dataset (no secrets).
+    pub reference_id: String,
+    /// What the reference covers, for example a shop and date window.
+    pub scope: String,
+    /// Collection time, inline or from the environment.
+    pub collected_at: ReferenceCollectedAt,
+    /// Maximum age in seconds (`1..=604800`, default `86400`).
+    pub max_age_seconds: Option<u64>,
+    /// SHA-256 the independent reference DuckDB file must hash to. Without it, the
+    /// reference proves at most `coverage_verified`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_sha256: Option<ReferenceDigest>,
+}
+
+/// Where the expected SHA-256 of the independent reference DuckDB file comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceDigest {
+    /// 64 lowercase hex digits written in the manifest.
+    Sha256(String),
+    /// Environment variable holding 64 lowercase hex digits at reconcile time.
+    Env(String),
 }
 
 /// `dlt_source` entrypoint.

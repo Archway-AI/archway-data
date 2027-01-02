@@ -12,9 +12,11 @@ authors.workspace = true
 archway-data-core = { path = "../archway-data-core" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 regex = "1"
+rust_decimal = "1"
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+# arbitrary_precision keeps exact decimal text (reconcile tolerances) out of f64.
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
 sha2 = "0.10"
 thiserror = "2"
 url = "2"

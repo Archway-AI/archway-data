@@ -2,8 +2,9 @@
 //! uniqueness receipt (`archway.content-verification/1`).
 //!
 //! Exit `0` when every table verifies, `1` for any anomaly (duplicate or NULL keys,
-//! history anomalies, malformed or lossy money, an unverifiable table, or a database that
-//! is not the generation the ledger promoted), `2` for invalid input, a missing database,
+//! history anomalies, malformed or lossy money, an unverifiable table, a table the
+//! `rest_source` spec declares but the database lacks, or a database that is not the
+//! generation the ledger promoted), `2` for invalid input, a missing database,
 //! an active WAL or a database that changed during verification.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -95,7 +96,28 @@ fn spec_keys(spec: &RestSourceSpec) -> BTreeMap<String, Vec<String>> {
     keys
 }
 
-type Declared = (BTreeMap<String, Vec<String>>, BTreeSet<String>);
+/// Every raw table (lower case) a `rest_source` spec loads: each stream's `name` and each
+/// of its `child_tables`, exactly as the native loader names them.
+fn spec_tables(spec: &RestSourceSpec) -> BTreeSet<String> {
+    spec.streams
+        .iter()
+        .flat_map(|stream| {
+            std::iter::once(stream.name.to_ascii_lowercase()).chain(
+                stream
+                    .child_tables
+                    .iter()
+                    .map(|c| c.name.to_ascii_lowercase()),
+            )
+        })
+        .collect()
+}
+
+/// Declared keys, history tables and, for a `rest_source`, the required table set.
+struct Declared {
+    primary_keys: BTreeMap<String, Vec<String>>,
+    scd2_tables: BTreeSet<String>,
+    expected_tables: Option<BTreeSet<String>>,
+}
 
 /// Target table name (lower case) to declared key, from every `sql_source` table.
 fn sql_spec_keys(spec: &SqlSourceSpec) -> BTreeMap<String, Vec<String>> {
@@ -123,24 +145,33 @@ fn spec_document(connector: &ConnectorSpec) -> Result<serde_json::Value, CliErro
 
 /// Keys and history tables from the connector's declarative `rest_source` or `sql_source`
 /// spec, else its built-in pack. Physical DuckDB `PRIMARY KEY` constraints are discovered
-/// by the engine on top of these.
+/// by the engine on top of these. Only a `rest_source` spec declares the complete table
+/// set; other sources report `expected_tables_source: undeclared`.
 fn declared(connector: &ConnectorSpec) -> Result<Declared, CliError> {
     let invalid = || CliError::failure(format!("invalid source spec for {}", connector.name));
-    let spec = match connector.kind {
-        ConnectorKind::RestSource => Some(
-            serde_json::from_value::<RestSourceSpec>(spec_document(connector)?)
-                .map_err(|_| invalid())?,
-        ),
+    let (spec, expected) = match connector.kind {
+        ConnectorKind::RestSource => {
+            let spec = serde_json::from_value::<RestSourceSpec>(spec_document(connector)?)
+                .map_err(|_| invalid())?;
+            let tables = spec_tables(&spec);
+            (Some(spec), Some(tables))
+        }
         ConnectorKind::SqlSource => {
             let spec = serde_json::from_value::<SqlSourceSpec>(spec_document(connector)?)
                 .map_err(|_| invalid())?;
-            return Ok((sql_spec_keys(&spec), BTreeSet::new()));
+            return Ok(Declared {
+                primary_keys: sql_spec_keys(&spec),
+                scd2_tables: BTreeSet::new(),
+                expected_tables: None,
+            });
         }
-        _ => builtin_pack(&connector.provider),
+        _ => (builtin_pack(&connector.provider), None),
     };
-    Ok(spec.map_or_else(Default::default, |spec| {
-        (spec_keys(&spec), spec_scd2_tables(&spec))
-    }))
+    Ok(Declared {
+        primary_keys: spec.as_ref().map(spec_keys).unwrap_or_default(),
+        scd2_tables: spec.as_ref().map(spec_scd2_tables).unwrap_or_default(),
+        expected_tables: expected,
+    })
 }
 
 /// `work_root/<raw_subdir>/<database_filename>`, plain names only, inside `work_root`.
@@ -218,15 +249,16 @@ pub fn run(args: Args, env: &HashMap<String, String>) -> Result<i32, CliError> {
             skipped.push(json!({"connector": connector.name, "reason": "destination_not_duckdb"}));
             continue;
         }
-        let (primary_keys, scd2_tables) = declared(connector)?;
+        let declared = declared(connector)?;
         targets.push(ContentTarget {
             connector: connector.name.clone(),
             provider: connector.provider.clone(),
             dataset_name: connector.dataset_name.clone(),
             db_path: raw_path(&manifest, connector)?,
-            primary_keys,
-            scd2_tables,
+            primary_keys: declared.primary_keys,
+            scd2_tables: declared.scd2_tables,
             generation_sha256: generation(&manifest.state_root, &connector.name)?,
+            expected_tables: declared.expected_tables,
         });
     }
     if targets.is_empty() {

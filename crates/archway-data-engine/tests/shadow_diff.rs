@@ -444,7 +444,26 @@ fn preset_compares_shared_amounts_and_reports_one_sided_candidates() {
         r#"CREATE TABLE "order" AS SELECT 1 id, 5 total_price, 2 total_tax"#,
     );
     let report = shadow_diff(&opts).unwrap();
-    assert_eq!(report.verdict, "ready_to_cutover");
+    // One-sided money and five absent preset tables: never a full cutover.
+    assert_eq!(report.verdict, "incomplete");
+    let coverage = serde_json::to_value(&report.coverage).unwrap();
+    assert_eq!(coverage["mode"], "full_preset");
+    assert_eq!(coverage["complete"], false);
+    assert_eq!(coverage["compared_tables"], serde_json::json!(["order"]));
+    assert_eq!(
+        coverage["omitted_tables"],
+        serde_json::json!(["customer", "order_line", "product", "refund", "transaction"])
+    );
+    assert_eq!(
+        coverage["one_sided_money_columns"],
+        serde_json::json!([
+            {"table": "order", "column": "total_refunded", "present_on": "archway_only"},
+            {"table": "order", "column": "total_tax", "present_on": "reference_only"}
+        ])
+    );
+    opts.allow_partial = true;
+    let report = shadow_diff(&opts).unwrap();
+    assert_eq!(report.verdict, "ready_to_cutover_partial");
     let table = &report.tables[0];
     assert_eq!(table.spec.money_columns, ["total_price"]);
     assert_eq!(table.money_comparisons[0].currency, "UNSCOPED");
@@ -455,9 +474,25 @@ fn preset_compares_shared_amounts_and_reports_one_sided_candidates() {
     );
     let md = render_shadow_diff_markdown(&report);
     assert!(md.contains("total_refunded") && md.contains("total_tax") && md.contains("UNSCOPED"));
+    // An explicitly requested one-sided money column goes through the coverage policy.
     let mut required = opts.preset.unwrap().table_spec("order").unwrap();
-    required.money_columns.push("total_refunded".into());
-    opts.tables.push(required);
+    required.money_columns.push("TOTAL_REFUNDED".into());
+    opts.tables.push(required.clone());
+    let report = shadow_diff(&opts).unwrap();
+    assert_eq!(report.verdict, "ready_to_cutover_partial");
+    assert_eq!(report.tables[0].spec.money_columns, ["total_price"]);
+    assert_eq!(
+        serde_json::to_value(&report.coverage).unwrap()["one_sided_money_columns"],
+        serde_json::json!([
+            {"table": "order", "column": "total_refunded", "present_on": "archway_only"},
+            {"table": "order", "column": "total_tax", "present_on": "reference_only"}
+        ])
+    );
+    opts.allow_partial = false;
+    assert_eq!(shadow_diff(&opts).unwrap().verdict, "incomplete");
+    // A requested money column on neither side is a typo, never a coverage gap.
+    required.money_columns.push("no_such_amount".into());
+    opts.tables = vec![required];
     assert!(matches!(shadow_diff(&opts), Err(EngineError::InvalidInput)));
 }
 
@@ -481,7 +516,13 @@ fn shopify_gid_matching_is_limited_to_whole_preset_ids() {
     let a = "CREATE VIEW refund AS SELECT 'gid://shopify/Refund/501' id";
     let r = "CREATE TABLE refund AS SELECT 501::BIGINT id";
     let (_dir, mut opts) = shopify(a, r);
-    assert_eq!(shadow_diff(&opts).unwrap().verdict, "ready_to_cutover");
+    // Only `refund` exists, so the preset is incomplete unless partial results are allowed.
+    assert_eq!(shadow_diff(&opts).unwrap().verdict, "incomplete");
+    opts.allow_partial = true;
+    assert_eq!(
+        shadow_diff(&opts).unwrap().verdict,
+        "ready_to_cutover_partial"
+    );
     opts.tables
         .push(ShadowTableSpec::new("refund", vec!["id".into()]));
     opts.preset = None;
@@ -490,7 +531,8 @@ fn shopify_gid_matching_is_limited_to_whole_preset_ids() {
         a.replace("501", "501/extra"),
         a.replace("Refund", "Customer"),
     ] {
-        let (_dir, opts) = shopify(&invalid, r);
+        let (_dir, mut opts) = shopify(&invalid, r);
+        opts.allow_partial = true;
         assert_eq!(shadow_diff(&opts).unwrap().verdict, "mismatch");
     }
 }
@@ -595,4 +637,99 @@ fn pinned_identities_must_match_both_files_before_and_after() {
         opts.pinned_reference = None;
         shadow_diff(&opts).unwrap();
     }
+}
+
+/// Every preset table on both sides, keyed by `id`, with `extra` appended to `order`.
+fn full_preset(extra: &str) -> String {
+    [
+        "order",
+        "order_line",
+        "refund",
+        "customer",
+        "product",
+        "transaction",
+    ]
+    .iter()
+    .map(|t| {
+        let more = if *t == "order" { extra } else { "" };
+        format!(r#"CREATE TABLE "{t}" AS SELECT 1 id{more};"#)
+    })
+    .collect()
+}
+
+#[test]
+fn full_matching_preset_is_ready_to_cutover_with_complete_coverage() {
+    let sql = full_preset(", 5.00 total_price");
+    let (_dir, opts) = shopify(&sql, &sql);
+    let report = shadow_diff(&opts).unwrap();
+    assert_eq!(report.verdict, "ready_to_cutover");
+    assert!(report.coverage.complete);
+    assert_eq!(report.coverage.mode, "full_preset");
+    assert_eq!(report.coverage.requested_tables.len(), 6);
+    assert_eq!(report.coverage.compared_tables.len(), 6);
+    assert!(report.coverage.omitted_tables.is_empty());
+    assert!(report.coverage.one_sided_money_columns.is_empty());
+    assert!(render_shadow_diff_markdown(&report).contains("Coverage `full_preset` is complete"));
+}
+
+#[test]
+fn a_one_sided_money_column_is_never_ready_to_cutover() {
+    let (_dir, mut opts) = shopify(
+        &full_preset(", 5.00 total_price, 1.00 total_tax"),
+        &full_preset(", 5.00 total_price"),
+    );
+    let report = shadow_diff(&opts).unwrap();
+    assert_eq!(report.verdict, "incomplete");
+    assert!(report.coverage.omitted_tables.is_empty());
+    assert_eq!(report.coverage.one_sided_money_columns.len(), 1);
+    assert_eq!(
+        report.coverage.one_sided_money_columns[0].column,
+        "total_tax"
+    );
+    assert_eq!(
+        report.coverage.one_sided_money_columns[0].present_on,
+        "archway_only"
+    );
+    assert!(render_shadow_diff_markdown(&report).contains("order.total_tax (archway_only)"));
+    opts.allow_partial = true;
+    assert_eq!(
+        shadow_diff(&opts).unwrap().verdict,
+        "ready_to_cutover_partial"
+    );
+}
+
+#[test]
+fn a_missing_preset_table_is_never_ready_to_cutover() {
+    let full = full_preset("");
+    let without = full.replace(r#"CREATE TABLE "transaction" AS SELECT 1 id;"#, "");
+    // Absent on one side, then on both sides.
+    for (archway, reference) in [(&full, &without), (&without, &without)] {
+        let (_dir, mut opts) = shopify(archway, reference);
+        let report = shadow_diff(&opts).unwrap();
+        assert_eq!(report.verdict, "incomplete");
+        assert_eq!(report.coverage.omitted_tables, ["transaction"]);
+        assert_eq!(report.coverage.compared_tables.len(), 5);
+        assert!(!report.coverage.complete);
+        opts.allow_partial = true;
+        assert_eq!(
+            shadow_diff(&opts).unwrap().verdict,
+            "ready_to_cutover_partial"
+        );
+    }
+}
+
+#[test]
+fn custom_table_subsets_report_custom_coverage() {
+    let (_dir, mut opts) = setup(ROWS, ROWS);
+    money(&mut opts);
+    let report = shadow_diff(&opts).unwrap();
+    assert_eq!(report.verdict, "ready_to_cutover");
+    assert_eq!(report.coverage.mode, "custom_tables");
+    assert!(report.coverage.complete);
+    assert_eq!(report.coverage.requested_tables, ["payments"]);
+    opts.tables
+        .push(ShadowTableSpec::new("refunds", vec!["id".into()]));
+    let report = shadow_diff(&opts).unwrap();
+    assert_eq!(report.verdict, "incomplete");
+    assert_eq!(report.coverage.omitted_tables, ["refunds"]);
 }
