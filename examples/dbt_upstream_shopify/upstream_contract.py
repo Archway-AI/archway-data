@@ -538,17 +538,19 @@ def has_match_arm(tokens, pattern_key, target_value):
     return False
 
 
-NEGATED_READ_CHECKOUTS = re.compile(
+LIST_ITEM_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
+CLAUSE_NEGATION_RE = re.compile(
     r"\b(?:no|not|never|without|avoid|omit|drop|remove|don't|do\s+not|does\s+not|need\s+not)\b"
-    r"[^.!?;\n|]{0,60}`read_checkouts`",
+    r"\s*(?:(?:grant|request|require|add|enable|use|need|have|include|has|scope|scopes|for|a|an|the|any|such|as)\s+)*$",
     re.IGNORECASE,
 )
 
 
 def guide_requires_read_checkouts(guide_text):
     """Return True when the Shopify guide instructs operators to grant read_checkouts."""
-    # Split Markdown into table rows and whitespace-collapsed prose paragraphs so line-wrapped
-    # negations like "Shopify has no\n`read_checkouts` scope." are evaluated as one unit.
+    # Split Markdown into table rows, headings, list items, and whitespace-collapsed paragraphs
+    # so line-wrapped negations ("Shopify has no\n`read_checkouts` scope.") stay joined while
+    # adjacent list items remain independent.
     blocks = []
     paragraph = []
     for raw_line in guide_text.splitlines():
@@ -557,24 +559,27 @@ def guide_requires_read_checkouts(guide_text):
             if paragraph:
                 blocks.append(" ".join(paragraph))
                 paragraph = []
-        elif stripped.startswith("|") or stripped.startswith("#"):
+        elif stripped.startswith(("|", "#")):
             if paragraph:
                 blocks.append(" ".join(paragraph))
                 paragraph = []
             blocks.append(stripped)
+        elif LIST_ITEM_RE.match(stripped):
+            if paragraph:
+                blocks.append(" ".join(paragraph))
+                paragraph = []
+            paragraph.append(stripped)
         else:
             paragraph.append(stripped)
     if paragraph:
         blocks.append(" ".join(paragraph))
 
     for block in blocks:
-        if "`read_checkouts`" not in block:
-            continue
-        # Evaluate each sentence/clause independently so a negated sentence cannot mask a positive one.
-        for clause in re.split(r"(?<=[.!?])\s+", block):
-            if "`read_checkouts`" not in clause:
-                continue
-            if NEGATED_READ_CHECKOUTS.search(clause):
+        for match in re.finditer(r"`read_checkouts`", block):
+            prefix = block[: match.start()]
+            # Restrict negation lookback to the current clause after punctuation, backticks, or "but".
+            tail = re.split(r"[.!?;,|`:]|\bbut\b", prefix, flags=re.IGNORECASE)[-1]
+            if CLAUSE_NEGATION_RE.search(tail):
                 continue
             return True
     return False

@@ -684,6 +684,21 @@ class RustCommentStripping(unittest.TestCase):
                 "Shopify has no `read_checkouts` scope. Still grant `read_checkouts`.\n"
             )
         )
+        self.assertTrue(
+            uc.guide_requires_read_checkouts(
+                "Do not grant `write_orders`, but grant `read_checkouts`.\n"
+            )
+        )
+        self.assertTrue(
+            uc.guide_requires_read_checkouts(
+                "- Do not grant `write_orders`\n- Grant `read_checkouts`\n"
+            )
+        )
+        self.assertTrue(
+            uc.guide_requires_read_checkouts(
+                "Do not grant `read_checkouts`; grant `read_checkouts` for legacy apps.\n"
+            )
+        )
 
 
 if __name__ == "__main__":
