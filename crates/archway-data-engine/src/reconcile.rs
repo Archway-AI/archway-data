@@ -217,7 +217,7 @@ fn open_readonly_parity_db(path: &Path) -> Result<Connection, EngineError> {
 fn table_exists(path: &Path, schema: &str, table: &str) -> Result<bool, EngineError> {
     let db = open_readonly_parity_db(path)?;
     let count: i64 = db.query_row(
-        "SELECT count(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
+        "SELECT count(*) FROM information_schema.tables WHERE lower(table_schema) = lower(?) AND lower(table_name) = lower(?)",
         [schema, table],
         |row| row.get(0),
     )?;

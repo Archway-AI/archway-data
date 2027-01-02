@@ -752,3 +752,81 @@ fn manifest_rejects_invalid_fallback_if_table_missing() {
     let plain = serde_json::to_value(money_check()).unwrap();
     assert!(plain.get("fallback_if_table_missing").is_none());
 }
+
+#[test]
+fn mixed_case_order_adjustments_table_runs_primary_query_not_fallback() {
+    let checks = json!([legacy_check(shopify_fallback())]);
+    // Rename order_adjustments to mixed case while the embedded snapshot is truncated:
+    // case-insensitive catalog lookup must still see the existing table and run the
+    // primary query across all 105 authoritative rows.
+    let (_dir, m, raw) = legacy_shopify(checks.clone(), Some(105), true).unwrap();
+    let db = Connection::open(&raw).unwrap();
+    db.execute_batch(r#"ALTER TABLE src_shopify.order_adjustments RENAME TO "Order_Adjustments""#)
+        .unwrap();
+    drop(db);
+    let receipt = run_reconcile(&m, &ReferenceEnv::new(), None, None).unwrap();
+    assert_eq!(check_statuses(&receipt), ["ok"]);
+    assert_eq!(receipt.status, "ok");
+    assert_eq!(
+        receipt.verification_level,
+        VerificationLevel::InternallyConsistent
+    );
+
+    // Mixed-case schema name ("Src_Shopify") with mixed-case table name ("Order_Adjustments")
+    // must also match case-insensitively.
+    let (_dir, m2, raw2) = legacy_shopify(checks, Some(105), true).unwrap();
+    let db2 = Connection::open(&raw2).unwrap();
+    db2.execute_batch(
+        r#"CREATE SCHEMA tmp_stage;
+           CREATE TABLE tmp_stage.orders AS SELECT * FROM src_shopify.orders;
+           CREATE TABLE tmp_stage.refunds AS SELECT * FROM src_shopify.refunds;
+           CREATE TABLE tmp_stage.order_line_refunds AS SELECT * FROM src_shopify.order_line_refunds;
+           CREATE TABLE tmp_stage.order_adjustments AS SELECT * FROM src_shopify.order_adjustments;
+           DROP SCHEMA src_shopify CASCADE;
+           CREATE SCHEMA "Src_Shopify";
+           CREATE TABLE "Src_Shopify".orders AS SELECT * FROM tmp_stage.orders;
+           CREATE TABLE "Src_Shopify".refunds AS SELECT * FROM tmp_stage.refunds;
+           CREATE TABLE "Src_Shopify".order_line_refunds AS SELECT * FROM tmp_stage.order_line_refunds;
+           CREATE TABLE "Src_Shopify"."Order_Adjustments" AS SELECT * FROM tmp_stage.order_adjustments;
+           DROP SCHEMA tmp_stage CASCADE;"#,
+    )
+    .unwrap();
+    drop(db2);
+    let receipt2 = run_reconcile(&m2, &ReferenceEnv::new(), None, None).unwrap();
+    assert_eq!(check_statuses(&receipt2), ["ok"]);
+    assert_eq!(receipt2.status, "ok");
+    assert_eq!(
+        receipt2.verification_level,
+        VerificationLevel::InternallyConsistent
+    );
+}
+
+#[test]
+fn primary_runtime_error_with_existing_table_never_retries_succeeding_fallback() {
+    let check = json!({
+        "name": "shopify_primary_boom",
+        "connector": "shop",
+        "kind": "money_parity",
+        "duckdb_sql": "SELECT error('primary boom') FROM src_shopify.order_adjustments",
+        "fallback_if_table_missing": {
+            "schema": "src_shopify",
+            "table": "order_adjustments",
+            "duckdb_sql": "SELECT 0"
+        },
+        "reference_sql": "SELECT 0"
+    });
+
+    // When the table exists, a runtime failure in the primary query must propagate as an
+    // error receipt rather than silently executing the succeeding fallback.
+    let (_dir, m_present, _) = legacy_shopify(json!([check.clone()]), Some(1), false).unwrap();
+    let receipt = run_reconcile(&m_present, &ReferenceEnv::new(), None, None).unwrap();
+    assert_eq!(check_statuses(&receipt), ["error"]);
+    assert_eq!(receipt.status, "error");
+    assert_eq!(receipt.verification_level, VerificationLevel::Unverified);
+
+    // Control: when the table is genuinely absent, the same fallback succeeds cleanly.
+    let (_dir, m_absent, _) = legacy_shopify(json!([check]), None, false).unwrap();
+    let control = run_reconcile(&m_absent, &ReferenceEnv::new(), None, None).unwrap();
+    assert_eq!(check_statuses(&control), ["ok"]);
+    assert_eq!(control.status, "ok");
+}
