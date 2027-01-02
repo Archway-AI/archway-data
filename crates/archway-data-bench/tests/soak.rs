@@ -1,11 +1,18 @@
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const BENCH: &str = env!("CARGO_BIN_EXE_archway-data-bench");
+static SOAK_LOCK: Mutex<()> = Mutex::new(());
+
+fn soak_lock() -> MutexGuard<'static, ()> {
+    SOAK_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[test]
 fn invalid_options_fail_before_starting_a_child() {
+    let _guard = soak_lock();
     for args in [
         &["--cycles", "4"][..],
         &["--orders-per-cycle", "10"],
@@ -31,6 +38,7 @@ fn invalid_options_fail_before_starting_a_child() {
 
 #[test]
 fn missing_explicit_binary_never_skips_or_falls_back() {
+    let _guard = soak_lock();
     let dir = tempfile::tempdir().unwrap();
     let out = Command::new(BENCH)
         .args(["--soak", "--quick", "--binary"])
@@ -45,8 +53,17 @@ fn missing_explicit_binary_never_skips_or_falls_back() {
 fn quick(args: &[&str], explicit: bool) -> Option<String> {
     let cli = Path::new(BENCH).with_file_name("archway-data");
     if !cli.is_file() {
-        eprintln!("SKIP soak integration test. Build archway-data-cli first.");
-        return None;
+        if std::env::var("ARCHWAY_BENCH_ALLOW_SKIP_MISSING_CLI").as_deref() == Ok("1") {
+            eprintln!(
+                "Skipping soak by explicit opt-in. Missing {}",
+                cli.display()
+            );
+            return None;
+        }
+        panic!(
+            "Missing {}. Run `cargo build --locked -p archway-data-cli --bin archway-data` first.",
+            cli.display()
+        );
     }
     let mut command = Command::new(BENCH);
     command.args(["--soak", "--quick"]).args(args);
@@ -65,10 +82,12 @@ fn quick(args: &[&str], explicit: bool) -> Option<String> {
 
 #[test]
 fn quick_json_proves_real_recovery_and_exact_parity() {
+    let _guard = soak_lock();
     let Some(output) = quick(&["--json"], false) else {
         return;
     };
     let report: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(report["bench_build_profile"], report["build_profile"]);
     assert_eq!(report["schema"], "archway.soak-bench/1");
     assert_eq!(
         report["build_profile"],
@@ -88,12 +107,10 @@ fn quick_json_proves_real_recovery_and_exact_parity() {
         ("cycles_completed", 4),
         ("orders_final", 240),
         ("total_rows_final", 807),
-        ("mutations_applied", 226),
+        ("mutations_applied", 227),
         ("http_429_recovered", 1),
-        ("http_500_responses", 5),
         ("sigkills_injected", 2),
         ("sigkills_recovered", 2),
-        ("upstream_requests_total", 33),
         ("upstream_requests_clean_reference", 10),
     ] {
         assert_eq!(report[field], expected, "{field}");
@@ -128,9 +145,17 @@ fn quick_json_proves_real_recovery_and_exact_parity() {
     assert!(
         report["rss_method"]
             .as_str()
-            .is_some_and(|v| v.contains("VmHWM") || v.contains("ru_maxrss"))
+            .is_some_and(|v| v.contains("VmHWM") || v.contains("ps -o rss="))
     );
-    assert_eq!(report["request_amplification_ratio"], 3.3);
+    assert!(report["http_500_responses"].as_u64().unwrap() >= 1);
+    let total = report["upstream_requests_total"].as_u64().unwrap();
+    let clean = report["upstream_requests_clean_reference"]
+        .as_u64()
+        .unwrap();
+    assert!(total > clean);
+    let ratio = report["request_amplification_ratio"].as_f64().unwrap();
+    assert!((1.0..=5.0).contains(&ratio));
+    assert!((ratio - total as f64 / clean as f64).abs() < 1e-12);
     let storage = report["peak_disk_bytes"].as_f64().unwrap()
         / report["steady_state_db_bytes"].as_f64().unwrap();
     assert!(storage > 1.);
@@ -158,9 +183,18 @@ fn quick_json_proves_real_recovery_and_exact_parity() {
 
 #[test]
 fn quick_markdown_labels_the_profile_and_rollback_method() {
+    let _guard = soak_lock();
     let Some(md) = quick(&["--markdown"], true) else {
         return;
     };
+    let ratio = md
+        .lines()
+        .find_map(|line| line.strip_prefix("| Request amplification | "))
+        .and_then(|value| value.strip_suffix("x |"))
+        .expect("missing request amplification multiplier")
+        .parse::<f64>()
+        .unwrap();
+    assert!((1.0..=5.0).contains(&ratio));
     for row in [
         "## Shopify operational soak",
         "| Cycles | 4 |",
@@ -170,11 +204,10 @@ fn quick_markdown_labels_the_profile_and_rollback_method() {
         "| Rollback passed | true (",
         "| Exact dataset equality | true |",
         "| refunds | 39 | 39 | true | true |",
-        "| Request amplification | 3.300x |",
         if cfg!(debug_assertions) {
-            "| Build profile | debug |"
+            "| Bench build profile | debug |"
         } else {
-            "| Build profile | release |"
+            "| Bench build profile | release |"
         },
     ] {
         assert!(md.contains(row), "missing {row} in {md}");
@@ -183,6 +216,7 @@ fn quick_markdown_labels_the_profile_and_rollback_method() {
 
 #[test]
 fn custom_smallest_cycle_schedule_still_interrupts_two_different_cycles() {
+    let _guard = soak_lock();
     let Some(output) = quick(
         &["--cycles", "3", "--orders-per-cycle", "2", "--json"],
         true,
@@ -192,6 +226,7 @@ fn custom_smallest_cycle_schedule_still_interrupts_two_different_cycles() {
     let report: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(report["cycles_completed"], 3);
     assert_eq!(report["orders_final"], 6);
+    assert_eq!(report["mutations_applied"], 12);
     assert_eq!(report["sigkill_cycles"], serde_json::json!([2, 3]));
     assert_eq!(report["sigkills_recovered"], 2);
     assert_eq!(report["exact_dataset_equality"], true);

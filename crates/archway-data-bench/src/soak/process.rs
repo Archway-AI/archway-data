@@ -1,58 +1,39 @@
 use super::{DB, production_sha};
 use crate::fixtures::err;
 use std::fs;
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
-pub(super) const RSS_METHOD: &str = "Linux /proc/<pid>/status VmHWM sampled";
-#[cfg(target_os = "macos")]
-pub(super) const RSS_METHOD: &str = "macOS Python os.wait4 ru_maxrss";
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("The soak benchmark requires Linux or macOS for SIGKILL and RSS monitoring");
 
-// std::process::Child does not expose wait4's rusage. Forward the kill request
-// to the child's parent so the same wait4 observes both its signal and RSS.
-#[cfg(target_os = "macos")]
-const WAIT4: &str = r#"
-import os, signal, sys
-pid = os.fork()
-if pid == 0:
-    os.dup2(os.open(os.devnull, os.O_WRONLY), 2)
-    os.execv(sys.argv[1], sys.argv[1:])
-signal.signal(signal.SIGUSR1, lambda *_: os.kill(pid, signal.SIGKILL))
-_, status, usage = os.wait4(pid, 0)
-print(f"[{status},{usage.ru_maxrss}]", file=sys.stderr)
-"#;
+pub(super) const RSS_METHOD: &str = if cfg!(target_os = "linux") {
+    "Linux /proc/<pid>/status VmHWM sampled"
+} else {
+    "macOS ps -o rss= sampled"
+};
+
+const CHILD_TIMEOUT: Duration = Duration::from_secs(if cfg!(debug_assertions) { 240 } else { 120 });
 
 struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        #[cfg(target_os = "macos")]
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            // The wrapper and CLI are the only members of this new process group.
-            let _ = signal("-9", &format!("-{}", self.0.id()));
-        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
-#[cfg(target_os = "macos")]
-fn signal(sig: &str, target: &str) -> Result<(), String> {
-    if Command::new("/bin/kill")
-        .args([sig, target])
-        .env_clear()
-        .status()
-        .map_err(err)?
-        .success()
-    {
-        Ok(())
-    } else {
-        Err("could not kill CLI".into())
-    }
+fn stderr_tail(mut file: fs::File) -> std::io::Result<String> {
+    const LIMIT: u64 = 4096;
+    let offset = file.metadata()?.len().saturating_sub(LIMIT);
+    file.seek(SeekFrom::Start(offset))?;
+    let mut tail = Vec::new();
+    file.take(LIMIT).read_to_end(&mut tail)?;
+    Ok(String::from_utf8_lossy(&tail).into_owned())
 }
 
 fn bytes(dir: &Path) -> std::io::Result<u64> {
@@ -108,21 +89,10 @@ impl Cli {
         root: &Path,
         args: &[&str],
         gate: Option<&mpsc::Receiver<()>>,
-    ) -> Result<(ExitStatus, String), String> {
+    ) -> Result<(ExitStatus, String, String), String> {
         let mut stdout = tempfile::tempfile_in(root).map_err(err)?;
-        #[cfg(target_os = "linux")]
+        let stderr = tempfile::tempfile_in(root).map_err(err)?;
         let mut command = Command::new(&self.binary);
-        #[cfg(target_os = "macos")]
-        let mut usage = tempfile::tempfile_in(root).map_err(err)?;
-        #[cfg(target_os = "macos")]
-        let mut command = {
-            use std::os::unix::process::CommandExt;
-            let mut c = Command::new("/usr/bin/python3");
-            c.args(["-I", "-B", "-c", WAIT4])
-                .arg(&self.binary)
-                .process_group(0);
-            c
-        };
         command
             .env_clear()
             .env("ARCHWAY_ALLOW_LOOPBACK_HTTP", "1")
@@ -130,9 +100,7 @@ impl Cli {
             .args(args)
             .stdin(Stdio::null())
             .stdout(stdout.try_clone().map_err(err)?)
-            .stderr(Stdio::null());
-        #[cfg(target_os = "macos")]
-        command.stderr(usage.try_clone().map_err(err)?);
+            .stderr(stderr.try_clone().map_err(err)?);
         let start = Instant::now();
         let mut child = ChildGuard(
             command
@@ -142,17 +110,32 @@ impl Cli {
         let work = root.join("work");
         let db = root.join(DB);
         let mut before = None;
+        #[cfg(target_os = "macos")]
+        let mut next_sample = start;
         let status = loop {
             #[cfg(target_os = "linux")]
             if let Some(rss) = crate::shopify_100k::linux_vmhwm(child.0.id()) {
                 self.peak_rss = self.peak_rss.max(rss);
             }
+            // Avoid spawning ps on every pagination barrier poll.
+            #[cfg(target_os = "macos")]
+            if Instant::now() >= next_sample {
+                if let Some(rss) = crate::shopify_100k::ps_rss(child.0.id()) {
+                    self.peak_rss = self.peak_rss.max(rss);
+                }
+                next_sample = Instant::now() + Duration::from_millis(25);
+            }
             self.peak_disk = self.peak_disk.max(bytes(&work).map_err(err)?);
             if let Some(status) = child.0.try_wait().map_err(err)? {
                 break status;
             }
-            if start.elapsed() > Duration::from_secs(120) {
-                return Err(format!("archway-data {} timed out", args[0]));
+            if start.elapsed() > CHILD_TIMEOUT {
+                drop(child);
+                return Err(format!(
+                    "archway-data {} timed out: {}",
+                    args[0],
+                    stderr_tail(stderr).map_err(err)?
+                ));
             }
             if gate.is_some_and(|g| g.try_recv().is_ok()) {
                 let sha = production_sha(&db)?;
@@ -165,42 +148,49 @@ impl Cli {
                     return Err("no staged writes at pagination barrier".into());
                 }
                 before = Some(sha);
-                #[cfg(target_os = "linux")]
                 child.0.kill().map_err(err)?;
-                #[cfg(target_os = "macos")]
-                signal("-USR1", &child.0.id().to_string())?;
             }
             std::thread::sleep(Duration::from_millis(3));
         };
-        #[cfg(target_os = "macos")]
-        let status = {
-            use std::os::unix::process::ExitStatusExt;
-            if !status.success() {
-                return Err(format!("macOS wait4 monitor failed ({status})"));
-            }
-            usage.rewind().map_err(err)?;
-            let (raw, rss): (i32, u64) = serde_json::from_reader(usage).map_err(err)?;
-            self.peak_rss = self.peak_rss.max(rss);
-            ExitStatus::from_raw(raw)
-        };
+        let stderr = stderr_tail(stderr).map_err(err)?;
+        #[cfg(unix)]
         if gate.is_some() {
             use std::os::unix::process::ExitStatusExt;
             if status.signal() != Some(9) || before.as_ref() != Some(&production_sha(&db)?) {
                 return Err(format!(
-                    "SIGKILL or production preservation failed ({status})"
+                    "SIGKILL or production preservation failed ({status}): {stderr}"
                 ));
             }
         }
         stdout.rewind().map_err(err)?;
         let mut text = String::new();
-        stdout.read_to_string(&mut text).map_err(err)?;
-        Ok((status, text))
+        stdout
+            .read_to_string(&mut text)
+            .map_err(|e| format!("cannot read archway-data stdout ({status}): {e}: {stderr}"))?;
+        Ok((status, text, stderr))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failing_child_preserves_only_the_last_4_kib_of_stderr() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cli = Cli::new(Some("/bin/sh".into())).unwrap();
+        let (status, stdout, stderr) = cli
+            .run(
+                root.path(),
+                &["-c", "printf 'prefix%8192sdiagnostic' '' >&2; exit 42"],
+                None,
+            )
+            .unwrap();
+        assert_eq!(status.code(), Some(42));
+        assert!(stdout.is_empty());
+        assert_eq!(stderr.len(), 4096);
+        assert!(stderr.ends_with("diagnostic"));
+    }
 
     #[test]
     fn guard_kills_and_reaps_on_unwind() {

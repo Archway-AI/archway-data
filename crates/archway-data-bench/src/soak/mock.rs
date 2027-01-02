@@ -123,12 +123,15 @@ impl MockStore {
         let now = timestamp(cycle);
         let start = self.orders.len();
         if cycle > 1 {
-            self.orders[start - 1].edit(now);
-            let late = &mut self.orders[start - n + 1];
+            let edit_index = start - 1;
+            let refund_index = start - n + 1;
+            self.orders[edit_index].edit(now);
+            let late = &mut self.orders[refund_index];
             late.refund = 301;
             late.updated = now;
             self.customers[0] = now;
-            self.mutations += 3;
+            // Count the customer and each distinct changed order once.
+            self.mutations += 2 + usize::from(edit_index != refund_index);
         }
         let first_customer = self.customers.len() + 1;
         self.customers
@@ -276,6 +279,16 @@ impl Server {
                             store.orders[0].edit(timestamp(1) + 1);
                             store.mutations += 1;
                         }
+                        Attempt::EditUnserved => {
+                            // Refresh the first unserved node in this snapshot. The edit
+                            // lands in the same second, preserving the cycle watermark.
+                            let mut store = self.store.write().map_err(err)?;
+                            let id = nodes[offset]["id"].as_u64().ok_or("missing order id")?;
+                            let order = &mut store.orders[id as usize - 1];
+                            order.edit(order.updated);
+                            nodes[offset] = order.node();
+                            store.mutations += 1;
+                        }
                         Attempt::Normal => {}
                     }
                 }
@@ -307,4 +320,22 @@ impl Server {
 fn reply(socket: &mut impl Write, status: &str, data: &[u8]) -> Result<(), String> {
     write!(socket,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",data.len()).map_err(err)?;
     socket.write_all(data).map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_and_late_refund_count_once_when_they_touch_the_same_order() {
+        let mut store = MockStore::default();
+        store.advance(1, 2);
+        store.advance(2, 2);
+        let orders = store.nodes(true, timestamp(1));
+        assert_eq!(orders[0]["id"], 2);
+        assert_eq!(orders[0]["subtotalPrice"], "11.37");
+        assert_eq!(orders[0]["refunds"][0]["amount"], "3.01");
+        // Three changed orders and two changed customers.
+        assert_eq!(store.mutations, 5);
+    }
 }

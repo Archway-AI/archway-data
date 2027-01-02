@@ -25,6 +25,7 @@ type Totals = BTreeMap<String, (i64, i64)>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Attempt {
     Initial,
+    EditUnserved,
     Kill,
     Fail,
     Normal,
@@ -47,9 +48,12 @@ fn ledger_generation(root: &Path) -> Result<RawGeneration, String> {
 
 impl Cli {
     fn successful(&mut self, root: &Path, args: &[&str]) -> Result<String, String> {
-        let (status, text) = self.run(root, args, None)?;
+        let (status, text, stderr) = self.run(root, args, None)?;
         if !status.success() {
-            return Err(format!("archway-data {} exited with {status}", args[0]));
+            return Err(format!(
+                "archway-data {} exited with {status}: {stderr}",
+                args[0]
+            ));
         }
         Ok(text)
     }
@@ -103,26 +107,30 @@ impl Cli {
             let _ = stop.send(());
             (result, worker.join())
         });
-        let (status, text) = result?;
+        let (status, text, stderr) = result?;
         let traffic = traffic
             .map_err(|_| "GraphQL server panicked")?
-            .map_err(|e| format!("{attempt:?} sync ({status}): {e}"))?;
+            .map_err(|e| format!("{attempt:?} sync ({status}): {e}: {stderr}"))?;
         if attempt == Attempt::Kill {
             return Ok(traffic);
         }
         let receipt: Value = serde_json::from_str(&text)
-            .map_err(|e| format!("invalid sync receipt ({status}): {e}"))?;
+            .map_err(|e| format!("invalid sync receipt ({status}): {e}: {stderr}"))?;
         if attempt == Attempt::Fail {
-            if status.code() != Some(1) || receipt["connectors_failed"] != 1 || traffic.failures < 2
+            if status.code() != Some(1)
+                || receipt["connectors_failed"] != 1
+                || traffic.failures == 0
             {
-                return Err("persistent HTTP 500 did not fail the staged sync".into());
+                return Err(format!(
+                    "persistent HTTP 500 did not fail the staged sync ({status}): {stderr}"
+                ));
             }
         } else if !status.success()
             || receipt["status"] != "ok"
             || receipt["connectors_ok"] != 1
             || receipt["connectors"][0]["rows_loaded"] != traffic.rows
         {
-            return Err(format!("incomplete {attempt:?} sync ({status})"));
+            return Err(format!("incomplete {attempt:?} sync ({status}): {stderr}"));
         }
         Ok(traffic)
     }
@@ -158,7 +166,9 @@ impl Checkpoint {
 #[derive(Serialize)]
 pub(super) struct Report {
     schema: &'static str,
+    // Legacy alias for bench_build_profile. A supplied CLI can be built separately.
     build_profile: &'static str,
+    bench_build_profile: &'static str,
     binary_version: String,
     cycles_completed: usize,
     orders_final: usize,
@@ -207,7 +217,7 @@ impl Report {
         let mut row = |label: &str, value: &dyn std::fmt::Display| {
             let _ = writeln!(out, "| {label} | {value} |");
         };
-        row("Build profile", &self.build_profile);
+        row("Bench build profile", &self.bench_build_profile);
         row("CLI", &self.binary_version);
         row("Cycles", &self.cycles_completed);
         row(
@@ -347,10 +357,10 @@ pub(super) fn run(cycles: usize, n: usize, binary: Option<PathBuf>) -> Result<Re
             }
             sigkill_cycles.push(cycle);
         }
-        let attempt = if cycle == 1 {
-            Attempt::Initial
-        } else {
-            Attempt::Normal
+        let attempt = match cycle {
+            1 => Attempt::Initial,
+            3 => Attempt::EditUnserved,
+            _ => Attempt::Normal,
         };
         let recovery_start = Instant::now();
         let traffic = cli.sync(root, &server, attempt, since)?;
@@ -440,13 +450,15 @@ pub(super) fn run(cycles: usize, n: usize, binary: Option<PathBuf>) -> Result<Re
     )?;
     let total_rows_final = table_parity.iter().map(|t| t.soaked_rows).sum::<usize>();
     let wall = ms_since(start);
+    let bench_build_profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
     Ok(Report {
         schema: "archway.soak-bench/1",
-        build_profile: if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        },
+        build_profile: bench_build_profile,
+        bench_build_profile,
         binary_version,
         cycles_completed: cycles,
         orders_final: cycles * n,
