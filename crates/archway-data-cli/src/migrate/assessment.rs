@@ -573,8 +573,8 @@ pub(super) fn report(args: &Args) -> Result<Value> {
         "Generate the project: archway-data migrate --from <platform> --input <export> --output-dir <dir>. Connectors start disabled.",
         "Set credentials and enable each connector. The connect --live-probe command skips disabled connectors. Run doctor and follow each connector's live_probe_recommendation.",
         "Add the recommended backfill block where one is given and rerun backfill until it exits 0 with status \"ok\" (no backfill_coverage_gap or other error) and progress.completed equals progress.total. Equal counts alone are not enough: a run can report every retained chunk completed and still fail on a coverage gap. Providers without an incremental root stream get no chunked backfill.",
-        "Dual-run for at least 7 days: keep the Fivetran connector active and schedule archway-data sync into a separate schema.",
-        "Gate cutover on reconcile: exact decimal parity for revenue tables on 3 consecutive days, excluding _fivetran_deleted rows.",
+        "Dual-run for 7 days. Days 1 and 2 connect and backfill. Days 3 through 6 run four consecutive daily shadow-diff parity gates. Day 7 is cutover. Keep the Fivetran connector active and schedule archway-data sync into a separate schema.",
+        "Gate cutover on four consecutive daily shadow-diff ready_to_cutover certificates with coverage.complete true, plus a reconcile with exact decimal parity for revenue tables, excluding _fivetran_deleted rows. Restart the four-day count after any failed day.",
         "Repoint BI and dbt sources, pause (do not delete) the Fivetran connector, and keep it 14 days for rollback.",
     ];
     Ok(json!({

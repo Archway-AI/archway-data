@@ -1832,3 +1832,27 @@ fn conflicting_sync_modes_across_inventory_locations_block_and_keep_history() {
     assert_eq!(report["inventory_gaps"], json!([]), "{report}");
     assert_eq!(report["readiness"], "ready", "{report}");
 }
+
+#[test]
+fn assessment_schedule_matches_the_fivetran_runbook_word_for_word() {
+    let schedule = "Dual-run for 7 days. Days 1 and 2 connect and backfill. \
+        Days 3 through 6 run four consecutive daily shadow-diff parity gates. Day 7 is cutover.";
+    let runbook = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/migrating-from-fivetran.md"),
+    )
+    .unwrap();
+    assert!(runbook.contains(schedule), "runbook lost the schedule");
+    let items = [json!({"service": "shopify"})];
+    let report = assess("export", &json!({"data": {"items": items}}).to_string());
+    let steps = report["cutover_checklist"].as_array().unwrap();
+    let dual_run = steps
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|s| s.starts_with("Dual-run"))
+        .unwrap();
+    assert!(dual_run.starts_with(schedule), "{dual_run}");
+    let joined = report["cutover_checklist"].to_string();
+    assert!(joined.contains("four consecutive daily shadow-diff ready_to_cutover"));
+    assert!(!joined.contains("3 consecutive days"), "{joined}");
+    assert!(!joined.contains("at least 7 days"), "{joined}");
+}

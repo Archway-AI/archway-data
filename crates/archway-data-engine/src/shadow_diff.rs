@@ -142,6 +142,9 @@ pub struct ShadowDiffOptions {
     pub pinned_archway: Option<FileIdentity>,
     /// Same as `pinned_archway`, for `reference_db`.
     pub pinned_reference: Option<FileIdentity>,
+    /// Accept a matching partial comparison as `ready_to_cutover_partial`. Without it,
+    /// any omitted table or one-sided money column makes the verdict `incomplete`.
+    pub allow_partial: bool,
 }
 
 impl Default for ShadowDiffOptions {
@@ -157,6 +160,7 @@ impl Default for ShadowDiffOptions {
             sample_limit: 10,
             pinned_archway: None,
             pinned_reference: None,
+            allow_partial: false,
         }
     }
 }
@@ -182,9 +186,34 @@ pub struct ShadowDiffReport {
     pub tables_compared: usize,
     pub skipped_preset_tables: Vec<String>,
     pub tables: Vec<ShadowTableReport>,
+    /// What the comparison covered. Only `complete` coverage can be `ready_to_cutover`.
+    pub coverage: ShadowCoverage,
     pub verdict: &'static str,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub certificate_sha256: String,
+}
+
+/// Machine-readable scope of a shadow comparison.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShadowCoverage {
+    /// `full_preset` when the built-in preset ran, else `custom_tables`.
+    pub mode: &'static str,
+    pub requested_tables: Vec<String>,
+    pub compared_tables: Vec<String>,
+    /// Requested tables missing from either snapshot (or both).
+    pub omitted_tables: Vec<String>,
+    /// Preset money columns found on only one side of a compared table.
+    pub one_sided_money_columns: Vec<OneSidedMoneyColumn>,
+    /// Nothing requested was omitted and no money column was one-sided.
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OneSidedMoneyColumn {
+    pub table: String,
+    pub column: String,
+    /// `archway_only` or `reference_only`.
+    pub present_on: &'static str,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -203,6 +232,9 @@ pub struct ShadowTableReport {
     pub only_in_reference_key_hashes: Vec<String>,
     pub one_sided_money_columns: Vec<String>,
     pub money_comparisons: Vec<ShadowMoneyComparison>,
+    /// Side holding each entry of `one_sided_money_columns`.
+    #[serde(skip)]
+    one_sided_present_on: BTreeMap<String, &'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -322,6 +354,12 @@ fn infer_columns(
         for &column in preset.money {
             if left.contains_key(column) != right.contains_key(column) {
                 table.one_sided_money_columns.push(column.into());
+                let side = if left.contains_key(column) {
+                    "archway_only"
+                } else {
+                    "reference_only"
+                };
+                table.one_sided_present_on.insert(column.into(), side);
             } else if shared(column)
                 && !spec
                     .money_columns
@@ -712,15 +750,25 @@ pub fn shadow_diff(options: &ShadowDiffOptions) -> Result<ShadowDiffReport, Engi
         .iter()
         .filter(|t| matches!(t.status, "match" | "mismatch"))
         .count();
-    let verdict = if tables_compared == 0 || tables_compared != tables.len() {
+    let coverage = coverage(options, &tables, &skipped_preset_tables);
+    let compared: Vec<_> = tables
+        .iter()
+        .filter(|t| matches!(t.status, "match" | "mismatch"))
+        .collect();
+    // Fail closed: an omitted table or one-sided money column is never a full cutover.
+    let verdict = if compared.is_empty() || (!coverage.complete && !options.allow_partial) {
         "incomplete"
-    } else if tables
+    } else if compared
         .iter()
         .all(|t| t.archway_rows == 0 && t.reference_rows == 0)
     {
         "unverified_empty"
-    } else if tables.iter().all(|t| t.status == "match") {
-        "ready_to_cutover"
+    } else if compared.iter().all(|t| t.status == "match") {
+        if coverage.complete {
+            "ready_to_cutover"
+        } else {
+            "ready_to_cutover_partial"
+        }
     } else {
         "mismatch"
     };
@@ -734,6 +782,7 @@ pub fn shadow_diff(options: &ShadowDiffOptions) -> Result<ShadowDiffReport, Engi
         skipped_preset_tables,
         tables_compared,
         tables,
+        coverage,
         verdict,
         certificate_sha256: String::new(),
     };
@@ -742,6 +791,51 @@ pub fn shadow_diff(options: &ShadowDiffOptions) -> Result<ShadowDiffReport, Engi
     report.certificate_sha256 =
         sha256_hex(&serde_json::to_vec(&payload).map_err(|_| EngineError::InvalidInput)?);
     Ok(report)
+}
+
+fn coverage(
+    options: &ShadowDiffOptions,
+    tables: &[ShadowTableReport],
+    skipped_preset_tables: &[String],
+) -> ShadowCoverage {
+    let mut requested: Vec<String> = tables
+        .iter()
+        .map(|t| t.spec.archway_name.to_ascii_lowercase())
+        .chain(skipped_preset_tables.iter().cloned())
+        .collect();
+    requested.sort();
+    let mut compared = Vec::new();
+    let mut omitted: Vec<String> = skipped_preset_tables.to_vec();
+    let mut one_sided = Vec::new();
+    for table in tables {
+        let name = table.spec.archway_name.to_ascii_lowercase();
+        if !matches!(table.status, "match" | "mismatch") {
+            omitted.push(name);
+            continue;
+        }
+        for (column, side) in &table.one_sided_present_on {
+            one_sided.push(OneSidedMoneyColumn {
+                table: name.clone(),
+                column: column.clone(),
+                present_on: side,
+            });
+        }
+        compared.push(name);
+    }
+    compared.sort();
+    omitted.sort();
+    ShadowCoverage {
+        mode: if options.preset.is_some() {
+            "full_preset"
+        } else {
+            "custom_tables"
+        },
+        complete: omitted.is_empty() && one_sided.is_empty(),
+        requested_tables: requested,
+        compared_tables: compared,
+        omitted_tables: omitted,
+        one_sided_money_columns: one_sided,
+    }
 }
 
 pub fn render_shadow_diff_markdown(report: &ShadowDiffReport) -> String {
@@ -786,6 +880,24 @@ pub fn render_shadow_diff_markdown(report: &ShadowDiffReport) -> String {
             );
         }
     }
+    let _ = writeln!(
+        md,
+        "\nCoverage `{}` is {}. Omitted tables: {}. One-sided money columns: {}.",
+        report.coverage.mode,
+        if report.coverage.complete {
+            "complete"
+        } else {
+            "incomplete"
+        },
+        list_or_none(report.coverage.omitted_tables.iter().map(String::as_str)),
+        list_or_none(
+            report
+                .coverage
+                .one_sided_money_columns
+                .iter()
+                .map(|c| format!("{}.{} ({})", c.table, c.column, c.present_on))
+        ),
+    );
     if !report.skipped_preset_tables.is_empty() {
         let _ = writeln!(
             md,
@@ -825,4 +937,13 @@ pub fn render_shadow_diff_markdown(report: &ShadowDiffReport) -> String {
     }
     md.push_str("\nThe certificate excludes customer rows and raw keys. JSON key samples contain only SHA-256 hashes.\n");
     md
+}
+
+fn list_or_none<T: AsRef<str>>(items: impl Iterator<Item = T>) -> String {
+    let items: Vec<String> = items.map(|i| format!("`{}`", i.as_ref())).collect();
+    if items.is_empty() {
+        "none".into()
+    } else {
+        items.join(", ")
+    }
 }

@@ -245,6 +245,10 @@ pub enum ReconcileCheckKind {
     MoneyParity,
     /// Result-set equality.
     SqlEquality,
+    /// Exact-decimal money parity for every `(period_key, currency)` bucket.
+    PeriodCurrencyMoneyParity,
+    /// Exact symmetric equality of the entity ID sets.
+    IdentityCoverageParity,
 }
 
 impl ReconcileCheckKind {
@@ -254,6 +258,8 @@ impl ReconcileCheckKind {
             ReconcileCheckKind::RowCountParity => "row_count_parity",
             ReconcileCheckKind::MoneyParity => "money_parity",
             ReconcileCheckKind::SqlEquality => "sql_equality",
+            ReconcileCheckKind::PeriodCurrencyMoneyParity => "period_currency_money_parity",
+            ReconcileCheckKind::IdentityCoverageParity => "identity_coverage_parity",
         }
     }
 }
@@ -303,6 +309,32 @@ pub struct ReconcileSpec {
     pub reference_env: Vec<String>,
     /// Checks (at most 128).
     pub checks: Vec<ReconcileCheckSpec>,
+    /// Provenance of an independent reference: who produced it, what it covers and when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_metadata: Option<ReferenceMetadataSpec>,
+}
+
+/// When the independent reference was collected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceCollectedAt {
+    /// An RFC 3339 UTC time written in the manifest.
+    Utc(String),
+    /// Environment variable holding an RFC 3339 UTC time at reconcile time.
+    Env(String),
+}
+
+/// Identity, scope and freshness window of an independent reconcile reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReferenceMetadataSpec {
+    /// Stable label of the reference dataset (no secrets).
+    pub reference_id: String,
+    /// What the reference covers, for example a shop and date window.
+    pub scope: String,
+    /// Collection time, inline or from the environment.
+    pub collected_at: ReferenceCollectedAt,
+    /// Maximum age in seconds (`1..=604800`, default `86400`).
+    pub max_age_seconds: Option<u64>,
 }
 
 /// `dlt_source` entrypoint.

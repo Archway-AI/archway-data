@@ -22,7 +22,7 @@ pub(crate) fn descriptor() -> Value {
     let names = json!({"type": "array", "maxItems": MAX_COLUMNS, "items": name});
     json!({
         "name": "data_shadow_diff",
-        "description": "Strictly read-only shadow comparison of two DuckDB snapshots (Archway vs a reference such as a Fivetran export): row counts, duplicate and one-sided keys (as SHA-256 hashes only), and exact money totals per date and currency. Both database paths must be relative to (or absolute inside) the pinned manifest's work_root, with no '..' and no symlinks; databases with an outstanding WAL are refused. Never writes files. Returns the exact archway.shadow-diff/1 report, whose verdict is ready_to_cutover, mismatch, incomplete or unverified_empty.",
+        "description": "Strictly read-only shadow comparison of two DuckDB snapshots (Archway vs a reference such as a Fivetran export): row counts, duplicate and one-sided keys (as SHA-256 hashes only), and exact money totals per date and currency. Both database paths must be relative to (or absolute inside) the pinned manifest's work_root, with no '..' and no symlinks; databases with an outstanding WAL are refused. Never writes files. Returns the exact archway.shadow-diff/1 report, whose verdict is ready_to_cutover, ready_to_cutover_partial (only with allow_partial), mismatch, incomplete or unverified_empty, and whose coverage object lists requested, compared and omitted tables and one-sided money columns. Any omission makes the verdict incomplete unless allow_partial is true.",
         "inputSchema": {"type": "object", "properties": {
             "archway_db": {"type": "string", "minLength": 1, "maxLength": MAX_PATH_LEN, "description": "Archway DuckDB path inside work_root."},
             "reference_db": {"type": "string", "minLength": 1, "maxLength": MAX_PATH_LEN, "description": "Reference DuckDB path inside work_root."},
@@ -38,7 +38,8 @@ pub(crate) fn descriptor() -> Value {
                 }
             }},
             "tolerance": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?$", "description": "Largest absolute money difference per date, currency and column (default 0)."},
-            "sample_limit": {"type": "integer", "minimum": 0, "maximum": 50, "description": "Key hashes per side and table (default 10)."}
+            "sample_limit": {"type": "integer", "minimum": 0, "maximum": 50, "description": "Key hashes per side and table (default 10)."},
+            "allow_partial": {"type": "boolean", "description": "Report a matching comparison with omitted tables or one-sided money columns as ready_to_cutover_partial instead of incomplete (default false)."}
         }, "required": ["archway_db", "reference_db"], "additionalProperties": false}
     })
 }
@@ -113,6 +114,7 @@ pub(crate) fn data_shadow_diff(
             "tables",
             "tolerance",
             "sample_limit",
+            "allow_partial",
         ],
     )?;
     let preset = match args.opt_str("preset", MAX_NAME_LEN)? {
@@ -154,6 +156,7 @@ pub(crate) fn data_shadow_diff(
         preset,
         tables,
         sample_limit: args.opt_int("sample_limit", 0, 50)?.unwrap_or(10) as usize,
+        allow_partial: args.opt_bool("allow_partial")?.unwrap_or(false),
         ..Default::default()
     };
     if let Some(tolerance) = args.opt_str("tolerance", 64)? {

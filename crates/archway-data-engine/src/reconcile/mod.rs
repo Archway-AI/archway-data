@@ -1,4 +1,8 @@
-//! SP1 parity checks. Only labels and status cross the receipt boundary.
+//! SP1 parity checks. Only labels, status and aggregate counts cross the receipt boundary.
+mod sets;
+mod values;
+mod verification;
+
 use std::{
     collections::HashMap,
     io::{Read, Write},
@@ -21,11 +25,16 @@ use archway_data_manifest::{
 };
 use chrono::Utc;
 use duckdb::{AccessMode, Config, Connection, types::Value};
-use num_bigint::BigInt;
-use rust_decimal::Decimal;
 use serde::Serialize;
 use wait_timeout::ChildExt;
 
+pub use self::sets::{BucketSummary, IdentitySummary};
+use self::values::{compare, number, scalar};
+use self::verification::{Graded, Provenance, grade, orders_count_freshness, reference_provenance};
+pub use self::verification::{
+    ReferenceFreshness, ReferenceProvenance, SHOPIFY_ORDERS_COUNT,
+    SHOPIFY_ORDERS_COUNT_COLLECTED_AT, SHOPIFY_ORDERS_COUNT_MAX_AGE_SECONDS, VerificationLevel,
+};
 use crate::{
     EngineError, check_source,
     sql_guard::{Dialect, parse_readonly_query},
@@ -33,17 +42,6 @@ use crate::{
 
 pub type ReferenceRows = Vec<Vec<Value>>;
 pub type ReferenceEnv = HashMap<String, String>;
-
-/// An optional exact ordersCount from the same shop, filters and snapshot as the load.
-pub const SHOPIFY_ORDERS_COUNT: &str = "SHOPIFY_ORDERS_COUNT";
-/// Optional RFC 3339 UTC time at which [`SHOPIFY_ORDERS_COUNT`] was collected.
-pub const SHOPIFY_ORDERS_COUNT_COLLECTED_AT: &str = "SHOPIFY_ORDERS_COUNT_COLLECTED_AT";
-/// Maximum age of the collected count in seconds (`1..=604800`, default `86400`).
-pub const SHOPIFY_ORDERS_COUNT_MAX_AGE_SECONDS: &str = "SHOPIFY_ORDERS_COUNT_MAX_AGE_SECONDS";
-const DEFAULT_REFERENCE_MAX_AGE_SECONDS: u64 = 86_400;
-const MAX_REFERENCE_MAX_AGE_SECONDS: u64 = 604_800;
-// A collection time this far in the future is a clock or input error, not a fresh count.
-const REFERENCE_CLOCK_SKEW_SECONDS: i64 = 60;
 
 /// The reference runner receives only declared variables and prevalidated SQL.
 pub trait ReferenceRunner {
@@ -72,84 +70,14 @@ pub struct ReconcileReceipt {
     /// Age of the independent reference, present when its collection time was supplied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference_freshness: Option<ReferenceFreshness>,
+    /// Declared identity, scope and freshness of the reference (`reference_metadata`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_provenance: Option<ReferenceProvenance>,
+    /// What keeps the run below `financially_verified`, for example
+    /// `missing_period_currency_parity`. Empty (and omitted) once certified.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub financial_certification_gaps: Vec<&'static str>,
     pub checks: Vec<ReconcileCheckResult>,
-}
-
-/// What a passing reconciliation proves, weakest to strongest. A receipt whose status is
-/// not `ok` is always [`VerificationLevel::Unverified`]. A multi-connector receipt carries
-/// the weakest level any participating connector reached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VerificationLevel {
-    /// A check failed, was stale or skipped, or nothing ran.
-    Unverified,
-    /// Every check passed, with no independent count.
-    InternallyConsistent,
-    /// An independent or provider count confirmed coverage. No independent money parity.
-    CoverageVerified,
-    /// An independent count and an independent `money_parity` check both passed.
-    FinanciallyVerified,
-}
-
-/// Freshness of the independent reference. Rejected input is never echoed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ReferenceFreshness {
-    pub source: &'static str,
-    /// `fresh`, `stale` or `malformed`.
-    pub status: &'static str,
-    pub collected_at_utc: Option<String>,
-    pub max_age_seconds: Option<u64>,
-    pub age_seconds: Option<u64>,
-}
-
-impl ReferenceFreshness {
-    fn fresh(&self) -> bool {
-        self.status == "fresh"
-    }
-}
-
-/// Read the optional collection time of [`SHOPIFY_ORDERS_COUNT`] from `env`.
-fn orders_count_freshness(env: &ReferenceEnv) -> Option<ReferenceFreshness> {
-    let raw = env.get(SHOPIFY_ORDERS_COUNT_COLLECTED_AT).map(|v| v.trim());
-    let max_age_text = env
-        .get(SHOPIFY_ORDERS_COUNT_MAX_AGE_SECONDS)
-        .map(|v| v.trim());
-    // A present but blank value is malformed, never omitted: the parsers below reject "".
-    if raw.is_none() && max_age_text != Some("") {
-        return None;
-    }
-    let max_age = match max_age_text {
-        None => Some(DEFAULT_REFERENCE_MAX_AGE_SECONDS),
-        Some(text) => text
-            .parse::<u64>()
-            .ok()
-            .filter(|age| (1..=MAX_REFERENCE_MAX_AGE_SECONDS).contains(age)),
-    };
-    let now = Utc::now();
-    // RFC 3339 with a zero UTC offset, not in the future.
-    let collected = raw
-        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-        .filter(|at| at.offset().local_minus_utc() == 0)
-        .map(|at| at.with_timezone(&Utc))
-        .filter(|at| (*at - now).num_seconds() <= REFERENCE_CLOCK_SKEW_SECONDS);
-    let malformed = ReferenceFreshness {
-        source: SHOPIFY_ORDERS_COUNT,
-        status: "malformed",
-        collected_at_utc: None,
-        max_age_seconds: max_age,
-        age_seconds: None,
-    };
-    let (Some(collected), Some(max_age)) = (collected, max_age) else {
-        return Some(malformed);
-    };
-    let age = u64::try_from((now - collected).num_seconds()).unwrap_or(0);
-    Some(ReferenceFreshness {
-        source: SHOPIFY_ORDERS_COUNT,
-        status: if age > max_age { "stale" } else { "fresh" },
-        collected_at_utc: Some(collected.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)),
-        max_age_seconds: Some(max_age),
-        age_seconds: Some(age),
-    })
 }
 
 #[derive(Debug, Serialize)]
@@ -160,6 +88,15 @@ pub struct ReconcileCheckResult {
     pub category: ReconcileCategory,
     pub reference: ReconcileReference,
     pub status: &'static str,
+    /// Why a set-valued check could not compare its rows (`null_period`, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    /// Bucket counts of a `period_currency_money_parity` check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buckets: Option<BucketSummary>,
+    /// ID-set counts of an `identity_coverage_parity` check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identities: Option<IdentitySummary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -198,8 +135,32 @@ impl Severity {
     }
 }
 
-/// A check's severity and whether its reference was independent of the raw database.
-type Outcome = (Severity, bool);
+/// A check's severity, whether its reference was independent of the raw database, and
+/// the aggregate summary of a set-valued check.
+#[derive(Debug, Clone)]
+struct Outcome {
+    severity: Severity,
+    independent: bool,
+    reason: Option<&'static str>,
+    buckets: Option<BucketSummary>,
+    identities: Option<IdentitySummary>,
+}
+
+impl Outcome {
+    fn new(severity: Severity, independent: bool) -> Self {
+        Self {
+            severity,
+            independent,
+            reason: None,
+            buckets: None,
+            identities: None,
+        }
+    }
+
+    fn error() -> Self {
+        Self::new(Severity::Error, false)
+    }
+}
 
 /// Read-only parity connection limited to **one** DuckDB worker thread, so at most
 /// [`MAX_RECONCILE_PARALLELISM`] concurrent checks use at most that many DuckDB threads
@@ -349,93 +310,6 @@ fn reference_value(value: serde_json::Value) -> Result<Value, EngineError> {
         ),
         _ => return Err(EngineError::Database),
     })
-}
-
-fn number(value: &Value) -> Option<String> {
-    Some(match value {
-        Value::TinyInt(v) => v.to_string(),
-        Value::SmallInt(v) => v.to_string(),
-        Value::Int(v) => v.to_string(),
-        Value::BigInt(v) => v.to_string(),
-        Value::HugeInt(v) => v.to_string(),
-        Value::UTinyInt(v) => v.to_string(),
-        Value::USmallInt(v) => v.to_string(),
-        Value::UInt(v) => v.to_string(),
-        Value::UBigInt(v) => v.to_string(),
-        Value::UHugeInt(v) => v.to_string(),
-        Value::Decimal(v) => v.to_string(),
-        Value::Float(v) if v.is_finite() => f64::from(*v).to_string(),
-        Value::Double(v) if v.is_finite() => v.to_string(),
-        _ => return None,
-    })
-}
-
-fn scalar(rows: &ReferenceRows) -> Result<String, EngineError> {
-    if let [row] = rows.as_slice()
-        && let [value] = row.as_slice()
-    {
-        return match value {
-            Value::Text(text) => Ok(text.trim().to_owned()),
-            _ => number(value).ok_or(EngineError::InvalidInput),
-        };
-    }
-    Err(EngineError::InvalidInput)
-}
-
-// DuckDB DECIMAL(38,s) exceeds rust_decimal's 96-bit coefficient. Compare
-// scaled integers when either conversion or the subtraction would round.
-fn wide_number(text: &str) -> Result<(BigInt, i32), EngineError> {
-    let invalid = || EngineError::InvalidInput;
-    let (base, exponent) = match text.split_once(['e', 'E']) {
-        Some((base, exp)) => (base, exp.parse::<i32>().map_err(|_| invalid())?),
-        None => (text, 0),
-    };
-    let (whole, fraction) = base.split_once('.').unwrap_or((base, ""));
-    if base.len() > 1024
-        || exponent.unsigned_abs() > 1024
-        || !fraction.bytes().all(|c| c.is_ascii_digit())
-    {
-        return Err(invalid());
-    }
-    let digits = format!("{whole}{fraction}");
-    let value = digits.parse::<BigInt>().map_err(|_| invalid())?;
-    Ok((value, fraction.len() as i32 - exponent))
-}
-
-fn compare(left: &str, right: &str, tolerance: &str, counts: bool) -> Result<bool, EngineError> {
-    let parse = Decimal::from_str_exact;
-    if let (Ok(a), Ok(b), Ok(t)) = (parse(left), parse(right), parse(tolerance)) {
-        if t < Decimal::ZERO
-            || (counts
-                && [a, b]
-                    .iter()
-                    .any(|v| *v < Decimal::ZERO || !v.fract().is_zero()))
-        {
-            return Err(EngineError::InvalidInput);
-        }
-        if let Some(diff) = a.checked_sub(b)
-            && diff.scale() == a.scale().max(b.scale())
-        {
-            return Ok(diff.abs() <= t);
-        }
-    }
-    let (a, b, t) = (
-        wide_number(left)?,
-        wide_number(right)?,
-        wide_number(tolerance)?,
-    );
-    let scale = 0.max(a.1).max(b.1).max(t.1);
-    let factor = |n| BigInt::from(10).pow(n as u32);
-    let [a, b, t] = [a, b, t].map(|(v, s)| v * factor(scale - s));
-    if t < BigInt::ZERO
-        || (counts
-            && [&a, &b]
-                .iter()
-                .any(|&v| v < &BigInt::ZERO || v % factor(scale) != BigInt::ZERO))
-    {
-        return Err(EngineError::InvalidInput);
-    }
-    Ok(if a >= b { a - b } else { b - a } <= t)
 }
 
 fn equal_value(a: &Value, b: &Value, bigquery: bool) -> Result<bool, EngineError> {
@@ -597,12 +471,12 @@ fn run_check(
                     .parse::<u64>()
                     .map_err(|_| EngineError::InvalidInput)?;
                 if !compare(&scalar(&local)?, &expected.to_string(), "0", true)? {
-                    return Ok((Severity::Mismatch, true));
+                    return Ok(Outcome::new(Severity::Mismatch, true));
                 }
             }
             if check.reference_sql.is_none() {
                 return if confirmed {
-                    Ok((Severity::Ok, true))
+                    Ok(Outcome::new(Severity::Ok, true))
                 } else {
                     Err(EngineError::InvalidInput)
                 };
@@ -610,17 +484,62 @@ fn run_check(
             (duckdb_rows(&path, &reference_query.to_string())?, confirmed)
         }
     };
+    match check.kind {
+        ReconcileCheckKind::PeriodCurrencyMoneyParity
+        | ReconcileCheckKind::IdentityCoverageParity => {
+            return Ok(set_outcome(check, &local, &reference, independent));
+        }
+        _ => (),
+    }
     if !matches(check, &local, &reference, planned.reference == BigQuery)? {
-        return Ok((Severity::Mismatch, independent));
+        return Ok(Outcome::new(Severity::Mismatch, independent));
     }
     let coverage = check.kind == ReconcileCheckKind::RowCountParity
         || (local.len() == 1 && projects_count(&local_query));
     if !independent
         && (local.is_empty() || (coverage && compare(&scalar(&local)?, "0", "0", true)?))
     {
-        return Ok((Severity::UnverifiedEmpty, false));
+        return Ok(Outcome::new(Severity::UnverifiedEmpty, false));
     }
-    Ok((Severity::Ok, independent))
+    Ok(Outcome::new(Severity::Ok, independent))
+}
+
+/// Evaluate a set-valued check. Unlike scalar checks, an empty result proves nothing even
+/// against an independent reference, and NULL, duplicate or misshapen rows fail closed.
+fn set_outcome(
+    check: &ReconcileCheckSpec,
+    local: &ReferenceRows,
+    reference: &ReferenceRows,
+    independent: bool,
+) -> Outcome {
+    let mut outcome = Outcome::new(Severity::Ok, independent);
+    let ok = if check.kind == ReconcileCheckKind::PeriodCurrencyMoneyParity {
+        let tolerance = check.tolerance.unwrap_or(0.0);
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Outcome::error();
+        }
+        sets::period_currency_parity(local, reference, &tolerance.to_string()).map(
+            |(ok, summary)| {
+                outcome.buckets = Some(summary);
+                ok
+            },
+        )
+    } else {
+        sets::identity_parity(local, reference).map(|(ok, summary)| {
+            outcome.identities = Some(summary);
+            ok
+        })
+    };
+    outcome.severity = match ok {
+        Err(reason) => {
+            outcome.reason = Some(reason);
+            Severity::Error
+        }
+        Ok(false) => Severity::Mismatch,
+        Ok(true) if local.is_empty() && reference.is_empty() => Severity::UnverifiedEmpty,
+        Ok(true) => Severity::Ok,
+    };
+    outcome
 }
 
 fn receipt_secrets(manifest: &StoreManifest, env: &ReferenceEnv) -> Vec<String> {
@@ -690,7 +609,7 @@ where
         return checks.iter().map(&eval).collect();
     }
     let next = AtomicUsize::new(0);
-    let mut out = vec![(Severity::Error, false); checks.len()];
+    let mut out = vec![Outcome::error(); checks.len()];
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -755,7 +674,7 @@ fn reconcile_entry(
                 .iter()
                 .map(|check| {
                     run_check(manifest, check, scoped, Some(runner))
-                        .unwrap_or((Severity::Error, false))
+                        .unwrap_or_else(|_| Outcome::error())
                 })
                 .collect()
         }),
@@ -809,7 +728,7 @@ fn reconcile_with_options(
         |checks, scoped| {
             evaluate_parallel(checks, max_parallel, |check| {
                 let runner = reference_runner.map(|r| r as &dyn ReferenceRunner);
-                run_check(manifest, check, scoped, runner).unwrap_or((Severity::Error, false))
+                run_check(manifest, check, scoped, runner).unwrap_or_else(|_| Outcome::error())
             })
         },
     )
@@ -831,6 +750,8 @@ fn reconcile(
         checked_at_utc: None,
         verification_level: VerificationLevel::Unverified,
         reference_freshness: None,
+        reference_provenance: None,
+        financial_certification_gaps: Vec::new(),
         checks: Vec::new(),
     };
     if !spec.enabled {
@@ -889,7 +810,7 @@ fn reconcile(
         } else {
             Local
         };
-        let category = if count {
+        let category = if count || check.kind == ReconcileCheckKind::IdentityCoverageParity {
             ReconcileCategory::ExtractionCompleteness
         } else if reference == Local {
             ReconcileCategory::InternalConsistency
@@ -907,34 +828,67 @@ fn reconcile(
     if provider_count && scoped.contains_key(SHOPIFY_ORDERS_COUNT) {
         receipt.reference_freshness = orders_count_freshness(env);
     }
-    let stale = receipt
+    let stale_count = receipt
         .reference_freshness
         .as_ref()
         .is_some_and(|freshness| !freshness.fresh());
+    // Declared provenance binds every independent reference to its freshness window. A
+    // reference without it can still prove coverage, never financial certification.
+    receipt.reference_provenance = spec
+        .reference_metadata
+        .as_ref()
+        .map(|meta| reference_provenance(meta, env, |text| scrub_str(text, &secrets)));
+    let provenance = match &receipt.reference_provenance {
+        None => Provenance::Missing,
+        Some(p) if p.freshness.fresh() => Provenance::Fresh,
+        Some(_) => Provenance::Stale,
+    };
+    let stale_metadata = provenance == Provenance::Stale;
     let mut outcomes = evaluate(&checks, &scoped);
     debug_assert_eq!(outcomes.len(), checks.len());
     for (planned, outcome) in checks.iter().zip(&mut outcomes) {
-        if stale && planned.reference == ReconcileReference::ProviderCount {
-            *outcome = (Severity::StaleReference, false);
+        let stale = match planned.reference {
+            ReconcileReference::ProviderCount => stale_count,
+            ReconcileReference::Local => false,
+            _ => stale_metadata,
+        };
+        if stale {
+            *outcome = Outcome::new(Severity::StaleReference, false);
         }
     }
+    let stale = stale_count || stale_metadata;
     // Deterministic receipts: sort by check name. The sort is stable, so checks that
     // share a name keep manifest declaration order. Completion order never matters.
     let mut paired: Vec<_> = checks.into_iter().zip(outcomes).collect();
     paired.sort_by(|(a, _), (b, _)| a.spec.name.cmp(&b.spec.name));
-    receipt.verification_level = verification_level(&paired);
+    let graded: Vec<_> = paired
+        .iter()
+        .map(|(planned, outcome)| Graded {
+            connector: &planned.spec.connector,
+            kind: planned.spec.kind,
+            ok: outcome.severity == Severity::Ok,
+            independent: outcome.independent,
+        })
+        .collect();
+    (
+        receipt.verification_level,
+        receipt.financial_certification_gaps,
+    ) = grade(&graded, provenance);
     let mut statuses = HashMap::new();
-    for (planned, (severity, _)) in paired {
+    for (planned, outcome) in paired {
         let check = planned.spec;
         let worst = statuses.entry(&check.connector).or_insert(Severity::Ok);
-        *worst = severity.max(*worst);
+        *worst = outcome.severity.max(*worst);
         receipt.checks.push(ReconcileCheckResult {
             connector: scrub_str(&check.connector, &secrets),
             name: scrub_str(&check.name, &secrets),
             kind: check.kind,
             category: planned.category,
             reference: planned.reference,
-            status: severity.check_label(),
+            status: outcome.severity.check_label(),
+            reason: outcome.reason,
+            buckets: outcome.buckets,
+            identities: outcome.identities,
         });
     }
     let financially_verified = receipt.verification_level == VerificationLevel::FinanciallyVerified;
@@ -959,34 +913,6 @@ fn reconcile(
         receipt.reason = Some("financial_verification_required");
     }
     Ok(receipt)
-}
-
-/// Grade what the checks prove. Only an all-`ok` run earns more than `unverified`.
-/// Each connector is graded on its own checks, and the receipt takes the weakest grade:
-/// one connector's count never vouches for another connector's money.
-fn verification_level(results: &[(Check<'_>, Outcome)]) -> VerificationLevel {
-    if results.is_empty() || results.iter().any(|(_, (s, _))| *s != Severity::Ok) {
-        return VerificationLevel::Unverified;
-    }
-    // Independent means a provider count, BigQuery, a runner or another DuckDB file.
-    let mut connectors: HashMap<&str, (bool, bool)> = HashMap::new();
-    for (c, (_, independent)) in results {
-        let (coverage, money) = connectors.entry(c.spec.connector.as_str()).or_default();
-        if *independent {
-            *coverage |= c.spec.kind == ReconcileCheckKind::RowCountParity;
-            *money |= c.spec.kind == ReconcileCheckKind::MoneyParity
-                && c.category == ReconcileCategory::IndependentParity;
-        }
-    }
-    connectors
-        .into_values()
-        .map(|evidence| match evidence {
-            (true, true) => VerificationLevel::FinanciallyVerified,
-            (true, false) => VerificationLevel::CoverageVerified,
-            (false, _) => VerificationLevel::InternallyConsistent,
-        })
-        .min()
-        .unwrap_or(VerificationLevel::Unverified)
 }
 
 #[cfg(test)]

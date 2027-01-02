@@ -1,10 +1,12 @@
-//! Four-level financial verification and independent reference freshness.
+//! Four-level financial verification, independent reference freshness and provenance,
+//! and the period, currency and identity counterexamples that scalar parity misses.
 use archway_data_engine::{
     ReconcileReceipt, ReferenceEnv, VerificationLevel, run_reconcile, run_reconcile_strict,
 };
 use archway_data_ledger::SyncLedger;
 use archway_data_manifest::{
-    ReconcileCheckKind, ReconcileCheckSpec, StoreManifest, connector_db_path, parse_manifest_bytes,
+    ReconcileCheckKind, ReconcileCheckSpec, ReferenceCollectedAt, ReferenceMetadataSpec,
+    StoreManifest, connector_db_path, parse_manifest_bytes,
 };
 use chrono::{Duration, SecondsFormat, Utc};
 use duckdb::Connection;
@@ -297,29 +299,69 @@ fn equal_count_substitution_with_mismatched_money_fails_independent_parity() {
 }
 
 #[test]
-fn independent_count_and_money_reach_financially_verified() {
+fn scalar_independent_count_and_money_cap_at_coverage_verified() {
+    // Test 4: the pre-certification manifest shape. A matching independent count and a
+    // single matching sum cannot see swapped periods, currencies or substituted IDs.
     let (_dir, mut m) = setup();
     let reference = reference_db(&m, RAW);
     m.reconcile.reference_env = vec!["REF_DB".into()];
     let env = ReferenceEnv::from([("REF_DB".into(), reference.display().to_string())]);
     let receipt = run_reconcile(&m, &env, None, None).unwrap();
-    assert_eq!(receipt.status, "ok", "{}", json(&receipt));
+    let value = json(&receipt);
+    assert_eq!(receipt.status, "ok", "{value}");
     assert_eq!(
         receipt.verification_level,
-        VerificationLevel::FinanciallyVerified
+        VerificationLevel::CoverageVerified
     );
-    assert_eq!(json(&receipt)["verification_level"], "financially_verified");
-    let strict = run_reconcile_strict(&m, &env, None, None).unwrap();
-    assert_eq!(strict.status, "ok");
-    assert_eq!(strict.reason, None);
+    assert_eq!(
+        value["financial_certification_gaps"],
+        json!([
+            "missing_period_currency_parity",
+            "missing_identity_coverage_parity",
+            "missing_reference_provenance"
+        ])
+    );
+    assert!(value.get("reference_provenance").is_none());
+    let ledger = SyncLedger::open(&m.state_root).unwrap();
+    let strict = run_reconcile_strict(&m, &env, Some(&ledger), None).unwrap();
+    assert_eq!(strict.status, "unverified");
+    assert_eq!(strict.reason, Some("financial_verification_required"));
+    assert_eq!(
+        strict.verification_level,
+        VerificationLevel::CoverageVerified
+    );
+    assert_eq!(
+        ledger
+            .get_connector_state("shop")
+            .unwrap()
+            .unwrap()
+            .last_parity_status
+            .as_deref(),
+        Some("unverified")
+    );
 
-    // Independent money without an independent count is not financial verification.
+    // Fresh provenance alone does not lift scalar checks to financial certification.
+    m.reconcile.reference_metadata = Some(metadata(inline(Duration::seconds(30))));
+    let receipt = run_reconcile(&m, &env, None, None).unwrap();
+    assert_eq!(
+        receipt.verification_level,
+        VerificationLevel::CoverageVerified
+    );
+    assert_eq!(
+        receipt.financial_certification_gaps,
+        [
+            "missing_period_currency_parity",
+            "missing_identity_coverage_parity"
+        ]
+    );
+
+    // Independent money without an independent count is not even coverage.
     m.reconcile.checks = vec![money_check()];
     let receipt = run_reconcile(&m, &env, None, None).unwrap();
     assert_eq!(receipt.status, "ok");
-    assert_ne!(
+    assert_eq!(
         receipt.verification_level,
-        VerificationLevel::FinanciallyVerified
+        VerificationLevel::InternallyConsistent
     );
 
     // A "reference" that is the raw database itself is never independent.
@@ -433,33 +475,56 @@ fn setup_two() -> (tempfile::TempDir, StoreManifest) {
 #[test]
 fn financial_evidence_is_graded_per_connector() {
     let (_dir, mut m) = setup_two();
-    let reference = reference_db(&m, RAW);
+    for connector in ["shop", "shop_b"] {
+        let raw = connector_db_path(&m, m.connector(connector).unwrap()).unwrap();
+        fs::remove_file(&raw).unwrap();
+        Connection::open(raw)
+            .unwrap()
+            .execute_batch(LEDGER)
+            .unwrap();
+    }
+    let reference = reference_db(&m, LEDGER);
     m.reconcile.reference_env = vec!["REF_DB".into()];
+    m.reconcile.reference_metadata = Some(metadata(inline(Duration::seconds(30))));
     let env = ReferenceEnv::from([("REF_DB".into(), reference.display().to_string())]);
-    // Connector A proves only coverage; connector B proves only money.
-    let mut money_b = money_check();
-    money_b.connector = "shop_b".into();
-    m.reconcile.checks = vec![count_check(), money_b.clone()];
+    // Connector A proves buckets and identity; connector B only scalar count and money.
+    let b = |mut check: ReconcileCheckSpec| {
+        check.name = format!("{}_b", check.name);
+        check.connector = "shop_b".into();
+        check
+    };
+    m.reconcile.checks = vec![
+        period_check(),
+        identity_check(),
+        b(fin_count_check()),
+        b(money_check()),
+    ];
     let receipt = run_reconcile(&m, &env, None, None).unwrap();
     let value = json(&receipt);
     assert_eq!(receipt.status, "ok", "{value}");
-    assert_eq!(value["checks"][0]["category"], "extraction_completeness");
-    assert_eq!(value["checks"][1]["category"], "independent_parity");
-    // The weakest connector sets the receipt: B has no independent count.
+    // The weakest connector sets the receipt: B never vouches through A's evidence.
     assert_eq!(
         receipt.verification_level,
-        VerificationLevel::InternallyConsistent
+        VerificationLevel::CoverageVerified
+    );
+    assert_eq!(
+        receipt.financial_certification_gaps,
+        [
+            "missing_period_currency_parity",
+            "missing_identity_coverage_parity"
+        ]
     );
     let strict = run_reconcile_strict(&m, &env, None, None).unwrap();
     assert_eq!(strict.status, "unverified");
     assert_eq!(strict.reason, Some("financial_verification_required"));
 
-    // Each connector independently proving count and money reaches the top level.
-    let mut count_b = count_check();
-    count_b.name = "orders_count_b".into();
-    count_b.connector = "shop_b".into();
-    money_b.name = "orders_money_b".into();
-    m.reconcile.checks = vec![count_check(), money_check(), count_b, money_b];
+    // Each connector independently proving buckets and identity reaches the top level.
+    m.reconcile.checks = vec![
+        period_check(),
+        identity_check(),
+        b(period_check()),
+        b(identity_check()),
+    ];
     let receipt = run_reconcile(&m, &env, None, None).unwrap();
     assert_eq!(receipt.status, "ok", "{}", json(&receipt));
     assert_eq!(
@@ -829,4 +894,502 @@ fn primary_runtime_error_with_existing_table_never_retries_succeeding_fallback()
     let control = run_reconcile(&m_absent, &ReferenceEnv::new(), None, None).unwrap();
     assert_eq!(check_statuses(&control), ["ok"]);
     assert_eq!(control.status, "ok");
+}
+
+// Orders with an accounting date, currency and amount. The reference variants below keep
+// the order count and the grand total (180.00) identical to defeat scalar parity.
+const LEDGER: &str = "CREATE TABLE orders AS SELECT * FROM (VALUES
+    (1001, DATE '2026-01-15', 'USD', 100.00),
+    (1002, DATE '2026-02-10', 'USD', 80.00)) t(id, booked_on, currency, amount)";
+
+fn ledger_rows(rows: &[(i64, &str, &str, &str)]) -> String {
+    let values: Vec<String> = rows
+        .iter()
+        .map(|(id, day, currency, amount)| format!("({id}, DATE '{day}', '{currency}', {amount})"))
+        .collect();
+    format!(
+        "CREATE TABLE orders AS SELECT * FROM (VALUES {}) t(id, booked_on, currency, amount)",
+        values.join(", ")
+    )
+}
+
+const PERIOD_SQL: &str = "SELECT strftime(booked_on, '%Y-%m') AS period_key, currency, \
+    sum(amount) AS amount FROM orders GROUP BY 1, 2";
+
+fn period_check() -> ReconcileCheckSpec {
+    ReconcileCheckSpec {
+        name: "orders_period_currency".into(),
+        connector: "shop".into(),
+        kind: ReconcileCheckKind::PeriodCurrencyMoneyParity,
+        duckdb_sql: PERIOD_SQL.into(),
+        reference_sql: Some(PERIOD_SQL.into()),
+        tolerance: None,
+        fallback_if_table_missing: None,
+    }
+}
+
+fn identity_check() -> ReconcileCheckSpec {
+    ReconcileCheckSpec {
+        name: "orders_identity".into(),
+        connector: "shop".into(),
+        kind: ReconcileCheckKind::IdentityCoverageParity,
+        duckdb_sql: "SELECT id FROM orders".into(),
+        reference_sql: Some("SELECT id FROM orders".into()),
+        tolerance: None,
+        fallback_if_table_missing: None,
+    }
+}
+
+fn fin_count_check() -> ReconcileCheckSpec {
+    ReconcileCheckSpec {
+        reference_sql: Some("SELECT count(*) FROM orders".into()),
+        ..count_check()
+    }
+}
+
+fn inline(age: Duration) -> ReferenceCollectedAt {
+    ReferenceCollectedAt::Utc(rfc3339(age))
+}
+
+fn metadata(collected_at: ReferenceCollectedAt) -> ReferenceMetadataSpec {
+    ReferenceMetadataSpec {
+        reference_id: "fivetran-shopify-export".into(),
+        scope: "shop example, orders through 2026-02-28".into(),
+        collected_at,
+        max_age_seconds: None,
+    }
+}
+
+/// Raw orders from `LEDGER`, an independent reference file holding `reference`, fresh
+/// provenance, and the full certification suite plus the legacy scalar checks.
+fn financial(reference: &str) -> (tempfile::TempDir, StoreManifest, ReferenceEnv) {
+    let (dir, mut m) = setup();
+    let raw = connector_db_path(&m, &m.connectors[0]).unwrap();
+    fs::remove_file(&raw).unwrap();
+    Connection::open(raw)
+        .unwrap()
+        .execute_batch(LEDGER)
+        .unwrap();
+    let path = reference_db(&m, reference);
+    m.reconcile.reference_env = vec!["REF_DB".into()];
+    m.reconcile.reference_metadata = Some(metadata(inline(Duration::seconds(30))));
+    m.reconcile.checks = vec![
+        fin_count_check(),
+        money_check(),
+        period_check(),
+        identity_check(),
+    ];
+    let env = ReferenceEnv::from([("REF_DB".into(), path.display().to_string())]);
+    (dir, m, env)
+}
+
+fn check_json<'v>(value: &'v Value, name: &str) -> &'v Value {
+    value["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap()
+}
+
+/// The scalar checks pass and `failing` mismatches: never financially verified, strict
+/// or not.
+fn assert_counterexample(m: &StoreManifest, env: &ReferenceEnv, failing: &str) -> Value {
+    let receipt = run_reconcile(m, env, None, None).unwrap();
+    let value = json(&receipt);
+    assert_eq!(receipt.status, "mismatch", "{value}");
+    assert_eq!(receipt.verification_level, VerificationLevel::Unverified);
+    assert_eq!(check_json(&value, "orders_count")["status"], "ok");
+    assert_eq!(check_json(&value, "orders_money")["status"], "ok");
+    assert_eq!(check_json(&value, failing)["status"], "mismatch");
+    assert_eq!(value["financial_certification_gaps"][0], "checks_not_ok");
+    let strict = run_reconcile_strict(m, env, None, None).unwrap();
+    assert_eq!(strict.status, "mismatch");
+    assert_ne!(
+        strict.verification_level,
+        VerificationLevel::FinanciallyVerified
+    );
+    value
+}
+
+#[test]
+fn swapped_accounting_periods_never_reach_financially_verified() {
+    // Test 1: Jan $100 + Feb $80 versus Jan $80 + Feb $100.
+    let swapped = ledger_rows(&[
+        (1001, "2026-01-15", "USD", "80.00"),
+        (1002, "2026-02-10", "USD", "100.00"),
+    ]);
+    let (_dir, m, env) = financial(&swapped);
+    let value = assert_counterexample(&m, &env, "orders_period_currency");
+    let buckets = &check_json(&value, "orders_period_currency")["buckets"];
+    assert_eq!(
+        *buckets,
+        json!({"local_bucket_count": 2, "reference_bucket_count": 2,
+               "mismatched_bucket_count": 2, "local_only_bucket_count": 0,
+               "reference_only_bucket_count": 0, "max_abs_delta": "20.00"})
+    );
+    assert_eq!(check_json(&value, "orders_identity")["status"], "ok");
+}
+
+#[test]
+fn swapped_currencies_never_reach_financially_verified() {
+    // Test 2: USD $100 + EUR $80 versus USD $80 + EUR $100 in the same period.
+    let local = ledger_rows(&[
+        (1001, "2026-01-15", "USD", "100.00"),
+        (1002, "2026-01-20", "EUR", "80.00"),
+    ]);
+    let swapped = ledger_rows(&[
+        (1001, "2026-01-15", "USD", "80.00"),
+        (1002, "2026-01-20", "EUR", "100.00"),
+    ]);
+    let (_dir, m, env) = financial(&swapped);
+    let raw = connector_db_path(&m, &m.connectors[0]).unwrap();
+    fs::remove_file(&raw).unwrap();
+    Connection::open(raw)
+        .unwrap()
+        .execute_batch(&local)
+        .unwrap();
+    let value = assert_counterexample(&m, &env, "orders_period_currency");
+    let buckets = &check_json(&value, "orders_period_currency")["buckets"];
+    assert_eq!(buckets["mismatched_bucket_count"], 2);
+    assert_eq!(buckets["max_abs_delta"], "20.00");
+}
+
+#[test]
+fn substituted_order_ids_never_reach_financially_verified() {
+    // Test 3: {1001, 1002} versus {1001, 9999}: equal count, equal period and currency sums.
+    let substituted = ledger_rows(&[
+        (1001, "2026-01-15", "USD", "100.00"),
+        (9999, "2026-02-10", "USD", "80.00"),
+    ]);
+    let (_dir, m, env) = financial(&substituted);
+    let value = assert_counterexample(&m, &env, "orders_identity");
+    assert_eq!(check_json(&value, "orders_period_currency")["status"], "ok");
+    let identity = check_json(&value, "orders_identity");
+    assert_eq!(identity["category"], "extraction_completeness");
+    assert_eq!(
+        identity["identities"],
+        json!({"local_id_count": 2, "reference_id_count": 2,
+               "local_only_count": 1, "reference_only_count": 1})
+    );
+    // Counts only: the receipt never carries an order ID.
+    assert!(!value.to_string().contains("9999"), "{value}");
+}
+
+#[test]
+fn missing_or_stale_reference_provenance_cannot_certify() {
+    // Test 5: the full suite passes against an independent file, but its provenance is
+    // missing (capped at coverage) or stale and malformed (failed closed).
+    let (_dir, mut m, env) = financial(LEDGER);
+    m.reconcile.reference_metadata = None;
+    let receipt = run_reconcile(&m, &env, None, None).unwrap();
+    assert_eq!(receipt.status, "ok", "{}", json(&receipt));
+    assert_eq!(
+        receipt.verification_level,
+        VerificationLevel::CoverageVerified
+    );
+    assert_eq!(
+        receipt.financial_certification_gaps,
+        ["missing_reference_provenance"]
+    );
+    let strict = run_reconcile_strict(&m, &env, None, None).unwrap();
+    assert_eq!(strict.status, "unverified");
+    assert_eq!(strict.reason, Some("financial_verification_required"));
+
+    let stale = [
+        metadata(inline(Duration::days(2))),
+        ReferenceMetadataSpec {
+            max_age_seconds: Some(30),
+            ..metadata(inline(Duration::seconds(120)))
+        },
+        metadata(ReferenceCollectedAt::Utc("last tuesday".into())),
+        metadata(ReferenceCollectedAt::Utc(
+            "2026-02-28T09:00:00+02:00".into(),
+        )),
+        metadata(inline(-Duration::hours(1))),
+        metadata(ReferenceCollectedAt::Env("REF_COLLECTED_AT".into())),
+    ];
+    let ledger = SyncLedger::open(&m.state_root).unwrap();
+    for spec in stale {
+        m.reconcile.reference_metadata = Some(spec.clone());
+        let receipt = run_reconcile(&m, &env, Some(&ledger), None).unwrap();
+        let value = json(&receipt);
+        assert_eq!(receipt.status, "unverified", "{spec:?}: {value}");
+        assert_eq!(receipt.reason, Some("stale_reference"));
+        assert_eq!(receipt.verification_level, VerificationLevel::Unverified);
+        assert!(
+            receipt
+                .financial_certification_gaps
+                .contains(&"stale_reference_provenance")
+        );
+        assert_eq!(
+            check_json(&value, "orders_period_currency")["status"],
+            "stale_reference"
+        );
+        assert_eq!(
+            check_json(&value, "orders_identity")["status"],
+            "stale_reference"
+        );
+        assert_eq!(
+            value["reference_provenance"]["reference_id"],
+            "fivetran-shopify-export"
+        );
+        assert_ne!(
+            value["reference_provenance"]["freshness"]["status"],
+            "fresh"
+        );
+        assert!(!value.to_string().contains("last tuesday"));
+        let strict = run_reconcile_strict(&m, &env, None, None).unwrap();
+        assert_eq!(strict.status, "unverified");
+        assert_eq!(
+            ledger
+                .get_connector_state("shop")
+                .unwrap()
+                .unwrap()
+                .last_parity_status
+                .as_deref(),
+            Some("unverified")
+        );
+    }
+}
+
+#[test]
+fn complete_attributed_fresh_proof_is_financially_verified() {
+    // Test 6: independent buckets and identity against a fresh, attributed reference.
+    let (_dir, mut m, env) = financial(LEDGER);
+    let receipt = run_reconcile(&m, &env, None, None).unwrap();
+    let value = json(&receipt);
+    assert_eq!(receipt.status, "ok", "{value}");
+    assert_eq!(
+        receipt.verification_level,
+        VerificationLevel::FinanciallyVerified
+    );
+    assert!(value.get("financial_certification_gaps").is_none());
+    let provenance = &value["reference_provenance"];
+    assert_eq!(provenance["reference_id"], "fivetran-shopify-export");
+    assert_eq!(
+        provenance["scope"],
+        "shop example, orders through 2026-02-28"
+    );
+    assert_eq!(provenance["freshness"]["source"], "reference_metadata");
+    assert_eq!(provenance["freshness"]["status"], "fresh");
+    assert_eq!(provenance["freshness"]["max_age_seconds"], 86_400);
+    let period = check_json(&value, "orders_period_currency");
+    assert_eq!(period["category"], "independent_parity");
+    assert_eq!(period["reference"], "duckdb");
+    assert_eq!(period["buckets"]["local_bucket_count"], 2);
+    assert_eq!(period["buckets"]["max_abs_delta"], "0.00");
+    assert_eq!(
+        check_json(&value, "orders_identity")["identities"]["local_only_count"],
+        0
+    );
+
+    let ledger = SyncLedger::open(&m.state_root).unwrap();
+    let strict = run_reconcile_strict(&m, &env, Some(&ledger), None).unwrap();
+    assert_eq!(strict.status, "ok");
+    assert_eq!(strict.reason, None);
+    assert_eq!(
+        ledger
+            .get_connector_state("shop")
+            .unwrap()
+            .unwrap()
+            .last_parity_status
+            .as_deref(),
+        Some("ok")
+    );
+
+    // The collection time may come from the environment instead of the manifest.
+    m.reconcile.reference_metadata = Some(metadata(ReferenceCollectedAt::Env(
+        "REF_COLLECTED_AT".into(),
+    )));
+    let mut with_time = env.clone();
+    with_time.insert("REF_COLLECTED_AT".into(), rfc3339(Duration::seconds(5)));
+    let strict = run_reconcile_strict(&m, &with_time, None, None).unwrap();
+    assert_eq!(strict.status, "ok", "{}", json(&strict));
+    assert_eq!(
+        strict.verification_level,
+        VerificationLevel::FinanciallyVerified
+    );
+
+    // The same proof through a caller-supplied reference runner.
+    let runner = |sql: &str, _: &ReferenceEnv| {
+        let reference = m.state_root.parent().unwrap().join("reference.duckdb");
+        let db = Connection::open(reference).unwrap();
+        let mut stmt = db.prepare(sql).unwrap();
+        let columns = stmt.column_count();
+        let rows = stmt
+            .query_map([], |row| {
+                (0..columns)
+                    .map(|i| row.get::<_, duckdb::types::Value>(i))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        Ok(rows)
+    };
+    let receipt = run_reconcile_strict(&m, &with_time, None, Some(&runner)).unwrap();
+    assert_eq!(receipt.status, "ok", "{}", json(&receipt));
+    assert_eq!(
+        check_json(&json(&receipt), "orders_identity")["reference"],
+        "runner"
+    );
+}
+
+#[test]
+fn local_only_certification_checks_stay_internally_consistent() {
+    let (_dir, mut m, _) = financial(LEDGER);
+    m.reconcile.reference_env.clear();
+    let receipt = run_reconcile(&m, &ReferenceEnv::new(), None, None).unwrap();
+    let value = json(&receipt);
+    assert_eq!(receipt.status, "ok", "{value}");
+    assert_eq!(
+        receipt.verification_level,
+        VerificationLevel::InternallyConsistent
+    );
+    assert_eq!(
+        check_json(&value, "orders_period_currency")["category"],
+        "internal_consistency"
+    );
+    assert_eq!(
+        receipt.financial_certification_gaps,
+        [
+            "missing_period_currency_parity",
+            "missing_identity_coverage_parity"
+        ]
+    );
+}
+
+#[test]
+fn null_duplicate_or_empty_certification_rows_fail_closed() {
+    let cases = [
+        (
+            "CREATE TABLE orders AS SELECT * FROM (VALUES
+                (1001, DATE '2026-01-15', NULL, 100.00),
+                (1002, DATE '2026-02-10', 'USD', 80.00)) t(id, booked_on, currency, amount)",
+            "orders_period_currency",
+            "error",
+            Some("null_currency"),
+        ),
+        (
+            "CREATE TABLE orders AS SELECT * FROM (VALUES
+                (1001, DATE '2026-01-15', 'USD', 100.00),
+                (1001, DATE '2026-02-10', 'USD', 80.00)) t(id, booked_on, currency, amount)",
+            "orders_identity",
+            "error",
+            Some("duplicate_identity"),
+        ),
+        (
+            "CREATE TABLE orders (id BIGINT, booked_on DATE, currency VARCHAR, amount DECIMAL(18,2))",
+            "orders_identity",
+            "unverified_empty",
+            None,
+        ),
+    ];
+    for (sql, name, status, reason) in cases {
+        let (_dir, m, env) = financial(sql);
+        let raw = connector_db_path(&m, &m.connectors[0]).unwrap();
+        fs::remove_file(&raw).unwrap();
+        Connection::open(raw).unwrap().execute_batch(sql).unwrap();
+        let receipt = run_reconcile(&m, &env, None, None).unwrap();
+        let value = json(&receipt);
+        let check = check_json(&value, name);
+        assert_eq!(check["status"], status, "{value}");
+        assert_eq!(
+            check.get("reason").and_then(Value::as_str),
+            reason,
+            "{value}"
+        );
+        assert_ne!(
+            receipt.verification_level,
+            VerificationLevel::FinanciallyVerified
+        );
+        assert_ne!(
+            run_reconcile_strict(&m, &env, None, None).unwrap().status,
+            "ok"
+        );
+    }
+}
+
+#[test]
+fn manifest_parses_certification_kinds_and_reference_metadata() {
+    let doc = |reconcile: Value| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let doc = json!({
+            "schema": "archway.sync-manifest/2", "merchant_id": "test",
+            "work_root": root.join("work"), "state_root": root.join("state"),
+            "receipt_dir": root.join("receipts"),
+            "connectors": [{
+                "name":"shop", "provider":"shopify", "consumer_id":"test",
+                "account_id":"example", "pipeline_name":"shopify", "dataset_name":"shop",
+                "database_filename":"shop_raw.duckdb","venv_python":std::env::current_exe().unwrap(),
+                "required_env":["SHOPIFY_ADMIN_ACCESS_TOKEN"],
+                "schedule":{"interval_seconds":600},
+                "incremental":{"shop_id":"test","shop_url":"https://example.myshopify.com","admin_api_version":"2026-01"}
+            }],
+            "reconcile": reconcile
+        });
+        parse_manifest_bytes(&serde_json::to_vec(&doc).unwrap())
+    };
+    let checks = json!([
+        {"name":"p","connector":"shop","kind":"period_currency_money_parity",
+         "duckdb_sql":PERIOD_SQL,"reference_sql":PERIOD_SQL,"tolerance":0.01},
+        {"name":"i","connector":"shop","kind":"identity_coverage_parity",
+         "duckdb_sql":"SELECT id FROM orders","reference_sql":"SELECT id FROM orders"}
+    ]);
+    let meta = json!({"reference_id":"export-1","scope":"orders 2026",
+                      "collected_at_env":"REF_COLLECTED_AT","max_age_seconds":3600});
+    let m = doc(
+        json!({"enabled":true,"reference_kind":"duckdb","reference_env":["REF_DB"],
+                       "checks":checks,"reference_metadata":meta}),
+    )
+    .unwrap();
+    assert_eq!(
+        m.reconcile.checks[0].kind,
+        ReconcileCheckKind::PeriodCurrencyMoneyParity
+    );
+    assert_eq!(
+        m.reconcile.checks[1].kind,
+        ReconcileCheckKind::IdentityCoverageParity
+    );
+    let spec = m.reconcile.reference_metadata.as_ref().unwrap();
+    assert_eq!(
+        spec.collected_at,
+        ReferenceCollectedAt::Env("REF_COLLECTED_AT".into())
+    );
+    assert_eq!(spec.max_age_seconds, Some(3600));
+
+    // A legacy manifest parses unchanged and serializes without the new key.
+    let legacy = doc(json!({"enabled":true,"reference_kind":"duckdb","checks":[]})).unwrap();
+    assert!(legacy.reconcile.reference_metadata.is_none());
+    assert!(
+        serde_json::to_value(&legacy.reconcile)
+            .unwrap()
+            .get("reference_metadata")
+            .is_none()
+    );
+
+    for bad in [
+        json!({"reference_id":"x","scope":"y"}),
+        json!({"reference_id":"x","scope":"y","collected_at_utc":"2026-01-01T00:00:00Z",
+               "collected_at_env":"REF_AT"}),
+        json!({"reference_id":"","scope":"y","collected_at_utc":"2026-01-01T00:00:00Z"}),
+        json!({"reference_id":"x","collected_at_utc":"2026-01-01T00:00:00Z"}),
+        json!({"reference_id":"x","scope":"y","collected_at_env":"not valid"}),
+        json!({"reference_id":"x","scope":"y","collected_at_utc":"2026-01-01T00:00:00Z",
+               "max_age_seconds":0}),
+        json!({"reference_id":"x","scope":"y","collected_at_utc":"2026-01-01T00:00:00Z",
+               "max_age_seconds":604801}),
+        json!({"reference_id":"x","scope":"y","collected_at_utc":"2026-01-01T00:00:00Z",
+               "extra":true}),
+        json!("export-1"),
+    ] {
+        assert!(
+            doc(json!({"enabled":true,"reference_kind":"duckdb","checks":[],
+                       "reference_metadata":bad}))
+            .is_err(),
+            "{bad}"
+        );
+    }
 }

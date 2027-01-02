@@ -568,3 +568,59 @@ fn scd2_handles_far_future_dates_without_timestamp_overflow() {
     assert_eq!(h.scd2_overlap_rows, Some(0));
     assert_eq!(h.scd2_invalid_interval_rows, Some(0));
 }
+
+fn expected(names: &[&str]) -> Option<std::collections::BTreeSet<String>> {
+    Some(names.iter().map(|n| (*n).to_owned()).collect())
+}
+
+#[test]
+fn every_declared_table_present_is_complete_coverage() {
+    let (_dir, mut target) = setup(SHOP);
+    target.expected_tables = expected(&["orders", "customer_history"]);
+    let report = verify_contents(std::slice::from_ref(&target)).unwrap();
+    assert_eq!(report.status, "ok");
+    let coverage = serde_json::to_value(&report.connectors[0].coverage).unwrap();
+    assert_eq!(
+        coverage,
+        serde_json::json!({
+            "expected_tables_source": "rest_source_spec",
+            "required_tables": ["customer_history", "orders"],
+            "verified_tables": ["customer_history", "orders"],
+            "missing_tables": [],
+            "extra_tables": ["ad_spend"],
+            "complete": true
+        })
+    );
+}
+
+#[test]
+fn a_dropped_declared_table_is_an_anomaly_even_when_the_rest_verify() {
+    let (_dir, mut target) = setup(SHOP);
+    target.expected_tables = expected(&["orders", "customer_history", "ad_spend", "refunds"]);
+    let report = verify_contents(std::slice::from_ref(&target)).unwrap();
+    assert_eq!(report.status, "anomaly");
+    let shop = &report.connectors[0];
+    assert_eq!(shop.status, "anomaly");
+    assert!(shop.tables.iter().all(|t| t.status == "ok"));
+    assert_eq!(shop.coverage.missing_tables, ["refunds"]);
+    assert!(!shop.coverage.complete);
+    assert_eq!(
+        shop.anomalies,
+        [archway_data_engine::MISSING_EXPECTED_TABLES]
+    );
+}
+
+#[test]
+fn sources_without_a_static_table_list_report_undeclared_coverage() {
+    let (_dir, target) = setup(SHOP);
+    let report = verify_contents(std::slice::from_ref(&target)).unwrap();
+    assert_eq!(report.status, "ok");
+    let coverage = &report.connectors[0].coverage;
+    assert_eq!(coverage.expected_tables_source, "undeclared");
+    assert!(coverage.required_tables.is_empty() && coverage.missing_tables.is_empty());
+    assert_eq!(
+        coverage.verified_tables,
+        ["ad_spend", "customer_history", "orders"]
+    );
+    assert!(!coverage.complete);
+}

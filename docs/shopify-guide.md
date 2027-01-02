@@ -138,18 +138,65 @@ The generated manifest declares `"reference_env": ["SHOPIFY_ORDERS_COUNT"]`. The
 
 ### Verification level
 
-Each reconcile receipt carries a `verification_level` that states what its passing checks prove:
+Each reconcile receipt carries a `verification_level` that states what its passing checks prove.
 
 | `verification_level` | Requires |
 | --- | --- |
-| `financially_verified` | Every check `ok`, and every participating connector has both an independent `row_count_parity` check (`SHOPIFY_ORDERS_COUNT`, a separate DuckDB reference file, BigQuery, or a runner) and an independent `money_parity` check |
-| `coverage_verified` | Every check `ok`, and every participating connector has an independent count |
-| `internally_consistent` | Every check `ok`, but at least one connector has no independent count |
-| `unverified` | Any other status: `mismatch`, `unverified`, `error`, or `skipped` |
+| `financially_verified` | Every check `ok`, and every participating connector has an independent `period_currency_money_parity` check and an independent `identity_coverage_parity` check, both nonempty, against a reference whose `reference_metadata` is fresh |
+| `coverage_verified` | Every check `ok`, and every participating connector has an independent `row_count_parity` (`SHOPIFY_ORDERS_COUNT`, a separate DuckDB reference file, BigQuery, or a runner) or an independent `identity_coverage_parity` |
+| `internally_consistent` | Every check `ok`, but at least one connector has no independent count or identity check |
+| `unverified` | Any other status, such as `mismatch`, `unverified`, `error`, or `skipped` |
 
-There are exactly these four levels. Each connector is graded on its own checks, and the receipt carries the weakest connector's level, so one connector's count never vouches for another connector's money. An independent `sql_equality` check, such as matching order IDs, supports coverage but is not money evidence: only `money_parity` reaches `financially_verified`.
+There are exactly these four levels. Each connector is graded on its own checks, and the receipt carries the weakest connector's level, so one connector's evidence never vouches for another connector. A scalar `money_parity` sum and a scalar count cannot see swapped accounting periods, swapped currencies, or substituted order IDs with the same count and total. Such a manifest reaches `coverage_verified` at most.
 
-A DuckDB "reference" that is the raw database file itself is never independent. Library callers that need financial proof can use `run_reconcile_strict`. It reports `ok` only at `financially_verified`. Any weaker passing result becomes `unverified` with reason `financial_verification_required`. `run_reconcile` is unchanged.
+Below `financially_verified` the receipt lists `financial_certification_gaps`. The values are `checks_not_ok`, `missing_period_currency_parity`, `missing_identity_coverage_parity`, `missing_reference_provenance`, and `stale_reference_provenance`. A certified receipt omits the field.
+
+A DuckDB "reference" that is the raw database file itself is never independent.
+
+### Certify money by period, currency, and identity
+
+Add both certification checks and describe the reference. Each check runs its `duckdb_sql` against the raw database and its `reference_sql` against the independent reference.
+
+```json
+"reconcile": {
+  "enabled": true,
+  "reference_kind": "duckdb",
+  "reference_env": ["SHOPIFY_REFERENCE_DB"],
+  "reference_metadata": {
+    "reference_id": "fivetran-shopify-export",
+    "scope": "example shop, all orders through the export cutoff",
+    "collected_at_env": "SHOPIFY_REFERENCE_COLLECTED_AT",
+    "max_age_seconds": 86400
+  },
+  "checks": [
+    {"name": "orders_by_month_currency", "connector": "shopify",
+     "kind": "period_currency_money_parity",
+     "duckdb_sql": "SELECT strftime(created_at::DATE, '%Y-%m') AS period_key, currency, sum(total_price) AS amount FROM src_shopify.orders GROUP BY 1, 2",
+     "reference_sql": "SELECT strftime(created_at::DATE, '%Y-%m') AS period_key, currency, sum(total_price) AS amount FROM shopify.\"order\" GROUP BY 1, 2"},
+    {"name": "order_ids", "connector": "shopify", "kind": "identity_coverage_parity",
+     "duckdb_sql": "SELECT id FROM src_shopify.orders",
+     "reference_sql": "SELECT id FROM shopify.\"order\""}
+  ]
+}
+```
+
+A `period_currency_money_parity` query returns exactly three columns, a period key (text, date, or integer), a currency (text), and an amount. The check compares every `(period_key, currency)` bucket with exact decimal arithmetic and the check's optional `tolerance` per bucket. A bucket on only one side is a `mismatch` at any tolerance. A NULL period, currency, or amount, or a repeated bucket, is an `error` with a `reason` such as `null_currency` or `duplicate_bucket`. The check reports `buckets` with bucket counts, the mismatched and one-sided bucket counts, and `max_abs_delta`. It never reports a bucket key.
+
+An `identity_coverage_parity` query returns one column of entity IDs (text or integer). The check requires the two ID sets to be equal. A NULL or repeated ID is an `error`. It reports `identities` with `local_id_count`, `reference_id_count`, `local_only_count`, and `reference_only_count`. It never reports an ID. Integer IDs match their decimal text, so a numeric Fivetran `id` matches the same digits stored as text. Select the numeric part of a GraphQL ID on the side that stores `gid://` values.
+
+For both kinds, empty results on both sides are `unverified_empty`, even against an independent reference.
+
+`reference_metadata` names the reference (`reference_id`) and what it covers (`scope`). Give exactly one of `collected_at_utc`, an RFC 3339 UTC time in the manifest, or `collected_at_env`, the name of a variable that holds it at run time. `max_age_seconds` ranges from 1 to 604800 and defaults to 86400. The receipt records `reference_provenance` with the ID, scope, and `freshness`. Without `reference_metadata`, an independent reference proves at most `coverage_verified`. A stale or malformed collection time fails closed like a stale order count. Each independent check shows `stale_reference`, the receipt status is `unverified` with reason `stale_reference`, and the gaps include `stale_reference_provenance`.
+
+### Require financial verification
+
+```sh
+SHOPIFY_REFERENCE_DB=/private/reference.duckdb \
+SHOPIFY_REFERENCE_COLLECTED_AT=2026-03-05T09:00:00Z \
+  archway-data reconcile --manifest shop/store-manifest.json --strict
+```
+
+With `--strict`, a receipt is `ok` and the command exits 0 only at `financially_verified`. A weaker passing result, or a disabled reconcile, becomes `unverified` with reason `financial_verification_required`, the ledger records `unverified`, and the command exits 2. A `mismatch` still exits 1. The MCP `data_reconcile` tool accepts `"strict": true` with the same rule. It stays read-only, writes nothing to the ledger, and sends no webhook. Library callers use `run_reconcile_strict`. `run_reconcile` and `reconcile` without `--strict` are unchanged.
 
 ### Reference freshness
 

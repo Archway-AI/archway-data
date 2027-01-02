@@ -82,6 +82,7 @@ fn body(path: &str, version: u64) -> Value {
         }
         "/lossy" => json!({"rows": [{"id": 1, "amount": "0.0000005"}, {"id": 2, "amount": "1.5"}]}),
         "/garbage" => json!({"rows": [{"id": 1, "amount": "not-a-number"}]}),
+        "/refunds" => json!({"rows": [{"id": 11, "amount": "2.50"}]}),
         _ => orders(),
     }
 }
@@ -702,4 +703,43 @@ fn sql_source_and_physical_duckdb_primary_keys_are_verified_and_never_printed() 
         &["verify-contents", "--manifest", MANIFEST, "--pretty"],
         0,
     );
+}
+
+#[test]
+fn every_declared_rest_table_present_is_complete_coverage() {
+    let project = project_with(&["refunds"]);
+    let (receipt, _) = verify(&project, 0);
+    assert_eq!(receipt["status"], "ok", "{receipt}");
+    let coverage = &connector(&receipt)["coverage"];
+    assert_eq!(coverage["expected_tables_source"], "rest_source_spec");
+    assert_eq!(
+        coverage["required_tables"],
+        json!(["customer_history", "orders", "refunds"])
+    );
+    assert_eq!(coverage["verified_tables"], coverage["required_tables"]);
+    assert_eq!(coverage["missing_tables"], json!([]));
+    assert_eq!(coverage["complete"], true);
+}
+
+#[test]
+fn a_dropped_declared_rest_table_exits_1_even_when_the_rest_verify() {
+    let project = project_with(&["refunds"]);
+    // Standalone verification, so the generation digest cannot be what fails.
+    fs::remove_dir_all(project.join("state")).unwrap();
+    fs::create_dir(project.join("state")).unwrap();
+    mutate(&project, "DROP TABLE src_shop.refunds");
+    let (receipt, _) = verify(&project, 1);
+    assert_eq!(receipt["status"], "anomaly", "{receipt}");
+    let shop = connector(&receipt);
+    assert_eq!(shop["status"], "anomaly");
+    assert_eq!(shop["generation_matches"], Value::Null);
+    assert_eq!(
+        shop["anomalies"],
+        json!(["declared tables are missing from the raw database"])
+    );
+    for t in shop["tables"].as_array().unwrap() {
+        assert_eq!(t["status"], "ok", "{t}");
+    }
+    assert_eq!(shop["coverage"]["missing_tables"], json!(["refunds"]));
+    assert_eq!(shop["coverage"]["complete"], false);
 }

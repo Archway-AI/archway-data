@@ -119,6 +119,54 @@ pub struct ContentTarget {
     /// when they carry a complete native or Fivetran history layout.
     pub scd2_tables: BTreeSet<String>,
     pub generation_sha256: Option<String>,
+    /// Lower-case names of every table the connector's declared spec loads. `None` when
+    /// the source declares no static table list (`expected_tables_source: undeclared`).
+    /// Any declared table absent from the database is an anomaly.
+    pub expected_tables: Option<BTreeSet<String>>,
+}
+
+/// Connector anomaly when a declared table is absent from the raw database.
+pub const MISSING_EXPECTED_TABLES: &str = "declared tables are missing from the raw database";
+
+/// Which declared tables the raw database holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TableCoverage {
+    /// `rest_source_spec` when the spec declares the tables, else `undeclared`.
+    pub expected_tables_source: &'static str,
+    pub required_tables: Vec<String>,
+    pub verified_tables: Vec<String>,
+    pub missing_tables: Vec<String>,
+    pub extra_tables: Vec<String>,
+    /// No declared table is missing. Always `false` when nothing is declared.
+    pub complete: bool,
+}
+
+impl TableCoverage {
+    fn of(expected: Option<&BTreeSet<String>>, present: &[TableContentReport]) -> Self {
+        let present: BTreeSet<String> = present
+            .iter()
+            .map(|t| t.table.to_ascii_lowercase())
+            .collect();
+        let Some(expected) = expected else {
+            return Self {
+                expected_tables_source: "undeclared",
+                required_tables: Vec::new(),
+                verified_tables: present.into_iter().collect(),
+                missing_tables: Vec::new(),
+                extra_tables: Vec::new(),
+                complete: false,
+            };
+        };
+        let missing: Vec<String> = expected.difference(&present).cloned().collect();
+        Self {
+            expected_tables_source: "rest_source_spec",
+            required_tables: expected.iter().cloned().collect(),
+            verified_tables: present.intersection(expected).cloned().collect(),
+            extra_tables: present.difference(expected).cloned().collect(),
+            complete: missing.is_empty(),
+            missing_tables: missing,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -143,6 +191,8 @@ pub struct ConnectorContentReport {
     /// Connector-level reasons for an `anomaly` (table reasons stay on the table).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub anomalies: Vec<&'static str>,
+    /// Declared versus present tables.
+    pub coverage: TableCoverage,
     pub tables: Vec<TableContentReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<&'static str>,
@@ -888,6 +938,10 @@ pub fn verify_connector_contents(
     if generation_matches == Some(false) {
         anomalies.push(GENERATION_MISMATCH);
     }
+    let coverage = TableCoverage::of(target.expected_tables.as_ref(), &tables);
+    if !coverage.missing_tables.is_empty() {
+        anomalies.push(MISSING_EXPECTED_TABLES);
+    }
     let error = tables.is_empty().then_some("raw schema has no tables");
     let ok = error.is_none() && anomalies.is_empty() && tables.iter().all(|t| t.status == "ok");
     Ok(ConnectorContentReport {
@@ -899,6 +953,7 @@ pub fn verify_connector_contents(
         generation_matches,
         status: if ok { "ok" } else { "anomaly" },
         anomalies,
+        coverage,
         error,
         tables,
     })

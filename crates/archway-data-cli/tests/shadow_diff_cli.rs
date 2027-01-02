@@ -9,7 +9,15 @@ use std::{
 };
 use tempfile::{TempDir, tempdir};
 
-fn database(path: &Path, schema: &str, extra: &str) {
+/// One order, plus the other five Shopify preset tables, empty, unless `only_order`.
+fn database(path: &Path, schema: &str, extra: &str, only_order: bool) {
+    let others = if only_order {
+        ""
+    } else {
+        r#"CREATE TABLE order_line (id VARCHAR); CREATE TABLE refund (id VARCHAR);
+           CREATE TABLE customer (id VARCHAR); CREATE TABLE product (id VARCHAR);
+           CREATE TABLE "transaction" (id VARCHAR);"#
+    };
     Connection::open(path)
         .unwrap()
         .execute_batch(&format!(
@@ -17,6 +25,7 @@ fn database(path: &Path, schema: &str, extra: &str) {
            SET schema='{schema}';
            CREATE TABLE "order" AS SELECT 'buyer@example.invalid' AS id,
                DATE '2026-03-04' AS created_at, 'USD' AS currency, 14.9900 AS total_price;
+           {others}
            {extra}"#
         ))
         .unwrap();
@@ -24,8 +33,16 @@ fn database(path: &Path, schema: &str, extra: &str) {
 
 fn pair(extra_reference: &str) -> TempDir {
     let dir = tempdir().unwrap();
-    database(&dir.path().join("a.db"), "shopify_fivetran", "");
-    database(&dir.path().join("r.db"), "shopify", extra_reference);
+    database(&dir.path().join("a.db"), "shopify_fivetran", "", false);
+    database(&dir.path().join("r.db"), "shopify", extra_reference, false);
+    dir
+}
+
+/// Snapshots that hold only the `order` preset table.
+fn order_only_pair() -> TempDir {
+    let dir = tempdir().unwrap();
+    database(&dir.path().join("a.db"), "shopify_fivetran", "", true);
+    database(&dir.path().join("r.db"), "shopify", "", true);
     dir
 }
 
@@ -57,6 +74,15 @@ fn run(dir: &Path, extra: &[&str], expected: i32) -> Output {
 }
 
 const PRESET: &[&str] = &["--preset", "shopify-fivetran"];
+
+fn order_table(report: &Value) -> &Value {
+    report["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["archway_name"] == "order")
+        .unwrap()
+}
 
 fn shopify_views(path: &Path) {
     let pack = archway_data_rest::generate_erd_pack("shopify").unwrap();
@@ -142,15 +168,17 @@ fn preset_writes_atomic_private_markdown_and_matching_json() {
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["verdict"], "ready_to_cutover");
-    assert_eq!(report["tables_compared"], 1);
-    let skipped = ["order_line", "refund", "customer", "product", "transaction"];
-    let skipped_json = report["skipped_preset_tables"].as_array().unwrap();
-    assert_eq!(skipped_json.len(), skipped.len());
-    for name in skipped {
-        assert!(skipped_json.iter().any(|table| table == name));
-    }
+    assert_eq!(report["tables_compared"], 6);
+    assert_eq!(report["skipped_preset_tables"], serde_json::json!([]));
+    assert_eq!(report["coverage"]["mode"], "full_preset");
+    assert_eq!(report["coverage"]["complete"], true);
+    assert_eq!(report["coverage"]["omitted_tables"], serde_json::json!([]));
     assert_eq!(
-        report["tables"][0]["money_comparisons"][0]["archway"],
+        report["coverage"]["one_sided_money_columns"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        order_table(&report)["money_comparisons"][0]["archway"],
         "14.9900"
     );
     assert_eq!(
@@ -163,7 +191,35 @@ fn preset_writes_atomic_private_markdown_and_matching_json() {
     assert!(text.starts_with("# Cutover readiness certificate"));
     assert!(text.contains(report["certificate_sha256"].as_str().unwrap()));
     assert!(text.contains("ready_to_cutover"));
-    assert!(text.to_ascii_lowercase().contains("skipped"));
+    assert!(text.contains("Coverage `full_preset` is complete"));
+}
+
+#[test]
+fn partial_preset_is_incomplete_unless_partial_results_are_allowed() {
+    let dir = order_only_pair();
+    let output = run(dir.path(), PRESET, 1);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["verdict"], "incomplete");
+    assert_eq!(report["tables_compared"], 1);
+    let skipped = ["customer", "order_line", "product", "refund", "transaction"];
+    assert_eq!(report["skipped_preset_tables"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        report["coverage"]["omitted_tables"],
+        serde_json::json!(skipped)
+    );
+    assert_eq!(report["coverage"]["complete"], false);
+
+    let output = run(dir.path(), &[PRESET, &["--allow-partial"]].concat(), 0);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["verdict"], "ready_to_cutover_partial");
+    let md = run(
+        dir.path(),
+        &[PRESET, &["--allow-partial", "--format", "markdown"]].concat(),
+        0,
+    );
+    let text = String::from_utf8(md.stdout).unwrap();
+    assert!(text.contains("ready_to_cutover_partial"));
+    assert!(text.contains("Coverage `full_preset` is incomplete"));
     for name in skipped {
         assert!(text.contains(name));
     }
@@ -186,7 +242,7 @@ fn zero_sample_limit_keeps_counts_but_omits_both_key_samples() {
     let dir = pair(r#"UPDATE "order" SET id = 'different'"#);
     let output = run(dir.path(), &[PRESET, &["--sample-limit", "0"]].concat(), 1);
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let table = &report["tables"][0];
+    let table = order_table(&report);
     assert_eq!(table["only_in_archway_count"], 1);
     assert_eq!(table["only_in_reference_count"], 1);
     assert_eq!(table["only_in_archway_key_hashes"], serde_json::json!([]));
@@ -209,7 +265,11 @@ fn preset_fails_on_cent_missing_key_or_one_sided_table() {
     for (change, verdict) in [
         (r#"UPDATE "order" SET total_price = 15.0000"#, "mismatch"),
         (r#"DELETE FROM "order""#, "mismatch"),
-        ("CREATE TABLE product(id INTEGER)", "incomplete"),
+        ("DROP TABLE product", "incomplete"),
+        (
+            r#"ALTER TABLE "order" ADD COLUMN total_tax DECIMAL(18,4)"#,
+            "incomplete",
+        ),
     ] {
         let dir = pair(change);
         let out = run(dir.path(), PRESET, 1);
@@ -264,11 +324,15 @@ fn required_preset_columns_and_tables_extend_the_daily_check() {
     run(dir.path(), &daily, 0);
     let out = run(
         dir.path(),
-        &[&daily[..], &["--table", "product:id"]].concat(),
+        &[&daily[..], &["--table", "gift_card:id"]].concat(),
         1,
     );
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["verdict"], "incomplete");
+    assert_eq!(
+        report["coverage"]["omitted_tables"],
+        serde_json::json!(["gift_card"])
+    );
     run(
         dir.path(),
         &[PRESET, &["--money-col", "order:missing"]].concat(),

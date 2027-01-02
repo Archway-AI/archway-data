@@ -32,7 +32,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use archway_data_core::scrub_str;
-use archway_data_engine::{EngineError, run_reconcile};
+use archway_data_engine::{EngineError, VerificationLevel, run_reconcile, run_reconcile_strict};
 use archway_data_ledger::SyncLedger;
 use archway_data_manifest::{
     ConnectorKind, InvocationParams, StoreManifest, ensure_destination_enabled, load_manifest,
@@ -195,6 +195,10 @@ enum Command {
     Reconcile {
         #[arg(long)]
         manifest: PathBuf,
+        /// Exit 0 only at verification_level financially_verified; a weaker passing or
+        /// skipped run exits 2 and the ledger records `unverified`.
+        #[arg(long)]
+        strict: bool,
     },
     /// Scheduler loop with loopback /healthz, /readyz, /metrics and graceful SIGTERM/SIGINT drain.
     Daemon {
@@ -593,7 +597,7 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
                 Ok(run_exit(&result))
             })
         }
-        Command::Reconcile { manifest } => reconcile(&manifest, env),
+        Command::Reconcile { manifest, strict } => reconcile(&manifest, env, strict),
         Command::Daemon {
             manifest,
             metrics_addr,
@@ -923,11 +927,16 @@ fn validate(path: &Path) -> Result<i32, CliError> {
     Ok(0)
 }
 
-fn reconcile(path: &Path, env: &HashMap<String, String>) -> Result<i32, CliError> {
+fn reconcile(path: &Path, env: &HashMap<String, String>, strict: bool) -> Result<i32, CliError> {
     let m = load(path)?;
     let secrets = collect_secrets(&m, env);
     let ledger = SyncLedger::open(&m.state_root).map_err(|e| CliError::failure(e.to_string()))?;
-    let mut receipt = match run_reconcile(&m, env, Some(&ledger), None) {
+    let run = if strict {
+        run_reconcile_strict
+    } else {
+        run_reconcile
+    };
+    let mut receipt = match run(&m, env, Some(&ledger), None) {
         Ok(r) => r,
         Err(EngineError::MissingReferenceEnv) => {
             return Err(CliError::missing("missing reference environment"));
@@ -937,13 +946,22 @@ fn reconcile(path: &Path, env: &HashMap<String, String>) -> Result<i32, CliError
         }
         Err(e) => return Err(CliError::failure(scrub_str(&e.to_string(), &secrets))),
     };
-    // Decide from the typed receipt, never from a redacted JSON map.
+    // Decide from the typed receipt, never from a redacted JSON map. Strict mode never
+    // passes below financial verification, including a disabled (`skipped`) reconcile.
+    let certified = receipt.verification_level == VerificationLevel::FinanciallyVerified;
+    if strict && !certified && receipt.status == "skipped" {
+        receipt.status = "unverified";
+    }
     let code = reconcile_exit_code(receipt.status);
     // Only the variable labels are free text; re-scrub them with the CLI's wider secret set.
     // Every other field (`schema`, `status`, `kind`, `checks`, ...) is a fixed protocol literal.
     for check in &mut receipt.checks {
         check.connector = scrub_str(&check.connector, &secrets);
         check.name = scrub_str(&check.name, &secrets);
+    }
+    if let Some(provenance) = &mut receipt.reference_provenance {
+        provenance.reference_id = scrub_str(&provenance.reference_id, &secrets);
+        provenance.scope = scrub_str(&provenance.scope, &secrets);
     }
     let mut result =
         serde_json::to_value(&receipt).map_err(|e| CliError::failure(e.to_string()))?;
