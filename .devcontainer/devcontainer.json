@@ -1,0 +1,34 @@
+{
+  "name": "Archway Data",
+  "image": "mcr.microsoft.com/devcontainers/rust:1-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+  },
+  "containerEnv": {
+    "CARGO_BUILD_JOBS": "4"
+  },
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake pkg-config postgresql-client && sudo rm -rf /var/lib/apt/lists/* && rustup update stable && rustup default stable && cargo install --locked --path crates/archway-data-cli",
+  "postAttachCommand": "if command -v archway-data >/dev/null 2>&1; then archway-data --help; else echo 'archway-data not yet installed; run: cargo run --locked -p archway-data-cli -- --help'; fi && echo '' && echo 'Quickstart: archway-data demo --serve (http://127.0.0.1:4120) | docker compose -f docker-compose.quickstart.yml up | docs/quickstart.md'",
+  "forwardPorts": [
+    4120,
+    9108
+  ],
+  "portsAttributes": {
+    "4120": {
+      "label": "Archway Data Dashboard",
+      "onAutoForward": "openBrowser"
+    },
+    "9108": {
+      "label": "Archway Data Health & Metrics",
+      "onAutoForward": "silent"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml"
+      ]
+    }
+  }
+}
