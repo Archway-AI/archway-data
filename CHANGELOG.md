@@ -12,8 +12,10 @@ and [Semantic Versioning](https://semver.org/).
 - `archway-data sql`, `tables`, and `generations` query a connector's DuckDB
   read-only, list its tables and compatibility views, and list the raw
   generations in the ledger. The MCP tools `data_commerce_metrics` and
-  `data_generate_from_openapi` return exact per-currency commerce metrics and
-  preview or write OpenAPI-generated packs. (#41)
+  `data_generate_from_openapi` return per-currency commerce metrics (exact
+  `DECIMAL(18,4)` Shopify totals, ad spend, and MER, with
+  `approximate_source_fields` when Google Ads `conversions_value` is blended)
+  and preview or write OpenAPI-generated packs. (#41)
 - The read-only dashboard serves the `/studio` commerce and migration
   cockpit. `demo --open` serves the dashboard and opens `/studio` in the
   default browser. (#42)
@@ -62,6 +64,15 @@ and [Semantic Versioning](https://semver.org/).
 - Release builds publish a deterministic SPDX 2.3 SBOM with checksums. On
   macOS, CI installs, tests, and uninstalls the Homebrew formula through a
   local tap. (#50)
+- [docs/upstream-dbt-contract.json](docs/upstream-dbt-contract.json)
+  (`archway.upstream-dbt-contract/1`) declares all 51 populated Fivetran
+  compatibility views across Shopify, Stripe, and Klaviyo and verifies them
+  against Cycle 1 and Cycle 2 dbt builds and documentation in CI. (#52)
+- `archway-data-bench --soak` (`archway.soak-bench/1`) runs multi-cycle
+  incremental Shopify syncs with upstream mutations, HTTP 429 and 500 fault
+  injection, `SIGKILL` recovery on two separate cycles, rollback verification,
+  forward re-sync timing, resource amplification reporting, and exact dataset
+  equality against a clean reference sync. (#53)
 - The `/setup` wizard titles the `shopify-dtc` bundle. The
   [agents and ecosystem guide](docs/agent-and-ecosystem.md) documents all
   14 MCP tools, client configuration, and file contracts. `SKILL.md`

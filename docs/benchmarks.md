@@ -175,7 +175,7 @@ directly and includes Parquet export.
 
 ## Operational soak and SIGKILL recovery (`--soak --markdown`)
 
-The soak mode of `archway-data-bench` (`archway.soak-bench/1`, introduced in PR #53) runs repeated `archway-data sync` cycles against a synthetic loopback GraphQL server while the store grows and mutates between and during pages. It injects HTTP 429 and HTTP 500 faults, kills the sync subprocess with `SIGKILL` on two separate cycles (cycles 2 and 4), verifies rollback with a snapshot and ledger restore, and times a forward re-sync back to the current store state.
+The soak mode of `archway-data-bench` (`archway.soak-bench/1`) runs repeated `archway-data sync` cycles against a synthetic loopback GraphQL server while the store grows and mutates between and during pages. It injects HTTP 429 and HTTP 500 faults, kills the sync subprocess with `SIGKILL` on two separate cycles (cycles 2 and 4), verifies rollback with a snapshot and ledger restore, and times a forward re-sync back to the current store state.
 
 Build both the CLI binary and the benchmark binary before running `--soak`, because the benchmark invokes a sibling `archway-data` executable (or the path given to `--binary PATH`).
 

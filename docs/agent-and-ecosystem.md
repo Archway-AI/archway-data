@@ -211,6 +211,8 @@ The [quickstart](quickstart.md) covers release archives with checksum verificati
 | `archway.destination-publish/1` | `publish`, publish targets | Read what a publish made visible and its `destination_capabilities` |
 | `archway.commerce-metrics/1` | `data_commerce_metrics` | Read exact daily sales, refunds, ad spend, and MER per currency, plus `attributed_ad_revenue` and `blended_roas` with `approximate_source_fields` when Google Ads is blended |
 | `archway.compatibility-matrix/1` | [compatibility-matrix.json](compatibility-matrix.json) | Look up table and view columns, types, keys, and delete behavior for all 31 packs |
+| `archway.upstream-dbt-contract/1` | [upstream-dbt-contract.json](upstream-dbt-contract.json) | Inspect all 51 populated Fivetran compatibility views verified against upstream `fivetran/shopify`, `fivetran/stripe`, and `fivetran/klaviyo` dbt builds |
+| `archway.soak-bench/1` | `archway-data-bench --soak --json` | Read multi-cycle Shopify soak timings, `SIGKILL` recovery metrics, RSS, storage and request amplification, and table parity |
 
 Receipts hold counts, digests, and check results. They never hold DuckDB files, raw customer rows, or secret values.
 
