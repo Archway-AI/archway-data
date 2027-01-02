@@ -71,24 +71,36 @@ Create a fresh directory for each run so an old certificate cannot pass for toda
 
 Check the certificate against your Day 1 list.
 The preset checks `order`, `order_line`, `refund`, `customer`, `product`, and `transaction` in `shopify_fivetran` and `shopify`.
-It uses `id` as the key and skips a table only if both snapshots omit it.
+The preset compares `id` values. It uses the digits in `gid://shopify/<Type>/<digits>` when the type matches the table.
+For example, `gid://shopify/Refund/501` matches numeric ID `501`. Custom comparisons without the preset keep the original keys.
+Use distinct snapshots or distinct tables or schemas in one file. The command rejects a table or view compared with itself.
+
+Check `skipped_preset_tables` for tables absent from both snapshots.
+The preset compares only shared money columns and lists other candidates in `one_sided_money_columns`.
+Markdown lists both types of omission. A passing certificate covers only the comparisons shown.
 The example requires orders and their daily totals even if both snapshots lack them.
 Repeat `--table` and `--money-col` for every other table and amount your models require.
 For a renamed table with a composite key, use `--table order_line=lines:order_id,id`.
 
-Review the row counts, duplicate keys, keys unique to each side, and exact totals by date and currency.
-The preset groups money by `created_at` and `currency` where available.
-`ALL` means the comparison omits that dimension. `UNKNOWN` marks a null value.
+Review row counts, duplicate keys, keys unique to each side, and totals by date and currency.
+For money comparisons, the preset groups `created_at` by UTC day. If either side has this column, both need it. It treats timestamps without an offset as UTC.
+It looks for a shared `currency` column first, then `presentment_currency`, then `currency_code`.
+In the date column, `ALL` means all days. In the currency column, `ALL` means Albanian lek and `UNSCOPED` means no currency grouping.
+`UNKNOWN` marks a null date or currency.
 If a table contains several currencies, require its currency column before accepting the result.
+The command sums amounts at six decimal places and compares non-null counts for each group.
+Two all-null groups match. A null amount and a recorded zero differ even with a positive tolerance.
 Keep the default zero tolerance. Test other fields in dbt.
 
 | Exit code | Action |
 | --- | --- |
 | 0 | Archive the `ready_to_cutover` certificate with the cutoff and both database digests. Count one result per distinct daily snapshot. |
-| 1 | Investigate `mismatch` or `incomplete`. Check delayed updates, missing tables, and currency mapping. Restart the four-day count after the fix. |
+| 1 | For `unverified_empty`, check why both exports have no rows. For `mismatch` or `incomplete`, check delayed updates, missing tables, and currency mapping. Restart the four-day count after the fix. |
 | 2 | Fix the arguments, permissions, or snapshot files. Repeat the check before counting that day. |
 
 The report excludes customer rows and raw keys. Treat SHA-256 key samples as sensitive because someone can guess short IDs.
+Use `--sample-limit 0` to omit all key hashes and keep the difference counts.
+The default is 10 samples per side per table. The maximum is 50.
 
 ## Day 7. Switch the dbt source without downtime
 

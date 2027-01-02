@@ -11,7 +11,6 @@ use std::{
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    str::FromStr,
 };
 
 pub const SHADOW_DIFF_SCHEMA: &str = "archway.shadow-diff/1";
@@ -21,34 +20,70 @@ pub enum ShadowDiffPreset {
     ShopifyFivetran,
 }
 
+struct PresetTable {
+    name: &'static str,
+    gid_type: &'static str,
+    money: &'static [&'static str],
+}
+
+impl PresetTable {
+    fn spec(&self) -> ShadowTableSpec {
+        ShadowTableSpec::new(self.name, vec!["id".into()])
+    }
+}
+
 impl ShadowDiffPreset {
-    fn tables(self) -> &'static [(&'static str, &'static [&'static str])] {
+    fn tables(self) -> &'static [PresetTable] {
         match self {
             Self::ShopifyFivetran => &[
-                (
-                    "order",
-                    &[
+                PresetTable {
+                    name: "order",
+                    gid_type: "Order",
+                    money: &[
                         "total_price",
                         "subtotal_price",
                         "total_tax",
                         "total_discounts",
                         "total_refunded",
                     ],
-                ),
-                ("order_line", &["price", "total_discount"]),
-                ("refund", &["total_refunded", "amount"]),
-                ("customer", &["total_spent"]),
-                ("product", &[]),
-                ("transaction", &["amount"]),
+                },
+                PresetTable {
+                    name: "order_line",
+                    gid_type: "LineItem",
+                    money: &["price", "total_discount"],
+                },
+                PresetTable {
+                    name: "refund",
+                    gid_type: "Refund",
+                    money: &["total_refunded", "amount"],
+                },
+                PresetTable {
+                    name: "customer",
+                    gid_type: "Customer",
+                    money: &["total_spent"],
+                },
+                PresetTable {
+                    name: "product",
+                    gid_type: "Product",
+                    money: &[],
+                },
+                PresetTable {
+                    name: "transaction",
+                    gid_type: "OrderTransaction",
+                    money: &["amount"],
+                },
             ],
         }
     }
 
-    pub fn table_spec(self, name: &str) -> Option<ShadowTableSpec> {
+    fn table(self, name: &str) -> Option<&'static PresetTable> {
         self.tables()
             .iter()
-            .find(|(table, _)| table.eq_ignore_ascii_case(name))
-            .map(|(table, _)| ShadowTableSpec::new(table, vec!["id".into()]))
+            .find(|table| table.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn table_spec(self, name: &str) -> Option<ShadowTableSpec> {
+        self.table(name).map(PresetTable::spec)
     }
 }
 
@@ -137,6 +172,7 @@ pub struct ShadowDiffReport {
     pub reference_db_sha256: String,
     pub tolerance: String,
     pub tables_compared: usize,
+    pub skipped_preset_tables: Vec<String>,
     pub tables: Vec<ShadowTableReport>,
     pub verdict: &'static str,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -157,6 +193,7 @@ pub struct ShadowTableReport {
     pub only_in_reference_count: i64,
     pub only_in_archway_key_hashes: Vec<String>,
     pub only_in_reference_key_hashes: Vec<String>,
+    pub one_sided_money_columns: Vec<String>,
     pub money_comparisons: Vec<ShadowMoneyComparison>,
 }
 
@@ -167,6 +204,8 @@ pub struct ShadowMoneyComparison {
     pub column: String,
     pub archway: String,
     pub reference: String,
+    pub archway_non_null_count: i64,
+    pub reference_non_null_count: i64,
     pub delta: String,
     pub within_tolerance: bool,
 }
@@ -210,74 +249,63 @@ fn verify_snapshot(path: &Path, before: &Metadata) -> Result<(), EngineError> {
     Ok(())
 }
 
-type Columns = BTreeMap<String, BTreeSet<String>>;
+type ColumnTypes = BTreeMap<String, String>;
+type Columns = BTreeMap<String, ColumnTypes>;
 
 fn columns(db: &Connection, catalog: &str, schema: &str) -> Result<Columns, EngineError> {
     let mut statement = db.prepare(
-        "SELECT lower(table_name), lower(column_name) FROM information_schema.columns
+        "SELECT lower(table_name), lower(column_name), data_type FROM information_schema.columns
          WHERE table_catalog = ? AND lower(table_schema) = lower(?)",
     )?;
     let mut rows = statement.query(params![catalog, schema])?;
     let mut columns = Columns::new();
     while let Some(row) = rows.next()? {
-        columns.entry(row.get(0)?).or_default().insert(row.get(1)?);
+        columns
+            .entry(row.get(0)?)
+            .or_default()
+            .insert(row.get(1)?, row.get(2)?);
     }
     Ok(columns)
 }
 
-fn resolve_tables(
-    mut tables: BTreeMap<String, ShadowTableSpec>,
-    preset: Option<ShadowDiffPreset>,
-    a: &Columns,
-    r: &Columns,
-) -> Vec<ShadowTableSpec> {
+fn infer_columns(
+    table: &mut ShadowTableReport,
+    preset: Option<&PresetTable>,
+    left: &ColumnTypes,
+    right: &ColumnTypes,
+) {
+    let spec = &mut table.spec;
+    let shared = |column: &str| left.contains_key(column) && right.contains_key(column);
+    let either = |column: &str| left.contains_key(column) || right.contains_key(column);
     if let Some(preset) = preset {
-        for &(name, candidates) in preset.tables() {
-            if !a.contains_key(name) && !r.contains_key(name) && !tables.contains_key(name) {
-                continue;
-            }
-            let spec = tables
-                .entry(name.into())
-                .or_insert_with(|| ShadowTableSpec::new(name, vec!["id".into()]));
-            let (Some(left), Some(right)) = (
-                a.get(name),
-                r.get(&spec.reference_name.to_ascii_lowercase()),
-            ) else {
-                continue;
-            };
-            let present = |column: &str| left.contains(column) || right.contains(column);
-            for &column in candidates {
-                if present(column)
-                    && !spec
-                        .money_columns
-                        .iter()
-                        .any(|c| c.eq_ignore_ascii_case(column))
-                {
-                    spec.money_columns.push(column.into());
-                }
-            }
-            if !spec.money_columns.is_empty() && spec.date_column.is_none() && present("created_at")
+        for &column in preset.money {
+            if left.contains_key(column) != right.contains_key(column) {
+                table.one_sided_money_columns.push(column.into());
+            } else if shared(column)
+                && !spec
+                    .money_columns
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(column))
             {
-                spec.date_column = Some("created_at".into());
+                spec.money_columns.push(column.into());
             }
         }
-    }
-    for (name, spec) in &mut tables {
-        if !spec.money_columns.is_empty()
-            && spec.currency_column.is_none()
-            && [
-                a.get(name),
-                r.get(&spec.reference_name.to_ascii_lowercase()),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|cols| cols.contains("currency"))
-        {
-            spec.currency_column = Some("currency".into());
+        table.one_sided_money_columns.sort();
+        if !spec.money_columns.is_empty() && spec.date_column.is_none() && either("created_at") {
+            spec.date_column = Some("created_at".into());
         }
-        spec.money_columns.sort();
     }
-    tables.into_values().collect()
+    if !spec.money_columns.is_empty() && spec.currency_column.is_none() {
+        spec.currency_column = if preset.is_none() && either("currency") {
+            Some("currency".into())
+        } else {
+            ["currency", "presentment_currency", "currency_code"]
+                .into_iter()
+                .find(|name| shared(name))
+                .map(str::to_owned)
+        };
+    }
+    spec.money_columns.sort();
 }
 
 fn compare_keys(
@@ -286,17 +314,33 @@ fn compare_keys(
     r: &str,
     table: &mut ShadowTableReport,
     limit: usize,
+    preset: Option<&PresetTable>,
 ) -> Result<(), EngineError> {
     let key = table
         .spec
         .primary_key
         .iter()
         .map(|column| {
-            let col = ident(column);
-            format!("length({col}::VARCHAR)::VARCHAR || ':' || {col}::VARCHAR")
+            let mut value = format!("{}::VARCHAR", ident(column));
+            if let Some(preset) = preset
+                && column.eq_ignore_ascii_case("id")
+            {
+                let gid_type = preset.gid_type;
+                value = format!(
+                    r"regexp_replace({value}, '^gid://shopify/{gid_type}/([0-9]+)$', '\1')"
+                );
+            }
+            format!("length({value})::VARCHAR || ':' || {value}")
         })
         .collect::<Vec<_>>()
         .join(" || ");
+    let samples = |missing: &str| {
+        if limit == 0 {
+            "NULL::VARCHAR".to_owned()
+        } else {
+            format!("array_to_string(min(sha256(k), {limit}) FILTER (WHERE {missing} = 0), ',')")
+        }
+    };
     let sql = format!(
         "WITH keys_by_side(k, is_archway) AS (
             SELECT {key}, true FROM {a}
@@ -311,9 +355,10 @@ fn compare_keys(
                 coalesce(sum(na), 0)::BIGINT, coalesce(sum(nr), 0)::BIGINT,
                 count(*) FILTER (WHERE na > 0), count(*) FILTER (WHERE nr > 0),
                 count(*) FILTER (WHERE nr = 0), count(*) FILTER (WHERE na = 0),
-                array_to_string(min(sha256(k), {limit}) FILTER (WHERE nr = 0), ','),
-                array_to_string(min(sha256(k), {limit}) FILTER (WHERE na = 0), ',')
-         FROM counts"
+                {}, {}
+         FROM counts",
+        samples("nr"),
+        samples("na")
     );
     let nulls: i64 = db.query_row(&sql, [], |row| {
         let samples = |index: usize| -> duckdb::Result<Vec<String>> {
@@ -341,33 +386,44 @@ fn compare_keys(
     Ok(())
 }
 
-type MoneyTotals = BTreeMap<(String, String, String), Decimal>;
+#[derive(Clone, Copy, Default)]
+struct MoneyTotal {
+    sum: Decimal,
+    non_null_count: i64,
+}
+
+type MoneyTotals = BTreeMap<(String, String, String), MoneyTotal>;
 
 fn money_totals(
     db: &Connection,
     relation: &str,
     spec: &ShadowTableSpec,
+    columns: &ColumnTypes,
 ) -> Result<MoneyTotals, EngineError> {
     let date = spec.date_column.as_deref().map_or_else(
         || "'ALL'".to_owned(),
         |name| {
-            format!(
-                "coalesce(CAST(CAST({} AS DATE) AS VARCHAR), 'UNKNOWN')",
-                ident(name)
-            )
+            let col = ident(name);
+            let key = name.to_ascii_lowercase();
+            let utc = match columns[&key].as_str() {
+                "TIMESTAMP WITH TIME ZONE" => format!("make_timestamp(epoch_us({col}))"),
+                "VARCHAR" => format!("make_timestamp(epoch_us({col}::TIMESTAMPTZ))"),
+                _ => col,
+            };
+            format!("coalesce(CAST(CAST({utc} AS DATE) AS VARCHAR), 'UNKNOWN')")
         },
     );
     let currency = spec.currency_column.as_deref().map_or_else(
-        || "'ALL'".to_owned(),
-        |name| format!("coalesce(CAST({} AS VARCHAR), 'UNKNOWN')", ident(name)),
+        || "NULL::VARCHAR".to_owned(),
+        |name| format!("CAST({} AS VARCHAR)", ident(name)),
     );
     let sums = spec
         .money_columns
         .iter()
         .map(|name| {
+            let col = ident(name);
             format!(
-                "CAST(SUM(CAST({} AS DECIMAL(18,4))) AS VARCHAR)",
-                ident(name)
+                "COUNT({col}), COALESCE(CAST(SUM(CAST({col} AS DECIMAL(38,6))) AS VARCHAR), '0')"
             )
         })
         .collect::<Vec<_>>()
@@ -378,22 +434,34 @@ fn money_totals(
     let mut totals = MoneyTotals::new();
     while let Some(row) = rows.next()? {
         let date: String = row.get(0)?;
-        let currency: String = row.get(1)?;
-        if !(currency == "UNKNOWN"
-            || currency.len() == 3 && currency.bytes().all(|b| b.is_ascii_uppercase()))
-        {
-            return Err(EngineError::InvalidInput);
-        }
+        let currency = match row.get::<_, Option<String>>(1)? {
+            None if spec.currency_column.is_none() => "UNSCOPED".to_owned(),
+            None => "UNKNOWN".to_owned(),
+            Some(code) if code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase()) => code,
+            Some(_) => return Err(EngineError::InvalidInput),
+        };
         for (i, column) in spec.money_columns.iter().enumerate() {
-            let value: String = row.get(i + 2)?;
-            let total = Decimal::from_str(&value).map_err(|_| EngineError::Database)?;
-            if total.to_string() != value {
-                return Err(EngineError::Database);
-            }
-            totals.insert((date.clone(), currency.clone(), column.clone()), total);
+            let non_null_count = row.get(2 + 2 * i)?;
+            let value: String = row.get(3 + 2 * i)?;
+            let sum = Decimal::from_str_exact(&value).map_err(|_| EngineError::Database)?;
+            totals.insert(
+                (date.clone(), currency.clone(), column.clone()),
+                MoneyTotal {
+                    sum,
+                    non_null_count,
+                },
+            );
         }
     }
     Ok(totals)
+}
+
+fn format_money(value: Decimal) -> String {
+    if value.normalize().scale() <= 4 {
+        format!("{value:.4}")
+    } else {
+        value.to_string()
+    }
 }
 
 fn compare_money(
@@ -402,23 +470,28 @@ fn compare_money(
     tolerance: Decimal,
 ) -> Result<Vec<ShadowMoneyComparison>, EngineError> {
     let mut comparisons = Vec::new();
-    let zero = Decimal::new(0, 4);
     for key in left.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
         let (event_date, currency, column) = key;
-        let a = left.get(key).copied().unwrap_or(zero);
-        let r = right.get(key).copied().unwrap_or(zero);
+        let a = left.get(key).copied().unwrap_or_default();
+        let r = right.get(key).copied().unwrap_or_default();
         let delta = a
-            .checked_sub(r)
-            .filter(|d| d.scale() == 4)
+            .sum
+            .checked_sub(r.sum)
+            .filter(|d| d.scale() == a.sum.scale().max(r.sum.scale()))
             .ok_or(EngineError::Database)?;
         comparisons.push(ShadowMoneyComparison {
             event_date: event_date.clone(),
             currency: currency.clone(),
             column: column.clone(),
-            archway: format!("{a:.4}"),
-            reference: format!("{r:.4}"),
-            delta: format!("{delta:.4}"),
-            within_tolerance: delta.abs() <= tolerance,
+            archway: format_money(a.sum),
+            reference: format_money(r.sum),
+            archway_non_null_count: a.non_null_count,
+            reference_non_null_count: r.non_null_count,
+            delta: format_money(delta),
+            within_tolerance: left.contains_key(key)
+                && right.contains_key(key)
+                && a.non_null_count == r.non_null_count
+                && delta.abs() <= tolerance,
         });
     }
     Ok(comparisons)
@@ -438,6 +511,25 @@ fn compare_table(
         ..Default::default()
     };
     let spec = &table.spec;
+    if reference_catalog == "archway"
+        && options
+            .archway_schema
+            .eq_ignore_ascii_case(&options.reference_schema)
+        && spec.archway_name.eq_ignore_ascii_case(&spec.reference_name)
+    {
+        return Err(EngineError::InvalidInput);
+    }
+    let a_cols = left.get(&spec.archway_name.to_ascii_lowercase());
+    let r_cols = right.get(&spec.reference_name.to_ascii_lowercase());
+    let preset = options.preset.and_then(|p| p.table(&spec.archway_name));
+    let empty = ColumnTypes::new();
+    infer_columns(
+        &mut table,
+        preset,
+        a_cols.unwrap_or(&empty),
+        r_cols.unwrap_or(&empty),
+    );
+    let spec = &table.spec;
     if spec.money_columns.iter().any(|column| {
         spec.primary_key
             .iter()
@@ -445,16 +537,16 @@ fn compare_table(
     }) {
         return Err(EngineError::InvalidInput);
     }
-    let Some(a_cols) = left.get(&spec.archway_name.to_ascii_lowercase()) else {
+    let Some(a_cols) = a_cols else {
         return Ok(table);
     };
-    let Some(r_cols) = right.get(&spec.reference_name.to_ascii_lowercase()) else {
+    let Some(r_cols) = r_cols else {
         table.status = "missing_reference";
         return Ok(table);
     };
     for column in spec.columns() {
         let name = column.to_ascii_lowercase();
-        if !a_cols.contains(&name) || !r_cols.contains(&name) {
+        if !a_cols.contains_key(&name) || !r_cols.contains_key(&name) {
             return Err(EngineError::InvalidInput);
         }
     }
@@ -468,11 +560,11 @@ fn compare_table(
         ident(&options.reference_schema),
         ident(&spec.reference_name)
     );
-    compare_keys(db, &a, &r, &mut table, options.sample_limit.clamp(1, 50))?;
+    compare_keys(db, &a, &r, &mut table, options.sample_limit.min(50), preset)?;
     if !table.spec.money_columns.is_empty() {
         table.money_comparisons = compare_money(
-            money_totals(db, &a, &table.spec)?,
-            money_totals(db, &r, &table.spec)?,
+            money_totals(db, &a, &table.spec, a_cols)?,
+            money_totals(db, &r, &table.spec, r_cols)?,
             options.tolerance,
         )?;
     }
@@ -523,12 +615,12 @@ pub fn shadow_diff(options: &ShadowDiffOptions) -> Result<ShadowDiffReport, Engi
     };
     let config = Config::default()
         .with("autoinstall_known_extensions", "false")?
-        .with("autoload_known_extensions", "false")?
+        .enable_autoload_extension(false)?
         .with("allow_persistent_secrets", "false")?
         .threads(1)?;
     let db = Connection::open_in_memory_with_flags(config)?;
     db.execute_batch(&format!("ATTACH {} AS archway (READ_ONLY)", literal(&a)?))?;
-    let reference_catalog = if a == r {
+    let reference_catalog = if a_meta.dev() == r_meta.dev() && a_meta.ino() == r_meta.ino() {
         "archway"
     } else {
         db.execute_batch(&format!("ATTACH {} AS reference (READ_ONLY)", literal(&r)?))?;
@@ -538,8 +630,19 @@ pub fn shadow_diff(options: &ShadowDiffOptions) -> Result<ShadowDiffReport, Engi
 
     let left = columns(&db, "archway", &options.archway_schema)?;
     let right = columns(&db, reference_catalog, &options.reference_schema)?;
+    let mut skipped_preset_tables = Vec::new();
+    if let Some(preset) = options.preset {
+        for table in preset.tables() {
+            let name = table.name;
+            if !left.contains_key(name) && !right.contains_key(name) && !specs.contains_key(name) {
+                skipped_preset_tables.push(name.to_owned());
+            } else {
+                specs.entry(name.into()).or_insert_with(|| table.spec());
+            }
+        }
+    }
     let mut tables = Vec::new();
-    for spec in resolve_tables(specs, options.preset, &left, &right) {
+    for spec in specs.into_values() {
         tables.push(compare_table(
             &db,
             options,
@@ -557,6 +660,11 @@ pub fn shadow_diff(options: &ShadowDiffOptions) -> Result<ShadowDiffReport, Engi
         .count();
     let verdict = if tables_compared == 0 || tables_compared != tables.len() {
         "incomplete"
+    } else if tables
+        .iter()
+        .all(|t| t.archway_rows == 0 && t.reference_rows == 0)
+    {
+        "unverified_empty"
     } else if tables.iter().all(|t| t.status == "match") {
         "ready_to_cutover"
     } else {
@@ -568,7 +676,8 @@ pub fn shadow_diff(options: &ShadowDiffOptions) -> Result<ShadowDiffReport, Engi
         reference_schema: options.reference_schema.clone(),
         archway_db_sha256,
         reference_db_sha256,
-        tolerance: options.tolerance.to_string(),
+        tolerance: options.tolerance.normalize().to_string(),
+        skipped_preset_tables,
         tables_compared,
         tables,
         verdict,
@@ -593,7 +702,7 @@ pub fn render_shadow_diff_markdown(report: &ShadowDiffReport) -> String {
          | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
         report.verdict,
         report.tables_compared,
-        report.tables.len(),
+        report.tables.len() + report.skipped_preset_tables.len(),
         report.tolerance,
         report.certificate_sha256,
         report.archway_schema,
@@ -623,19 +732,38 @@ pub fn render_shadow_diff_markdown(report: &ShadowDiffReport) -> String {
             );
         }
     }
-    md.push_str("\n## Money totals\n\n| Table | Event date | Currency | Column | Archway | Reference | Delta | Within tolerance |\n\
-                 | --- | --- | --- | --- | ---: | ---: | ---: | --- |\n");
+    if !report.skipped_preset_tables.is_empty() {
+        let _ = writeln!(
+            md,
+            "\nSkipped `{}` because both snapshots omit these preset tables.",
+            report.skipped_preset_tables.join("`, `")
+        );
+    }
+    for table in &report.tables {
+        if !table.one_sided_money_columns.is_empty() {
+            let _ = writeln!(
+                md,
+                "\nFor `{}`, skipped money columns found on only one side (`{}`).",
+                table.spec.archway_name,
+                table.one_sided_money_columns.join("`, `")
+            );
+        }
+    }
+    md.push_str("\n## Money totals\n\n`UNSCOPED` means no shared currency column. Currency `ALL` means Albanian lek.\n\nA match requires equal non-null counts and a delta within tolerance.\n\n| Table | Event date | Currency | Column | Archway | Reference | Archway non-null | Reference non-null | Delta | Within tolerance |\n\
+                 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |\n");
     for table in &report.tables {
         for m in &table.money_comparisons {
             let _ = writeln!(
                 md,
-                "| `{}` | {} | {} | `{}` | {} | {} | {} | {} |",
+                "| `{}` | {} | {} | `{}` | {} | {} | {} | {} | {} | {} |",
                 table.spec.archway_name,
                 m.event_date,
                 m.currency,
                 m.column,
                 m.archway,
                 m.reference,
+                m.archway_non_null_count,
+                m.reference_non_null_count,
                 m.delta,
                 if m.within_tolerance { "yes" } else { "no" }
             );

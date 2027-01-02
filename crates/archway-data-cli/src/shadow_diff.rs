@@ -46,7 +46,7 @@ pub struct Args {
     /// Maximum absolute difference per date, currency and money column.
     #[arg(long, default_value = "0", value_name = "DECIMAL")]
     tolerance: String,
-    /// Number of key hashes to include per side and table, clamped to 1 through 50.
+    /// Number of key hashes per side and table, capped at 50. Use 0 to omit samples.
     #[arg(long, default_value_t = 10)]
     sample_limit: usize,
     #[arg(long, value_enum, default_value = "json")]
@@ -103,6 +103,21 @@ fn table_specs(
 }
 
 fn check_output(path: &Path, options: &ShadowDiffOptions) -> Result<(), CliError> {
+    let source_path = |flag: &str, db: &Path| {
+        let invalid = || {
+            CliError::failure(format!(
+                "{flag} source database is missing or not a regular file"
+            ))
+        };
+        if !db.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            return Err(invalid());
+        }
+        db.canonicalize().map_err(|_| invalid())
+    };
+    let sources = [
+        source_path("--archway-db", &options.archway_db)?,
+        source_path("--reference-db", &options.reference_db)?,
+    ];
     let invalid = || CliError::failure("invalid certificate output path");
     refuse_symlink_components(path).map_err(|_| invalid())?;
     let parent = path
@@ -113,8 +128,7 @@ fn check_output(path: &Path, options: &ShadowDiffOptions) -> Result<(), CliError
         .canonicalize()
         .map_err(|_| invalid())?
         .join(path.file_name().ok_or_else(invalid)?);
-    for source in [&options.archway_db, &options.reference_db] {
-        let source = source.canonicalize().map_err(|_| invalid())?;
+    for source in sources {
         let mut wal = source.as_os_str().to_owned();
         wal.push(".wal");
         if output == source || output == Path::new(&wal) {

@@ -2,7 +2,7 @@ use archway_data_engine::{
     EngineError, SHADOW_DIFF_SCHEMA, ShadowDiffOptions, ShadowDiffPreset, ShadowTableSpec,
     render_shadow_diff_markdown, shadow_diff,
 };
-use duckdb::Connection;
+use duckdb::{Config, Connection};
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use std::{fs, os::unix::fs::symlink, path::Path};
@@ -26,12 +26,15 @@ fn setup(a: &str, r: &str) -> (TempDir, ShadowDiffOptions) {
         (&options.archway_db, "current_data", a),
         (&options.reference_db, "legacy", r),
     ] {
-        Connection::open(path)
-            .unwrap()
-            .execute_batch(&format!(
-                "CREATE SCHEMA {schema}; SET schema='{schema}'; {sql}"
-            ))
-            .unwrap();
+        Connection::open_with_flags(
+            path,
+            Config::default().enable_autoload_extension(false).unwrap(),
+        )
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE SCHEMA {schema}; SET schema='{schema}'; {sql}"
+        ))
+        .unwrap();
     }
     (dir, options)
 }
@@ -141,7 +144,7 @@ fn samples_are_bounded_and_counts_cover_all_distinct_keys() {
         "CREATE TABLE payments AS SELECT range AS id FROM range(63)",
         "CREATE TABLE payments AS SELECT 70 AS id",
     );
-    for (limit, expected) in [(opts.sample_limit, 10), (0, 1), (100, 50)] {
+    for (limit, expected) in [(opts.sample_limit, 10), (0, 0), (100, 50)] {
         opts.sample_limit = limit;
         let report = shadow_diff(&opts).unwrap();
         let table = &report.tables[0];
@@ -213,12 +216,12 @@ fn missing_tables_and_empty_presets_never_pass() {
 }
 
 #[test]
-fn two_schemas_and_a_view_in_one_file() {
+fn two_materialized_tables_in_one_file() {
     let (_dir, mut opts) = setup(ROWS, "");
     Connection::open(&opts.archway_db)
         .unwrap()
         .execute_batch(
-            "CREATE SCHEMA legacy; CREATE VIEW legacy.sales AS SELECT * FROM current_data.payments",
+            "CREATE SCHEMA legacy; CREATE TABLE legacy.sales AS SELECT * FROM current_data.payments",
         )
         .unwrap();
     opts.reference_db = opts.archway_db.clone();
@@ -307,8 +310,8 @@ fn preset_compares_all_six_tables_and_honors_explicit_requirements() {
     assert_eq!(
         totals,
         [
-            ("total_price", "ALL", "ALL", "0.0000"),
-            ("price", "ALL", "ALL", "5.0000"),
+            ("total_price", "ALL", "UNSCOPED", "0.0000"),
+            ("price", "ALL", "UNSCOPED", "5.0000"),
             ("amount", "ALL", "UNKNOWN", "4.5000"),
         ]
     );
@@ -375,4 +378,184 @@ fn a_numeric_primary_key_cannot_be_reported_as_money() {
     let (_dir, mut opts) = setup(sql, sql);
     opts.tables[0].money_columns.push("ID".into());
     assert!(matches!(shadow_diff(&opts), Err(EngineError::InvalidInput)));
+}
+
+#[test]
+fn utc_days_match_timestamps_dates_and_iso_text_without_icu() {
+    let a = "CREATE TABLE payments AS SELECT * FROM (VALUES
+        (1, TIMESTAMPTZ '2026-01-02 01:00:00+02', 'USD', 3.00),
+        (2, TIMESTAMPTZ '2026-01-01 19:00:00-05', 'USD', 7.00)
+    ) AS t(id, paid_at, currency, amount)";
+    for (first, second) in [
+        (
+            "TIMESTAMP '2026-01-01 23:00:00'",
+            "TIMESTAMP '2026-01-02 00:00:00'",
+        ),
+        ("DATE '2026-01-01'", "DATE '2026-01-02'"),
+        ("'2026-01-01'", "'2026-01-02T00:00:00Z'"),
+        ("'2026-01-02T01:00:00+02:00'", "'2026-01-01T19:00:00-05:00'"),
+    ] {
+        let r = format!(
+            "CREATE TABLE payments AS SELECT * FROM (VALUES
+            (1, {first}, 'USD', 3.00), (2, {second}, 'USD', 7.00)
+        ) AS t(id, paid_at, currency, amount)"
+        );
+        let (_dir, mut opts) = setup(a, &r);
+        money(&mut opts);
+        let report = shadow_diff(&opts).unwrap();
+        assert_eq!(report.verdict, "ready_to_cutover", "{first}");
+        let days = &report.tables[0].money_comparisons;
+        assert_eq!(days.len(), 2);
+        assert_eq!(
+            (&*days[0].event_date, &*days[0].archway),
+            ("2026-01-01", "3.0000")
+        );
+        assert_eq!(
+            (&*days[1].event_date, &*days[1].archway),
+            ("2026-01-02", "7.0000")
+        );
+    }
+}
+
+#[test]
+fn same_file_schema_and_table_are_refused_even_with_different_spelling() {
+    let (dir, mut opts) = setup(ROWS, "");
+    opts.reference_db = dir.path().join("./archway's.duckdb");
+    opts.reference_schema = "CURRENT_DATA".into();
+    opts.tables[0].reference_name = "Payments".into();
+    assert!(matches!(shadow_diff(&opts), Err(EngineError::InvalidInput)));
+    let link = dir.path().join("another-name.db");
+    fs::hard_link(&opts.archway_db, &link).unwrap();
+    opts.reference_db = link;
+    assert!(matches!(shadow_diff(&opts), Err(EngineError::InvalidInput)));
+}
+
+fn shopify(a: &str, r: &str) -> (TempDir, ShadowDiffOptions) {
+    let (dir, mut opts) = setup(a, r);
+    opts.tables.clear();
+    opts.preset = Some(ShadowDiffPreset::ShopifyFivetran);
+    (dir, opts)
+}
+
+#[test]
+fn preset_compares_shared_amounts_and_reports_one_sided_candidates() {
+    let (_dir, mut opts) = shopify(
+        r#"CREATE TABLE "order" AS SELECT 1 id, 5 total_price, 3 total_refunded, 'USD' currency"#,
+        r#"CREATE TABLE "order" AS SELECT 1 id, 5 total_price, 2 total_tax"#,
+    );
+    let report = shadow_diff(&opts).unwrap();
+    assert_eq!(report.verdict, "ready_to_cutover");
+    let table = &report.tables[0];
+    assert_eq!(table.spec.money_columns, ["total_price"]);
+    assert_eq!(table.money_comparisons[0].currency, "UNSCOPED");
+    let json = serde_json::to_value(table).unwrap();
+    assert_eq!(
+        json["one_sided_money_columns"],
+        serde_json::json!(["total_refunded", "total_tax"])
+    );
+    let md = render_shadow_diff_markdown(&report);
+    assert!(md.contains("total_refunded") && md.contains("total_tax") && md.contains("UNSCOPED"));
+    let mut required = opts.preset.unwrap().table_spec("order").unwrap();
+    required.money_columns.push("total_refunded".into());
+    opts.tables.push(required);
+    assert!(matches!(shadow_diff(&opts), Err(EngineError::InvalidInput)));
+}
+
+#[test]
+fn shared_currency_aliases_keep_lek_separate_from_unscoped_totals() {
+    for column in ["presentment_currency", "currency_code"] {
+        let sql = format!("CREATE TABLE refund AS SELECT 501 id, 2 amount, 'ALL' {column}");
+        let (_dir, opts) = shopify(&format!("{sql}, 'USD' currency"), &sql);
+        let report = shadow_diff(&opts).unwrap();
+        let table = &report.tables[0];
+        assert_eq!(table.spec.currency_column.as_deref(), Some(column));
+        assert_eq!(table.money_comparisons[0].currency, "ALL");
+    }
+    let sql = "CREATE TABLE refund AS SELECT 501 id, 2 amount, 'UNSCOPED' currency";
+    let (_dir, opts) = shopify(sql, sql);
+    assert!(matches!(shadow_diff(&opts), Err(EngineError::InvalidInput)));
+}
+
+#[test]
+fn shopify_gid_matching_is_limited_to_whole_preset_ids() {
+    let a = "CREATE VIEW refund AS SELECT 'gid://shopify/Refund/501' id";
+    let r = "CREATE TABLE refund AS SELECT 501::BIGINT id";
+    let (_dir, mut opts) = shopify(a, r);
+    assert_eq!(shadow_diff(&opts).unwrap().verdict, "ready_to_cutover");
+    opts.tables
+        .push(ShadowTableSpec::new("refund", vec!["id".into()]));
+    opts.preset = None;
+    assert_eq!(shadow_diff(&opts).unwrap().verdict, "mismatch");
+    for invalid in [
+        a.replace("501", "501/extra"),
+        a.replace("Refund", "Customer"),
+    ] {
+        let (_dir, opts) = shopify(&invalid, r);
+        assert_eq!(shadow_diff(&opts).unwrap().verdict, "mismatch");
+    }
+}
+
+#[test]
+fn all_null_totals_match_each_other_but_never_zero() {
+    let sql = "CREATE TABLE payments AS SELECT * FROM (VALUES
+        (1, DATE '2026-01-01', 'USD', NULL::DECIMAL(18,4)),
+        (2, DATE '2026-01-02', 'USD', NULL::DECIMAL(18,4))
+    ) AS t(id, paid_at, currency, amount)";
+    let (_dir, mut opts) = setup(
+        sql,
+        &format!("{sql}; UPDATE payments SET amount = 0.00 WHERE id = 2"),
+    );
+    money(&mut opts);
+    opts.tolerance = Decimal::ONE;
+    let report = shadow_diff(&opts).unwrap();
+    assert_eq!(report.verdict, "mismatch");
+    let days = &report.tables[0].money_comparisons;
+    assert_eq!(days.len(), 2);
+    assert!(days[0].within_tolerance);
+    assert!(!days[1].within_tolerance);
+    assert_eq!(days[1].delta, "0.0000");
+    assert_eq!(days[1].archway_non_null_count, 0);
+    assert_eq!(days[1].reference_non_null_count, 1);
+}
+
+#[test]
+fn small_amounts_accumulate_before_formatting() {
+    let sql = "CREATE TABLE payments AS SELECT range AS id, 0.000041 AS amount FROM range(3)";
+    let (_dir, mut opts) = setup(sql, &sql.replace("0.000041", "0.000000"));
+    opts.tables[0].money_columns.push("amount".into());
+    let report = shadow_diff(&opts).unwrap();
+    assert_eq!(report.verdict, "mismatch");
+    let total = &report.tables[0].money_comparisons[0];
+    assert_eq!(total.archway, "0.000123");
+    assert_eq!(total.delta, "0.000123");
+    opts.set_tolerance("0.000123").unwrap();
+    assert_eq!(shadow_diff(&opts).unwrap().verdict, "ready_to_cutover");
+}
+
+#[test]
+fn preset_cannot_silently_drop_a_one_sided_date_dimension() {
+    let sql = "CREATE TABLE refund AS SELECT 501 id, 2 amount";
+    let (_dir, opts) = shopify(&format!("{sql}, DATE '2026-01-01' created_at"), sql);
+    assert!(matches!(shadow_diff(&opts), Err(EngineError::InvalidInput)));
+}
+
+#[test]
+fn custom_money_comparison_still_requires_a_one_sided_currency() {
+    let (_dir, mut opts) = setup(
+        ROWS,
+        &format!("{ROWS}; ALTER TABLE payments DROP COLUMN currency"),
+    );
+    opts.tables[0].money_columns.push("amount".into());
+    assert!(matches!(shadow_diff(&opts), Err(EngineError::InvalidInput)));
+}
+
+#[test]
+fn one_sided_table_reports_its_uncompared_amounts() {
+    let (_dir, opts) = shopify("", "CREATE TABLE refund AS SELECT 501 id, 2 amount");
+    let report = shadow_diff(&opts).unwrap();
+    assert_eq!(report.verdict, "incomplete");
+    let table = &report.tables[0];
+    assert_eq!(table.status, "missing_archway");
+    assert_eq!(table.one_sided_money_columns, ["amount"]);
+    assert!(table.spec.money_columns.is_empty());
 }
