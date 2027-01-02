@@ -408,9 +408,9 @@ def provider_permissions(provider):
     }
 
 
-LOCATIONS_PREFLIGHT = re.compile(r'"locations"\s*=>\s*"read_locations"')
-def strip_rust_comments(source):
-    out = []
+def rust_tokens(source):
+    """Tokenize Rust source into (kind, value) pairs, skipping comments and preserving string/char boundaries."""
+    tokens = []
     i = 0
     n = len(source)
     block_depth = 0
@@ -422,69 +422,103 @@ def strip_rust_comments(source):
             elif source.startswith("*/", i):
                 block_depth -= 1
                 i += 2
-                if block_depth == 0:
-                    out.append(" ")
             else:
-                if source[i] == "\n":
-                    out.append("\n")
                 i += 1
             continue
+        ch = source[i]
+        if ch.isspace():
+            i += 1
+            continue
         if source.startswith("//", i):
-            while i < n and source[i] != "\n":
-                i += 1
+            nl = source.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
             continue
         if source.startswith("/*", i):
             block_depth = 1
             i += 2
             continue
         prev_ident = i > 0 and (source[i - 1].isalnum() or source[i - 1] == "_")
-        # Preserve char/byte-char literals without eating lifetimes like 'a
-        if source[i] == "'" or (not prev_ident and source[i] == "b" and i + 1 < n and source[i + 1] == "'"):
-            q = i + (2 if source[i] == "b" else 1)
-            if q < n and source[q] == "\\" and q + 2 < n:
-                end = source.find("'", q + 2)
-                if end != -1 and end - q <= 10:
-                    out.append(source[i:end + 1])
-                    i = end + 1
+        # Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+        if not prev_ident:
+            raw_prefix = 0
+            if source.startswith(("br", "cr"), i):
+                raw_prefix = 2
+            elif ch == "r":
+                raw_prefix = 1
+            if raw_prefix:
+                j = i + raw_prefix
+                hashes = 0
+                while j < n and source[j] == "#":
+                    hashes += 1
+                    j += 1
+                if j < n and source[j] == '"':
+                    end_marker = '"' + ("#" * hashes)
+                    end = source.find(end_marker, j + 1)
+                    if end == -1:
+                        tokens.append(("RAW_STR", source[j + 1:]))
+                        break
+                    tokens.append(("RAW_STR", source[j + 1:end]))
+                    i = end + len(end_marker)
                     continue
-            elif q + 1 < n and source[q] != "\n" and source[q + 1] == "'":
-                out.append(source[i:q + 2])
-                i = q + 2
-                continue
-        # Preserve raw string literals r"...", r#"..."#, br#"..."#
-        if not prev_ident and (source[i] == "r" or (source[i] == "b" and i + 1 < n and source[i + 1] == "r")):
-            j = i + (2 if source[i] == "b" else 1)
-            hashes = 0
-            while j < n and source[j] == "#":
-                hashes += 1
-                j += 1
-            if j < n and source[j] == '"':
-                end_marker = '"' + ("#" * hashes)
-                end = source.find(end_marker, j + 1)
-                if end == -1:
-                    out.append(source[i:])
-                    break
-                end_pos = end + len(end_marker)
-                out.append(source[i:end_pos])
-                i = end_pos
-                continue
-        # Preserve normal/byte string literals "..."
-        if source[i] == '"' or (not prev_ident and source[i] == "b" and i + 1 < n and source[i + 1] == '"'):
-            j = i + (2 if source[i] == "b" else 1)
+        # Normal, byte, or C string literals: "...", b"...", c"..."
+        if ch == '"':
+            str_prefix = 0
+        elif not prev_ident and ch in ("b", "c") and i + 1 < n and source[i + 1] == '"':
+            str_prefix = 1
+        else:
+            str_prefix = -1
+        if str_prefix >= 0:
+            j = i + str_prefix + 1
+            buf = []
             while j < n:
                 if source[j] == "\\" and j + 1 < n:
+                    buf.append(source[j:j + 2])
                     j += 2
                 elif source[j] == '"':
                     j += 1
                     break
                 else:
+                    buf.append(source[j])
                     j += 1
-            out.append(source[i:j])
+            kind = "STR" if str_prefix == 0 else "PREFIXED_STR"
+            tokens.append((kind, "".join(buf)))
             i = j
             continue
-        out.append(source[i])
+        # Char or byte-char literals: 'x', '\n', b'x' (never consume lifetimes like 'a)
+        if ch == "'" or (not prev_ident and ch == "b" and i + 1 < n and source[i + 1] == "'"):
+            q = i + (2 if ch == "b" else 1)
+            if q < n and source[q] == "\\" and q + 2 < n:
+                end = source.find("'", q + 2)
+                if end != -1 and end - q <= 10:
+                    tokens.append(("CHAR", source[i:end + 1]))
+                    i = end + 1
+                    continue
+            elif q + 1 < n and source[q] != "\n" and source[q + 1] == "'":
+                tokens.append(("CHAR", source[i:q + 2]))
+                i = q + 2
+                continue
+        if source.startswith("=>", i):
+            tokens.append(("ARROW", "=>"))
+            i += 2
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (source[j].isalnum() or source[j] == "_"):
+                j += 1
+            tokens.append(("IDENT", source[i:j]))
+            i = j
+            continue
+        tokens.append(("PUNCT", ch))
         i += 1
-    return "".join(out)
+    return tokens
+
+
+def has_token_sequence(tokens, pattern):
+    plen = len(pattern)
+    for idx in range(len(tokens) - plen + 1):
+        if tuple(tokens[idx:idx + plen]) == pattern:
+            return True
+    return False
 
 
 def base_discrepancies(provider):
@@ -493,8 +527,11 @@ def base_discrepancies(provider):
         return []
     requirement = "read_orders with the manage_abandoned_checkouts user permission"
     entries = []
-    probes = strip_rust_comments(read_text(REPO / PROBES))
-    if LOCATIONS_PREFLIGHT.search(probes):
+    probe_tokens = rust_tokens(read_text(REPO / PROBES))
+    if has_token_sequence(
+        probe_tokens,
+        (("STR", "locations"), ("ARROW", "=>"), ("STR", "read_locations")),
+    ):
         entries.append(
             (
                 "Locations scope preflight",
@@ -506,7 +543,7 @@ def base_discrepancies(provider):
                 PROBES,
             )
         )
-    if '=> "read_checkouts"' in probes:
+    if has_token_sequence(probe_tokens, (("ARROW", "=>"), ("STR", "read_checkouts"))):
         entries.append(
             (
                 "Abandoned checkout scope preflight",
@@ -529,7 +566,6 @@ def base_discrepancies(provider):
             )
         )
     return entries
-
 
 def flag_entry(name, value, set_by):
     state = {True: "enabled", False: "disabled"}.get(value, "set")

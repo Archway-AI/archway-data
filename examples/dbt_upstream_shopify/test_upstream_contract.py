@@ -121,7 +121,7 @@ class CommittedContract(unittest.TestCase):
         differences = package(self.contract, "shopify")["known_semantic_differences"]
         disclosed = [entry for entry in differences if entry["topic"] == "Locations scope preflight"]
         # The disclosure exists exactly while the scope preflight asks for read_locations alone.
-        strict = bool(re.search(r'"locations"\s*=>\s*"read_locations"', uc.strip_rust_comments(probes)))
+        strict = uc.has_token_sequence(uc.rust_tokens(probes), (("STR", "locations"), ("ARROW", "=>"), ("STR", "read_locations")))
         self.assertEqual(len(disclosed), int(strict))
         for entry in disclosed:
             self.assertEqual(entry["evidence"], uc.PROBES)
@@ -617,6 +617,9 @@ class RustCommentStripping(unittest.TestCase):
             ("nested_block_comment", src.replace(arm, f"/* /* TODO accept read_markets_home */ {arm} */", 1), False),
             ("string_literal_markers", src.replace(arm, f'let _ = "/*";\n                {arm}\n                let _ = "*/";', 1), True),
             ("char_literal_quote", src.replace(arm, f"let _ = '\"';\n                {arm}", 1), True),
+            ("raw_string_fake_arm", src.replace(arm, 'let _ = r#"// "locations" => "read_locations","#;', 1), False),
+            ("raw_c_string_block_open", src.replace(arm, f'let _ = cr#"" /*"#;\n                {arm}', 1), True),
+            ("inline_block_comment_in_locations_arm", src.replace(arm, '"locations" =>/* legacy */ "read_locations",', 1), True),
         ]
         for label, mutated, expected in cases:
             with self.subTest(case=label):
@@ -628,6 +631,20 @@ class RustCommentStripping(unittest.TestCase):
                         self.assertIn("Locations scope preflight", titles)
                     else:
                         self.assertNotIn("Locations scope preflight", titles)
+
+    def test_checkout_disclosure_survives_inline_block_comment_and_raw_c_string(self):
+        probes = uc.REPO / uc.PROBES
+        real = uc.read_text
+        src = real(probes)
+        needle = '=> "read_checkouts"'
+        self.assertIn(needle, src)
+        mutated = src.replace(needle, '=>/* legacy */ "read_checkouts"', 1)
+        mutated = 'let _ = cr#"" /*"#;\n' + mutated
+        def fake_read(path):
+            return mutated if path == probes else real(path)
+        with mock.patch.object(uc, "read_text", side_effect=fake_read):
+            titles = [title for title, *_ in uc.base_discrepancies("shopify")]
+            self.assertIn("Abandoned checkout scope preflight", titles)
 
 
 if __name__ == "__main__":
