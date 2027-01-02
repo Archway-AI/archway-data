@@ -11242,7 +11242,7 @@
         "api_revision": "2026-10",
         "evidence": {
           "verified_at_utc": "2027-01-02",
-          "verified_commit": "ef981cb",
+          "verified_commit": null,
           "exercised_streams": [
             "orders",
             "order_line_items",
@@ -15780,8 +15780,8 @@
       "certification": "upstream_dbt_ci",
       "capabilities": {
         "schema_replay": "duckdb_verified_typed",
-        "provider_contract": "live_verified",
-        "complete_extraction": "live_uncapped_verified",
+        "provider_contract": "offline_verified",
+        "complete_extraction": "offline_only",
         "incremental_convergence": "offline_verified",
         "interrupted_recovery": "unverified",
         "upstream_dbt": "ci_2cycle_verified",
@@ -15790,25 +15790,14 @@
         "scd2_history": "opt_in_available",
         "api_revision": "2024-10-28.acacia",
         "evidence": {
-          "verified_at_utc": "2027-01-01",
-          "verified_commit": "8f08733",
+          "verified_at_utc": "2027-01-02",
+          "verified_commit": null,
           "exercised_streams": [
-            "customers",
-            "products",
-            "prices",
             "balance_transactions",
-            "payment_intents",
-            "charges",
-            "refunds",
             "payouts",
-            "disputes",
-            "invoices",
-            "invoice_line_items",
-            "subscriptions",
-            "subscription_items",
-            "credit_notes"
+            "disputes"
           ],
-          "evidence_ref": "v0.4.0 maintainer uncapped run (external), recorded in 0959834:docs/compatibility-matrix.json"
+          "evidence_ref": "crates/archway-data-rest/tests/stripe_convergence.rs (historical live baseline 8f08733 predates automatic resweeps)"
         }
       },
       "source_schema": "archway.rest-source/2",
@@ -15822,7 +15811,7 @@
         {
           "anti_pattern": "Filtering mutable Stripe objects by creation time",
           "fivetran_behavior": "Invoice and subscription records include status and line items that can change after creation.",
-          "archway_improvement": "Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions uses created[gte], with a 90-day lookback extended automatically for unresolved financial objects.",
+          "archway_improvement": "Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions uses created[gte], with a 90-day lookback extended automatically for pending balance transactions.",
           "compat_view_provided": true
         },
         {
@@ -16355,7 +16344,7 @@
           ],
           "write_disposition": "merge",
           "history_mode": "current_state_only",
-          "delete_semantics": "Revisit transactions created in the last 90 days so pending funds converge to available. Widen to the oldest unresolved financial object, up to 3650 days before the newest transaction.",
+          "delete_semantics": "Revisit transactions created in the last 90 days so pending funds converge to available. Widen to the oldest pending balance transaction, up to 3650 days before the newest transaction.",
           "refresh": "Incremental on created with a 7776000-second lookback"
         },
         {

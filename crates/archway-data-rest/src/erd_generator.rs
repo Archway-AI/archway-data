@@ -897,22 +897,6 @@ mod matrix {
                 "ad_stats",
                 "keyword_stats",
             ],
-            ("stripe", Some("2024-10-28.acacia")) => &[
-                "customers",
-                "products",
-                "prices",
-                "balance_transactions",
-                "payment_intents",
-                "charges",
-                "refunds",
-                "payouts",
-                "disputes",
-                "invoices",
-                "invoice_line_items",
-                "subscriptions",
-                "subscription_items",
-                "credit_notes",
-            ],
             _ => &[],
         };
         let exercised_streams = spec
@@ -937,23 +921,32 @@ mod matrix {
                 },
             );
         }
-        if spec.name == "shopify" && revision == Some("2026-10") {
+        let offline: Option<(&[&str], &str)> = match (spec.name.as_str(), revision) {
+            ("stripe", Some("2024-10-28.acacia")) => Some((
+                &["balance_transactions", "payouts", "disputes"],
+                "crates/archway-data-rest/tests/stripe_convergence.rs (historical live baseline 8f08733 predates automatic resweeps)",
+            )),
+            ("shopify", Some("2026-10")) => Some((
+                &[
+                    "orders",
+                    "order_line_items",
+                    "order_sales_agreements",
+                    "refunds",
+                    "order_adjustments",
+                ],
+                "crates/archway-data-rest/tests/shopify_certification.rs",
+            )),
+            _ => None,
+        };
+        if let Some((streams, evidence_ref)) = offline {
             return (
                 ProviderContract::OfflineVerified,
                 CompleteExtraction::OfflineOnly,
                 ContractEvidence {
                     verified_at_utc: Some("2027-01-02"),
-                    verified_commit: Some("ef981cb"),
-                    exercised_streams: [
-                        "orders",
-                        "order_line_items",
-                        "order_sales_agreements",
-                        "refunds",
-                        "order_adjustments",
-                    ]
-                    .map(str::to_owned)
-                    .to_vec(),
-                    evidence_ref: "crates/archway-data-rest/tests/shopify_certification.rs",
+                    verified_commit: None,
+                    exercised_streams: streams.iter().copied().map(str::to_owned).collect(),
+                    evidence_ref,
                 },
             );
         }

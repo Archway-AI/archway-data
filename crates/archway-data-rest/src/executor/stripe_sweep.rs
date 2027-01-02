@@ -18,6 +18,10 @@ pub struct StripeSweepFreshness {
     /// Unsettled objects observed before this run, across all three financial tables.
     pub unresolved_count: u64,
     pub oldest_unresolved_created_at_utc: Option<String>,
+    pub unresolved_disputes: u64,
+    pub oldest_unresolved_dispute_created_at_utc: Option<String>,
+    pub unresolved_payouts: u64,
+    pub oldest_unresolved_payout_created_at_utc: Option<String>,
     /// None for an unbounded first read.
     pub effective_sweep_floor_utc: Option<String>,
     pub auto_resweep_triggered: bool,
@@ -57,26 +61,37 @@ impl Plan {
         let schema = loader::schema(db, dataset)?;
         let mut unresolved_count = 0;
         let mut oldest: Option<i64> = None;
+        let mut disputes = (0, None);
+        let mut payouts = (0, None);
+        let mut oldest_pending_balance = None;
         for (table, query) in ErdBlueprint::stripe_unresolved_queries(&schema) {
             // Partial packs and interrupted first loads may have only one of the tables.
             if !loader::table_exists(db, dataset, table)? {
                 continue;
             }
             // epoch(TIMESTAMPTZ) needs ICU. epoch_us works with external extensions disabled.
-            let (count, epoch): (u64, Option<i64>) = db.query_row(
+            let (count, epoch, pending): (u64, Option<i64>, Option<i64>) = db.query_row(
                 &format!(
-                    "SELECT unresolved_count, epoch_us(oldest_created_at) // 1000000 FROM ({query})"
+                    "SELECT unresolved_count, epoch_us(oldest_created_at) // 1000000, \
+                     epoch_us(oldest_pending_created_at) // 1000000 FROM ({query})"
                 ),
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
+            // Disputes and payouts are fetched in full, regardless of the balance cursor.
+            match table {
+                BALANCE => oldest_pending_balance = pending,
+                "disputes" => disputes = (count, epoch),
+                "payouts" => payouts = (count, epoch),
+                _ => {}
+            }
             unresolved_count += count;
             oldest = oldest.into_iter().chain(epoch).min();
         }
         let mut lookback_seconds = self.lookback_seconds;
         let floor = if let Some(saved) = loader::cursor(db, dataset, BALANCE)? {
             let newest = saved.parse::<i64>().map_err(|_| RestError::Database)?;
-            if let Some(at) = oldest
+            if let Some(at) = oldest_pending_balance
                 && at < newest
             {
                 let cap = ErdBlueprint::MAX_BALANCE_LOOKBACK_DAYS * 86_400;
@@ -92,6 +107,10 @@ impl Plan {
         Ok(StripeSweepFreshness {
             unresolved_count,
             oldest_unresolved_created_at_utc: oldest.map(utc).transpose()?,
+            unresolved_disputes: disputes.0,
+            oldest_unresolved_dispute_created_at_utc: disputes.1.map(utc).transpose()?,
+            unresolved_payouts: payouts.0,
+            oldest_unresolved_payout_created_at_utc: payouts.1.map(utc).transpose()?,
             effective_sweep_floor_utc: floor,
             auto_resweep_triggered: lookback_seconds > self.lookback_seconds,
             last_successful_sweep_floor_utc: loader::cursor(db, dataset, LAST_FLOOR)?

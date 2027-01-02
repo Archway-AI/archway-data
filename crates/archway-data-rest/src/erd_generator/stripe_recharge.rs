@@ -76,7 +76,9 @@ impl ErdBlueprint {
     pub fn stripe_unresolved_financial_objects_sql(source_schema: &str) -> String {
         let schema = format!("\"{}\"", source_schema.replace('"', "\"\""));
         Self::stripe_unresolved_queries(&schema)
-            .map(|(_, sql)| sql)
+            .map(|(_, sql)| {
+                format!("SELECT object_type, unresolved_count, oldest_created_at FROM ({sql})")
+            })
             .join(" UNION ALL ")
     }
 
@@ -96,11 +98,17 @@ impl ErdBlueprint {
             ),
         ]
         .map(|(table, unresolved)| {
+            // Missing statuses remain unresolved for reporting, but cannot widen a request.
+            let pending = if table == "balance_transactions" {
+                "min(created_at) FILTER (WHERE status = 'pending')"
+            } else {
+                "NULL::TIMESTAMPTZ"
+            };
             (
                 table,
                 format!(
                     "SELECT '{table}' AS object_type, count(*) AS unresolved_count, \
-                 min(created_at) AS oldest_created_at FROM {schema}.\"{table}\" WHERE {unresolved}"
+                 min(created_at) AS oldest_created_at, {pending} AS oldest_pending_created_at FROM {schema}.\"{table}\" WHERE {unresolved}"
                 ),
             )
         })
@@ -204,7 +212,7 @@ fn stripe_with_lookback(lookback_days: u64) -> ErdBlueprint {
         )
         .alias("txn_type", "type")
         .deletes(&format!(
-            "Revisit transactions created in the last {lookback_days} days so pending funds converge to available. Widen to the oldest unresolved financial object, up to 3650 days before the newest transaction."
+            "Revisit transactions created in the last {lookback_days} days so pending funds converge to available. Widen to the oldest pending balance transaction, up to 3650 days before the newest transaction."
         )),
         json!([{"id":"txn_demo","source":"ch_demo","type":"charge","status":"available","currency":"usd",
                "amount":900,"fee":56,"net":844,"reporting_category":"charge","description":"Subscription",
@@ -574,7 +582,7 @@ fn stripe_with_lookback(lookback_days: u64) -> ErdBlueprint {
                 "Filtering mutable Stripe objects by creation time",
                 "Invoice and subscription records include status and line items that can change after creation.",
                 &format!(
-                    "Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions uses created[gte], with a {lookback_days}-day lookback extended automatically for unresolved financial objects."
+                    "Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions uses created[gte], with a {lookback_days}-day lookback extended automatically for pending balance transactions."
                 ),
             ),
             improvement(

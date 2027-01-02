@@ -338,14 +338,22 @@ fn every_pack_reports_each_capability_from_its_closed_set() {
             }
             let reference = evidence["evidence_ref"].as_str().unwrap();
             match provider.as_str() {
-                "stripe" | "google_ads" => {
+                "google_ads" => {
                     assert_eq!(evidence["verified_commit"], "8f08733");
                     assert_eq!(evidence["verified_at_utc"], "2027-01-01");
                     assert_eq!(streams.len(), spec.streams.len());
                     assert!(reference.contains("v0.4.0"));
                 }
+                "stripe" => {
+                    assert_eq!(evidence.get("verified_commit"), Some(&Value::Null));
+                    assert_eq!(streams, &["balance_transactions", "payouts", "disputes"]);
+                    assert!(
+                        reference.contains("crates/archway-data-rest/tests/stripe_convergence.rs")
+                    );
+                    assert!(reference.contains("historical live baseline 8f08733"));
+                }
                 "shopify" => {
-                    assert_eq!(evidence["verified_commit"], "ef981cb");
+                    assert_eq!(evidence.get("verified_commit"), Some(&Value::Null));
                     assert_eq!(evidence["verified_at_utc"], "2027-01-02");
                     assert!(streams.iter().any(|s| s == "order_sales_agreements"));
                     assert!(reference.ends_with("shopify_certification.rs"));
@@ -366,7 +374,7 @@ fn every_pack_reports_each_capability_from_its_closed_set() {
 }
 
 /// Live results come from maintainer runs outside the repository, so each claim is pinned
-/// here by pack name. Only Stripe and Google Ads have a complete uncapped live extraction.
+/// here by pack name. Only Google Ads has a complete uncapped live extraction.
 #[test]
 fn capability_claims_are_exactly_the_evidenced_packs() {
     let packs = capabilities(&generated_json());
@@ -379,11 +387,11 @@ fn capability_claims_are_exactly_the_evidenced_packs() {
     };
     assert_eq!(
         claiming("provider_contract", "live_verified"),
-        ["google_ads", "stripe"]
+        ["google_ads"]
     );
     assert_eq!(
         claiming("provider_contract", "offline_verified"),
-        ["shopify"]
+        ["shopify", "stripe"]
     );
     assert_eq!(
         claiming("incremental_convergence", "offline_verified"),
@@ -399,10 +407,10 @@ fn capability_claims_are_exactly_the_evidenced_packs() {
     );
     assert_eq!(
         claiming("complete_extraction", "live_uncapped_verified"),
-        ["google_ads", "stripe"]
+        ["google_ads"]
     );
     assert_eq!(
-        packs.len() - 2,
+        packs.len() - 1,
         claiming("complete_extraction", "offline_only").len()
     );
     // Hosted CI builds these upstream Fivetran dbt packages over two sync cycles.
@@ -527,11 +535,11 @@ fn markdown_lists_the_capabilities_of_each_pack() {
     let markdown = matrix().to_markdown();
     for row in [
         "| Pack | Schema replay | Provider contract | Complete extraction | Incremental convergence | Interrupted recovery | Upstream dbt | Independent financial parity | SCD2 supported | API revision |",
-        "| [stripe](#stripe) | duckdb_verified_typed | live_verified | live_uncapped_verified | offline_verified | unverified | ci_2cycle_verified | unverified | true | `2024-10-28.acacia` |",
+        "| [stripe](#stripe) | duckdb_verified_typed | offline_verified | offline_only | offline_verified | unverified | ci_2cycle_verified | unverified | true | `2024-10-28.acacia` |",
         "| [shopify](#shopify) | duckdb_verified_typed | offline_verified | offline_only | offline_verified | offline_verified | ci_2cycle_verified | unverified | false | `2026-10` |",
         "| [hubspot](#hubspot) | offline_raw | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `v3` |",
         "2027-01-01 UTC at `8f08733`",
-        "2027-01-02 UTC at `ef981cb`",
+        "historical live baseline 8f08733",
         "crates/archway-data-rest/tests/shopify_certification.rs",
     ] {
         assert!(markdown.contains(row), "missing {row}");

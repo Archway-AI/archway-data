@@ -206,6 +206,10 @@ async fn default_sync_automatically_revisits_a_day_120_settlement() {
         freshness,
         json!({
             "unresolved_count": 3,
+            "unresolved_disputes": 1,
+            "oldest_unresolved_dispute_created_at_utc": utc(DISPUTE_CREATED),
+            "unresolved_payouts": 1,
+            "oldest_unresolved_payout_created_at_utc": utc(PAYOUT_CREATED),
             "oldest_unresolved_created_at_utc": utc(DAY_120),
             "effective_sweep_floor_utc": utc(DAY_120),
             "auto_resweep_triggered": true,
@@ -261,28 +265,71 @@ async fn a_configured_wider_window_is_preserved_with_only_the_balance_stream() {
 }
 
 #[tokio::test]
-async fn ancient_dispute_bounds_the_sweep_and_preview_preserves_previous_success() {
+async fn ancient_dispute_and_payout_are_reported_without_widening_the_sweep() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().canonicalize().unwrap().join("stripe.duckdb");
     let default = erd_blueprint("stripe").unwrap();
     sync(&default, false, &path, false).await;
-    sync(&default, false, &path, false).await;
+    sync(&default, true, &path, false).await;
     let ancient = NEWEST - 4000 * DAY;
-    Connection::open(&path)
-        .unwrap()
-        .execute(
-            "UPDATE raw.disputes SET created_at = to_timestamp(?) WHERE id = 'dp_1'",
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE raw.disputes SET status = 'needs_response', created_at = to_timestamp(?) WHERE id = 'dp_1'",
             [ancient],
         )
         .unwrap();
+        db.execute(
+            "UPDATE raw.payouts SET status = 'in_transit', created_at = to_timestamp(?) WHERE id = 'po_1'",
+            [ancient + DAY],
+        )
+        .unwrap();
+    }
     let (floor, freshness) = sync(&default, true, &path, true).await;
-    assert_eq!(floor, Some((NEWEST - 3650 * DAY).to_string()));
+    assert_eq!(floor, Some((NEWEST - 90 * DAY).to_string()));
+    assert_eq!(freshness["auto_resweep_triggered"], false);
+    assert_eq!(freshness["unresolved_count"], 2);
+    assert_eq!(freshness["unresolved_disputes"], 1);
+    assert_eq!(
+        freshness["oldest_unresolved_dispute_created_at_utc"],
+        utc(ancient)
+    );
+    assert_eq!(freshness["unresolved_payouts"], 1);
+    assert_eq!(
+        freshness["oldest_unresolved_payout_created_at_utc"],
+        utc(ancient + DAY)
+    );
     assert_eq!(freshness["oldest_unresolved_created_at_utc"], utc(ancient));
     assert_eq!(
         freshness["effective_sweep_floor_utc"],
-        utc(NEWEST - 3650 * DAY)
+        utc(NEWEST - 90 * DAY)
     );
     assert_eq!(freshness["last_successful_sweep_floor_utc"], utc(DAY_120));
+}
+
+#[tokio::test]
+async fn only_pending_balance_transactions_widen_the_sweep_up_to_the_cap() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap().join("stripe.duckdb");
+    let default = erd_blueprint("stripe").unwrap();
+    sync(&default, true, &path, false).await;
+    for (status, days) in [(None, 90), (Some("pending"), 3650)] {
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE raw.balance_transactions SET status = ?, created_at = to_timestamp(?) WHERE id = 'txn_day120'",
+                duckdb::params![status, NEWEST - 4000 * DAY],
+            )
+            .unwrap();
+        let (floor, freshness) = sync(&default, true, &path, false).await;
+        assert_eq!(floor, Some((NEWEST - days * DAY).to_string()));
+        assert_eq!(freshness["auto_resweep_triggered"], status.is_some());
+        assert_eq!(freshness["unresolved_count"], 1);
+        assert_eq!(
+            freshness["effective_sweep_floor_utc"],
+            utc(NEWEST - days * DAY)
+        );
+    }
 }
 
 #[test]
