@@ -17,7 +17,21 @@ fn docs() -> PathBuf {
 /// Generating the matrix replays every pack, so share one copy per test process.
 fn matrix() -> &'static CompatibilityMatrix {
     static MATRIX: std::sync::OnceLock<CompatibilityMatrix> = std::sync::OnceLock::new();
-    MATRIX.get_or_init(|| compatibility_matrix().unwrap())
+    MATRIX.get_or_init(|| {
+        let matrix = compatibility_matrix().unwrap();
+        // Publish once before any test reads the committed copy.
+        if std::env::var_os("ARCHWAY_UPDATE_COMPAT_MATRIX").is_some()
+            || std::env::var("UPDATE_COMPAT_MATRIX").as_deref() == Ok("1")
+        {
+            fs::write(
+                docs().join("compatibility-matrix.json"),
+                matrix.to_json().unwrap(),
+            )
+            .unwrap();
+            fs::write(docs().join("compatibility-matrix.md"), matrix.to_markdown()).unwrap();
+        }
+        matrix
+    })
 }
 
 fn entry(provider: &str) -> &'static PackCompatibility {
@@ -62,11 +76,6 @@ fn committed_matrix_matches_the_generated_packs() {
         ("compatibility-matrix.json", json),
         ("compatibility-matrix.md", markdown),
     ];
-    if std::env::var_os("ARCHWAY_UPDATE_COMPAT_MATRIX").is_some() {
-        for (name, text) in &files {
-            fs::write(docs().join(name), text).unwrap();
-        }
-    }
     for (name, text) in files {
         let committed = fs::read_to_string(docs().join(name)).unwrap_or_default();
         assert!(
@@ -256,25 +265,34 @@ fn dtc_preview_packs_publish_declared_types() {
 
 #[test]
 fn every_pack_reports_each_capability_from_its_closed_set() {
-    let dimensions: [(&str, &[&str]); 5] = [
+    let dimensions: [(&str, &[&str]); 8] = [
         ("schema_replay", &["duckdb_verified_typed", "offline_raw"]),
-        ("provider_contract", &["live_verified", "offline_fixture"]),
+        (
+            "provider_contract",
+            &["live_verified", "offline_verified", "offline_fixture"],
+        ),
         (
             "complete_extraction",
-            &[
-                "live_uncapped_verified",
-                "live_preview_verified",
-                "offline_only",
-            ],
+            &["live_uncapped_verified", "offline_only"],
+        ),
+        (
+            "incremental_convergence",
+            &["offline_verified", "unverified"],
+        ),
+        ("interrupted_recovery", &["offline_verified", "unverified"]),
+        (
+            "independent_financial_parity",
+            &["offline_verified", "unverified"],
         ),
         ("upstream_dbt", &["ci_2cycle_verified", "not_applicable"]),
         ("scd2_history", &["opt_in_available", "current_state_only"]),
     ];
+    let generated = generated_json();
     let committed: Value = serde_json::from_str(
         &fs::read_to_string(docs().join("compatibility-matrix.json")).unwrap(),
     )
     .unwrap();
-    for json in [generated_json(), committed] {
+    for json in [generated, committed] {
         let packs = capabilities(&json);
         assert_eq!(packs.len(), builtin_pack_names().count());
         for (provider, capabilities) in packs {
@@ -285,8 +303,13 @@ fn every_pack_reports_each_capability_from_its_closed_set() {
                 [
                     "api_revision",
                     "complete_extraction",
+                    "evidence",
+                    "incremental_convergence",
+                    "independent_financial_parity",
+                    "interrupted_recovery",
                     "provider_contract",
                     "scd2_history",
+                    "scd2_supported",
                     "schema_replay",
                     "upstream_dbt"
                 ],
@@ -299,6 +322,40 @@ fn every_pack_reports_each_capability_from_its_closed_set() {
                     "{provider} {dimension}: {value}"
                 );
             }
+            assert_eq!(
+                capabilities["scd2_supported"],
+                !entry(&provider).scd2_history_tables.is_empty()
+            );
+            let evidence = &capabilities["evidence"];
+            let spec = builtin_pack(&provider).unwrap();
+            let streams = evidence["exercised_streams"].as_array().unwrap();
+            assert!(!streams.is_empty());
+            for name in streams {
+                assert!(
+                    spec.streams.iter().any(|s| name == &s.name),
+                    "{provider} {name}"
+                );
+            }
+            let reference = evidence["evidence_ref"].as_str().unwrap();
+            match provider.as_str() {
+                "stripe" | "google_ads" => {
+                    assert_eq!(evidence["verified_commit"], "8f08733");
+                    assert_eq!(evidence["verified_at_utc"], "2027-01-01");
+                    assert_eq!(streams.len(), spec.streams.len());
+                    assert!(reference.contains("v0.4.0"));
+                }
+                "shopify" => {
+                    assert_eq!(evidence["verified_commit"], "ef981cb");
+                    assert_eq!(evidence["verified_at_utc"], "2027-01-02");
+                    assert!(streams.iter().any(|s| s == "order_sales_agreements"));
+                    assert!(reference.ends_with("shopify_certification.rs"));
+                }
+                _ => {
+                    assert_eq!(evidence.get("verified_commit"), Some(&Value::Null));
+                    assert_eq!(evidence.get("verified_at_utc"), Some(&Value::Null));
+                    assert!(reference.contains("studio.rs"));
+                }
+            }
             let revision = &capabilities["api_revision"];
             assert!(
                 revision.is_null() || revision.as_str().is_some_and(|v| !v.is_empty()),
@@ -310,8 +367,6 @@ fn every_pack_reports_each_capability_from_its_closed_set() {
 
 /// Live results come from maintainer runs outside the repository, so each claim is pinned
 /// here by pack name. Only Stripe and Google Ads have a complete uncapped live extraction.
-/// Shopify's provider contract is live-verified, but its default streams have no complete
-/// uncapped run yet, so its extraction stays `offline_only`.
 #[test]
 fn capability_claims_are_exactly_the_evidenced_packs() {
     let packs = capabilities(&generated_json());
@@ -324,25 +379,30 @@ fn capability_claims_are_exactly_the_evidenced_packs() {
     };
     assert_eq!(
         claiming("provider_contract", "live_verified"),
-        [
-            "google_ads",
-            "klaviyo",
-            "meta_ads",
-            "recharge",
-            "shopify",
-            "stripe"
-        ]
+        ["google_ads", "stripe"]
+    );
+    assert_eq!(
+        claiming("provider_contract", "offline_verified"),
+        ["shopify"]
+    );
+    assert_eq!(
+        claiming("incremental_convergence", "offline_verified"),
+        ["shopify", "stripe"]
+    );
+    assert_eq!(
+        claiming("interrupted_recovery", "offline_verified"),
+        ["shopify"]
+    );
+    assert_eq!(
+        claiming("independent_financial_parity", "unverified").len(),
+        packs.len()
     );
     assert_eq!(
         claiming("complete_extraction", "live_uncapped_verified"),
         ["google_ads", "stripe"]
     );
     assert_eq!(
-        claiming("complete_extraction", "live_preview_verified"),
-        ["klaviyo", "meta_ads", "recharge"]
-    );
-    assert_eq!(
-        packs.len() - 5,
+        packs.len() - 2,
         claiming("complete_extraction", "offline_only").len()
     );
     // Hosted CI builds these upstream Fivetran dbt packages over two sync cycles.
@@ -466,12 +526,13 @@ fn dtc_campaign_reports_merge_without_window_deletes() {
 fn markdown_lists_the_capabilities_of_each_pack() {
     let markdown = matrix().to_markdown();
     for row in [
-        "| Pack | Schema replay | Provider contract | Complete extraction | Upstream dbt | SCD2 history | API revision |",
-        "| [stripe](#stripe) | duckdb_verified_typed | live_verified | live_uncapped_verified | ci_2cycle_verified | opt_in_available | `2024-10-28.acacia` |",
-        "| [klaviyo](#klaviyo) | duckdb_verified_typed | live_verified | live_preview_verified | ci_2cycle_verified | current_state_only | `2026-10-15` |",
-        "| [shopify](#shopify) | duckdb_verified_typed | live_verified | offline_only | ci_2cycle_verified | current_state_only | `2026-10` |",
-        "| [braze](#braze) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | - |",
-        "| [hubspot](#hubspot) | offline_raw | offline_fixture | offline_only | not_applicable | current_state_only | `v3` |",
+        "| Pack | Schema replay | Provider contract | Complete extraction | Incremental convergence | Interrupted recovery | Upstream dbt | Independent financial parity | SCD2 supported | API revision |",
+        "| [stripe](#stripe) | duckdb_verified_typed | live_verified | live_uncapped_verified | offline_verified | unverified | ci_2cycle_verified | unverified | true | `2024-10-28.acacia` |",
+        "| [shopify](#shopify) | duckdb_verified_typed | offline_verified | offline_only | offline_verified | offline_verified | ci_2cycle_verified | unverified | false | `2026-10` |",
+        "| [hubspot](#hubspot) | offline_raw | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `v3` |",
+        "2027-01-01 UTC at `8f08733`",
+        "2027-01-02 UTC at `ef981cb`",
+        "crates/archway-data-rest/tests/shopify_certification.rs",
     ] {
         assert!(markdown.contains(row), "missing {row}");
     }

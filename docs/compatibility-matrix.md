@@ -8,7 +8,7 @@ Generated from the built-in packs (`archway.compatibility-matrix/1`). Do not edi
 - _fivetran_synced is the Archway extraction time (_archway_extracted_at), not Fivetran's sync time, and keeps that column's varchar UTC text.
 - Columns marked (inferred), declared: false in JSON, have no declared type. The loader takes the type from the first values it loads (boolean, bigint, double or varchar, widening to varchar on conflict; projected *_at text stays varchar), so the listed type is what the pack's fixtures produce and live data can differ.
 - Default packs keep one current row per key. Fivetran HISTORY-mode tables need the scd2_history profile (or write_disposition "scd2" on the stream); versions start at the first scd2 sync and are bounded by extraction time.
-- Google Ads LAST_30_DAYS and GA4 30daysAgo..yesterday replace [local_today - 30d, local_today), including days omitted from the response. Set GOOGLE_ADS_TIMEZONE or GA4_TIMEZONE to the account or property IANA timezone. Both default to UTC.
+- Google Ads LAST_30_DAYS and GA4 30daysAgo..yesterday replace [local_today - 30d, local_today), including days omitted from the response. Set GOOGLE_ADS_TIMEZONE or GA4_TIMEZONE to the account or property IANA timezone. Both default to UTC. A provider timezone mismatch stops replacement unless the stream opts into use_discovered or warn_only.
 
 ## Packs
 
@@ -48,43 +48,47 @@ Generated from the built-in packs (`archway.compatibility-matrix/1`). Do not edi
 
 ## Capabilities
 
-A `duckdb_verified_typed` pack replays its fixtures into typed DuckDB tables and compatibility views. An `offline_raw` pack replays them into raw tables. A `live_verified` provider contract means the maintainers checked the pack's requests and responses against the provider's API. Complete extraction is `live_uncapped_verified` after a maintainer run read every stream without record or page caps, and `live_preview_verified` when the live run was a capped preview. The live runs happen outside this repository, so its offline tests do not reproduce them. A `ci_2cycle_verified` pack builds its upstream Fivetran dbt package in hosted CI over two sync cycles. `opt_in_available` means the pack has an SCD2 history profile. The API revision is the provider API version that the pack's requests send.
+Schema replay covers typed DuckDB tables and views or raw fixtures. The API revision comes from the current pack. Live contract and uncapped extraction results apply only to the dated commit and streams under each pack. The v0.4.0 maintainer runs took place outside this repository. Previews without stream provenance count only as offline fixtures.
 
-| Pack | Schema replay | Provider contract | Complete extraction | Upstream dbt | SCD2 history | API revision |
-| --- | --- | --- | --- | --- | --- | --- |
-| [asana](#asana) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `1.0` |
-| [attentive](#attentive) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v1` |
-| [braze](#braze) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | - |
-| [ga4](#ga4) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v1beta` |
-| [github](#github) | offline_raw | offline_fixture | offline_only | not_applicable | current_state_only | `2022-11-28` |
-| [gong](#gong) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v2` |
-| [google_ads](#google_ads) | duckdb_verified_typed | live_verified | live_uncapped_verified | not_applicable | opt_in_available | `v24` |
-| [google_search_console](#google_search_console) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v3` |
-| [gorgias](#gorgias) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | - |
-| [hubspot](#hubspot) | offline_raw | offline_fixture | offline_only | not_applicable | current_state_only | `v3` |
-| [intercom](#intercom) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `2.19` |
-| [jira](#jira) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `3` |
-| [klaviyo](#klaviyo) | duckdb_verified_typed | live_verified | live_preview_verified | ci_2cycle_verified | current_state_only | `2026-10-15` |
-| [linear](#linear) | offline_raw | offline_fixture | offline_only | not_applicable | current_state_only | - |
-| [loop_returns](#loop_returns) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v1` |
-| [meta_ads](#meta_ads) | duckdb_verified_typed | live_verified | live_preview_verified | not_applicable | opt_in_available | `v27.0` |
-| [notion](#notion) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `2026-03-11` |
-| [okendo](#okendo) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `2025-02-01` |
-| [pinterest_ads](#pinterest_ads) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | opt_in_available | `v5` |
-| [posthog](#posthog) | offline_raw | offline_fixture | offline_only | not_applicable | current_state_only | - |
-| [postscript](#postscript) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v2` |
-| [recharge](#recharge) | duckdb_verified_typed | live_verified | live_preview_verified | not_applicable | opt_in_available | `2021-11` |
-| [salesforce](#salesforce) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v63.0` |
-| [shipbob](#shipbob) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `1.0` |
-| [shopify](#shopify) | duckdb_verified_typed | live_verified | offline_only | ci_2cycle_verified | current_state_only | `2026-10` |
-| [shopify_bulk](#shopify_bulk) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `2026-10` |
-| [snapchat_ads](#snapchat_ads) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | opt_in_available | `v1` |
-| [stripe](#stripe) | duckdb_verified_typed | live_verified | live_uncapped_verified | ci_2cycle_verified | opt_in_available | `2024-10-28.acacia` |
-| [tiktok_ads](#tiktok_ads) | offline_raw | offline_fixture | offline_only | not_applicable | current_state_only | `v1.3` |
-| [yotpo](#yotpo) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v1` |
-| [zendesk](#zendesk) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v2` |
+Offline convergence covers Stripe settlements (`crates/archway-data-rest/tests/stripe_convergence.rs`) and Shopify edits. Shopify recovery covers retry after child failure (`crates/archway-data-rest/tests/shopify_certification.rs`). Neither test establishes independent financial parity. Hosted CI builds each `ci_2cycle_verified` upstream dbt package over two sync cycles. SCD2 support requires opting into the history profile.
+
+| Pack | Schema replay | Provider contract | Complete extraction | Incremental convergence | Interrupted recovery | Upstream dbt | Independent financial parity | SCD2 supported | API revision |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [asana](#asana) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `1.0` |
+| [attentive](#attentive) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `v1` |
+| [braze](#braze) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | - |
+| [ga4](#ga4) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `v1beta` |
+| [github](#github) | offline_raw | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `2022-11-28` |
+| [gong](#gong) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `v2` |
+| [google_ads](#google_ads) | duckdb_verified_typed | live_verified | live_uncapped_verified | unverified | unverified | not_applicable | unverified | true | `v24` |
+| [google_search_console](#google_search_console) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `v3` |
+| [gorgias](#gorgias) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | - |
+| [hubspot](#hubspot) | offline_raw | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `v3` |
+| [intercom](#intercom) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `2.19` |
+| [jira](#jira) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `3` |
+| [klaviyo](#klaviyo) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | ci_2cycle_verified | unverified | false | `2026-10-15` |
+| [linear](#linear) | offline_raw | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | - |
+| [loop_returns](#loop_returns) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `v1` |
+| [meta_ads](#meta_ads) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | true | `v27.0` |
+| [notion](#notion) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `2026-03-11` |
+| [okendo](#okendo) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `2025-02-01` |
+| [pinterest_ads](#pinterest_ads) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | true | `v5` |
+| [posthog](#posthog) | offline_raw | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | - |
+| [postscript](#postscript) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `v2` |
+| [recharge](#recharge) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | true | `2021-11` |
+| [salesforce](#salesforce) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `v63.0` |
+| [shipbob](#shipbob) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `1.0` |
+| [shopify](#shopify) | duckdb_verified_typed | offline_verified | offline_only | offline_verified | offline_verified | ci_2cycle_verified | unverified | false | `2026-10` |
+| [shopify_bulk](#shopify_bulk) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `2026-10` |
+| [snapchat_ads](#snapchat_ads) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | true | `v1` |
+| [stripe](#stripe) | duckdb_verified_typed | live_verified | live_uncapped_verified | offline_verified | unverified | ci_2cycle_verified | unverified | true | `2024-10-28.acacia` |
+| [tiktok_ads](#tiktok_ads) | offline_raw | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `v1.3` |
+| [yotpo](#yotpo) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `v1` |
+| [zendesk](#zendesk) | duckdb_verified_typed | offline_fixture | offline_only | unverified | unverified | not_applicable | unverified | false | `v2` |
 
 ## asana
+
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `projects`, `tasks`, `users`.
 
 Baseline: <https://fivetran.com/docs/connectors/applications/asana/connector-schema>
 
@@ -99,6 +103,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/asana/connector-sch
 
 ## attentive
 
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `subscribers`, `custom_attributes`, `events`.
+
 Baseline: <https://fivetran.com/docs/connectors/applications/attentive>
 
 - Accepted deviation, separate event tables: Attentive webhooks distinguish SMS and email event types. The preview expects normalized exports. Query both channels through one event view keyed by event ID with a timestamp watermark.
@@ -111,6 +117,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/attentive>
 | `events` | `event` | `id` | subscriber_id → subscribers.id | current_state_only | Merge retains rows absent from later responses. | Full read every sync | channel varchar, event_type varchar, id varchar, message_id varchar, subscriber_id varchar, timestamp timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at |
 
 ## braze
+
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `campaigns`, `canvases`, `segments`, `campaign_analytics`.
 
 Baseline: <https://fivetran.com/docs/connectors/applications/braze/connector-schema.md>
 
@@ -126,6 +134,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/braze/connector-sch
 
 ## ga4
 
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `property_daily_metrics`, `traffic_acquisition`, `page_performance`, `ecommerce_items`.
+
 Baseline: <https://fivetran.com/docs/connectors/applications/google-analytics-4/connector-schema.md>
 
 - Accepted deviation, opaque report identifiers: GA4 report tables include a generated _fivetran_id alongside the property and date. Use one property per dataset and merge on the visible date and dimension keys. Expose the encoded key for compatibility.
@@ -140,6 +150,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/google-analytics-4/
 
 ## github
 
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `repositories`, `issues`, `pull_requests`, `commits`.
+
 | Table | View | Primary key | Foreign keys | History | Deletes | Refresh | Columns | View-only and retyped columns |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `repositories` | - | `id` | - | current_state_only | Raw JSON rows. Merge retains rows absent from later responses. | Full read every sync | raw JSON | - |
@@ -148,6 +160,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/google-analytics-4/
 | `commits` | - | `sha` | - | current_state_only | Raw JSON rows. Merge retains rows absent from later responses. | Incremental on commit.committer.date with a 300-second lookback | raw JSON | - |
 
 ## gong
+
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `workspaces`, `users`, `calls`.
 
 Baseline: <https://fivetran.com/docs/connectors/applications/gong/connector-schema.md>
 
@@ -162,6 +176,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/gong/connector-sche
 | `call_parties` | `call_participant` | `call_id`, `id` | call_id → calls.id, user_id → users.id | current_state_only | Replace all participants of each returned call, removing missing participants. | Replace the positions of each returned calls row | affiliation varchar (inferred), email_address varchar (inferred), id varchar (inferred), name varchar (inferred), speaker_id varchar (inferred), user_id varchar (inferred), call_id varchar (inferred), _archway_array_index bigint | _fivetran_synced varchar from _archway_extracted_at, index bigint from _archway_array_index |
 
 ## google_ads
+
+Contract evidence for 2027-01-01 UTC at `8f08733` comes from `v0.4.0 maintainer uncapped run (external), recorded in 0959834:docs/compatibility-matrix.json`. Exercised streams include `accounts`, `campaigns`, `ad_groups`, `ads`, `account_stats`, `campaign_stats`, `ad_group_stats`, `ad_stats`, `keyword_stats`.
 
 Baseline: <https://fivetran.com/docs/connectors/applications/google-ads/connector-schema.md>
 
@@ -182,6 +198,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/google-ads/connecto
 
 ## google_search_console
 
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `search_analytics`.
+
 Baseline: <https://fivetran.com/docs/connectors/applications/google-search-console/connector-schema.md>
 
 - Accepted deviation, mixed report grains: KEYWORD_PAGE_REPORT includes site and search type in the key. Use one property per dataset and web results only. Merge on the five requested dimensions.
@@ -192,6 +210,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/google-search-conso
 | `search_analytics` | `keyword_page_report` | `report_date`, `query`, `page`, `device`, `country` | - | current_state_only | Merge retains rows absent from later responses. | Full read every sync | clicks bigint, ctr double, impressions bigint, report_date date, query varchar, page varchar, device varchar, country varchar, position double | _fivetran_synced varchar from _archway_extracted_at, date date from report_date |
 
 ## gorgias
+
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `tickets`, `customers`, `messages`.
 
 Baseline: <https://fivetran.com/docs/connectors/applications/gorgias/connector-schema>
 
@@ -207,6 +227,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/gorgias/connector-s
 
 ## hubspot
 
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `contacts`, `companies`, `deals`, `line_items`.
+
 | Table | View | Primary key | Foreign keys | History | Deletes | Refresh | Columns | View-only and retyped columns |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `contacts` | - | `id` | - | current_state_only | Raw JSON rows. Merge retains rows absent from later responses. | Incremental on updatedAt with a 300-second lookback | raw JSON | - |
@@ -215,6 +237,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/gorgias/connector-s
 | `line_items` | - | `id` | - | current_state_only | Raw JSON rows. Merge retains rows absent from later responses. | Incremental on updatedAt with a 300-second lookback | raw JSON | - |
 
 ## intercom
+
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `contacts`, `conversation_index`, `conversations`, `companies`.
 
 Baseline: <https://fivetran.com/docs/connectors/applications/intercom/connector-schema>
 
@@ -231,6 +255,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/intercom/connector-
 
 ## jira
 
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `projects`, `issues`, `issue_changelogs`, `users`.
+
 Baseline: <https://fivetran.com/docs/connectors/applications/jira/connector-schema>
 
 - Accepted deviation, field history loses event grouping: ISSUE_FIELD_HISTORY uses issue, field and time as its key. Keep the stable history id and original items array together. Page through the changelog endpoint for each issue.
@@ -244,6 +270,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/jira/connector-sche
 | `users` | `user` | `id` | - | current_state_only | Keep absent users. Track active for deactivation. | Full read every sync | id varchar (inferred), is_active boolean (inferred), name varchar (inferred), email varchar (inferred), time_zone varchar (inferred) | _fivetran_synced varchar from _archway_extracted_at |
 
 ## klaviyo
+
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `metrics`, `profiles`, `campaigns`, `campaign_messages`, `campaign_audiences`, `flows`, `lists`, `segments`, `events`.
 
 Baseline: <https://fivetran.com/docs/connectors/applications/klaviyo/connector-schema.md>
 
@@ -264,6 +292,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/klaviyo/connector-s
 
 ## linear
 
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `issues`, `projects`, `teams`, `cycles`.
+
 | Table | View | Primary key | Foreign keys | History | Deletes | Refresh | Columns | View-only and retyped columns |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `issues` | - | `id` | - | current_state_only | Raw JSON rows. Merge retains rows absent from later responses. | Incremental on updatedAt with a 300-second lookback | raw JSON | - |
@@ -272,6 +302,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/klaviyo/connector-s
 | `cycles` | - | `id` | - | current_state_only | Raw JSON rows. Merge retains rows absent from later responses. | Incremental on updatedAt with a 300-second lookback | raw JSON | - |
 
 ## loop_returns
+
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `returns`.
 
 Baseline: <https://docs.loopreturns.com/api-reference/latest/return-data/detailed-returns-list>
 
@@ -285,6 +317,8 @@ Baseline: <https://docs.loopreturns.com/api-reference/latest/return-data/detaile
 | `return_exchanges` | `return_exchange` | `return_id`, `exchange_id` | return_id → returns.id | current_state_only | Replace exchanges for each returned request. | Replace the positions of each returned returns row | exchange_id varchar, exchange_order_id varchar, price decimal(18,4), sku varchar, return_id varchar, _archway_array_index bigint | _fivetran_synced varchar from _archway_extracted_at |
 
 ## meta_ads
+
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `accounts`, `campaigns`, `ad_sets`, `creatives`, `ads`, `insights`.
 
 Baseline: <https://fivetran.com/docs/connectors/applications/facebook-ads/connector-schema.md>
 
@@ -302,6 +336,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/facebook-ads/connec
 
 ## notion
 
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `databases`, `pages`, `users`.
+
 Baseline: <https://fivetran.com/docs/connectors/applications/notion/connector-schema>
 
 - Accepted deviation, property-driven schema growth: PAGE exposes custom_* fields for workspace properties. Promote only page identity, authorship, relationships, trash state, URL and clocks. Preserve the returned properties object in raw JSON.
@@ -315,6 +351,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/notion/connector-sc
 
 ## okendo
 
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `reviews`, `questions`.
+
 Baseline: <https://fivetran.com/docs/connectors/applications/okendo>
 
 - Accepted deviation, repeated media: A review may contain multiple attachments of the same type. Key each attachment by review and array position and refresh the set when the review changes.
@@ -327,6 +365,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/okendo>
 | `questions` | `question` | `id` | - | current_state_only | Merge retains rows absent from later responses. | Full read every sync | body varchar, customer_email varchar, date_created timestamp with time zone, id varchar, product_id varchar | _fivetran_synced varchar from _archway_extracted_at |
 
 ## pinterest_ads
+
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `campaigns`, `ad_groups`, `ads`, `campaign_analytics_daily`.
 
 Baseline: <https://fivetran.com/docs/connectors/applications/pinterest-ads>
 
@@ -342,6 +382,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/pinterest-ads>
 
 ## posthog
 
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `events`, `persons`, `cohorts`.
+
 | Table | View | Primary key | Foreign keys | History | Deletes | Refresh | Columns | View-only and retyped columns |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `events` | - | `id` | - | current_state_only | Raw JSON rows. Merge retains rows absent from later responses. | Incremental on timestamp with a 300-second lookback | raw JSON | - |
@@ -349,6 +391,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/pinterest-ads>
 | `cohorts` | - | `id` | - | current_state_only | Raw JSON rows. Merge retains rows absent from later responses. | Full read every sync | raw JSON | - |
 
 ## postscript
+
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `subscribers`, `campaigns`, `automations`, `events`.
 
 Baseline: <https://developers.postscript.io/reference/get-subscribers>
 
@@ -363,6 +407,8 @@ Baseline: <https://developers.postscript.io/reference/get-subscribers>
 | `events` | `event` | `id` | subscriber_id → subscribers.id | current_state_only | Merge retains rows absent from later responses. | Full read every sync | created_at timestamp with time zone, id varchar, subscriber_id varchar, type varchar | _fivetran_synced varchar from _archway_extracted_at |
 
 ## recharge
+
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `customers`, `addresses`, `subscriptions`, `charges`, `orders`, `discounts`, `one_times`.
 
 Baseline: <https://fivetran.com/docs/connectors/applications/recharge/connector-schema.md>
 
@@ -383,6 +429,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/recharge/connector-
 
 ## salesforce
 
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `accounts`, `contacts`, `opportunities`, `leads`.
+
 Baseline: <https://fivetran.com/docs/connectors/applications/salesforce/connector-schema>
 
 - Accepted deviation, wide account projections: ACCOUNT splits compound addresses into many billing and shipping columns. Use a bounded SOQL projection for account identity and segmentation. Omit street and location fields at the source.
@@ -396,6 +444,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/salesforce/connecto
 | `leads` | `lead` | `id` | converted_account_id → accounts.id, converted_contact_id → contacts.id, converted_opportunity_id → opportunities.id | current_state_only | Keep queryAll IsDeleted flags. Purges are invisible. | Full read every sync | company varchar (inferred), converted_account_id varchar (inferred), converted_contact_id varchar (inferred), converted_opportunity_id varchar (inferred), created_at varchar (inferred), email varchar (inferred), id varchar (inferred), is_converted boolean (inferred), is_deleted boolean (inferred), updated_at varchar (inferred), name varchar (inferred), status varchar (inferred), system_modstamp_at varchar (inferred) | _fivetran_synced varchar from _archway_extracted_at, created_date varchar from created_at, _fivetran_deleted boolean from is_deleted, system_modstamp varchar from system_modstamp_at, last_modified_date varchar from updated_at |
 
 ## shipbob
+
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `orders`, `shipments`, `inventory`, `products`.
 
 Baseline: <https://developer.shipbob.com/v1.0/api/orders/get-orders>
 
@@ -411,6 +461,8 @@ Baseline: <https://developer.shipbob.com/v1.0/api/orders/get-orders>
 | `products` | `product` | `id` | - | current_state_only | Merge retains rows absent from later responses. | Full read every sync | id bigint, name varchar, sku varchar, unit_price decimal(18,4) | _fivetran_synced varchar from _archway_extracted_at |
 
 ## shopify
+
+Contract evidence for 2027-01-02 UTC at `ef981cb` comes from `crates/archway-data-rest/tests/shopify_certification.rs`. Exercised streams include `orders`, `order_line_items`, `order_sales_agreements`, `refunds`, `order_adjustments`.
 
 Baseline: <https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md>
 
@@ -451,6 +503,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/shopify/connector-s
 
 ## shopify_bulk
 
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `orders`.
+
 Baseline: <https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md>
 
 - Accepted deviation, repeated money representations: ORDER and ORDER_LINE expose scalar prices and nested money sets. Use shop money for all amounts. Keep presentment currency separate and store prices as DECIMAL(18,4).
@@ -470,6 +524,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/shopify/connector-s
 
 ## snapchat_ads
 
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `campaigns`, `ad_squads`, `ads`, `campaign_stats_daily`.
+
 Baseline: <https://fivetran.com/docs/connectors/applications/snapchat-ads>
 
 - Accepted deviation, nested campaign time series: Snapchat groups daily intervals under each campaign. The preview expects flattened daily rows and omits date bounds. Merge by account, campaign and date without window deletes until you verify the date parameters against a live account.
@@ -484,9 +540,11 @@ Baseline: <https://fivetran.com/docs/connectors/applications/snapchat-ads>
 
 ## stripe
 
+Contract evidence for 2027-01-01 UTC at `8f08733` comes from `v0.4.0 maintainer uncapped run (external), recorded in 0959834:docs/compatibility-matrix.json`. Exercised streams include `customers`, `products`, `prices`, `balance_transactions`, `payment_intents`, `charges`, `refunds`, `payouts`, `disputes`, `invoices`, `invoice_line_items`, `subscriptions`, `subscription_items`, `credit_notes`.
+
 Baseline: <https://fivetran.com/docs/connectors/applications/stripe/connector-schema.md>
 
-- Accepted deviation, filtering mutable stripe objects by creation time: Invoice and subscription records include status and line items that can change after creation. Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions uses created[gte], with a 90-day lookback for late settlement.
+- Accepted deviation, filtering mutable stripe objects by creation time: Invoice and subscription records include status and line items that can change after creation. Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions uses created[gte], with a 90-day lookback extended automatically for unresolved financial objects.
 - Accepted deviation, wide billing records: CHARGE flattens billing details and shipping fields alongside payment amounts. Project payment amounts and accounting keys. Keep billing and shipping addresses in raw JSON.
 - Accepted deviation, coupled invoice tables: Fivetran groups invoice, discount, tax, product and price tables for selection. Page through each invoice's lines and join prices and products by ID.
 
@@ -495,7 +553,7 @@ Baseline: <https://fivetran.com/docs/connectors/applications/stripe/connector-sc
 | `customers` | `customer` | `id` | - | scd2_available | List results omit deleted customers. Retain the last observation. | Full read every sync | balance bigint, created_at timestamp with time zone, currency varchar, delinquent boolean, description varchar, email varchar, id varchar, metadata json, name varchar | _fivetran_synced varchar from _archway_extracted_at, created timestamp with time zone from created_at |
 | `products` | `product` | `id` | - | current_state_only | Merge retains rows absent from later responses. | Full read every sync | active boolean, created_at timestamp with time zone, description varchar, id varchar, metadata json, name varchar, updated_at timestamp with time zone | _fivetran_synced varchar from _archway_extracted_at, created timestamp with time zone from created_at, updated timestamp with time zone from updated_at |
 | `prices` | `price` | `id` | product_id → products.id | current_state_only | Merge retains rows absent from later responses. | Full read every sync | active boolean, billing_scheme varchar, created_at timestamp with time zone, currency varchar, id varchar, metadata json, product_id varchar, recurring_interval varchar, recurring_interval_count bigint, price_type varchar, unit_amount bigint | _fivetran_synced varchar from _archway_extracted_at, created timestamp with time zone from created_at, type varchar from price_type |
-| `balance_transactions` | `balance_transaction` | `id` | - | current_state_only | Revisit transactions created in the last 90 days so pending funds converge to available. A status change more than 90 days after creation needs a full resync. | Incremental on created with a 7776000-second lookback | amount bigint, available_on timestamp with time zone, created_at timestamp with time zone, currency varchar, description varchar, fee bigint, id varchar, net bigint, reporting_category varchar, source varchar, status varchar, txn_type varchar | _fivetran_synced varchar from _archway_extracted_at, created timestamp with time zone from created_at, type varchar from txn_type |
+| `balance_transactions` | `balance_transaction` | `id` | - | current_state_only | Revisit transactions created in the last 90 days so pending funds converge to available. Widen to the oldest unresolved financial object, up to 3650 days before the newest transaction. | Incremental on created with a 7776000-second lookback | amount bigint, available_on timestamp with time zone, created_at timestamp with time zone, currency varchar, description varchar, fee bigint, id varchar, net bigint, reporting_category varchar, source varchar, status varchar, txn_type varchar | _fivetran_synced varchar from _archway_extracted_at, created timestamp with time zone from created_at, type varchar from txn_type |
 | `balance_transaction_fees` | `fee` | `balance_transaction_id`, `_archway_array_index` | balance_transaction_id → balance_transactions.id | current_state_only | Replace the fee positions of each returned balance transaction. | Replace the positions of each returned balance_transactions row | amount bigint, application varchar, currency varchar, description varchar, fee_type varchar, balance_transaction_id varchar, _archway_array_index bigint | _fivetran_synced varchar from _archway_extracted_at, index bigint from _archway_array_index, type varchar from fee_type |
 | `payment_intents` | `payment_intent` | `id` | customer_id → customers.id | current_state_only | Merge retains rows absent from later responses. | Full read every sync | amount bigint, amount_received bigint, capture_method varchar, created_at timestamp with time zone, currency varchar, customer_id varchar, description varchar, id varchar, metadata json, status varchar | _fivetran_synced varchar from _archway_extracted_at, created timestamp with time zone from created_at |
 | `charges` | `charge` | `id` | balance_transaction_id → balance_transactions.id, customer_id → customers.id, invoice_id → invoices.id, payment_intent_id → payment_intents.id | current_state_only | Keep refunded charges and their refunded amount. | Full read every sync | amount bigint, amount_refunded bigint, balance_transaction_id varchar, captured boolean, created_at timestamp with time zone, currency varchar, customer_id varchar, description varchar, failure_code varchar, failure_message varchar, id varchar, invoice_id varchar, livemode boolean, metadata json, paid boolean, payment_intent_id varchar, refunded boolean, status varchar | _fivetran_synced varchar from _archway_extracted_at, created timestamp with time zone from created_at |
@@ -510,6 +568,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/stripe/connector-sc
 
 ## tiktok_ads
 
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `campaigns`, `adgroups`, `ads`, `integrated_reports`.
+
 | Table | View | Primary key | Foreign keys | History | Deletes | Refresh | Columns | View-only and retyped columns |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `campaigns` | - | `campaign_id` | - | current_state_only | Raw JSON rows. Merge retains rows absent from later responses. | Full read every sync | raw JSON | - |
@@ -518,6 +578,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/stripe/connector-sc
 | `integrated_reports` | - | `dimensions.campaign_id` | - | current_state_only | Raw JSON rows. Merge retains rows absent from later responses. | Full read every sync | raw JSON | - |
 
 ## yotpo
+
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `products`, `reviews`, `review_comments`.
 
 Baseline: <https://fivetran.com/docs/connectors/applications/yotpo>
 
@@ -531,6 +593,8 @@ Baseline: <https://fivetran.com/docs/connectors/applications/yotpo>
 | `review_comments` | `review_comment` | `id` | review_id → reviews.id | current_state_only | Merge retains rows absent from later responses. | Full read for every reviews row | content varchar, created_at timestamp with time zone, id bigint, review_id bigint | _fivetran_synced varchar from _archway_extracted_at |
 
 ## zendesk
+
+Contract evidence for offline fixtures without a pinned run comes from `crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials`. Exercised streams include `tickets`, `users`, `organizations`.
 
 Baseline: <https://fivetran.com/docs/connectors/applications/zendesk/connector-schema>
 
