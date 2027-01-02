@@ -204,7 +204,7 @@ Two release runs on Linux x86-64 at revision `4e2a53b` (one `--markdown` run and
 | Peak child RSS (`VmHWM`) | 74.14 MiB (`--markdown`), 77.57 MiB (`--json`) |
 | Storage amplification | 2.648x (`11,833,803 / 4,468,736` bytes, `--markdown`), 2.675x (`11,953,282 / 4,468,736` bytes, `--json`) |
 | Request amplification | 1.972x (`71 / 36` requests) |
-| `exact_dataset_equality` | `true` for all 4 tables (matching row counts, unique keys, SHA-256 digests, and exact money totals) |
+| `exact_dataset_equality` | `true` for all 4 tables (matching row counts, unique keys, and SHA-256 digests across all 4 tables, plus exact money totals on `orders` and `refunds`) |
 
 ### macOS quick soak
 

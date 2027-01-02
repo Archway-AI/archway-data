@@ -75,7 +75,7 @@ and [Semantic Versioning](https://semver.org/).
   injection, `SIGKILL` recovery on two separate cycles, rollback verification,
   forward re-sync timing, resource amplification reporting, and exact dataset
   equality against a clean reference sync. (#53)
-- The `/setup` wizard titles the `shopify-dtc` bundle. The
+- The `archway-data setup` wizard titles the `shopify-dtc` bundle. The
   [agents and ecosystem guide](docs/agent-and-ecosystem.md) documents all
   14 MCP tools, client configuration, and file contracts. `SKILL.md`
   covers v0.5.0.
