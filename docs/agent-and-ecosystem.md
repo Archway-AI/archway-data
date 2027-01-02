@@ -23,9 +23,9 @@ The server exposes 14 tools. Twelve are read-only. Two can write files, and only
 | `data_describe_schema` | Read-only | `target` | Schemas, tables, views, columns, types, and bounded row counts |
 | `data_doctor` | Read-only | none | The scrubbed `archway.doctor/1` host audit |
 | `data_list_packs` | Read-only | `bundle`? | Built-in packs and named bundles |
-| `data_reconcile` | Read-only | `connector`? | A live `archway.reconcile-receipt/1`. Writes nothing to the ledger or disk. |
+| `data_reconcile` | Read-only | `connector`?, `strict`? | A live `archway.reconcile-receipt/1`. With `strict: true`, `mismatch` and `error` stay as they are, and `ok` or `skipped` becomes `unverified` unless `verification_level` is `financially_verified`. Configured checks below that grade list `financial_certification_gaps`; a `connector` with no configured checks returns `unverified` without them. Writes nothing to the ledger or project state; digest-bound DuckDB references copy through a private temporary snapshot cleaned up after verification. |
 | `data_commerce_metrics` | Read-only | `start_date`?, `end_date`?, `currency`?, `granularity`? (`daily` or `summary`), `shopify_connector`?, `include_sql`? | `archway.commerce-metrics/1` per event date and currency with exact `DECIMAL(18,4)` Shopify totals, ad spend, and MER; when Google Ads is blended, upstream `DOUBLE` `google_ads.conversions_value` is listed in `approximate_source_fields` and `attributed_ad_revenue` and `blended_roas` inherit its precision |
-| `data_shadow_diff` | Read-only | `archway_db`, `reference_db`, `preset`? (`shopify_fivetran`), `tables`?, `archway_schema`?, `reference_schema`?, `tolerance`?, `sample_limit`? (0 to 50). Provide `preset` or explicit `tables`; without `preset`, both `archway_schema` and `reference_schema` are required. | `archway.shadow-diff/1` with verdict `ready_to_cutover`, `mismatch`, `incomplete`, or `unverified_empty` |
+| `data_shadow_diff` | Read-only | `archway_db`, `reference_db`, `preset`? (`shopify_fivetran`), `tables`?, `archway_schema`?, `reference_schema`?, `tolerance`?, `sample_limit`? (0 to 50), `allow_partial`?. Provide `preset` or explicit `tables`; without `preset`, both `archway_schema` and `reference_schema` are required. | `archway.shadow-diff/1` with a `coverage` object and verdict `ready_to_cutover`, `ready_to_cutover_partial` (only with `allow_partial`), `mismatch`, `incomplete`, or `unverified_empty` |
 | `data_scaffold_source` | Writes drafts | `name`, `template`? (`rest`, `dlt`, or a pack name), `force`? | A connector starter kit under the scaffold root. Disabled without `--allow-scaffold-root`. |
 | `data_generate_from_openapi` | Preview, or writes with `output_dir` | `openapi_path`, `name`?, `output_dir`?, `dialect`?, `verify`?, `force`? | A native REST pack generated from a local OpenAPI 3.0 or 3.1 file relative to the manifest directory. Without `output_dir` it writes nothing. With `output_dir`, the relative path must lie inside both the manifest directory and `--allow-scaffold-root`. |
 
@@ -133,8 +133,8 @@ archway-data doctor --manifest store-manifest.json
 - `sql` runs one guarded `SELECT` against a connector's raw DuckDB. Add `--analytics` for the transform output.
 - `tables` lists tables and compatibility views with column and row counts.
 - `generations` lists the raw DuckDB generations the ledger recorded, with digests and account IDs.
-- `verify-contents` emits `archway.content-verification/1`. It exits 0 when every table passes, 1 on anomalies, and 2 on invalid input, a missing database, or an active WAL.
-- `shadow-diff` emits `archway.shadow-diff/1`. See [the Fivetran migration runbook](migrating-from-fivetran.md).
+- `verify-contents` emits `archway.content-verification/1`. Its `coverage` object compares the tables found with the expected inventory from the `rest_source` spec, and a missing root or nested child table is an anomaly. It exits 0 when every table passes, 1 on anomalies, and 2 on invalid input, a missing database, or an active WAL.
+- `shadow-diff` emits `archway.shadow-diff/1` with a `coverage` object. Any omitted table or one-sided money column makes the verdict `incomplete` (exit 1) unless `--allow-partial` accepts it as `ready_to_cutover_partial` (exit 0). See [the Fivetran migration runbook](migrating-from-fivetran.md).
 
 `reconcile` also prints one JSON document, but it is not read-only.
 
@@ -143,6 +143,8 @@ archway-data reconcile --manifest store-manifest.json
 ```
 
 CLI `reconcile` opens the SQLite ledger writable to record each connector's parity status (`ok`, `skipped`, `unverified`, `mismatch`, or `error`), and if `alert_webhook_url_env` is set in the manifest it dispatches an alert webhook. It exits 0 for `ok` or `skipped`, 1 for `mismatch` or `failed`, 2 for `unverified` or `error`, and 3 for missing required `reconcile.reference_env` variables or a disabled destination. For the DuckDB Shopify provider-count check, an absent optional `SHOPIFY_ORDERS_COUNT` does not exit 3; it falls back to local consistency checks and can return `ok` (exit 0), so inspect `verification_level` to confirm independent coverage or financial verification. Use the MCP `data_reconcile` tool when you want a read-only parity check that writes nothing to the ledger and sends no webhook.
+
+Add `--strict` to require `financially_verified`. Below that grade, a strict run keeps `mismatch` (exit 1) and `error` (exit 2) and turns `ok` or `skipped` into `unverified` (exit 2). The receipt lists `financial_certification_gaps` for configured checks that miss the grade. The grade needs independent `period_currency_money_parity` and `identity_coverage_parity` checks and fresh `reconcile.reference_metadata`, with a `reference_sha256` or `reference_sha256_env` digest for a DuckDB reference file. A BigQuery reference has no file digest to bind.
 
 ## Standalone commerce data app
 

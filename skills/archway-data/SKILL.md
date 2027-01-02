@@ -45,7 +45,7 @@ archway-data shadow-diff --preset shopify-fivetran --archway-db work/duckdb/shop
   --reference-db fivetran_export.duckdb --format markdown
 ```
 
-`shadow-diff` compares keys and daily money totals per currency against a reference export. Add `--out-md cutover-cert.md` when you want to write the Markdown cutover certificate to a file. Its verdict is `ready_to_cutover`, `mismatch`, `incomplete` or `unverified_empty`. Follow the [7-day runbook](https://github.com/Archway-AI/archway-data/blob/v0.5.0/docs/migrating-from-fivetran.md).
+`shadow-diff` compares keys and daily money totals per currency against a reference export. Add `--out-md cutover-cert.md` when you want to write the Markdown cutover certificate to a file. Its `coverage` object lists requested, compared and omitted tables and one-sided money columns. Any omission makes the verdict `incomplete` unless you pass `--allow-partial`, which reports a matching comparison as `ready_to_cutover_partial`. The five verdicts are `ready_to_cutover`, `ready_to_cutover_partial`, `mismatch`, `incomplete` and `unverified_empty`. Follow the [7-day runbook](https://github.com/Archway-AI/archway-data/blob/v0.5.0/docs/migrating-from-fivetran.md).
 
 ## Author a connector without Python
 
@@ -75,6 +75,7 @@ archway-data doctor    --manifest store-manifest.json
 archway-data connect   --manifest store-manifest.json --connector stripe --live-probe --require-readonly
 archway-data connect   --manifest store-manifest.json --connector meta_ads --live-probe
 archway-data reconcile --manifest store-manifest.json
+archway-data reconcile --strict --manifest store-manifest.json
 archway-data status    --manifest store-manifest.json
 ```
 
@@ -84,6 +85,8 @@ archway-data status    --manifest store-manifest.json
   - Native SQL sources (`sql_source`) run their own database-side read-only check instead of the HTTP-method rule.
   - Some legacy provider adapters do not support a read-only audit. For those, `--require-readonly` proves nothing, so check their credentials by hand.
 - `reconcile` reports receipt `status` `ok`, `skipped`, `unverified` (empty checked tables, stale or malformed reference timestamp, or strict mode without financial verification), `mismatch` or `error`. Separately, its `verification_level` enum is `financially_verified`, `coverage_verified`, `internally_consistent` or `unverified`. CLI `reconcile` opens the ledger writable to record parity status and dispatches an alert webhook if `alert_webhook_url_env` is configured. It exits 0 for `ok` or `skipped`, 1 for `mismatch` or `failed`, 2 for `unverified` or `error`, and 3 for missing required `reconcile.reference_env` variables or a disabled destination. For the DuckDB Shopify provider-count check, an absent optional `SHOPIFY_ORDERS_COUNT` falls back to local checks and can return `ok` (exit 0), so always inspect `verification_level` to confirm independent coverage. The MCP `data_reconcile` tool runs the same checks read-only, writes nothing to the ledger, and sends no webhook.
+- `financially_verified` requires independent, nonempty `period_currency_money_parity` and `identity_coverage_parity` checks per connector and fresh `reconcile.reference_metadata`. For a DuckDB reference file, bind its digest with `reference_sha256` or `reference_sha256_env`. A scalar count and sum caps the grade at `coverage_verified`.
+- `reconcile --strict` exits 0 only at `financially_verified`. Below that grade it keeps `mismatch` (exit 1) and `error` (exit 2), turns `ok` or `skipped` into `unverified` (exit 2), and lists `financial_certification_gaps` for configured checks that miss the grade.
 
 ## Inspect data from the CLI
 
@@ -98,7 +101,7 @@ archway-data verify-contents --manifest store-manifest.json --json
 
 - `sql` accepts one guarded `SELECT`. Add `--analytics` to query the transform output.
 - `generations` lists the raw DuckDB generations the ledger recorded.
-- `verify-contents` writes `archway.content-verification/1` with row digests, key checks, SCD2 history checks and exact `DECIMAL(38,6)` money totals. It prints no row values. Exit 0 is ok, 1 is anomalies and 2 is invalid input, a missing database or an active WAL.
+- `verify-contents` writes `archway.content-verification/1` with row digests, key checks, SCD2 history checks and exact `DECIMAL(38,6)` money totals. It prints no row values. Its `coverage` object checks the expected table inventory from the `rest_source` spec. A missing expected root or nested child table is an anomaly. Exit 0 is ok, 1 is anomalies and 2 is invalid input, a missing database or an active WAL.
 
 ## Receive Shopify events and publish views
 
@@ -156,10 +159,10 @@ FROM shopify_fivetran."order" GROUP BY 1 ORDER BY 1 DESC LIMIT 30
 Other tools:
 
 - `data_commerce_metrics {"start_date"?, "end_date"?, "currency"?, "granularity"?}` returns exact `DECIMAL(18,4)` Shopify sales, refunds, ad spend and MER per event date and currency (`archway.commerce-metrics/1`). Currencies are never summed together. When a Google Ads source is blended, `attributed_ad_revenue` and `blended_roas` include upstream `DOUBLE` `conversions_value` cast per row, and the response lists `google_ads.conversions_value` in `approximate_source_fields`.
-- `data_shadow_diff {"archway_db", "reference_db", "preset"? | "tables"?, "archway_schema"?, "reference_schema"?}` returns `archway.shadow-diff/1`. Provide `preset` (`"shopify_fivetran"`) or explicit `tables`; without `preset`, both `archway_schema` and `reference_schema` are required. Both database paths must be regular files inside `work_root`, with no symlinks and no outstanding WAL.
+- `data_shadow_diff {"archway_db", "reference_db", "preset"? | "tables"?, "archway_schema"?, "reference_schema"?, "allow_partial"?}` returns `archway.shadow-diff/1`. `allow_partial` reports a matching comparison with omissions as `ready_to_cutover_partial`. Provide `preset` (`"shopify_fivetran"`) or explicit `tables`; without `preset`, both `archway_schema` and `reference_schema` are required. Both database paths must be regular files inside `work_root`, with no symlinks and no outstanding WAL.
 - `data_generate_from_openapi {"openapi_path", "output_dir"?}` previews a native REST pack from a local OpenAPI file relative to the manifest directory. It writes only with `output_dir`, which must be a relative path inside both the manifest directory and `--allow-scaffold-root`.
 - `data_scaffold_source {"name", "template"?}` takes `rest` (the default), a pack name or `dlt`.
-- `data_status`, `data_healthcheck`, `data_plan`, `data_validate_manifest`, `data_reconcile_summary`, `data_doctor`, `data_list_packs {"bundle"?}` and `data_reconcile {"connector"?}` cover status, health, planning and parity.
+- `data_status`, `data_healthcheck`, `data_plan`, `data_validate_manifest`, `data_reconcile_summary`, `data_doctor`, `data_list_packs {"bundle"?}` and `data_reconcile {"connector"?, "strict"?}` cover status, health, planning and parity. With `"strict": true`, `data_reconcile` returns `ok` only at `financially_verified`, keeps `mismatch` and `error`, and otherwise returns `unverified`. Configured checks below the grade list `financial_certification_gaps`; a connector with no configured checks returns `unverified` without them.
 
 Resources are `archway://schema/<target>`, `archway://erd-audit/<connector>` and `archway://freshness`. The [agents and ecosystem guide](https://github.com/Archway-AI/archway-data/blob/v0.5.0/docs/agent-and-ecosystem.md) lists every argument and the safety guarantees.
 
