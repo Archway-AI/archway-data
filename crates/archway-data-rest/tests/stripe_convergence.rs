@@ -1,7 +1,5 @@
-//! Stripe settles balance transactions long after creation. A sync revisits only those
-//! created inside the lookback, so a wider historical sweep converges an older settlement
-//! in place, and the unresolved-objects query names what is still pending settlement. An
-//! object in a terminal status, failed or not, is never pending.
+//! Stripe revisits unsettled financial objects from the last committed snapshot.
+//! The wire request and the receipt must agree on the inclusive sweep floor.
 
 use std::{
     collections::BTreeMap,
@@ -25,7 +23,7 @@ const DAY: i64 = 86_400;
 const NEWEST: i64 = 1_767_225_600;
 const DAY_120: i64 = NEWEST - 120 * DAY;
 const PAYOUT_CREATED: i64 = NEWEST - 10 * DAY;
-const DISPUTE_CREATED: i64 = NEWEST - 200 * DAY;
+const DISPUTE_CREATED: i64 = NEWEST - 100 * DAY;
 /// Older than every pending object, so a terminal object counted by mistake would also
 /// move `oldest_created_at`.
 const TERMINAL_CREATED: i64 = NEWEST - 900 * DAY;
@@ -107,7 +105,12 @@ async fn stripe(settled: bool, log: Log) -> String {
     base
 }
 
-async fn sync(blueprint: &ErdBlueprint, settled: bool, path: &Path) -> Option<String> {
+async fn sync(
+    blueprint: &ErdBlueprint,
+    settled: bool,
+    path: &Path,
+    preview: bool,
+) -> (Option<String>, Value) {
     let log = Log::default();
     let mut spec = generate_erd_pack_from_blueprint(blueprint).unwrap().spec;
     spec.streams.retain(|s| {
@@ -119,16 +122,20 @@ async fn sync(blueprint: &ErdBlueprint, settled: bool, path: &Path) -> Option<St
     spec.auth = AuthSpec::None;
     spec.base_url = stripe(settled, log.clone()).await;
     let options = ExecutionOptions {
+        preview,
         allow_loopback_http: true,
         max_retries: 0,
         ..Default::default()
     };
-    RestSourceExecutor::sync(&spec, &BTreeMap::new(), path, "raw", options)
+    let receipt = RestSourceExecutor::sync(&spec, &BTreeMap::new(), path, "raw", options)
         .await
         .unwrap();
     let requests = log.lock().unwrap().clone();
     assert_eq!(requests.len(), 1, "one balance transaction page per sync");
-    requests.into_iter().next().unwrap()
+    (
+        requests.into_iter().next().unwrap(),
+        serde_json::to_value(receipt).unwrap()["stripe_sweep_freshness"].clone(),
+    )
 }
 
 /// `(object_type, unresolved_count, oldest_created_at as epoch seconds)`.
@@ -137,7 +144,7 @@ fn unresolved(path: &Path) -> Vec<(String, i64, Option<i64>)> {
     let db = Connection::open(path).unwrap();
     let mut stmt = db
         .prepare(&format!(
-            "SELECT object_type, unresolved_count, CAST(epoch(oldest_created_at) AS BIGINT)
+            "SELECT object_type, unresolved_count, epoch_us(oldest_created_at) // 1000000
              FROM ({sql}) ORDER BY object_type"
         ))
         .unwrap();
@@ -170,7 +177,7 @@ fn stored(path: &Path, sql: &str) -> (i64, i64, String) {
 }
 
 #[tokio::test]
-async fn a_wider_sweep_converges_a_day_120_settlement_that_the_default_lookback_misses() {
+async fn default_sync_automatically_revisits_a_day_120_settlement() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().canonicalize().unwrap().join("stripe.duckdb");
     let default = erd_blueprint("stripe").unwrap();
@@ -178,7 +185,11 @@ async fn a_wider_sweep_converges_a_day_120_settlement_that_the_default_lookback_
     // The first sync reads every object: each type has one object still in flight. The
     // failed payout and the closed disputes are older and terminal, so they are neither
     // counted nor the oldest pending object.
-    assert_eq!(sync(&default, false, &path).await, None);
+    let (first, freshness) = sync(&default, false, &path, false).await;
+    assert_eq!(first, None);
+    assert_eq!(freshness["unresolved_count"], 0);
+    assert_eq!(freshness["auto_resweep_triggered"], false);
+    assert!(freshness["effective_sweep_floor_utc"].is_null());
     assert_eq!(
         unresolved(&path),
         report(
@@ -188,23 +199,26 @@ async fn a_wider_sweep_converges_a_day_120_settlement_that_the_default_lookback_
         )
     );
 
-    // Everything settles. Payouts and disputes are read in full, so they converge, but
-    // the 90-day lookback stops before the day-120 transaction, which stays pending.
-    let floor = sync(&default, true, &path).await;
-    assert_eq!(floor, Some((NEWEST - 90 * DAY).to_string()));
+    // A normal incremental request widens to include the oldest pending transaction.
+    let (floor, freshness) = sync(&default, true, &path, false).await;
+    assert_eq!(floor, Some(DAY_120.to_string()));
+    assert_eq!(
+        freshness,
+        json!({
+            "unresolved_count": 3,
+            "unresolved_disputes": 1,
+            "oldest_unresolved_dispute_created_at_utc": utc(DISPUTE_CREATED),
+            "unresolved_payouts": 1,
+            "oldest_unresolved_payout_created_at_utc": utc(PAYOUT_CREATED),
+            "oldest_unresolved_created_at_utc": utc(DAY_120),
+            "effective_sweep_floor_utc": utc(DAY_120),
+            "auto_resweep_triggered": true,
+            "last_successful_sweep_floor_utc": utc(DAY_120)
+        })
+    );
     let transactions = "SELECT count(*), count(DISTINCT id),
         (SELECT status FROM raw.balance_transactions WHERE id = 'txn_day120')
         FROM raw.balance_transactions";
-    assert_eq!(stored(&path, transactions), (2, 2, "pending".into()));
-    assert_eq!(
-        unresolved(&path),
-        report((1, Some(DAY_120)), (0, None), (0, None))
-    );
-
-    // A 180-day sweep over the same database revisits it: the update lands in place.
-    let sweep = ErdBlueprint::stripe_with_balance_lookback_days(180).unwrap();
-    let floor = sync(&sweep, true, &path).await;
-    assert_eq!(floor, Some((NEWEST - 180 * DAY).to_string()));
     assert_eq!(stored(&path, transactions), (2, 2, "available".into()));
     let fees = "SELECT count(*), count(DISTINCT _archway_pk), max(balance_transaction_id)
         FROM raw.balance_transaction_fees";
@@ -214,6 +228,108 @@ async fn a_wider_sweep_converges_a_day_120_settlement_that_the_default_lookback_
         (SELECT count(*) FROM raw.disputes WHERE status IN ('won', 'lost', 'warning_closed')),
         'stored'";
     assert_eq!(stored(&path, terminal), (1, 4, "stored".into()));
+
+    let (floor, freshness) = sync(&default, true, &path, false).await;
+    assert_eq!(floor, Some((NEWEST - 90 * DAY).to_string()));
+    assert_eq!(freshness["unresolved_count"], 0);
+    assert_eq!(freshness["auto_resweep_triggered"], false);
+    assert_eq!(
+        freshness["last_successful_sweep_floor_utc"],
+        utc(NEWEST - 90 * DAY)
+    );
+}
+
+fn utc(epoch: i64) -> String {
+    chrono::DateTime::from_timestamp(epoch, 0)
+        .unwrap()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_configured_wider_window_is_preserved_with_only_the_balance_stream() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap().join("raw.duckdb");
+    let mut pack = ErdBlueprint::stripe_with_balance_lookback_days(180).unwrap();
+    pack.streams
+        .retain(|stream| stream.spec.name == "balance_transactions");
+    sync(&pack, false, &path, false).await;
+    let (floor, freshness) = sync(&pack, true, &path, false).await;
+    assert_eq!(floor, Some((NEWEST - 180 * DAY).to_string()));
+    assert_eq!(freshness["unresolved_count"], 1);
+    assert_eq!(freshness["auto_resweep_triggered"], false);
+    assert_eq!(
+        freshness["effective_sweep_floor_utc"],
+        utc(NEWEST - 180 * DAY)
+    );
+}
+
+#[tokio::test]
+async fn ancient_dispute_and_payout_are_reported_without_widening_the_sweep() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap().join("stripe.duckdb");
+    let default = erd_blueprint("stripe").unwrap();
+    sync(&default, false, &path, false).await;
+    sync(&default, true, &path, false).await;
+    let ancient = NEWEST - 4000 * DAY;
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE raw.disputes SET status = 'needs_response', created_at = to_timestamp(?) WHERE id = 'dp_1'",
+            [ancient],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE raw.payouts SET status = 'in_transit', created_at = to_timestamp(?) WHERE id = 'po_1'",
+            [ancient + DAY],
+        )
+        .unwrap();
+    }
+    let (floor, freshness) = sync(&default, true, &path, true).await;
+    assert_eq!(floor, Some((NEWEST - 90 * DAY).to_string()));
+    assert_eq!(freshness["auto_resweep_triggered"], false);
+    assert_eq!(freshness["unresolved_count"], 2);
+    assert_eq!(freshness["unresolved_disputes"], 1);
+    assert_eq!(
+        freshness["oldest_unresolved_dispute_created_at_utc"],
+        utc(ancient)
+    );
+    assert_eq!(freshness["unresolved_payouts"], 1);
+    assert_eq!(
+        freshness["oldest_unresolved_payout_created_at_utc"],
+        utc(ancient + DAY)
+    );
+    assert_eq!(freshness["oldest_unresolved_created_at_utc"], utc(ancient));
+    assert_eq!(
+        freshness["effective_sweep_floor_utc"],
+        utc(NEWEST - 90 * DAY)
+    );
+    assert_eq!(freshness["last_successful_sweep_floor_utc"], utc(DAY_120));
+}
+
+#[tokio::test]
+async fn only_pending_balance_transactions_widen_the_sweep_up_to_the_cap() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap().join("stripe.duckdb");
+    let default = erd_blueprint("stripe").unwrap();
+    sync(&default, true, &path, false).await;
+    for (status, days) in [(None, 90), (Some("pending"), 3650)] {
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE raw.balance_transactions SET status = ?, created_at = to_timestamp(?) WHERE id = 'txn_day120'",
+                duckdb::params![status, NEWEST - 4000 * DAY],
+            )
+            .unwrap();
+        let (floor, freshness) = sync(&default, true, &path, false).await;
+        assert_eq!(floor, Some((NEWEST - days * DAY).to_string()));
+        assert_eq!(freshness["auto_resweep_triggered"], status.is_some());
+        assert_eq!(freshness["unresolved_count"], 1);
+        assert_eq!(
+            freshness["effective_sweep_floor_utc"],
+            utc(NEWEST - days * DAY)
+        );
+    }
 }
 
 #[test]
@@ -255,7 +371,7 @@ fn only_statuses_that_can_still_settle_are_pending() {
     let pending_in = |table: &str| -> (i64, Option<i64>) {
         db.query_row(
             &format!(
-                "SELECT unresolved_count, CAST(epoch(oldest_created_at) AS BIGINT)
+                "SELECT unresolved_count, epoch_us(oldest_created_at) // 1000000
                  FROM ({sql}) WHERE object_type = '{table}'"
             ),
             [],

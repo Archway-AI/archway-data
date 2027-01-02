@@ -181,9 +181,9 @@ CURATED_DIFFERENCES = {
         (
             "Balance transaction lookback",
             "BALANCE_TRANSACTION rows are updated whenever Fivetran sees a change.",
-            "Each default sync revisits balance transactions created in the last 90 days. Older pending "
-            "settlements are surfaced by stripe_unresolved_financial_objects_sql and converged in place via "
-            "stripe_with_balance_lookback_days (1 to 3,650 days).",
+            "Each default sync revisits the last 90 days of balance transactions. The window automatically "
+            "extends to the oldest pending balance transaction, up to 3,650 days before the newest loaded "
+            "transaction. Older pending settlements require a full refresh.",
             MATRIX_DOC,
         ),
         (

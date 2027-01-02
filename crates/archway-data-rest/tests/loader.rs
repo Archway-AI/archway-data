@@ -1104,6 +1104,10 @@ fn window_receipt_keeps_thirty_new_york_dates_across_dst_and_midnight() {
         assert_eq!(
             receipt,
             ReplaceWindowReceipt {
+                configured_timezone: "America/New_York".into(),
+                discovered_timezone: None,
+                mismatch_detected: false,
+                policy: Default::default(),
                 effective_timezone: "America/New_York".into(),
                 window_start: start.parse().unwrap(),
                 window_end: end.parse().unwrap(),
@@ -1210,6 +1214,10 @@ async fn an_empty_ads_report_clears_only_its_thirty_local_days() {
     assert_eq!(
         window,
         ReplaceWindowReceipt {
+            configured_timezone: "Asia/Tokyo".into(),
+            discovered_timezone: None,
+            mismatch_detected: false,
+            policy: Default::default(),
             effective_timezone: "Asia/Tokyo".into(),
             window_start: window.window_end - Days::new(30),
             window_end: window.window_end,
@@ -1222,7 +1230,8 @@ async fn an_empty_ads_report_clears_only_its_thirty_local_days() {
     let json = serde_json::to_value(stream).unwrap();
     assert_eq!(
         json["replace_window_applied"],
-        json!({"effective_timezone":"Asia/Tokyo",
+        json!({"effective_timezone":"Asia/Tokyo", "configured_timezone":"Asia/Tokyo",
+               "discovered_timezone":null, "mismatch_detected":false, "policy":"fail_closed",
                "window_start":window.window_start.to_string(),
                "window_end":window.window_end.to_string(),"include_today":false,
                "discovered_account_timezone":null,"timezone_mismatch":false})
@@ -1249,71 +1258,97 @@ async fn an_empty_ads_report_clears_only_its_thirty_local_days() {
 }
 
 #[tokio::test]
-async fn a_report_zone_that_differs_from_the_account_zone_is_flagged() {
-    const UTC_WARNING: &str = "replace_window uses UTC calendar days but accounts.time_zone is \
-        America/New_York; set the replace_window timezone to America/New_York so the replaced \
-        days match the account's report days";
-    for (configured, zones, discovered, mismatch, warning) in [
-        // The pack default is UTC: a New York account would shift every report day.
-        (
-            None,
-            &["America/New_York"][..],
-            Some("America/New_York"),
-            true,
-            Some(UTC_WARNING),
-        ),
-        (
-            Some("America/New_York"),
-            &["America/New_York"],
-            Some("America/New_York"),
-            false,
-            None,
-        ),
-        // Another name for the same zone is not a mismatch.
-        (None, &["Etc/UTC"], Some("Etc/UTC"), false, None),
-        (Some("UTC"), &["", " "], None, false, None),
-        // Several account zones name no single zone, and one of them must differ.
-        (
-            Some("America/New_York"),
-            &["America/New_York", "Europe/London"],
-            None,
-            true,
-            Some(
-                "replace_window uses America/New_York calendar days but accounts.time_zone \
-                 lists several time zones; sync each account with its own replace_window timezone",
-            ),
-        ),
-    ] {
+async fn ads_mismatch_refuses_to_replace_existing_days_then_uses_discovered_calendar() {
+    use archway_data_rest::TimezoneMismatchPolicy;
+    use chrono::{Days, Utc};
+    // The two calendars always differ by a day, regardless of test execution time.
+    let zone = "Pacific/Kiritimati";
+    let configured = "Pacific/Honolulu";
+    let today = Utc::now()
+        .with_timezone(&archway_data_core::parse_iana_timezone(zone).unwrap())
+        .date_naive();
+    let rows = [0,1,30,31].into_iter().map(|age|json!({
+        "customer":{"id":"123"},"metrics":{"clicks":"1","impressions":"1",
+        "costMicros":"1","conversions":0.0,"conversionsValue":0.0,"interactions":"1"},
+        "segments":{"date":(today-Days::new(age)).to_string(),"device":"DESKTOP","adNetworkType":"SEARCH"}
+    })).collect();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap().join("google.duckdb");
+    let seed = google_ads(
+        &["accounts", "account_stats"],
+        &[zone, "Europe/London"],
+        rows,
+    )
+    .await;
+    let receipt = sync_ads(&seed, Some(zone), &path).await;
+    let matched = receipt.streams[1].replace_window_applied.as_ref().unwrap();
+    assert_eq!(matched.effective_timezone, zone);
+    assert_eq!(matched.discovered_timezone.as_deref(), Some(zone));
+    assert!(!matched.mismatch_detected);
+    assert_eq!(
+        (matched.window_start, matched.window_end),
+        (today - Days::new(30), today)
+    );
+    let remaining = || {
+        let db = Connection::open(&path).unwrap();
+        db.query_row("SELECT string_agg(CAST(date AS VARCHAR), ',' ORDER BY date DESC) FROM ads.account_stats",[],|r|r.get::<_,String>(0)).unwrap()
+    };
+    let before = remaining();
+    let mut empty = google_ads(&["accounts", "account_stats"], &[zone], vec![]).await;
+    let env = BTreeMap::from([
+        ("GOOGLE_ADS_CUSTOMER_ID".into(), "123".into()),
+        ("GOOGLE_ADS_TIMEZONE".into(), configured.into()),
+    ]);
+    let error = RestSourceExecutor::sync(
+        &empty,
+        &env,
+        &path,
+        "ads",
+        ExecutionOptions {
+            allow_loopback_http: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("timezone differs"), "{error}");
+    assert_eq!(remaining(), before);
+    empty.streams[1]
+        .replace_window
+        .as_mut()
+        .unwrap()
+        .timezone_mismatch_policy = TimezoneMismatchPolicy::UseDiscovered;
+    let receipt = sync_ads(&empty, Some(configured), &path).await;
+    let window = receipt.streams[1].replace_window_applied.as_ref().unwrap();
+    assert_eq!(window.configured_timezone, configured);
+    assert_eq!(window.discovered_timezone.as_deref(), Some(zone));
+    assert_eq!(window.effective_timezone, zone);
+    assert!(window.mismatch_detected);
+    assert_eq!(
+        (window.window_start, window.window_end),
+        (today - Days::new(30), today)
+    );
+    assert_eq!(remaining(), format!("{today},{}", today - Days::new(31)));
+}
+
+#[tokio::test]
+async fn warn_only_keeps_configured_calendar_and_equivalent_zones_do_not_warn() {
+    for (zone, mismatch) in [("America/New_York", true), ("Etc/UTC", false)] {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().canonicalize().unwrap().join("google.duckdb");
-        let spec = google_ads(&["accounts", "account_stats"], zones, vec![]).await;
-        let receipt = sync_ads(&spec, configured, &path).await;
-        let [accounts, stats] = &receipt.streams[..] else {
-            panic!("expected two stream receipts");
-        };
-        assert_eq!(accounts.replace_window_applied, None);
-        assert!(
-            serde_json::to_value(accounts)
-                .unwrap()
-                .get("replace_window_applied")
-                .is_none()
-        );
+        let mut spec = google_ads(&["accounts", "account_stats"], &[zone], vec![]).await;
+        spec.streams[1]
+            .replace_window
+            .as_mut()
+            .unwrap()
+            .timezone_mismatch_policy = archway_data_rest::TimezoneMismatchPolicy::WarnOnly;
+        let receipt = sync_ads(&spec, None, &path).await;
+        let stats = &receipt.streams[1];
         let window = stats.replace_window_applied.as_ref().unwrap();
-        assert_eq!(
-            window.effective_timezone,
-            configured.unwrap_or("UTC"),
-            "{zones:?}"
-        );
-        assert_eq!(
-            window.discovered_account_timezone.as_deref(),
-            discovered,
-            "{zones:?}"
-        );
-        assert_eq!(window.timezone_mismatch, mismatch, "{zones:?}");
-        assert_eq!(
-            stats.warnings,
-            warning.map(String::from).into_iter().collect::<Vec<_>>()
-        );
+        assert_eq!(window.discovered_account_timezone.as_deref(), Some(zone));
+        assert_eq!(window.effective_timezone, "UTC");
+        assert_eq!(window.timezone_mismatch, mismatch);
+        assert_eq!(!stats.warnings.is_empty(), mismatch);
     }
 }
 
@@ -1365,7 +1400,7 @@ async fn ga4(
                        "metricValues": values(&body["metrics"], None, metric)})
             })
             .collect();
-        let mut report = json!({"dimensionHeaders": body["dimensions"],
+        let mut report = json!({"metadata":{"timeZone":GA4_ZONE},"dimensionHeaders": body["dimensions"],
             "metricHeaders": body["metrics"], "rowCount": days.len()});
         if !days.is_empty() {
             report["rows"] = json!(rows);
@@ -1376,6 +1411,31 @@ async fn ga4(
     spec.base_url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     spec
+}
+
+#[tokio::test]
+async fn ga4_property_metadata_rejects_a_mismatched_empty_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap().join("ga4.duckdb");
+    let env = BTreeMap::from([
+        ("GA4_PROPERTY_ID".into(), "properties/123".into()),
+        ("GA4_TIMEZONE".into(), "UTC".into()),
+    ]);
+    let mut spec = ga4(vec![], "0", Default::default()).await;
+    spec.streams.truncate(1);
+    let error = RestSourceExecutor::sync(
+        &spec,
+        &env,
+        &path,
+        "warehouse",
+        ExecutionOptions {
+            allow_loopback_http: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("timezone differs"), "{error}");
 }
 
 /// `(date, sessions)` of every row in a GA4 report table, newest first.
@@ -1433,6 +1493,10 @@ async fn ga4_replace_window_fixture(today: chrono::NaiveDate) -> bool {
     // `[local_today - 30d, local_today)` in the configured zone: the local today is
     // excluded, and the window is exactly 30 days.
     let window = ReplaceWindowReceipt {
+        configured_timezone: GA4_ZONE.into(),
+        discovered_timezone: Some(GA4_ZONE.into()),
+        mismatch_detected: false,
+        policy: Default::default(),
         effective_timezone: GA4_ZONE.into(),
         window_start: day(30),
         window_end: today,
@@ -1483,7 +1547,8 @@ async fn ga4_replace_window_fixture(today: chrono::NaiveDate) -> bool {
             let json = &serialized["streams"][i];
             assert_eq!(
                 json["replace_window_applied"],
-                json!({"effective_timezone": GA4_ZONE,
+                json!({"effective_timezone": GA4_ZONE, "configured_timezone": GA4_ZONE,
+                       "discovered_timezone": GA4_ZONE, "mismatch_detected":false, "policy":"fail_closed",
                        "window_start": window.window_start.to_string(),
                        "window_end": window.window_end.to_string(),
                        "include_today": false,

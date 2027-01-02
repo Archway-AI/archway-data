@@ -25,6 +25,7 @@ mod google_ga4;
 mod klaviyo_meta;
 mod reporting;
 mod shopify;
+pub(crate) use shopify::agreement_sales_query;
 mod shopify_dtc;
 mod shopify_plus;
 mod stripe_recharge;
@@ -655,7 +656,7 @@ mod matrix {
         "_fivetran_synced is the Archway extraction time (_archway_extracted_at), not Fivetran's sync time, and keeps that column's varchar UTC text.",
         "Columns marked (inferred), declared: false in JSON, have no declared type. The loader takes the type from the first values it loads (boolean, bigint, double or varchar, widening to varchar on conflict; projected *_at text stays varchar), so the listed type is what the pack's fixtures produce and live data can differ.",
         "Default packs keep one current row per key. Fivetran HISTORY-mode tables need the scd2_history profile (or write_disposition \"scd2\" on the stream); versions start at the first scd2 sync and are bounded by extraction time.",
-        "Google Ads LAST_30_DAYS and GA4 30daysAgo..yesterday replace [local_today - 30d, local_today), including days omitted from the response. Set GOOGLE_ADS_TIMEZONE or GA4_TIMEZONE to the account or property IANA timezone. Both default to UTC.",
+        "Google Ads LAST_30_DAYS and GA4 30daysAgo..yesterday replace [local_today - 30d, local_today), including days omitted from the response. Set GOOGLE_ADS_TIMEZONE or GA4_TIMEZONE to the account or property IANA timezone. Both default to UTC. A provider timezone mismatch stops replacement unless the stream opts into use_discovered or warn_only.",
     ];
 
     #[derive(Clone, Debug, Serialize)]
@@ -735,10 +736,33 @@ mod matrix {
         pub schema_replay: SchemaReplay,
         pub provider_contract: ProviderContract,
         pub complete_extraction: CompleteExtraction,
+        pub incremental_convergence: Verification,
+        pub interrupted_recovery: Verification,
         pub upstream_dbt: UpstreamDbt,
+        pub independent_financial_parity: Verification,
+        pub scd2_supported: bool,
+        // Retain the original /1 history label for existing consumers.
         pub scd2_history: Scd2History,
         /// The provider API version the pack's requests send, or `None` when it pins none.
         pub api_revision: Option<String>,
+        pub evidence: ContractEvidence,
+    }
+
+    /// Scope of provider-contract and extraction evidence. Dates have day precision.
+    /// A reproducible offline test without a pinned run leaves both run fields null.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct ContractEvidence {
+        pub verified_at_utc: Option<&'static str>,
+        pub verified_commit: Option<&'static str>,
+        pub exercised_streams: Vec<String>,
+        pub evidence_ref: &'static str,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Verification {
+        OfflineVerified,
+        Unverified,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -752,6 +776,7 @@ mod matrix {
     #[serde(rename_all = "snake_case")]
     pub enum ProviderContract {
         LiveVerified,
+        OfflineVerified,
         OfflineFixture,
     }
 
@@ -759,7 +784,6 @@ mod matrix {
     #[serde(rename_all = "snake_case")]
     pub enum CompleteExtraction {
         LiveUncappedVerified,
-        LivePreviewVerified,
         OfflineOnly,
     }
 
@@ -855,52 +879,125 @@ mod matrix {
             .ok_or(Invalid("pack does not pin its API revision"))
     }
 
-    /// Packs whose requests and responses were checked against the live provider API.
-    const LIVE_CONTRACT: &[&str] = &[
-        "google_ads",
-        "klaviyo",
-        "meta_ads",
-        "recharge",
-        "shopify",
-        "stripe",
-    ];
-    /// Packs with a complete live extraction run without record or page caps.
-    const LIVE_UNCAPPED: &[&str] = &["google_ads", "stripe"];
-    /// Packs whose live extraction has so far run only as a capped preview.
-    const LIVE_PREVIEW: &[&str] = &["klaviyo", "meta_ads", "recharge"];
+    /// Freeze historical scope. A new stream or API revision must never inherit
+    /// live evidence simply by appearing in the generated pack.
+    fn contract_evidence(
+        spec: &RestSourceSpec,
+        revision: Option<&str>,
+    ) -> (ProviderContract, CompleteExtraction, ContractEvidence) {
+        let historical: &[&str] = match (spec.name.as_str(), revision) {
+            ("google_ads", Some("v24")) => &[
+                "accounts",
+                "campaigns",
+                "ad_groups",
+                "ads",
+                "account_stats",
+                "campaign_stats",
+                "ad_group_stats",
+                "ad_stats",
+                "keyword_stats",
+            ],
+            _ => &[],
+        };
+        let exercised_streams = spec
+            .streams
+            .iter()
+            .map(|s| s.name.clone())
+            .collect::<Vec<_>>();
+        if !historical.is_empty()
+            && exercised_streams.len() == historical.len()
+            && historical
+                .iter()
+                .all(|name| exercised_streams.iter().any(|s| s == name))
+        {
+            return (
+                ProviderContract::LiveVerified,
+                CompleteExtraction::LiveUncappedVerified,
+                ContractEvidence {
+                    verified_at_utc: Some("2027-01-01"),
+                    verified_commit: Some("8f08733"),
+                    exercised_streams,
+                    evidence_ref: "v0.4.0 maintainer uncapped run (external), recorded in 0959834:docs/compatibility-matrix.json",
+                },
+            );
+        }
+        let offline: Option<(&[&str], &str)> = match (spec.name.as_str(), revision) {
+            ("stripe", Some("2024-10-28.acacia")) => Some((
+                &["balance_transactions", "payouts", "disputes"],
+                "crates/archway-data-rest/tests/stripe_convergence.rs (historical live baseline 8f08733 predates automatic resweeps)",
+            )),
+            ("shopify", Some("2026-10")) => Some((
+                &[
+                    "orders",
+                    "order_line_items",
+                    "order_sales_agreements",
+                    "refunds",
+                    "order_adjustments",
+                ],
+                "crates/archway-data-rest/tests/shopify_certification.rs",
+            )),
+            _ => None,
+        };
+        if let Some((streams, evidence_ref)) = offline {
+            return (
+                ProviderContract::OfflineVerified,
+                CompleteExtraction::OfflineOnly,
+                ContractEvidence {
+                    verified_at_utc: Some("2027-01-02"),
+                    verified_commit: None,
+                    exercised_streams: streams.iter().copied().map(str::to_owned).collect(),
+                    evidence_ref,
+                },
+            );
+        }
+        (
+            ProviderContract::OfflineFixture,
+            CompleteExtraction::OfflineOnly,
+            ContractEvidence {
+                verified_at_utc: None,
+                verified_commit: None,
+                exercised_streams,
+                evidence_ref: "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials",
+            },
+        )
+    }
 
-    /// Live claims are maintainer-run results and are listed by name above. Every other
-    /// value is derived from the pack itself.
     fn capabilities(
         spec: &RestSourceSpec,
         schema_replay: SchemaReplay,
     ) -> Result<PackCapabilities> {
         let provider = spec.name.as_str();
+        let api_revision = api_revision(spec)?;
+        let (provider_contract, complete_extraction, evidence) =
+            contract_evidence(spec, api_revision.as_deref());
+        let scd2_supported = !scd2_history_tables(provider).is_empty();
         Ok(PackCapabilities {
             schema_replay,
-            provider_contract: if LIVE_CONTRACT.contains(&provider) {
-                ProviderContract::LiveVerified
-            } else {
-                ProviderContract::OfflineFixture
+            provider_contract,
+            complete_extraction,
+            incremental_convergence: match provider {
+                "stripe" | "shopify" => Verification::OfflineVerified,
+                _ => Verification::Unverified,
             },
-            complete_extraction: if LIVE_UNCAPPED.contains(&provider) {
-                CompleteExtraction::LiveUncappedVerified
-            } else if LIVE_PREVIEW.contains(&provider) {
-                CompleteExtraction::LivePreviewVerified
+            interrupted_recovery: if provider == "shopify" {
+                Verification::OfflineVerified
             } else {
-                CompleteExtraction::OfflineOnly
+                Verification::Unverified
             },
+            independent_financial_parity: Verification::Unverified,
             upstream_dbt: if builtin_pack_certification(provider) == "upstream_dbt_ci" {
                 UpstreamDbt::Ci2CycleVerified
             } else {
                 UpstreamDbt::NotApplicable
             },
-            scd2_history: if scd2_history_tables(provider).is_empty() {
-                Scd2History::CurrentStateOnly
-            } else {
+            scd2_supported,
+            scd2_history: if scd2_supported {
                 Scd2History::OptInAvailable
+            } else {
+                Scd2History::CurrentStateOnly
             },
-            api_revision: api_revision(spec)?,
+            api_revision,
+            evidence,
         })
     }
 
@@ -1385,21 +1482,26 @@ mod matrix {
                 String::new(),
                 "## Capabilities".to_owned(),
                 String::new(),
-                "A `duckdb_verified_typed` pack replays its fixtures into typed DuckDB tables and compatibility views. An `offline_raw` pack replays them into raw tables. A `live_verified` provider contract means the maintainers checked the pack's requests and responses against the provider's API. Complete extraction is `live_uncapped_verified` after a maintainer run read every stream without record or page caps, and `live_preview_verified` when the live run was a capped preview. The live runs happen outside this repository, so its offline tests do not reproduce them. A `ci_2cycle_verified` pack builds its upstream Fivetran dbt package in hosted CI over two sync cycles. `opt_in_available` means the pack has an SCD2 history profile. The API revision is the provider API version that the pack's requests send.".to_owned(),
+                "Schema replay covers typed DuckDB tables and views or raw fixtures. The API revision comes from the current pack. Live contract and uncapped extraction results apply only to the dated commit and streams under each pack. The v0.4.0 maintainer runs took place outside this repository. Previews without stream provenance count only as offline fixtures.".to_owned(),
                 String::new(),
-                "| Pack | Schema replay | Provider contract | Complete extraction | Upstream dbt | SCD2 history | API revision |".to_owned(),
-                "| --- | --- | --- | --- | --- | --- | --- |".to_owned(),
+                "Offline convergence covers Stripe settlements (`crates/archway-data-rest/tests/stripe_convergence.rs`) and Shopify edits. Shopify recovery covers retry after child failure (`crates/archway-data-rest/tests/shopify_certification.rs`). Neither test establishes independent financial parity. Hosted CI builds each `ci_2cycle_verified` upstream dbt package over two sync cycles. SCD2 support requires opting into the history profile.".to_owned(),
+                String::new(),
+                "| Pack | Schema replay | Provider contract | Complete extraction | Incremental convergence | Interrupted recovery | Upstream dbt | Independent financial parity | SCD2 supported | API revision |".to_owned(),
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |".to_owned(),
             ]);
             for p in &self.packs {
                 let c = &p.capabilities;
                 out.push(format!(
-                    "| [{0}](#{0}) | {1} | {2} | {3} | {4} | {5} | {6} |",
+                    "| [{0}](#{0}) | {1} | {2} | {3} | {4} | {5} | {6} | {7} | {8} | {9} |",
                     p.provider,
                     tag(c.schema_replay),
                     tag(c.provider_contract),
                     tag(c.complete_extraction),
+                    tag(c.incremental_convergence),
+                    tag(c.interrupted_recovery),
                     tag(c.upstream_dbt),
-                    tag(c.scd2_history),
+                    tag(c.independent_financial_parity),
+                    c.scd2_supported,
                     c.api_revision
                         .as_deref()
                         .map_or("-".to_owned(), |v| format!("`{v}`")),
@@ -1407,6 +1509,17 @@ mod matrix {
             }
             for p in &self.packs {
                 out.extend([String::new(), format!("## {}", p.provider), String::new()]);
+                let evidence = &p.capabilities.evidence;
+                let run = match (evidence.verified_at_utc, evidence.verified_commit) {
+                    (Some(date), Some(commit)) => format!("{date} UTC at `{commit}`"),
+                    _ => "offline fixtures without a pinned run".to_owned(),
+                };
+                out.push(format!(
+                    "Contract evidence for {run} comes from `{}`. Exercised streams include {}.",
+                    evidence.evidence_ref,
+                    code(&evidence.exercised_streams)
+                ));
+                out.push(String::new());
                 if let Some(baseline) = &p.fivetran_erd_baseline {
                     out.push(format!("Baseline: <{baseline}>"));
                     out.push(String::new());

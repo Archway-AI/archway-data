@@ -5,7 +5,7 @@
     "_fivetran_synced is the Archway extraction time (_archway_extracted_at), not Fivetran's sync time, and keeps that column's varchar UTC text.",
     "Columns marked (inferred), declared: false in JSON, have no declared type. The loader takes the type from the first values it loads (boolean, bigint, double or varchar, widening to varchar on conflict; projected *_at text stays varchar), so the listed type is what the pack's fixtures produce and live data can differ.",
     "Default packs keep one current row per key. Fivetran HISTORY-mode tables need the scd2_history profile (or write_disposition \"scd2\" on the stream); versions start at the first scd2 sync and are bounded by extraction time.",
-    "Google Ads LAST_30_DAYS and GA4 30daysAgo..yesterday replace [local_today - 30d, local_today), including days omitted from the response. Set GOOGLE_ADS_TIMEZONE or GA4_TIMEZONE to the account or property IANA timezone. Both default to UTC."
+    "Google Ads LAST_30_DAYS and GA4 30daysAgo..yesterday replace [local_today - 30d, local_today), including days omitted from the response. Set GOOGLE_ADS_TIMEZONE or GA4_TIMEZONE to the account or property IANA timezone. Both default to UTC. A provider timezone mismatch stops replacement unless the stream opts into use_discovered or warn_only."
   ],
   "packs": [
     {
@@ -15,9 +15,23 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "1.0"
+        "api_revision": "1.0",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "projects",
+            "tasks",
+            "users"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/asana/connector-schema",
@@ -293,9 +307,23 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "v1"
+        "api_revision": "v1",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "subscribers",
+            "custom_attributes",
+            "events"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/attentive",
@@ -539,9 +567,24 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": null
+        "api_revision": null,
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "campaigns",
+            "canvases",
+            "segments",
+            "campaign_analytics"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/braze/connector-schema.md",
@@ -832,9 +875,24 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "v1beta"
+        "api_revision": "v1beta",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "property_daily_metrics",
+            "traffic_acquisition",
+            "page_performance",
+            "ecommerce_items"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/google-analytics-4/connector-schema.md",
@@ -1366,9 +1424,24 @@
         "schema_replay": "offline_raw",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "2022-11-28"
+        "api_revision": "2022-11-28",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "repositories",
+            "issues",
+            "pull_requests",
+            "commits"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/1",
       "fivetran_erd_baseline": null,
@@ -1450,9 +1523,23 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "v2"
+        "api_revision": "v2",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "workspaces",
+            "users",
+            "calls"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/gong/connector-schema.md",
@@ -1847,9 +1934,29 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "live_verified",
         "complete_extraction": "live_uncapped_verified",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": true,
         "scd2_history": "opt_in_available",
-        "api_revision": "v24"
+        "api_revision": "v24",
+        "evidence": {
+          "verified_at_utc": "2027-01-01",
+          "verified_commit": "8f08733",
+          "exercised_streams": [
+            "accounts",
+            "campaigns",
+            "ad_groups",
+            "ads",
+            "account_stats",
+            "campaign_stats",
+            "ad_group_stats",
+            "ad_stats",
+            "keyword_stats"
+          ],
+          "evidence_ref": "v0.4.0 maintainer uncapped run (external), recorded in 0959834:docs/compatibility-matrix.json"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/google-ads/connector-schema.md",
@@ -3063,9 +3170,21 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "v3"
+        "api_revision": "v3",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "search_analytics"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/google-search-console/connector-schema.md",
@@ -3218,9 +3337,23 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": null
+        "api_revision": null,
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "tickets",
+            "customers",
+            "messages"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/gorgias/connector-schema",
@@ -3545,9 +3678,24 @@
         "schema_replay": "offline_raw",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "v3"
+        "api_revision": "v3",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "contacts",
+            "companies",
+            "deals",
+            "line_items"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/1",
       "fivetran_erd_baseline": null,
@@ -3629,9 +3777,24 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "2.19"
+        "api_revision": "2.19",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "contacts",
+            "conversation_index",
+            "conversations",
+            "companies"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/intercom/connector-schema",
@@ -4101,9 +4264,24 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "3"
+        "api_revision": "3",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "projects",
+            "issues",
+            "issue_changelogs",
+            "users"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/jira/connector-schema",
@@ -4483,11 +4661,31 @@
       "certification": "upstream_dbt_ci",
       "capabilities": {
         "schema_replay": "duckdb_verified_typed",
-        "provider_contract": "live_verified",
-        "complete_extraction": "live_preview_verified",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "ci_2cycle_verified",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "2026-10-15"
+        "api_revision": "2026-10-15",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "metrics",
+            "profiles",
+            "campaigns",
+            "campaign_messages",
+            "campaign_audiences",
+            "flows",
+            "lists",
+            "segments",
+            "events"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/klaviyo/connector-schema.md",
@@ -5679,9 +5877,24 @@
         "schema_replay": "offline_raw",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": null
+        "api_revision": null,
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "issues",
+            "projects",
+            "teams",
+            "cycles"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/1",
       "fivetran_erd_baseline": null,
@@ -5763,9 +5976,21 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "v1"
+        "api_revision": "v1",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "returns"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://docs.loopreturns.com/api-reference/latest/return-data/detailed-returns-list",
@@ -6059,11 +6284,28 @@
       "certification": "offline_typed",
       "capabilities": {
         "schema_replay": "duckdb_verified_typed",
-        "provider_contract": "live_verified",
-        "complete_extraction": "live_preview_verified",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": true,
         "scd2_history": "opt_in_available",
-        "api_revision": "v27.0"
+        "api_revision": "v27.0",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "accounts",
+            "campaigns",
+            "ad_sets",
+            "creatives",
+            "ads",
+            "insights"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/facebook-ads/connector-schema.md",
@@ -6967,9 +7209,23 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "2026-03-11"
+        "api_revision": "2026-03-11",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "databases",
+            "pages",
+            "users"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/notion/connector-schema",
@@ -7334,9 +7590,22 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "2025-02-01"
+        "api_revision": "2025-02-01",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "reviews",
+            "questions"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/okendo",
@@ -7629,9 +7898,24 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": true,
         "scd2_history": "opt_in_available",
-        "api_revision": "v5"
+        "api_revision": "v5",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "campaigns",
+            "ad_groups",
+            "ads",
+            "campaign_analytics_daily"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/pinterest-ads",
@@ -8036,9 +8320,23 @@
         "schema_replay": "offline_raw",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": null
+        "api_revision": null,
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "events",
+            "persons",
+            "cohorts"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/1",
       "fivetran_erd_baseline": null,
@@ -8104,9 +8402,24 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "v2"
+        "api_revision": "v2",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "subscribers",
+            "campaigns",
+            "automations",
+            "events"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://developers.postscript.io/reference/get-subscribers",
@@ -8379,11 +8692,29 @@
       "certification": "offline_typed",
       "capabilities": {
         "schema_replay": "duckdb_verified_typed",
-        "provider_contract": "live_verified",
-        "complete_extraction": "live_preview_verified",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": true,
         "scd2_history": "opt_in_available",
-        "api_revision": "2021-11"
+        "api_revision": "2021-11",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "customers",
+            "addresses",
+            "subscriptions",
+            "charges",
+            "orders",
+            "discounts",
+            "one_times"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/recharge/connector-schema.md",
@@ -9815,9 +10146,24 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "v63.0"
+        "api_revision": "v63.0",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "accounts",
+            "contacts",
+            "opportunities",
+            "leads"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/salesforce/connector-schema",
@@ -10458,9 +10804,24 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "1.0"
+        "api_revision": "1.0",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "orders",
+            "shipments",
+            "inventory",
+            "products"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://developer.shipbob.com/v1.0/api/orders/get-orders",
@@ -10870,11 +11231,27 @@
       "certification": "upstream_dbt_ci",
       "capabilities": {
         "schema_replay": "duckdb_verified_typed",
-        "provider_contract": "live_verified",
+        "provider_contract": "offline_verified",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "offline_verified",
+        "interrupted_recovery": "offline_verified",
         "upstream_dbt": "ci_2cycle_verified",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "2026-10"
+        "api_revision": "2026-10",
+        "evidence": {
+          "verified_at_utc": "2027-01-02",
+          "verified_commit": null,
+          "exercised_streams": [
+            "orders",
+            "order_line_items",
+            "order_sales_agreements",
+            "refunds",
+            "order_adjustments"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/shopify_certification.rs"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md",
@@ -13689,9 +14066,21 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "2026-10"
+        "api_revision": "2026-10",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "orders"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md",
@@ -14971,9 +15360,24 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": true,
         "scd2_history": "opt_in_available",
-        "api_revision": "v1"
+        "api_revision": "v1",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "campaigns",
+            "ad_squads",
+            "ads",
+            "campaign_stats_daily"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/snapchat-ads",
@@ -15376,11 +15780,25 @@
       "certification": "upstream_dbt_ci",
       "capabilities": {
         "schema_replay": "duckdb_verified_typed",
-        "provider_contract": "live_verified",
-        "complete_extraction": "live_uncapped_verified",
+        "provider_contract": "offline_verified",
+        "complete_extraction": "offline_only",
+        "incremental_convergence": "offline_verified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "ci_2cycle_verified",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": true,
         "scd2_history": "opt_in_available",
-        "api_revision": "2024-10-28.acacia"
+        "api_revision": "2024-10-28.acacia",
+        "evidence": {
+          "verified_at_utc": "2027-01-02",
+          "verified_commit": null,
+          "exercised_streams": [
+            "balance_transactions",
+            "payouts",
+            "disputes"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/stripe_convergence.rs (historical live baseline 8f08733 predates automatic resweeps)"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/stripe/connector-schema.md",
@@ -15393,7 +15811,7 @@
         {
           "anti_pattern": "Filtering mutable Stripe objects by creation time",
           "fivetran_behavior": "Invoice and subscription records include status and line items that can change after creation.",
-          "archway_improvement": "Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions uses created[gte], with a 90-day lookback for late settlement.",
+          "archway_improvement": "Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions uses created[gte], with a 90-day lookback extended automatically for pending balance transactions.",
           "compat_view_provided": true
         },
         {
@@ -15926,7 +16344,7 @@
           ],
           "write_disposition": "merge",
           "history_mode": "current_state_only",
-          "delete_semantics": "Revisit transactions created in the last 90 days so pending funds converge to available. A status change more than 90 days after creation needs a full resync.",
+          "delete_semantics": "Revisit transactions created in the last 90 days so pending funds converge to available. Widen to the oldest pending balance transaction, up to 3650 days before the newest transaction.",
           "refresh": "Incremental on created with a 7776000-second lookback"
         },
         {
@@ -17675,9 +18093,24 @@
         "schema_replay": "offline_raw",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "v1.3"
+        "api_revision": "v1.3",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "campaigns",
+            "adgroups",
+            "ads",
+            "integrated_reports"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/1",
       "fivetran_erd_baseline": null,
@@ -17759,9 +18192,23 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "v1"
+        "api_revision": "v1",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "products",
+            "reviews",
+            "review_comments"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/yotpo",
@@ -18060,9 +18507,23 @@
         "schema_replay": "duckdb_verified_typed",
         "provider_contract": "offline_fixture",
         "complete_extraction": "offline_only",
+        "incremental_convergence": "unverified",
+        "interrupted_recovery": "unverified",
         "upstream_dbt": "not_applicable",
+        "independent_financial_parity": "unverified",
+        "scd2_supported": false,
         "scd2_history": "current_state_only",
-        "api_revision": "v2"
+        "api_revision": "v2",
+        "evidence": {
+          "verified_at_utc": null,
+          "verified_commit": null,
+          "exercised_streams": [
+            "tickets",
+            "users",
+            "organizations"
+          ],
+          "evidence_ref": "crates/archway-data-rest/tests/studio.rs#every_generated_template_replays_with_no_external_credentials"
+        }
       },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/zendesk/connector-schema",

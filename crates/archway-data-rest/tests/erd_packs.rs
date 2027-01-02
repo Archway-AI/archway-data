@@ -1530,19 +1530,17 @@ async fn stripe_lifecycle_states_converge_across_repeated_syncs() {
             .unwrap()
             .collect::<duckdb::Result<_>>()
             .unwrap();
-        // The 45- and 89-day settlements converge after the high-water mark advanced;
-        // a settlement more than 90 days after the newest creation is outside the window.
-        let first = states[0].0;
+        // Every pending transaction converges, including the one outside the default window.
         let expected = BTreeMap::from([
             ("txn_newest".to_owned(), "available".to_owned()),
             ("txn_45d".to_owned(), txn_status.to_owned()),
             ("txn_89d".to_owned(), txn_status.to_owned()),
-            ("txn_91d".to_owned(), first.to_owned()),
+            ("txn_91d".to_owned(), txn_status.to_owned()),
         ]);
         assert_eq!(settled, expected);
     }
-    // Every later sync asks for 90 days before the newest creation, never the oldest.
-    let lookback = (newest - 90 * day).to_string();
+    // Each incremental sync widens to the oldest still-pending transaction.
+    let lookback = (newest - 91 * day).to_string();
     assert_eq!(gte, [None, Some(lookback.clone()), Some(lookback)]);
 }
 

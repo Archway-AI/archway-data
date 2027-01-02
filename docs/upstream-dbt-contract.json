@@ -5,7 +5,7 @@
     "_fivetran_synced is the Archway extraction time (_archway_extracted_at), not Fivetran's sync time, and keeps that column's varchar UTC text.",
     "Columns marked (inferred), declared: false in JSON, have no declared type. The loader takes the type from the first values it loads (boolean, bigint, double or varchar, widening to varchar on conflict; projected *_at text stays varchar), so the listed type is what the pack's fixtures produce and live data can differ.",
     "Default packs keep one current row per key. Fivetran HISTORY-mode tables need the scd2_history profile (or write_disposition \"scd2\" on the stream); versions start at the first scd2 sync and are bounded by extraction time.",
-    "Google Ads LAST_30_DAYS and GA4 30daysAgo..yesterday replace [local_today - 30d, local_today), including days omitted from the response. Set GOOGLE_ADS_TIMEZONE or GA4_TIMEZONE to the account or property IANA timezone. Both default to UTC."
+    "Google Ads LAST_30_DAYS and GA4 30daysAgo..yesterday replace [local_today - 30d, local_today), including days omitted from the response. Set GOOGLE_ADS_TIMEZONE or GA4_TIMEZONE to the account or property IANA timezone. Both default to UTC. A provider timezone mismatch stops replacement unless the stream opts into use_discovered or warn_only."
   ],
   "packages": [
     {
@@ -3094,7 +3094,7 @@
       "fivetran_schema": "stripe_fivetran",
       "known_semantic_differences": [
         {
-          "archway": "Each default sync revisits balance transactions created in the last 90 days. Older pending settlements are surfaced by stripe_unresolved_financial_objects_sql and converged in place via stripe_with_balance_lookback_days (1 to 3,650 days).",
+          "archway": "Each default sync revisits the last 90 days of balance transactions. The window automatically extends to the oldest pending balance transaction, up to 3,650 days before the newest loaded transaction. Older pending settlements require a full refresh.",
           "evidence": "docs/compatibility-matrix.json",
           "fivetran": "BALANCE_TRANSACTION rows are updated whenever Fivetran sees a change.",
           "topic": "Balance transaction lookback"
@@ -3112,7 +3112,7 @@
           "topic": "Credit notes"
         },
         {
-          "archway": "Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions uses created[gte], with a 90-day lookback for late settlement.",
+          "archway": "Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions uses created[gte], with a 90-day lookback extended automatically for pending balance transactions.",
           "evidence": "docs/compatibility-matrix.json",
           "fivetran": "Invoice and subscription records include status and line items that can change after creation.",
           "topic": "Filtering mutable Stripe objects by creation time"
@@ -3235,7 +3235,7 @@
               "type": "VARCHAR"
             }
           ],
-          "deletion_note": "Revisit transactions created in the last 90 days so pending funds converge to available. A status change more than 90 days after creation needs a full resync.",
+          "deletion_note": "Revisit transactions created in the last 90 days so pending funds converge to available. Widen to the oldest pending balance transaction, up to 3650 days before the newest transaction.",
           "deletion_semantics": "retained_absent_rows",
           "derived_from": null,
           "history_semantics": "snapshot_merge",

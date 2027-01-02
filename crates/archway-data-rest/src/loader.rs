@@ -36,7 +36,7 @@ pub(crate) enum Batch {
     ParentDone(Value),
     /// Every worklist parent finished untruncated: clear the stream's worklist.
     Drained,
-    Commit(Option<String>),
+    Commit(Option<String>, Option<String>),
 }
 
 /// How complete one extraction is, carried from the loader and executor to whoever
@@ -108,7 +108,7 @@ fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn schema(conn: &Connection, dataset: &str) -> Result<String> {
+pub(crate) fn schema(conn: &Connection, dataset: &str) -> Result<String> {
     // A schema and the database file can have the same name.
     let catalog: String = conn.query_row("SELECT current_database()", [], |r| r.get(0))?;
     Ok(format!("{}.{}", quote(&catalog), quote(dataset)))
@@ -165,7 +165,7 @@ pub(crate) fn set_cursor(
     Ok(())
 }
 
-fn table_exists(conn: &Connection, dataset: &str, table: &str) -> Result<bool> {
+pub(crate) fn table_exists(conn: &Connection, dataset: &str, table: &str) -> Result<bool> {
     let n: i64 = conn.query_row(
         "SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() \
          AND schema_name = ? AND table_name = ?",
@@ -1266,6 +1266,8 @@ fn encode_key(parts: &[&Value]) -> Result<Option<String>> {
 /// Per-load state the stage loop hands back to [`load`] at each commit.
 #[derive(Default)]
 struct Progress {
+    property_zone: Option<String>,
+    report: Option<crate::ReplaceWindowReceipt>,
     /// Worklist parents completed since the last commit.
     done: Vec<Value>,
     drained: bool,
@@ -1330,7 +1332,8 @@ fn stage(
                 appender.flush()?;
                 return Ok(ControlFlow::Continue(()));
             }
-            Batch::Commit(cursor) => {
+            Batch::Commit(cursor, zone) => {
+                progress.property_zone = zone;
                 // Commit carries no truncation flag. At the page cap a complete
                 // report is indistinguishable from a truncated one.
                 if stream.replace_window.is_some()
@@ -1657,26 +1660,18 @@ fn initialize_history(
     Ok(())
 }
 
+/// Delete exactly the half-open local dates recorded in the validated receipt.
 fn replace_window(
     tx: &Connection,
     target: &str,
     stream: &RestStreamSpec,
     window: &crate::ReplaceWindowSpec,
+    receipt: &crate::ReplaceWindowReceipt,
 ) -> Result<()> {
-    replace_window_at(tx, target, stream, window, Utc::now())
-}
-
-/// Delete the rows of the report days `[start, end)` the window replaces as of `now`, so
-/// dates after the local today (or before the window) survive.
-fn replace_window_at(
-    tx: &Connection,
-    target: &str,
-    stream: &RestStreamSpec,
-    window: &crate::ReplaceWindowSpec,
-    now: DateTime<Utc>,
-) -> Result<()> {
-    let (start, end) = stream.window_dates(window, now)?;
-    let (start, end) = (start.to_string(), end.to_string());
+    let (start, end) = (
+        receipt.window_start.to_string(),
+        receipt.window_end.to_string(),
+    );
     let date = quote(&window.date_column);
     let mut sql = format!(
         "DELETE FROM {target} AS t WHERE t.{date} >= CAST(? AS DATE) AND t.{date} < CAST(? AS DATE)"
@@ -1800,7 +1795,7 @@ fn write_table(
     table_id: usize,
     table: &mut Table<'_>,
     stream: &RestStreamSpec,
-    refreshed: Option<&[Value]>,
+    progress: &Progress,
     v2: bool,
 ) -> Result<()> {
     let child = table_id != 0;
@@ -1829,10 +1824,11 @@ fn write_table(
                 refuse_legacy_parent_keys(tx, target, stream)?;
             }
             if let Some(window) = &stream.replace_window {
-                replace_window(tx, target, stream, window)?;
+                let report = progress.report.as_ref().ok_or(RestError::Database)?;
+                replace_window(tx, target, stream, window, report)?;
             }
-            if let (false, Some(keys)) = (child, refreshed.filter(|k| !k.is_empty())) {
-                replace_parents(tx, target, stream, keys)?;
+            if !child && stream.replace_by_parent && !progress.done.is_empty() {
+                replace_parents(tx, target, stream, &progress.done)?;
             }
             if child {
                 tx.execute_batch(&format!(
@@ -1889,41 +1885,7 @@ fn write_table(
     Ok(())
 }
 
-/// The distinct IANA time zones in `<dataset>.accounts.time_zone`, as Google Ads fills it
-/// from `customer.timeZone`. Empty when the table or column is absent. Blank values and
-/// values that are not IANA zone names are ignored. At most two zones are returned,
-/// enough to tell one account zone from several.
-pub(crate) fn account_time_zones(conn: &Connection, dataset: &str) -> Result<Vec<String>> {
-    let has_column: bool = conn.query_row(
-        "SELECT count(*) > 0 FROM information_schema.columns
-         WHERE table_catalog = current_database() AND table_schema = ?
-           AND table_name = 'accounts' AND column_name = 'time_zone'",
-        [dataset],
-        |r| r.get(0),
-    )?;
-    if !has_column {
-        return Ok(Vec::new());
-    }
-    let schema = schema(conn, dataset)?;
-    let mut stmt = conn.prepare(&format!(
-        "SELECT DISTINCT trim(CAST(time_zone AS VARCHAR)) AS zone
-         FROM {schema}.accounts WHERE time_zone IS NOT NULL ORDER BY zone"
-    ))?;
-    let mut zones = Vec::new();
-    for zone in stmt.query_map([], |r| r.get::<_, String>(0))? {
-        let zone = zone?;
-        if archway_data_core::parse_iana_timezone(&zone).is_ok() {
-            zones.push(zone);
-            if zones.len() == 2 {
-                break;
-            }
-        }
-    }
-    Ok(zones)
-}
-
-/// Returns the rows loaded, the bytes written and the instant the load's report window
-/// was fixed at.
+/// Returns the rows loaded, the bytes written and the validated report window.
 pub(crate) fn load(
     conn: &mut Connection,
     dataset: &str,
@@ -1931,7 +1893,7 @@ pub(crate) fn load(
     mut pages: Receiver<Batch>,
     v2: bool,
     legacy_key: Option<LegacyErasureKey>,
-) -> Result<(u64, u64, DateTime<Utc>)> {
+) -> Result<(u64, u64, Option<crate::ReplaceWindowReceipt>)> {
     let schema = schema(conn, dataset)?;
     let target = format!("{schema}.{}", quote(&stream.name));
     let started_at = Utc::now();
@@ -1956,6 +1918,12 @@ pub(crate) fn load(
             &mut progress,
             v2,
         )?;
+        // All pages are staged. Resolve provider metadata before touching the target.
+        let zone = match stream.ads_report_customer() {
+            Some(customer) => crate::executor::timezone::account_zone(&tx, dataset, customer)?,
+            None => progress.property_zone.take(),
+        };
+        progress.report = crate::ReplaceWindowReceipt::resolve(stream, started_at, zone)?;
         for (id, table) in tables.iter_mut().enumerate() {
             // Project every mapped column, including columns missing from the first batch.
             if table.projected {
@@ -1977,7 +1945,7 @@ pub(crate) fn load(
                 id,
                 table,
                 stream,
-                stream.replace_by_parent.then_some(progress.done.as_slice()),
+                &progress,
                 v2,
             )?;
         }
@@ -2038,9 +2006,9 @@ pub(crate) fn load(
         )?;
         // Relative report dates may have shifted between pages. Roll back the
         // transaction rather than clear a day that the report did not request.
-        if let Some(window) = &stream.replace_window
-            && stream.window_dates(window, started_at)?
-                != stream.window_dates(window, Utc::now())?
+        if let (Some(window), Some(report)) = (&stream.replace_window, &progress.report)
+            && (report.window_start, report.window_end)
+                != window.date_range_in(Utc::now(), Some(&report.effective_timezone))?
         {
             return Err(RestError::Response("report crossed local midnight"));
         }
@@ -2048,7 +2016,7 @@ pub(crate) fn load(
         rows_loaded += rows;
         bytes_written += bytes;
         if finished {
-            return Ok((rows_loaded, bytes_written, started_at));
+            return Ok((rows_loaded, bytes_written, progress.report));
         }
         tx = conn.transaction()?;
     }
@@ -2121,7 +2089,7 @@ mod tests {
             tx.blocking_send(Batch::ParentDone(key)).unwrap();
         }
         tx.blocking_send(Batch::Drained).unwrap();
-        tx.blocking_send(Batch::Commit(None)).unwrap();
+        tx.blocking_send(Batch::Commit(None, None)).unwrap();
         drop(tx);
         load(conn, "src", stream, rx, true, None).map(|(rows, bytes, _)| (rows, bytes))
     }
@@ -2411,12 +2379,14 @@ mod tests {
                 [today],
             )
             .unwrap();
-            replace_window_at(
+            replace_window(
                 &conn,
                 "src.report",
                 stream,
                 stream.replace_window.as_ref().unwrap(),
-                instant.parse().unwrap(),
+                &crate::ReplaceWindowReceipt::at(stream, instant.parse().unwrap())
+                    .unwrap()
+                    .unwrap(),
             )
             .unwrap();
             let left: Vec<i64> = conn
@@ -2445,6 +2415,7 @@ mod tests {
             lookback_days: 0,
             partition_columns: vec![],
             timezone: Some("America/New_York".into()),
+            timezone_mismatch_policy: Default::default(),
             exact_window_days: Some(3),
             include_today: true,
         };
@@ -2461,7 +2432,16 @@ mod tests {
             (start.to_string(), end.to_string()),
             ("2026-03-07".into(), "2026-03-10".into())
         );
-        replace_window_at(&conn, "src.report", &stream, &window, now).unwrap();
+        replace_window(
+            &conn,
+            "src.report",
+            &stream,
+            &window,
+            &crate::ReplaceWindowReceipt::at(&stream, now)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         let left: Vec<String> = conn
             .prepare("SELECT CAST(date AS VARCHAR) FROM src.report ORDER BY date")
             .unwrap()

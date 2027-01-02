@@ -312,8 +312,8 @@ pub fn scaffold_destination_plugin(
     })
 }
 
-// Compare each order on Shopify's subtotal basis. The check uses the refund
-// snapshot, while the demo reports the fully paginated child rows.
+// Compare each order on Shopify's subtotal basis. Reconciliation validates
+// normalized adjustments and falls back to complete legacy snapshots.
 fn order_sales(adjustments: &str) -> String {
     format!(
         "WITH lines AS (
@@ -397,19 +397,44 @@ pub fn shopify_reconcile() -> Value {
         format!(
             "SELECT f.id AS refund_id, json_extract_string(a.value, 'reason') AS reason,
                cast(json_extract_string(a.value, '$.amountSet.shopMoney.amount') AS DECIMAL(18,4)) AS amount
-        FROM (SELECT id, json_extract_string(to_json(r), '_archway_raw_json') AS raw
+        FROM (SELECT id, json_extract_string(to_json(r), '_archway_raw_json') AS raw,
+                     json_extract_string(to_json(r), 'order_adjustments_truncated') AS truncated
               FROM src_shopify.refunds r{refunds}) f
         CROSS JOIN json_each(CASE
-            WHEN json_extract_string(f.raw, '$.orderAdjustments.pageInfo.hasNextPage') = 'true'
+            WHEN f.truncated = 'true' OR json_extract_string(f.raw, '$.orderAdjustments.pageInfo.hasNextPage') = 'true'
                 THEN error('incomplete adjustment snapshot')
             ELSE json_extract(f.raw, '$.orderAdjustments.nodes') END) a"
         )
     };
-    // Prefer the fully paginated order_adjustments child rows. Only a refund with no child
-    // rows reads the embedded snapshot.
+    // A terminal-page count certifies traversal of a truncated refund. Compare it
+    // with persisted distinct keys, not just the existence of some normalized rows.
+    // JSON lookup also binds against old raw tables without the marker or ID column.
     let sales = order_sales(&format!(
-        "SELECT a.refund_id, a.reason, a.amount
-        FROM src_shopify.order_adjustments a JOIN src_shopify.refunds r ON r.id = a.refund_id
+        "WITH normalized AS (
+            SELECT refund_id, count(*) AS n, count(DISTINCT json_extract_string(to_json(a), 'id')) AS ids,
+                max(cast(json_extract_string(json_extract_string(to_json(a), '_archway_raw_json'),
+                    '$._archway_complete_adjustments') AS BIGINT)) AS expected
+            FROM src_shopify.order_adjustments a GROUP BY refund_id
+        ), snapshots AS (
+            SELECT id, json_extract_string(to_json(r), '_archway_raw_json') AS raw,
+                   json_extract_string(to_json(r), 'order_adjustments_truncated') AS truncated
+            FROM src_shopify.refunds r
+        )
+        SELECT a.refund_id, CASE
+            WHEN expected IS NOT NULL AND (n <> ids OR n <> expected)
+                THEN error('incomplete normalized adjustments')
+            WHEN (r.truncated = 'true' OR json_extract_string(r.raw, '$.orderAdjustments.pageInfo.hasNextPage') = 'true')
+                AND (n <= 100 OR expected IS NULL)
+                THEN error('incomplete normalized adjustments')
+            WHEN expected IS NULL
+                AND json_extract_string(r.raw, '$.orderAdjustments.pageInfo.hasNextPage') = 'false'
+                AND n <> json_array_length(r.raw, '$.orderAdjustments.nodes')
+                THEN error('incomplete normalized adjustments')
+            WHEN coalesce(json_array_length(r.raw, '$.orderAdjustments.nodes'), 0) > n
+                THEN error('incomplete normalized adjustments')
+            ELSE a.reason END AS reason, a.amount
+        FROM src_shopify.order_adjustments a JOIN snapshots r ON r.id = a.refund_id
+        JOIN normalized c ON c.refund_id = a.refund_id
         UNION ALL
         {}",
         snapshot(
