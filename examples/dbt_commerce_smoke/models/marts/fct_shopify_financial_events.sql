@@ -1,9 +1,10 @@
 {{ config(tags=['shopify_only']) }}
--- Prefer Shopify's immutable sales agreements when the raw database has them. Look them up
--- beside the orders source: older raw databases and the offline demo have no agreements.
-{%- set orders_source = source('src_shopify', 'orders') -%}
-{%- set agreements_relation = adapter.get_relation(database=orders_source.database, schema=orders_source.schema, identifier='order_sales_agreements') if execute else none -%}
-{%- set sales_relation = adapter.get_relation(database=orders_source.database, schema=orders_source.schema, identifier='order_sales') if execute else none -%}
+{#- Prefer Shopify's immutable sales agreements when the raw database has them. Look them up
+    beside the orders source: older raw databases and the offline demo have no agreements.
+    Only the opening delimiters strip whitespace, so `with` always starts its own line. #}
+{%- set orders_source = source('src_shopify', 'orders') %}
+{%- set agreements_relation = adapter.get_relation(database=orders_source.database, schema=orders_source.schema, identifier='order_sales_agreements') if execute else none %}
+{%- set sales_relation = adapter.get_relation(database=orders_source.database, schema=orders_source.schema, identifier='order_sales') if execute else none %}
 
 with
 {% if agreements_relation is not none and sales_relation is not none %}
@@ -11,7 +12,7 @@ agreement_sales as (
     select
         a.order_id, a.id as agreement_id, a.happened_at, upper(a.reason) as reason,
         coalesce(a.sales_has_next_page, false) as sales_has_next_page,
-        upper(s.line_type) as line_type, s.total_amount, s.total_tax_amount,
+        s.id as sale_id, upper(s.line_type) as line_type, s.total_amount, s.total_tax_amount,
         s.total_discount_before_taxes
     from {{ agreements_relation }} a
     left join {{ sales_relation }} s on s.agreement_id = a.id
@@ -21,7 +22,8 @@ agreement_sales as (
     select
         cast(null as bigint) as order_id, cast(null as varchar) as agreement_id,
         cast(null as timestamptz) as happened_at, cast(null as varchar) as reason,
-        cast(null as boolean) as sales_has_next_page, cast(null as varchar) as line_type,
+        cast(null as boolean) as sales_has_next_page, cast(null as varchar) as sale_id,
+        cast(null as varchar) as line_type,
         cast(null as decimal(18,4)) as total_amount, cast(null as decimal(18,4)) as total_tax_amount,
         cast(null as decimal(18,4)) as total_discount_before_taxes
     where false
@@ -53,9 +55,17 @@ agreements as (
     from agreement_sales
     group by order_id, agreement_id, happened_at, reason
     -- Nested sales cannot paginate. A truncated agreement would under-report, so fail closed.
+    -- An agreement replaces the legacy estimate for its order, so an agreement without its
+    -- sales, or a sale without its amounts, must fail rather than report $0.
     having case
         when bool_or(sales_has_next_page)
             then error('incomplete Shopify sales agreement: sales_has_next_page = true')
+        when count(sale_id) = 0
+            then error('incomplete sales agreement: missing order_sales children')
+        when count(sale_id) <> count(total_amount) or count(sale_id) <> count(total_tax_amount)
+            then error('incomplete sales agreement: NULL order_sales amount')
+        when count(sale_id) <> count(line_type)
+            then error('incomplete sales agreement: NULL order_sales line_type')
         when reason not in ('ORDER', 'ORDER_EDIT', 'REFUND', 'RETURN')
             then error('unsupported Shopify sales agreement reason')
         else reason in ('ORDER', 'ORDER_EDIT') end

@@ -886,49 +886,103 @@ fn financial_ledger() -> Connection {
     financial_ledger_with(|_| {})
 }
 
-/// Render a model the way dbt does for a UTC shop. `agreements` mirrors
+/// Render a model the way dbt's Jinja2 does for a UTC shop. `agreements` mirrors
 /// `adapter.get_relation` finding `order_sales_agreements` and `order_sales`.
+///
+/// This follows Jinja2's default whitespace rules, which dbt keeps (no `trim_blocks`,
+/// no `lstrip_blocks`, no `keep_trailing_newline`): text is copied verbatim, a `-` inside
+/// a tag delimiter strips **all** adjacent whitespace on that side, newlines included, and
+/// the template's final newline is dropped. Tags are never removed line by line, so a
+/// whitespace bug that splices SQL into a `--` comment survives into the rendered SQL.
 fn render_model(template: &str, agreements: bool) -> String {
+    let expression = |body: &str| -> String {
+        let args = |call: &str| -> Vec<String> {
+            let inner = body
+                .strip_prefix(call)
+                .and_then(|rest| rest.strip_suffix(')'))
+                .unwrap_or_else(|| panic!("unsupported expression {body}"));
+            inner
+                .split(',')
+                .map(|arg| arg.trim().trim_matches('\'').to_owned())
+                .collect()
+        };
+        match body {
+            _ if body.starts_with("config(") => String::new(),
+            "agreements_relation" => "src_shopify.order_sales_agreements".into(),
+            "sales_relation" => "src_shopify.order_sales".into(),
+            _ if body.starts_with("source(") => args("source(").join("."),
+            _ if body.starts_with("ref(") => args("ref(").remove(0),
+            _ => panic!("unsupported expression {body}"),
+        }
+    };
+    let condition = |body: &str| match body {
+        "agreements_relation is not none and sales_relation is not none" => agreements,
+        "var('store_timezone', 'UTC') == 'UTC'" => true,
+        "var('store_timezone', 'UTC') != 'UTC'" => false,
+        _ => panic!("unsupported condition {body}"),
+    };
+    let mut rest = template.strip_suffix('\n').unwrap_or(template);
+    let mut out = String::new();
     let mut branches: Vec<bool> = Vec::new();
-    let mut lines = Vec::new();
-    for line in template.lines() {
-        let tag = line.trim();
-        if tag.starts_with("{#") || tag.starts_with("{%- set") || tag.contains("{{ config(") {
-            continue;
+    let mut strip_next = false;
+    loop {
+        let open = ["{{", "{%", "{#"]
+            .iter()
+            .filter_map(|delimiter| rest.find(delimiter))
+            .min();
+        let (mut text, tail) = rest.split_at(open.unwrap_or(rest.len()));
+        if strip_next {
+            text = text.trim_start();
         }
-        if tag.starts_with("{%") {
-            if tag.contains(" if ") {
-                branches.push(if tag.contains("agreements_relation is not none") {
-                    agreements
-                } else {
-                    tag.contains("== 'UTC'")
-                });
-            } else if tag.contains("else") {
-                let last = branches.last_mut().expect("else without if");
-                *last = !*last;
-            } else if tag.contains("endif") {
-                branches.pop().expect("endif without if");
-            } else {
-                panic!("unsupported template tag {tag}");
+        let active = branches.iter().all(|keep| *keep);
+        if open.is_none() {
+            if active {
+                out.push_str(text);
             }
-            continue;
+            break;
         }
-        if branches.iter().all(|keep| *keep) {
-            lines.push(line);
+        let close = match &tail[..2] {
+            "{{" => "}}",
+            "{%" => "%}",
+            _ => "#}",
+        };
+        let end = tail.find(close).expect("unclosed template tag");
+        let inner = &tail[2..end];
+        if inner.starts_with('-') {
+            text = text.trim_end();
         }
+        strip_next = inner.ends_with('-');
+        if active {
+            out.push_str(text);
+        }
+        let body = inner.trim_start_matches('-').trim_end_matches('-').trim();
+        match close {
+            "#}" => {}
+            "}}" if active => out.push_str(&expression(body)),
+            "}}" => {}
+            _ => match body.split_whitespace().next() {
+                Some("set") => {}
+                Some("if") => branches.push(active && condition(&body[3..])),
+                Some("else") => {
+                    let parent = branches[..branches.len() - 1].iter().all(|keep| *keep);
+                    let last = branches.last_mut().expect("else without if");
+                    *last = parent && !*last;
+                }
+                Some("endif") => {
+                    branches.pop().expect("endif without if");
+                }
+                _ => panic!("unsupported template tag {body}"),
+            },
+        }
+        rest = &tail[end + 2..];
     }
     assert!(branches.is_empty(), "unclosed template branch");
-    lines
-        .join("\n")
-        .replace(
-            "{{ agreements_relation }}",
-            "src_shopify.order_sales_agreements",
-        )
-        .replace("{{ sales_relation }}", "src_shopify.order_sales")
-        .replace("{{ source('src_shopify', '", "src_shopify.")
-        .replace("{{ ref('", "")
-        .replace("') }}", "")
+    out
 }
+
+const FINANCIAL_EVENTS: &str = include_str!(
+    "../../../examples/dbt_commerce_smoke/models/marts/fct_shopify_financial_events.sql"
+);
 
 /// The reference ledger after `seed` runs. The models see the agreements tables only
 /// when `seed` creates them, like dbt's relation lookup.
@@ -956,6 +1010,12 @@ fn financial_ledger_with(seed: impl FnOnce(&Connection)) -> Connection {
                 ".sql"
             ));
             let sql = render_model(template, agreements);
+            if $name == "fct_shopify_financial_events" {
+                assert!(
+                    sql.contains("\nwith\n"),
+                    "`with` lost to whitespace control:\n{sql}"
+                );
+            }
             db.execute_batch(&format!("CREATE VIEW {} AS {sql}", $name))
                 .unwrap();
         }};
@@ -1567,4 +1627,109 @@ async fn synced_sales_agreements_survive_repeated_syncs_and_truncated_sales_fail
             );
         }
     }
+}
+
+/// Jinja2 whitespace control must never splice `with` into the preceding SQL comment.
+/// Both relation branches render a standalone `with` and parse and run in DuckDB,
+/// whether `order_sales_agreements` is populated, empty, or missing.
+#[test]
+fn financial_events_render_valid_sql_with_jinja_whitespace_rules() {
+    // The renderer itself keeps Jinja2's rules: `{%-`/`-%}` eat newlines, `{% %}` keeps them.
+    assert_eq!(
+        render_model("-- note\n{%- set x = 1 -%}\n\nwith\n", true),
+        "-- notewith"
+    );
+    assert_eq!(
+        render_model("{# note #}\n{%- set x = 1 %}\n\nwith\n", true),
+        "\n\nwith"
+    );
+    for agreements in [true, false] {
+        let sql = render_model(FINANCIAL_EVENTS, agreements);
+        assert!(sql.contains("\nwith\n"), "agreements={agreements}:\n{sql}");
+        // A spliced line would be a comment that is not in the template source.
+        for line in sql.lines().filter(|l| l.trim_start().starts_with("--")) {
+            assert!(
+                FINANCIAL_EVENTS.lines().any(|source| source == line),
+                "agreements={agreements}: SQL spliced into a comment: {line}"
+            );
+        }
+        assert!(!sql.contains("{%") && !sql.contains("{#") && !sql.contains("{{"));
+    }
+    let count = |db: &Connection| {
+        strings(
+            db,
+            "SELECT cast(count(*) AS VARCHAR) FROM fct_shopify_financial_events",
+        )
+    };
+    let missing = financial_ledger();
+    let empty = financial_ledger_with(|db| db.execute_batch(AGREEMENT_TABLES).unwrap());
+    let populated = financial_ledger_with(|db| {
+        seed_counterexample_order(db);
+        db.execute_batch(AGREEMENT_TABLES).unwrap();
+        insert_counterexample_agreements(db);
+    });
+    // Empty agreement tables change nothing; the populated ledger adds order 9's two events.
+    assert_eq!(count(&empty), count(&missing));
+    let base: i64 = count(&missing)[0].parse().unwrap();
+    assert_eq!(count(&populated), [(base + 2).to_string()]);
+}
+
+fn financial_events_error(db: &Connection) -> String {
+    db.prepare("SELECT cast(sum(net_sales) AS VARCHAR) FROM fct_shopify_financial_events")
+        .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, Option<String>>(0)))
+        .map(|total| format!("query succeeded with net sales {total:?}"))
+        .unwrap_or_else(|error| error.to_string())
+}
+
+/// A provider agreement that lost its `order_sales` children must never read as a $0 sale
+/// while it suppresses the legacy estimate. It fails closed like a truncated agreement.
+#[test]
+fn agreement_without_order_sales_children_fails_closed() {
+    let db = financial_ledger_with(|db| {
+        seed_counterexample_order(db);
+        db.execute_batch(AGREEMENT_TABLES).unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO src_shopify.order_sales_agreements VALUES
+                (9, 'gid://shopify/OrderAgreement/91', '{AGREEMENT_PLACED}', 'ORDER', false);"
+        ))
+        .unwrap();
+    });
+    let error = financial_events_error(&db);
+    assert!(
+        error.contains("incomplete sales agreement: missing order_sales children"),
+        "{error}"
+    );
+
+    // A child sale without its required amount fails closed too.
+    let db = financial_ledger_with(|db| {
+        seed_counterexample_order(db);
+        db.execute_batch(AGREEMENT_TABLES).unwrap();
+        insert_counterexample_agreements(db);
+        db.execute_batch(
+            "UPDATE src_shopify.order_sales SET total_tax_amount = NULL
+             WHERE id = 'gid://shopify/Sale/2'",
+        )
+        .unwrap();
+    });
+    let error = financial_events_error(&db);
+    assert!(
+        error.contains("incomplete sales agreement: NULL order_sales amount"),
+        "{error}"
+    );
+
+    // An order with zero agreements keeps its legacy estimate beside agreement-backed orders.
+    let db = financial_ledger_with(|db| {
+        seed_counterexample_order(db);
+        db.execute_batch(AGREEMENT_TABLES).unwrap();
+        insert_counterexample_agreements(db);
+    });
+    assert!(financial_events_error(&db).starts_with("query succeeded"));
+    assert_eq!(
+        strings(
+            &db,
+            "SELECT DISTINCT event_basis FROM fct_shopify_financial_events
+             WHERE order_id <> 9 AND event_type = 'sale'"
+        ),
+        ["estimated_legacy"]
+    );
 }

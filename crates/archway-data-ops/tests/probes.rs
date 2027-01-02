@@ -935,3 +935,84 @@ async fn abandoned_checkouts_access_denied_fails_the_capability_check() {
     assert_eq!(requests.len(), 2);
     assert_read_only_capability_queries(&requests);
 }
+
+fn graphql_error(code: &'static str) -> Reply {
+    Reply::json(
+        200,
+        json!({"data":null,"errors":[{"message":"customer jane@example.com secret detail",
+            "extensions":{"code":code}}]}),
+    )
+}
+
+/// A GraphQL reply, the expected probe verdict, and the expected capability check error.
+type CapabilityCase = (fn(&str) -> Reply, &'static str, &'static str);
+
+/// Only an actual GraphQL `ACCESS_DENIED` is a capability denial. Throttling, server and
+/// uncoded GraphQL errors are probe failures, and no raw GraphQL message is echoed.
+#[tokio::test]
+async fn only_graphql_access_denied_is_a_capability_denial() {
+    let cases: [CapabilityCase; 5] = [
+        (
+            |_| graphql_error("ACCESS_DENIED"),
+            "shopify_capability_denied",
+            "access_denied",
+        ),
+        (
+            |_| graphql_error("THROTTLED"),
+            "shopify_capability_probe_failed",
+            "graphql_throttled",
+        ),
+        (
+            |_| graphql_error("INTERNAL_SERVER_ERROR"),
+            "shopify_capability_probe_failed",
+            "graphql_error",
+        ),
+        (
+            |_| {
+                Reply::json(
+                    200,
+                    json!({"errors":[{"message":"Field 'nodes' doesn't exist on type"}]}),
+                )
+            },
+            "shopify_capability_probe_failed",
+            "graphql_error",
+        ),
+        (
+            // A denial mixed with any other error is not proof the grant is missing.
+            |_| {
+                Reply::json(
+                    200,
+                    json!({"errors":[{"extensions":{"code":"ACCESS_DENIED"}},
+                        {"extensions":{"code":"INTERNAL_SERVER_ERROR"}}]}),
+                )
+            },
+            "shopify_capability_probe_failed",
+            "graphql_error",
+        ),
+    ];
+    for (graphql, verdict, check_error) in cases {
+        let (report, requests) = native_capability_check(
+            &["read_orders"],
+            &["orders", "abandoned_checkouts"],
+            graphql,
+        )
+        .await;
+        let probe = &report.connector("shop").unwrap()["probe"];
+        assert_eq!(report.status, "probe_failed", "{probe}");
+        assert_eq!(probe["ok"], false);
+        assert_eq!(probe["error"], verdict, "{probe}");
+        assert_eq!(probe["missing_scopes"], json!([]));
+        assert_eq!(
+            probe["capability_checks"],
+            json!([{"stream":"abandoned_checkouts","query_root":"abandonedCheckouts",
+                "admin_permission":"manage_abandoned_checkouts","ok":false,"error":check_error}]),
+            "{verdict}"
+        );
+        let text = probe.to_string();
+        for leaked in ["jane@example.com", "secret detail", "doesn't exist"] {
+            assert!(!text.contains(leaked), "{text}");
+        }
+        assert_eq!(requests.len(), 2);
+        assert_read_only_capability_queries(&requests);
+    }
+}

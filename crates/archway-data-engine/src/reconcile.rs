@@ -76,20 +76,19 @@ pub struct ReconcileReceipt {
 }
 
 /// What a passing reconciliation proves, weakest to strongest. A receipt whose status is
-/// not `ok` is always [`VerificationLevel::Unverified`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// not `ok` is always [`VerificationLevel::Unverified`]. A multi-connector receipt carries
+/// the weakest level any participating connector reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationLevel {
-    /// Only local row counts passed: the rows were extracted.
-    Extracted,
-    /// Local consistency checks passed, with no independent count.
-    InternallyConsistent,
-    /// An independent or provider count confirmed coverage. No independent money check.
-    CoverageVerified,
-    /// An independent count and an independent money check both passed.
-    FinanciallyVerified,
     /// A check failed, was stale or skipped, or nothing ran.
     Unverified,
+    /// Every check passed, with no independent count.
+    InternallyConsistent,
+    /// An independent or provider count confirmed coverage. No independent money parity.
+    CoverageVerified,
+    /// An independent count and an independent `money_parity` check both passed.
+    FinanciallyVerified,
 }
 
 /// Freshness of the independent reference. Rejected input is never echoed.
@@ -111,9 +110,15 @@ impl ReferenceFreshness {
 
 /// Read the optional collection time of [`SHOPIFY_ORDERS_COUNT`] from `env`.
 fn orders_count_freshness(env: &ReferenceEnv) -> Option<ReferenceFreshness> {
-    let value = |key| env.get(key).map(|v| v.trim()).filter(|v| !v.is_empty());
-    let raw = value(SHOPIFY_ORDERS_COUNT_COLLECTED_AT)?;
-    let max_age = match value(SHOPIFY_ORDERS_COUNT_MAX_AGE_SECONDS) {
+    let raw = env.get(SHOPIFY_ORDERS_COUNT_COLLECTED_AT).map(|v| v.trim());
+    let max_age_text = env
+        .get(SHOPIFY_ORDERS_COUNT_MAX_AGE_SECONDS)
+        .map(|v| v.trim());
+    // A present but blank value is malformed, never omitted: the parsers below reject "".
+    if raw.is_none() && max_age_text != Some("") {
+        return None;
+    }
+    let max_age = match max_age_text {
         None => Some(DEFAULT_REFERENCE_MAX_AGE_SECONDS),
         Some(text) => text
             .parse::<u64>()
@@ -122,8 +127,8 @@ fn orders_count_freshness(env: &ReferenceEnv) -> Option<ReferenceFreshness> {
     };
     let now = Utc::now();
     // RFC 3339 with a zero UTC offset, not in the future.
-    let collected = chrono::DateTime::parse_from_rfc3339(raw)
-        .ok()
+    let collected = raw
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
         .filter(|at| at.offset().local_minus_utc() == 0)
         .map(|at| at.with_timezone(&Utc))
         .filter(|at| (*at - now).num_seconds() <= REFERENCE_CLOCK_SKEW_SECONDS);
@@ -935,27 +940,31 @@ fn reconcile(
 }
 
 /// Grade what the checks prove. Only an all-`ok` run earns more than `unverified`.
+/// Each connector is graded on its own checks, and the receipt takes the weakest grade:
+/// one connector's count never vouches for another connector's money.
 fn verification_level(results: &[(Check<'_>, Outcome)]) -> VerificationLevel {
     if results.is_empty() || results.iter().any(|(_, (s, _))| *s != Severity::Ok) {
         return VerificationLevel::Unverified;
     }
-    let count = |c: &Check<'_>| c.spec.kind == ReconcileCheckKind::RowCountParity;
     // Independent means a provider count, BigQuery, a runner or another DuckDB file.
-    let coverage = results
-        .iter()
-        .any(|(c, (_, independent))| count(c) && *independent);
-    let money = results.iter().any(|(c, (_, independent))| {
-        !count(c) && c.category == ReconcileCategory::IndependentParity && *independent
-    });
-    if coverage && money {
-        VerificationLevel::FinanciallyVerified
-    } else if coverage {
-        VerificationLevel::CoverageVerified
-    } else if results.iter().all(|(c, _)| count(c)) {
-        VerificationLevel::Extracted
-    } else {
-        VerificationLevel::InternallyConsistent
+    let mut connectors: HashMap<&str, (bool, bool)> = HashMap::new();
+    for (c, (_, independent)) in results {
+        let (coverage, money) = connectors.entry(c.spec.connector.as_str()).or_default();
+        if *independent {
+            *coverage |= c.spec.kind == ReconcileCheckKind::RowCountParity;
+            *money |= c.spec.kind == ReconcileCheckKind::MoneyParity
+                && c.category == ReconcileCategory::IndependentParity;
+        }
     }
+    connectors
+        .into_values()
+        .map(|evidence| match evidence {
+            (true, true) => VerificationLevel::FinanciallyVerified,
+            (true, false) => VerificationLevel::CoverageVerified,
+            (false, _) => VerificationLevel::InternallyConsistent,
+        })
+        .min()
+        .unwrap_or(VerificationLevel::Unverified)
 }
 
 #[cfg(test)]

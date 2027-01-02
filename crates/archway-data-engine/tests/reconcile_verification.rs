@@ -96,18 +96,28 @@ fn local_only_checks_cap_at_internally_consistent() {
     assert_eq!(value["verification_level"], "internally_consistent");
     assert!(value.get("reference_freshness").is_none());
 
-    // Local extraction checks alone only prove the rows were extracted.
+    // Local row counts alone are local consistency too: there is no fifth level.
     m.reconcile.checks = vec![count_check()];
     let receipt = run_reconcile(&m, &ReferenceEnv::new(), None, None).unwrap();
     assert_eq!(receipt.status, "ok");
-    assert_eq!(receipt.verification_level, VerificationLevel::Extracted);
+    assert_eq!(
+        receipt.verification_level,
+        VerificationLevel::InternallyConsistent
+    );
+    assert_eq!(
+        json(&receipt)["verification_level"],
+        "internally_consistent"
+    );
 
     // The strict entry point refuses to call local consistency "ok".
     let ledger = SyncLedger::open(&m.state_root).unwrap();
     let strict = run_reconcile_strict(&m, &ReferenceEnv::new(), Some(&ledger), None).unwrap();
     assert_eq!(strict.status, "unverified");
     assert_eq!(strict.reason, Some("financial_verification_required"));
-    assert_eq!(strict.verification_level, VerificationLevel::Extracted);
+    assert_eq!(
+        strict.verification_level,
+        VerificationLevel::InternallyConsistent
+    );
     assert_eq!(
         ledger
             .get_connector_state("shop")
@@ -334,4 +344,150 @@ fn disabled_or_failed_reconciliation_is_unverified() {
     let receipt = run_reconcile(&m, &ReferenceEnv::new(), None, None).unwrap();
     assert_eq!(receipt.status, "mismatch");
     assert_eq!(receipt.verification_level, VerificationLevel::Unverified);
+}
+
+#[test]
+fn verification_level_serializes_exactly_four_levels() {
+    let levels = [
+        VerificationLevel::Unverified,
+        VerificationLevel::InternallyConsistent,
+        VerificationLevel::CoverageVerified,
+        VerificationLevel::FinanciallyVerified,
+    ];
+    // An exhaustive match: adding a fifth variant stops this test compiling.
+    for level in levels {
+        match level {
+            VerificationLevel::Unverified
+            | VerificationLevel::InternallyConsistent
+            | VerificationLevel::CoverageVerified
+            | VerificationLevel::FinanciallyVerified => {}
+        }
+    }
+    assert_eq!(
+        serde_json::to_value(levels).unwrap(),
+        json!([
+            "unverified",
+            "internally_consistent",
+            "coverage_verified",
+            "financially_verified"
+        ])
+    );
+}
+
+fn order_ids_check() -> ReconcileCheckSpec {
+    ReconcileCheckSpec {
+        name: "orders_ids".into(),
+        connector: "shop".into(),
+        kind: ReconcileCheckKind::SqlEquality,
+        duckdb_sql: "SELECT id FROM orders ORDER BY id".into(),
+        reference_sql: Some("SELECT id FROM orders ORDER BY id".into()),
+        tolerance: None,
+    }
+}
+
+#[test]
+fn independent_sql_equality_without_money_parity_is_not_financially_verified() {
+    let (_dir, mut m) = setup();
+    let reference = reference_db(&m, RAW);
+    m.reconcile.reference_env = vec!["REF_DB".into()];
+    // Matching independent counts and order IDs, but no money check at all.
+    m.reconcile.checks = vec![count_check(), order_ids_check()];
+    let env = ReferenceEnv::from([("REF_DB".into(), reference.display().to_string())]);
+    let receipt = run_reconcile(&m, &env, None, None).unwrap();
+    let value = json(&receipt);
+    assert_eq!(receipt.status, "ok", "{value}");
+    assert_eq!(value["checks"][1]["category"], "independent_parity");
+    assert_eq!(value["checks"][1]["status"], "ok");
+    assert_eq!(
+        receipt.verification_level,
+        VerificationLevel::CoverageVerified
+    );
+    let ledger = SyncLedger::open(&m.state_root).unwrap();
+    let strict = run_reconcile_strict(&m, &env, Some(&ledger), None).unwrap();
+    assert_eq!(strict.status, "unverified");
+    assert_eq!(strict.reason, Some("financial_verification_required"));
+    assert_eq!(
+        strict.verification_level,
+        VerificationLevel::CoverageVerified
+    );
+}
+
+/// `setup` with a second Shopify connector, `shop_b`, holding the same raw orders.
+fn setup_two() -> (tempfile::TempDir, StoreManifest) {
+    let (dir, mut m) = setup();
+    let mut b = m.connectors[0].clone();
+    b.name = "shop_b".into();
+    b.pipeline_name = "shopify_b".into();
+    b.dataset_name = "shop_b".into();
+    b.database_filename = "shop_b_raw.duckdb".into();
+    let raw = connector_db_path(&m, &b).unwrap();
+    fs::create_dir_all(raw.parent().unwrap()).unwrap();
+    Connection::open(raw).unwrap().execute_batch(RAW).unwrap();
+    m.connectors.push(b);
+    (dir, m)
+}
+
+#[test]
+fn financial_evidence_is_graded_per_connector() {
+    let (_dir, mut m) = setup_two();
+    let reference = reference_db(&m, RAW);
+    m.reconcile.reference_env = vec!["REF_DB".into()];
+    let env = ReferenceEnv::from([("REF_DB".into(), reference.display().to_string())]);
+    // Connector A proves only coverage; connector B proves only money.
+    let mut money_b = money_check();
+    money_b.connector = "shop_b".into();
+    m.reconcile.checks = vec![count_check(), money_b.clone()];
+    let receipt = run_reconcile(&m, &env, None, None).unwrap();
+    let value = json(&receipt);
+    assert_eq!(receipt.status, "ok", "{value}");
+    assert_eq!(value["checks"][0]["category"], "extraction_completeness");
+    assert_eq!(value["checks"][1]["category"], "independent_parity");
+    // The weakest connector sets the receipt: B has no independent count.
+    assert_eq!(
+        receipt.verification_level,
+        VerificationLevel::InternallyConsistent
+    );
+    let strict = run_reconcile_strict(&m, &env, None, None).unwrap();
+    assert_eq!(strict.status, "unverified");
+    assert_eq!(strict.reason, Some("financial_verification_required"));
+
+    // Each connector independently proving count and money reaches the top level.
+    let mut count_b = count_check();
+    count_b.name = "orders_count_b".into();
+    count_b.connector = "shop_b".into();
+    money_b.name = "orders_money_b".into();
+    m.reconcile.checks = vec![count_check(), money_check(), count_b, money_b];
+    let receipt = run_reconcile(&m, &env, None, None).unwrap();
+    assert_eq!(receipt.status, "ok", "{}", json(&receipt));
+    assert_eq!(
+        receipt.verification_level,
+        VerificationLevel::FinanciallyVerified
+    );
+    let strict = run_reconcile_strict(&m, &env, None, None).unwrap();
+    assert_eq!(strict.status, "ok");
+}
+
+#[test]
+fn blank_orders_count_freshness_values_fail_closed() {
+    let (_dir, mut m) = setup();
+    m.reconcile.reference_env = vec!["SHOPIFY_ORDERS_COUNT".into()];
+    let fresh = rfc3339(Duration::seconds(5));
+    let cases = [
+        vec![("SHOPIFY_ORDERS_COUNT_COLLECTED_AT", "   ".to_owned())],
+        vec![("SHOPIFY_ORDERS_COUNT_COLLECTED_AT", String::new())],
+        vec![
+            ("SHOPIFY_ORDERS_COUNT_COLLECTED_AT", fresh.clone()),
+            ("SHOPIFY_ORDERS_COUNT_MAX_AGE_SECONDS", "   ".to_owned()),
+        ],
+        vec![("SHOPIFY_ORDERS_COUNT_MAX_AGE_SECONDS", "   ".to_owned())],
+    ];
+    for extra in cases {
+        let receipt = run_reconcile(&m, &counted(&extra), None, None).unwrap();
+        let value = json(&receipt);
+        assert_eq!(receipt.status, "unverified", "{extra:?}: {value}");
+        assert_eq!(receipt.reason, Some("stale_reference"), "{extra:?}");
+        assert_eq!(receipt.verification_level, VerificationLevel::Unverified);
+        assert_eq!(value["reference_freshness"]["status"], "malformed");
+        assert_eq!(value["checks"][0]["status"], "stale_reference");
+    }
 }

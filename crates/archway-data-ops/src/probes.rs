@@ -633,15 +633,27 @@ async fn shopify_capability_checks(
                 requests += probe.requests_made;
                 None
             }
-            // A GraphQL `errors` array (Shopify answers ACCESS_DENIED with HTTP 200) or an
-            // HTTP 401/403 means the token cannot read this root.
-            Ok(Err(RestError::Response("API returned errors") | RestError::Http(401 | 403))) => {
+            // Shopify answers a missing grant with HTTP 200 and GraphQL `ACCESS_DENIED`. Only
+            // that allowlisted code is a denial; throttling and other errors are failures.
+            Ok(Err(RestError::Response("GraphQL ACCESS_DENIED"))) => {
                 requests += 1;
                 Some("access_denied")
+            }
+            Ok(Err(RestError::Response("GraphQL THROTTLED"))) => {
+                requests += 1;
+                Some("graphql_throttled")
+            }
+            Ok(Err(RestError::Response("API returned errors"))) => {
+                requests += 1;
+                Some("graphql_error")
             }
             Ok(Err(RestError::Response(_))) => {
                 requests += 1;
                 Some("invalid_graphql_response")
+            }
+            Ok(Err(RestError::Http(_))) => {
+                requests += 1;
+                Some("http_status")
             }
             Ok(Err(_)) => Some("graphql_probe_failed"),
             Err(_) => Some("probe_timeout"),
