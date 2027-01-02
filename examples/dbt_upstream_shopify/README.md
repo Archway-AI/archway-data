@@ -75,8 +75,8 @@ what these three packages can rely on. Its schema is
 | `package` | Package name, pinned version, lockfile hash and dependencies from `package-lock.yml` |
 | `fivetran_schema` | The schema the package reads, such as `shopify_fivetran` |
 | `tested_models`, `tested_data_tests` | The counts `check_results.py` requires in both cycles |
-| `required_feature_flags` | Every var in `dbt_project.yml`, and the default of every Boolean `*using*` switch in the installed package |
-| `required_provider_permissions` | The provider scopes or read endpoints the native pack needs |
+| `required_feature_flags` | Every var in `dbt_project.yml`, and the default of every Boolean `*using*` switch in the installed package, with its model SQL default and its source YAML default recorded separately |
+| `required_provider_permissions` | How the native pack authenticates, and the provider scopes, key resources and read endpoints it needs |
 | `relations` | Every view in the schema with its DuckDB column types and nullability, `populated` or `intentionally_empty` status, and history and deletion behavior |
 | `unsupported_fivetran_tables` | Upstream tables the pack does not provide, each with a `reason` and an `impact` |
 | `known_semantic_differences` | Behavior that differs from Fivetran, with the file that documents it |
@@ -87,6 +87,27 @@ History and deletion behavior comes from the
 populated by the demo, and every view column is nullable. No view emits
 `_fivetran_deleted`. A child view refreshed with its parent reports
 `replace_by_parent`.
+
+A package switch can have two defaults. `package_model_default` is the default
+in the package's model and macro SQL, which decides the models that build.
+`package_source_default` is the default on the `enabled:` line of its source
+YAML, which decides the sources that exist. Stripe's
+`stripe__using_credit_notes` is `false` in the SQL and `true` in the source
+YAML. `value` and `state` follow the model default when the package has one.
+
+`required_provider_permissions` records what each provider requires:
+
+- Shopify lists each access scope and user permission for Admin GraphQL
+  `2026-10`. Abandoned checkouts need `read_orders` and the user permission
+  `manage_abandoned_checkouts`. Locations need `read_locations` or
+  `read_markets_home`. Shopify does not require `read_checkouts`.
+  `known_semantic_differences` names each file in this repository that still
+  lists `read_checkouts`.
+- Stripe lists `read_endpoints`, every path the pack reads, taken from the
+  pack source. `restricted_key_read_resources` names the restricted API key
+  resources that need Read access. These are not Stripe Apps permissions. A
+  standard secret key needs nothing further.
+- Klaviyo lists the seven private API key scopes.
 
 The unsupported tables come from the package's own source definitions in
 `target/manifest.json`. Shopify lists 32, including `metafield`, and the
@@ -102,7 +123,10 @@ python -B "$root/upstream_contract.py" --verify
 
 It exits nonzero on a package version change, a missing view, a column, type
 or nullability change, an empty view, or an upstream table that the contract
-does not list. After an intended change, regenerate the file and commit it:
+does not list. The installed version must equal the locked version exactly,
+so `1.12.0-rc.1` does not pass for `1.12.0`. Each failure is one line on
+stderr that starts with `upstream contract:`. After an intended change,
+regenerate the file and commit it:
 
 ```bash
 python -B "$root/upstream_contract.py" --update
@@ -110,7 +134,9 @@ python -B "$root/upstream_contract.py" --update
 
 `--verify-static` needs no database and no installed module. It checks the
 file against `packages.yml`, `package-lock.yml`, `dbt_project.yml`,
-`check_results.py` and the compatibility matrix. The unit tests use it:
+`check_results.py`, the compatibility matrix, and the Stripe and Shopify pack
+sources. Adding a Stripe stream fails the check until the contract lists its
+endpoint. The unit tests use it:
 
 ```bash
 python3 -B "$root/upstream_contract.py" --verify-static

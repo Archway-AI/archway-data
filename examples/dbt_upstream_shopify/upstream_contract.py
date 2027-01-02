@@ -20,6 +20,7 @@ REPO = ROOT.parents[1]
 CONTRACT_PATH = REPO / "docs" / "upstream-dbt-contract.json"
 MATRIX_PATH = REPO / "docs" / "compatibility-matrix.json"
 PROJECT_DIRS = {"shopify": ROOT, "stripe": ROOT / "stripe", "klaviyo": ROOT / "klaviyo"}
+INSTALLED_PACKAGE_DIRS = {provider: folder / "dbt_packages" / provider for provider, folder in PROJECT_DIRS.items()}
 HISTORY_MODES = ("snapshot_merge", "scd2_history", "append_only", "immutable_events")
 DELETION_MODES = (
     "_fivetran_deleted",
@@ -33,6 +34,9 @@ GUIDE = "docs/shopify-guide.md"
 ERD_DOC = "docs/fivetran-erd-packs.md"
 MATRIX_DOC = "docs/compatibility-matrix.json"
 README = "examples/dbt_upstream_shopify/README.md"
+PROBES = "crates/archway-data-ops/src/probes.rs"
+SHOPIFY_PACK = "crates/archway-data-rest/src/erd_generator/shopify.rs"
+STRIPE_PACK = "crates/archway-data-rest/src/erd_generator/stripe_recharge.rs"
 
 # Views whose provider rows carry their own cancelled, archived or void marker.
 # A view derived from one of these does not project the marker, so it keeps its parent's rows.
@@ -50,30 +54,57 @@ IMMUTABLE_EVENT_VIEWS = {("klaviyo", "event")}
 # A view may be empty only with a reason registered here.
 INTENTIONALLY_EMPTY = {}
 
-SHOPIFY_SCOPE_BASIS = f"{GUIDE}#authorize-the-shopify-app"
-ENDPOINT_BASIS = "Derived from the endpoints the native pack reads. Check the name in the provider's key settings."
-PERMISSIONS = {
-    "shopify": [
-        ("read_orders", "Orders, lines, shipping, transactions, refunds and their children", SHOPIFY_SCOPE_BASIS),
-        ("read_all_orders", "Order history older than 60 days, in addition to read_orders", SHOPIFY_SCOPE_BASIS),
-        ("read_customers", "Customers", SHOPIFY_SCOPE_BASIS),
-        ("read_products", "Products, variants and collections", SHOPIFY_SCOPE_BASIS),
-        ("read_inventory", "Inventory items and levels", SHOPIFY_SCOPE_BASIS),
-        ("read_locations", "Locations", SHOPIFY_SCOPE_BASIS),
-        ("read_checkouts", "Abandoned checkouts, with permission to manage abandoned checkouts", SHOPIFY_SCOPE_BASIS),
-    ],
-    "stripe": [
-        (f"read {resource}", f"GET /v1/{resource}", ENDPOINT_BASIS)
-        for resource in (
-            "balance_transactions", "charges", "credit_notes", "customers", "disputes", "invoices",
-            "payment_intents", "payouts", "prices", "products", "refunds", "subscriptions",
-        )
-    ],
-    "klaviyo": [
-        (f"{resource}:read", f"GET /api/{resource}", ENDPOINT_BASIS)
-        for resource in ("campaigns", "events", "flows", "lists", "metrics", "profiles", "segments")
-    ],
+SHOPIFY_DOCS = "https://shopify.dev/docs/api"
+# (permission, kind, required_for, basis path under SHOPIFY_DOCS, alternatives Shopify also accepts)
+SHOPIFY_PERMISSIONS = [
+    (
+        "read_orders", "access_scope",
+        "Orders, lines, shipping, transactions, refunds and their children, and abandoned checkouts",
+        "usage/access-scopes", (),
+    ),
+    ("read_all_orders", "access_scope", "Order history older than 60 days, in addition to read_orders", "usage/access-scopes", ()),
+    ("read_customers", "access_scope", "Customers", "usage/access-scopes", ()),
+    ("read_products", "access_scope", "Products, variants and collections", "usage/access-scopes", ()),
+    ("read_inventory", "access_scope", "Inventory items and levels", "usage/access-scopes", ()),
+    (
+        "read_locations", "access_scope",
+        "Locations. Shopify accepts read_locations or read_markets_home.",
+        "admin-graphql/{version}/queries/locations", ("read_markets_home",),
+    ),
+    (
+        "manage_abandoned_checkouts", "user_permission",
+        "Abandoned checkouts, in addition to the read_orders access scope. "
+        "It is a Shopify user permission, not an app access scope.",
+        "admin-graphql/{version}/queries/abandonedCheckouts", (),
+    ),
+]
+STRIPE_AUTH = "STRIPE_API_KEY (standard secret key or restricted API key rak_* with Read access)"
+STRIPE_BASIS = (
+    "Resource names follow https://docs.stripe.com/keys/permissions-reference. A restricted API key needs "
+    "Read access to each resource. A standard secret key needs nothing further. These are restricted API key "
+    "resources, not Stripe Apps permissions. The endpoints are read from the native pack."
+)
+# The restricted API key resource that grants each endpoint the stripe pack reads.
+# Every endpoint in STRIPE_PACK must appear here.
+STRIPE_ENDPOINT_RESOURCES = {
+    "/v1/balance_transactions": "Balance",
+    "/v1/charges": "Charges and Refunds",
+    "/v1/credit_notes": "Credit Notes",
+    "/v1/customers": "Customers",
+    "/v1/disputes": "Disputes",
+    "/v1/invoices": "Invoices",
+    "/v1/invoices/{invoice_id}/lines": "Invoices",
+    "/v1/payment_intents": "Payment Intents",
+    "/v1/payouts": "Payouts",
+    "/v1/prices": "Prices",
+    "/v1/products": "Products",
+    "/v1/refunds": "Charges and Refunds",
+    "/v1/subscription_items": "Subscriptions",
+    "/v1/subscriptions": "Subscriptions",
 }
+KLAVIYO_AUTH = "KLAVIYO_PRIVATE_KEY (private API key with read access to each scope)"
+KLAVIYO_BASIS = "Derived from the endpoints the native pack reads. Check the name in the Klaviyo API key settings."
+KLAVIYO_SCOPES = ("campaigns", "events", "flows", "lists", "metrics", "profiles", "segments")
 
 NO_STREAM = "The native {provider} pack has no stream or view for this table."
 FALLBACK_IMPACT = (
@@ -119,14 +150,14 @@ CURATED_DIFFERENCES = {
         (
             "Abandoned checkouts",
             "ABANDONED_CHECKOUT includes abandoned_checkout_url.",
-            "The view needs read_checkouts and permission to manage abandoned checkouts. It omits the resume "
-            "URL, which Shopify returns only with access to all four protected customer fields.",
+            "The view needs the read_orders scope and the manage_abandoned_checkouts user permission. It omits "
+            "the resume URL, which Shopify returns only with access to all four protected customer fields.",
             GUIDE,
         ),
         (
             "Locations",
             "LOCATION syncs with the connector's granted scopes.",
-            "The locations stream needs the separate read_locations scope.",
+            "The locations stream needs read_locations or read_markets_home.",
             GUIDE,
         ),
         (
@@ -161,8 +192,8 @@ CURATED_DIFFERENCES = {
         (
             "Credit notes",
             "The package builds credit note models only with stripe__using_credit_notes: true.",
-            "The credit_note view is populated, but the tested contract keeps the package default, so no "
-            "upstream model reads it.",
+            "The credit_note view is populated. The package models default the switch to false and its source "
+            "YAML defaults it to true, so the tested contract defines the source and no upstream model reads it.",
             README,
         ),
     ],
@@ -177,21 +208,57 @@ CURATED_DIFFERENCES = {
 }
 
 
+class ContractError(Exception):
+    """An expected failure. The command line reports it on stderr without a traceback."""
+
+
 def fail(message):
-    raise SystemExit(f"upstream contract: {message}")
+    raise ContractError(message)
+
+
+def shown(path):
+    """Name a file by its repository path, or by its own path outside the repository."""
+    path = Path(path)
+    return path.relative_to(REPO).as_posix() if path.is_relative_to(REPO) else str(path)
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text()
+    except (OSError, UnicodeDecodeError) as error:
+        fail(f"cannot read {shown(path)}: {getattr(error, 'strerror', None) or type(error).__name__}")
+
+
+def parse_json(text, path):
+    try:
+        return json.loads(text)
+    except ValueError as error:
+        fail(f"{shown(path)} is not valid JSON: {error}")
+
+
+def yaml_text(text):
+    """Return one whole YAML scalar as text, without its quotes or its trailing comment."""
+    text = text.strip()
+    if text[:1] in ("'", '"'):
+        close = text.find(text[0], 1)
+        rest = text[close + 1:].strip()
+        if close < 0 or (rest and not rest.startswith("#")):
+            fail(f"cannot read the YAML scalar {text!r}")
+        return text[1:close]
+    return re.split(r"(?:^|\s)#", text, maxsplit=1)[0].strip()
 
 
 def yaml_scalar(text):
-    text = text.split(" #")[0].strip()
-    if len(text) > 1 and text[0] == text[-1] and text[0] in "'\"":
-        return text[1:-1]
-    return {"true": True, "false": False}.get(text, text)
+    value = yaml_text(text)
+    if text.strip()[:1] in ("'", '"'):
+        return value
+    return {"true": True, "false": False}.get(value, value)
 
 
 def read_package_pins(path):
     """Read the `- package:` entries and sha1_hash of a packages.yml or package-lock.yml."""
     pins, sha1 = [], None
-    for line in path.read_text().splitlines():
+    for line in read_text(path).splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or stripped == "packages:":
             continue
@@ -199,18 +266,18 @@ def read_package_pins(path):
         if stripped.startswith("- "):
             pins.append({})
         if key == "sha1_hash":
-            sha1 = yaml_scalar(value)
+            sha1 = yaml_text(value)
         elif pins and value.strip():
-            pins[-1][key.strip()] = str(yaml_scalar(value))
+            pins[-1][key.strip()] = yaml_text(value)
         else:
-            fail(f"cannot read {path}: {line!r}")
+            fail(f"cannot read {shown(path)}: {line!r}")
     return pins, sha1
 
 
 def read_project_vars(path):
     """Read the scalar entries of the top-level vars block of a dbt_project.yml."""
     found, inside = {}, False
-    for line in path.read_text().splitlines():
+    for line in read_text(path).splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         if not line.startswith(" "):
@@ -219,13 +286,16 @@ def read_project_vars(path):
         if inside:
             key, separator, value = line.strip().partition(":")
             if not separator or not value.strip():
-                fail(f"cannot read vars in {path}: {line!r}")
+                fail(f"cannot read vars in {shown(path)}: {line!r}")
             found[key] = yaml_scalar(value)
     return found
 
 
 def read_tested_counts():
-    tree = ast.parse((ROOT / "check_results.py").read_text())
+    try:
+        tree = ast.parse(read_text(ROOT / "check_results.py"))
+    except SyntaxError as error:
+        fail(f"cannot parse check_results.py: {error.msg} at line {error.lineno}")
     for node in tree.body:
         if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "package_counts":
             return ast.literal_eval(node.value)
@@ -269,6 +339,106 @@ def relation_semantics(provider, matrix):
     return semantics
 
 
+def shopify_api_version():
+    match = re.search(r'const PATH: &str = "/admin/api/([0-9-]+)/graphql\.json";', read_text(REPO / SHOPIFY_PACK))
+    if not match:
+        fail(f"cannot find the Shopify API version in {SHOPIFY_PACK}")
+    return match.group(1)
+
+
+def stripe_read_endpoints():
+    """List every path the stripe pack reads, from the stream definitions in STRIPE_PACK."""
+    source = read_text(REPO / STRIPE_PACK)
+    start = source.find("pub(super) fn stripe() -> ErdBlueprint {")
+    end = source.find("\n}\n", start)
+    if start < 0 or end < 0 or 'format!("/v1/{name}")' not in source:
+        fail(f"cannot find the Stripe streams in {STRIPE_PACK}")
+    body = source[start:end]
+    paths = [f"/v1/{name}" for name in re.findall(r'\bstripe_(?:list|created)\(\s*"(\w+)"', body)]
+    paths += re.findall(r'\bstream\(\s*"\w+",\s*"([^"]+)"', body)
+    registered = re.search(r'bearer\("STRIPE_API_KEY"\),\s*vec!\[([^\]]*)\]', body)
+    if not registered or len(re.findall(r"\w+", registered.group(1))) != len(set(paths)) or len(set(paths)) != len(paths):
+        fail(f"cannot match every Stripe stream in {STRIPE_PACK} to its path, found {sorted(paths)}")
+    return sorted(paths)
+
+
+def provider_permissions(provider):
+    """State how the native pack authenticates and what the provider must grant it."""
+    if provider == "shopify":
+        version = shopify_api_version()
+        scopes = []
+        for permission, kind, required_for, basis, alternatives in SHOPIFY_PERMISSIONS:
+            scope = {
+                "permission": permission,
+                "kind": kind,
+                "required_for": required_for,
+                "basis": f"{SHOPIFY_DOCS}/{basis.format(version=version)}",
+            }
+            if alternatives:
+                scope["alternatives"] = sorted(alternatives)
+            scopes.append(scope)
+        return {
+            "auth_mechanism": "SHOPIFY_ACCESS_TOKEN (Admin API access token with the access scopes below)",
+            "api_version": version,
+            "scopes": sorted(scopes, key=lambda scope: scope["permission"]),
+        }
+    if provider == "stripe":
+        endpoints = stripe_read_endpoints()
+        unmapped = sorted(set(endpoints) ^ set(STRIPE_ENDPOINT_RESOURCES))
+        if unmapped:
+            fail(f"STRIPE_ENDPOINT_RESOURCES and {STRIPE_PACK} disagree on {unmapped}")
+        return {
+            "auth_mechanism": STRIPE_AUTH,
+            "restricted_key_read_resources": sorted(set(STRIPE_ENDPOINT_RESOURCES.values())),
+            "read_endpoints": endpoints,
+            "read_endpoint_resources": {path: STRIPE_ENDPOINT_RESOURCES[path] for path in endpoints},
+            "basis": STRIPE_BASIS,
+        }
+    return {
+        "auth_mechanism": KLAVIYO_AUTH,
+        "scopes": [
+            {
+                "permission": f"{resource}:read",
+                "kind": "api_key_scope",
+                "required_for": f"GET /api/{resource}",
+                "basis": KLAVIYO_BASIS,
+            }
+            for resource in KLAVIYO_SCOPES
+        ],
+    }
+
+
+def base_discrepancies(provider):
+    """Disclose where this revision of the repository still disagrees with the provider requirement."""
+    if provider != "shopify":
+        return []
+    requirement = "read_orders with the manage_abandoned_checkouts user permission"
+    entries = []
+    if '=> "read_checkouts"' in read_text(REPO / PROBES):
+        entries.append(
+            (
+                "Abandoned checkout scope preflight",
+                "Fivetran's Shopify app requests its own scopes.",
+                f"Shopify {shopify_api_version()} serves abandonedCheckouts to {requirement}. On this revision the "
+                f"Shopify scope check in {PROBES} still requires read_checkouts for the abandoned_checkouts "
+                "stream. That is not the Shopify requirement. The check reports read_checkouts as missing for a "
+                "token that Shopify accepts.",
+                PROBES,
+            )
+        )
+    if "`read_checkouts`" in read_text(REPO / GUIDE):
+        entries.append(
+            (
+                "Abandoned checkout scope in the Shopify guide",
+                "Fivetran's Shopify app requests its own scopes.",
+                f"On this revision {GUIDE} still lists read_checkouts for abandoned checkouts. That is not the "
+                f"Shopify requirement, which is {requirement}.",
+                GUIDE,
+            )
+        )
+    return entries
+
+
 def flag_entry(name, value, set_by):
     state = {True: "enabled", False: "disabled"}.get(value, "set")
     return {"name": name, "set_by": set_by, "state": state, "value": value}
@@ -284,6 +454,8 @@ def static_package(provider, matrix):
     if pin is None or requested != [{"package": name, "version": pin["version"]}]:
         fail(f"{project.name}/packages.yml and package-lock.yml disagree on {name}: {requested} vs {pin}")
     project_vars = read_project_vars(project / "dbt_project.yml")
+    if not isinstance(project_vars.get(f"{provider}_schema"), str):
+        fail(f"{shown(project / 'dbt_project.yml')} must set the {provider}_schema var")
     models, tests = read_tested_counts()[provider]
     pack = matrix_pack(matrix, provider)
     differences = [
@@ -296,7 +468,7 @@ def static_package(provider, matrix):
         for deviation in pack["accepted_deviations"]
     ] + [
         {"topic": topic, "fivetran": fivetran, "archway": archway, "evidence": evidence}
-        for topic, fivetran, archway, evidence in CURATED_DIFFERENCES[provider]
+        for topic, fivetran, archway, evidence in CURATED_DIFFERENCES[provider] + base_discrepancies(provider)
     ]
     return {
         "provider": provider,
@@ -309,7 +481,7 @@ def static_package(provider, matrix):
                 key=lambda entry: entry["name"],
             ),
         },
-        "dbt_project": project.relative_to(REPO).as_posix(),
+        "dbt_project": shown(project),
         "fivetran_schema": project_vars[f"{provider}_schema"],
         "tested_models": models,
         "tested_data_tests": tests,
@@ -317,36 +489,64 @@ def static_package(provider, matrix):
         "required_feature_flags": [
             flag_entry(flag, value, "dbt_project.yml") for flag, value in sorted(project_vars.items())
         ],
-        "required_provider_permissions": [
-            {"permission": permission, "required_for": required_for, "basis": basis}
-            for permission, required_for, basis in sorted(PERMISSIONS[provider])
-        ],
+        "required_provider_permissions": provider_permissions(provider),
         "known_semantic_differences": sorted(differences, key=lambda entry: entry["topic"]),
     }
 
 
-def package_default_flags(package_dir, project_vars):
-    """Read the default of every Boolean `*using*` switch the installed package models test."""
-    pattern = re.compile(r"var\(\s*['\"](\w*using\w*)['\"]\s*,\s*(\w+)\s*\)")
+USING_SWITCH = re.compile(r"var\(\s*['\"](\w*using\w*)['\"]\s*,\s*(\w+)\s*\)")
+
+
+def switch_defaults(texts, where):
+    """Read the default of every Boolean `*using*` switch in the given texts."""
     switches = {"true": True, "false": False}
     defaults = {}
-    for folder in ("models", "macros"):
-        for path in sorted((package_dir / folder).rglob("*.sql")):
-            for flag, default in pattern.findall(path.read_text()):
-                defaults.setdefault(flag, set()).add(switches.get(default.lower()))
+    for text in texts:
+        for flag, default in USING_SWITCH.findall(text):
+            defaults.setdefault(flag, set()).add(switches.get(default.lower()))
     # A switch with a non-Boolean default, such as none, has no enabled or disabled state to record.
     defaults = {flag: values for flag, values in defaults.items() if None not in values}
     mixed = sorted(flag for flag, values in defaults.items() if len(values) > 1)
     if mixed:
-        fail(f"{package_dir.name} models disagree on the default of {mixed}")
-    return [
-        flag_entry(flag, next(iter(values)), "package_default")
-        for flag, values in sorted(defaults.items())
-        if flag not in project_vars
+        fail(f"{where} disagree on the default of {mixed}")
+    return {flag: next(iter(values)) for flag, values in defaults.items()}
+
+
+def package_default_flags(package_dir, project_vars):
+    """Read the switch defaults of the installed package, keeping its SQL and its source YAML apart.
+
+    The model and macro SQL decides which models build. The `enabled:` lines of the source YAML decide
+    which sources exist. The two can disagree, so each entry records both.
+    """
+    sql = [read_text(path) for folder in ("models", "macros") for path in sorted((package_dir / folder).rglob("*.sql"))]
+    source_yaml = [
+        "\n".join(line for line in read_text(path).splitlines() if line.lstrip().startswith("enabled:"))
+        for path in sorted((package_dir / "models").rglob("*.yml"))
     ]
+    models = switch_defaults(sql, f"{package_dir.name} models")
+    sources = switch_defaults(source_yaml, f"{package_dir.name} source YAML")
+    flags = []
+    for flag in sorted(set(models) | set(sources)):
+        if flag in project_vars:
+            continue
+        model, source = models.get(flag), sources.get(flag)
+        entry = flag_entry(flag, source if model is None else model, "package_default")
+        flags.append(entry | {"package_model_default": model, "package_source_default": source})
+    return flags
+
+
+IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def quote_ident(name):
+    """Quote a schema or relation name for SQL. Refuse any name outside the plain identifier grammar."""
+    if not isinstance(name, str) or not IDENTIFIER.fullmatch(name):
+        fail(f"unsupported SQL identifier {name!r}")
+    return '"' + name.replace('"', '""') + '"'
 
 
 def read_relations(db, schema, semantics, provider):
+    quoted_schema = quote_ident(schema)
     rows = db.execute(
         """
         select table_name, column_name, data_type, is_nullable = 'YES'
@@ -364,12 +564,13 @@ def read_relations(db, schema, semantics, provider):
     columns = {}
     for table, column, data_type, nullable in rows:
         columns.setdefault(table, []).append({"name": column, "type": data_type, "nullable": nullable})
+    quoted = {name: f"{quoted_schema}.{quote_ident(name)}" for name in sorted(kinds)}
     relations = []
     for name in sorted(kinds):
         known = semantics.get(name)
         if known is None:
             fail(f"{schema}.{name} is missing from {MATRIX_DOC}")
-        populated = db.execute(f'select exists (select 1 from "{schema}"."{name}")').fetchone()[0]
+        populated = db.execute(f"select exists (select 1 from {quoted[name]})").fetchone()[0]
         relation = {
             "name": name,
             "relation_type": "view" if kinds[name] == "VIEW" else "table",
@@ -415,35 +616,62 @@ def unsupported_tables(provider, manifest, provided):
 
 
 def installed_version(package_dir):
-    match = re.search(r"^version:\s*['\"]?([\w.]+)", (package_dir / "dbt_project.yml").read_text(), re.MULTILINE)
-    return match.group(1) if match else None
+    """Read the whole top-level version of an installed package, including any prerelease or build suffix."""
+    for line in read_text(package_dir / "dbt_project.yml").splitlines():
+        if line.startswith("version:"):
+            return yaml_text(line.partition(":")[2]) or None
+    return None
 
 
-def live_package(provider, matrix):
-    """Build a full package entry from the built reporting database and its dbt project."""
-    import duckdb
+def check_installed(provider, package):
+    """Refuse an installed package whose version is not exactly the locked one."""
+    package_dir = INSTALLED_PACKAGE_DIRS[provider]
+    if not package_dir.is_dir():
+        fail(f"run dbt deps and dbt build in {package['dbt_project']} first")
+    installed, locked = installed_version(package_dir), package["package"]["version"]
+    if installed != locked:
+        fail(
+            f"{provider}: version drift, installed {package['package']['name']} is {installed}, "
+            f"package-lock.yml locks {locked}"
+        )
 
-    package = static_package(provider, matrix)
+
+def read_database(provider, database, schema, semantics):
+    """Read the relations of one reporting database, read-only."""
+    env_name = f"{provider.upper()}_DUCKDB"
+    try:
+        import duckdb
+    except ImportError:
+        fail("--verify and --update need the duckdb Python module. Install it, or run --verify-static.")
+    try:
+        with duckdb.connect(database, read_only=True) as db:
+            return read_relations(db, schema, semantics, provider)
+    except duckdb.Error as error:
+        detail = " ".join(str(error).split())[:300] or type(error).__name__
+        fail(f"{env_name}: cannot read {Path(database).name}: {detail}")
+
+
+def live_package(provider, matrix, package):
+    """Complete a static package entry from the built reporting database and its dbt project."""
     project = PROJECT_DIRS[provider]
-    package_dir = project / "dbt_packages" / provider
     manifest_path = project / "target" / "manifest.json"
     env_name = f"{provider.upper()}_DUCKDB"
     database = os.environ.get(env_name)
     if not database or not Path(database).is_file():
         fail(f"{env_name} must name the built {provider} reporting database")
-    if not manifest_path.is_file() or not package_dir.is_dir():
+    if not manifest_path.is_file():
         fail(f"run dbt deps and dbt build in {package['dbt_project']} first")
-    if installed_version(package_dir) != package["package"]["version"]:
-        fail(f"installed {package['package']['name']} is {installed_version(package_dir)}, locked {package['package']['version']}")
-    with duckdb.connect(database, read_only=True) as db:
-        relations = read_relations(db, package["fivetran_schema"], relation_semantics(provider, matrix), provider)
+    relations = read_database(provider, database, package["fivetran_schema"], relation_semantics(provider, matrix))
     provided = {relation["name"] for relation in relations}
-    unsupported, enabled_sources = unsupported_tables(provider, json.loads(manifest_path.read_text()), provided)
+    manifest = parse_json(read_text(manifest_path), manifest_path)
+    if not isinstance(manifest, dict) or not {"sources", "disabled"} <= set(manifest):
+        fail(f"{shown(manifest_path)} is not a dbt manifest. Run dbt build again.")
+    unsupported, enabled_sources = unsupported_tables(provider, manifest, provided)
     for relation in relations:
         relation["package_source"] = "enabled" if relation["name"] in enabled_sources else "not_defined"
     project_vars = read_project_vars(project / "dbt_project.yml")
     package["required_feature_flags"] = sorted(
-        package["required_feature_flags"] + package_default_flags(package_dir, project_vars),
+        package["required_feature_flags"] + package_default_flags(INSTALLED_PACKAGE_DIRS[provider], project_vars),
         key=lambda flag: flag["name"],
     )
     package["relations"] = relations
@@ -452,16 +680,23 @@ def live_package(provider, matrix):
 
 
 def load_matrix():
-    return json.loads(MATRIX_PATH.read_text())
+    matrix = parse_json(read_text(MATRIX_PATH), MATRIX_PATH)
+    if not isinstance(matrix, dict) or not {"packs", "global_deviations"} <= set(matrix):
+        fail(f"{shown(MATRIX_PATH)} is not a compatibility matrix")
+    return matrix
 
 
 def build_contract():
     matrix = load_matrix()
+    packages = {provider: static_package(provider, matrix) for provider in sorted(PROJECT_DIRS)}
+    # Check every installed version before any database is opened.
+    for provider, package in packages.items():
+        check_installed(provider, package)
     return {
         "schema": SCHEMA,
         "generated_by": "examples/dbt_upstream_shopify/upstream_contract.py --update",
         "global_semantic_differences": matrix["global_deviations"],
-        "packages": [live_package(provider, matrix) for provider in sorted(PROJECT_DIRS)],
+        "packages": [live_package(provider, matrix, package) for provider, package in packages.items()],
     }
 
 
@@ -494,6 +729,8 @@ def structure_errors(contract):
     if set(contract) != {"schema", "generated_by", "global_semantic_differences", "packages"}:
         errors.append(f"unexpected top-level keys {sorted(contract)}")
     packages = contract.get("packages", [])
+    if not isinstance(packages, list) or not all(isinstance(package, dict) for package in packages):
+        return errors + ["packages must be a list of objects"]
     if [package.get("provider") for package in packages] != sorted(PROJECT_DIRS):
         return errors + [f"packages must be exactly {sorted(PROJECT_DIRS)}"]
     for package in packages:
@@ -545,10 +782,26 @@ def structure_errors(contract):
         for name in sorted(listed & {relation["name"] for relation in package["relations"]}):
             errors.append(f"{where}: {name} is listed as both provided and unsupported")
         for flag in package["required_feature_flags"]:
-            if set(flag) != {"name", "set_by", "state", "value"} or flag["state"] not in ("enabled", "disabled", "set"):
+            keys = {"name", "set_by", "state", "value"}
+            if flag.get("set_by") == "package_default":
+                # A package switch records its SQL default and its source YAML default, which can differ.
+                keys |= {"package_model_default", "package_source_default"}
+                model, source = flag.get("package_model_default"), flag.get("package_source_default")
+                chosen = source if model is None else model
+                if not isinstance(chosen, bool) or source not in (True, False, None) or flag.get("value") is not chosen:
+                    errors.append(f"{where}: malformed feature flag {flag}")
+                    continue
+            if set(flag) != keys or flag["state"] not in ("enabled", "disabled", "set"):
                 errors.append(f"{where}: malformed feature flag {flag}")
-        if not package["required_provider_permissions"] or not package["known_semantic_differences"]:
-            errors.append(f"{where}: permissions and known semantic differences must not be empty")
+        permissions = package["required_provider_permissions"]
+        if (
+            not isinstance(permissions, dict)
+            or not permissions.get("auth_mechanism")
+            or not (permissions.get("scopes") or permissions.get("read_endpoints"))
+        ):
+            errors.append(f"{where}: required_provider_permissions needs an auth_mechanism and scopes or read_endpoints")
+        if not package["known_semantic_differences"]:
+            errors.append(f"{where}: known semantic differences must not be empty")
     return errors
 
 
@@ -560,7 +813,6 @@ def static_errors(contract, matrix=None):
     matrix = matrix or load_matrix()
     if contract["global_semantic_differences"] != matrix["global_deviations"]:
         errors.append(f"global_semantic_differences drifted from {MATRIX_DOC}")
-    guide = (REPO / GUIDE).read_text()
     for package in contract["packages"]:
         provider = package["provider"]
         expected = static_package(provider, matrix)
@@ -578,10 +830,6 @@ def static_errors(contract, matrix=None):
         for difference in package["known_semantic_differences"]:
             if not (REPO / difference["evidence"]).is_file():
                 errors.append(f"{provider}: evidence file {difference['evidence']} is missing")
-        if provider == "shopify":
-            for permission in package["required_provider_permissions"]:
-                if f"`{permission['permission']}`" not in guide:
-                    errors.append(f"shopify: scope {permission['permission']} is not documented in {GUIDE}")
         semantics = relation_semantics(provider, matrix)
         relations = {relation["name"]: relation for relation in package["relations"]}
         for name in sorted(set(semantics) - set(relations)):
@@ -651,10 +899,48 @@ def package_drift(committed, live):
     return errors
 
 
-def read_contract(path=CONTRACT_PATH):
+def load_contract(path=None):
+    """Return the text of the contract file and the object it holds."""
+    path = path or CONTRACT_PATH
     if not path.is_file():
-        fail(f"{path} is missing. Run --update.")
-    return json.loads(path.read_text())
+        fail(f"{shown(path)} is missing. Run --update.")
+    text = read_text(path)
+    contract = parse_json(text, path)
+    if not isinstance(contract, dict):
+        fail(f"{shown(path)} must be a JSON object")
+    return text, contract
+
+
+def read_contract(path=None):
+    return load_contract(path)[1]
+
+
+def run(args):
+    """Run one mode and return the errors it found."""
+    if args.update:
+        contract = build_contract()
+        errors = static_errors(contract)
+        if not errors:
+            CONTRACT_PATH.write_text(render(contract))
+            print(f"wrote {shown(CONTRACT_PATH)}")
+        return errors
+    text, contract = load_contract()
+    errors = static_errors(contract)
+    if text != render(contract):
+        errors.append("the contract is not in canonical form. Run --update.")
+    if args.verify and not errors:
+        live = build_contract()
+        for committed, built in zip(contract["packages"], live["packages"], strict=True):
+            errors += package_drift(committed, built)
+    if not errors:
+        for package in contract["packages"]:
+            print(
+                f"{package['package']['name']} {package['package']['version']}: "
+                f"{len(package['relations'])} relations, "
+                f"{len(package['unsupported_fivetran_tables'])} unsupported tables "
+                f"{'match the databases' if args.verify else 'pass static checks'}"
+            )
+    return errors
 
 
 def main(argv=None):
@@ -664,29 +950,12 @@ def main(argv=None):
     mode.add_argument("--verify-static", action="store_true")
     mode.add_argument("--update", action="store_true")
     args = parser.parse_args(argv)
-    if args.update:
-        contract = build_contract()
-        errors = static_errors(contract)
-        if not errors:
-            CONTRACT_PATH.write_text(render(contract))
-            print(f"wrote {CONTRACT_PATH.relative_to(REPO)}")
-    else:
-        contract = read_contract()
-        errors = static_errors(contract)
-        if CONTRACT_PATH.read_text() != render(contract):
-            errors.append("the contract is not in canonical form. Run --update.")
-        if args.verify and not errors:
-            live = build_contract()
-            for committed, built in zip(contract["packages"], live["packages"], strict=True):
-                errors += package_drift(committed, built)
-        if not errors:
-            for package in contract["packages"]:
-                print(
-                    f"{package['package']['name']} {package['package']['version']}: "
-                    f"{len(package['relations'])} relations, "
-                    f"{len(package['unsupported_fivetran_tables'])} unsupported tables "
-                    f"{'match the databases' if args.verify else 'pass static checks'}"
-                )
+    try:
+        errors = run(args)
+    except ContractError as error:
+        errors = [str(error)]
+    except OSError as error:
+        errors = [f"cannot read or write {shown(error.filename) if error.filename else 'a file'}: {error.strerror or error}"]
     for error in errors:
         print(f"upstream contract: {error}", file=sys.stderr)
     return 1 if errors else 0

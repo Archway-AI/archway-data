@@ -1,11 +1,16 @@
 """Check the committed upstream dbt contract and the drift its verifier reports."""
 
+import contextlib
 import copy
 import importlib.util
+import io
+import os
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -24,6 +29,21 @@ def package(contract, provider):
 
 def relation(contract, provider, name):
     return next(entry for entry in package(contract, provider)["relations"] if entry["name"] == name)
+
+
+def run_main(*argv):
+    """Run the CLI in process and return its exit code and stderr."""
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+        code = uc.main(list(argv))
+    return code, stderr.getvalue()
+
+
+def write_installed_package(folder, provider, version_line):
+    package_dir = Path(folder) / provider
+    package_dir.mkdir()
+    (package_dir / "dbt_project.yml").write_text(f"name: '{provider}'\n{version_line}\nconfig-version: 2\n")
+    return package_dir
 
 
 class CommittedContract(unittest.TestCase):
@@ -67,6 +87,83 @@ class CommittedContract(unittest.TestCase):
         for entry in self.contract["packages"]:
             for view in entry["relations"]:
                 self.assertNotEqual(view["deletion_semantics"], "_fivetran_deleted", view["name"])
+
+    def test_shopify_permissions_match_the_provider_not_the_guide(self):
+        # These are Shopify's 2026-10 requirements. docs/shopify-guide.md is deliberately not consulted.
+        permissions = package(self.contract, "shopify")["required_provider_permissions"]
+        scopes = {scope["permission"]: scope for scope in permissions["scopes"]}
+        self.assertNotIn("read_checkouts", scopes)
+        for scope in scopes.values():
+            self.assertNotIn("read_checkouts", scope.get("alternatives", []))
+            self.assertNotIn("read_checkouts", scope["required_for"])
+        self.assertEqual(scopes["read_orders"]["kind"], "access_scope")
+        self.assertIn("abandoned checkouts", scopes["read_orders"]["required_for"].lower())
+        self.assertEqual(scopes["manage_abandoned_checkouts"]["kind"], "user_permission")
+        self.assertIn("read_orders", scopes["manage_abandoned_checkouts"]["required_for"])
+        self.assertEqual(scopes["read_locations"]["kind"], "access_scope")
+        self.assertEqual(scopes["read_locations"]["alternatives"], ["read_markets_home"])
+        self.assertEqual(permissions["api_version"], "2026-10")
+
+    def test_shopify_discloses_the_read_checkouts_preflight_on_this_base(self):
+        probes = (uc.REPO / uc.PROBES).read_text()
+        differences = package(self.contract, "shopify")["known_semantic_differences"]
+        disclosed = [entry for entry in differences if entry["evidence"] == uc.PROBES]
+        # The disclosure exists exactly while the scope preflight still asks for read_checkouts.
+        self.assertEqual(bool(disclosed), '=> "read_checkouts"' in probes)
+        for entry in disclosed:
+            self.assertIn("read_checkouts", entry["archway"])
+            self.assertIn("read_orders", entry["archway"])
+            self.assertIn("manage_abandoned_checkouts", entry["archway"])
+            self.assertIn("not the Shopify requirement", entry["archway"])
+
+    def test_stripe_separates_key_resources_from_endpoints(self):
+        permissions = package(self.contract, "stripe")["required_provider_permissions"]
+        self.assertEqual(
+            permissions["auth_mechanism"],
+            "STRIPE_API_KEY (standard secret key or restricted API key rak_* with Read access)",
+        )
+        self.assertNotIn("scopes", permissions)
+        text = uc.render(permissions)
+        for synthesized in ("read prices", "read balance_transactions", "read charges"):
+            self.assertNotIn(synthesized, text)
+        resources = permissions["restricted_key_read_resources"]
+        self.assertEqual(resources, sorted(set(resources)))
+        for resource in ("Balance", "Charges and Refunds", "Credit Notes", "Customers", "Invoices", "Prices", "Subscriptions"):
+            self.assertIn(resource, resources)
+        self.assertEqual(sorted(set(permissions["read_endpoint_resources"].values())), resources)
+        self.assertEqual(sorted(permissions["read_endpoint_resources"]), permissions["read_endpoints"])
+
+    def test_stripe_read_endpoints_cover_every_pack_stream(self):
+        endpoints = package(self.contract, "stripe")["required_provider_permissions"]["read_endpoints"]
+        self.assertEqual(endpoints, sorted(set(endpoints)))
+        self.assertIn("/v1/invoices/{invoice_id}/lines", endpoints)
+        self.assertIn("/v1/subscription_items", endpoints)
+        # Read the pack source independently of the generator.
+        source = (uc.REPO / "crates/archway-data-rest/src/erd_generator/stripe_recharge.rs").read_text()
+        body = source[source.index("pub(super) fn stripe()"):source.index("fn recharge_list")]
+        expected = {f"/v1/{name}" for name in re.findall(r'stripe_(?:list|created)\(\s*"(\w+)"', body)}
+        expected |= set(re.findall(r'"(/v1/[^"]+)"', body))
+        self.assertEqual(len(expected), 14)
+        self.assertEqual(endpoints, sorted(expected))
+        self.assertEqual(endpoints, uc.stripe_read_endpoints())
+
+    def test_klaviyo_keeps_its_seven_scopes(self):
+        permissions = package(self.contract, "klaviyo")["required_provider_permissions"]
+        self.assertEqual(
+            [scope["permission"] for scope in permissions["scopes"]],
+            ["campaigns:read", "events:read", "flows:read", "lists:read", "metrics:read", "profiles:read", "segments:read"],
+        )
+
+    def test_records_model_and_source_defaults_separately(self):
+        flags = {flag["name"]: flag for flag in package(self.contract, "stripe")["required_feature_flags"]}
+        credit_notes = flags["stripe__using_credit_notes"]
+        self.assertEqual(credit_notes["set_by"], "package_default")
+        self.assertIs(credit_notes["package_model_default"], False)
+        self.assertIs(credit_notes["package_source_default"], True)
+        self.assertEqual((credit_notes["value"], credit_notes["state"]), (False, "disabled"))
+        invoices = flags["stripe__using_invoices"]
+        self.assertEqual((invoices["package_model_default"], invoices["package_source_default"]), (True, True))
+        self.assertNotIn("package_model_default", flags["stripe__using_subscription_history"])
 
 
 class StaticDrift(unittest.TestCase):
@@ -120,6 +217,28 @@ class StaticDrift(unittest.TestCase):
     def test_unknown_schema(self):
         self.contract["schema"] = "archway.upstream-dbt-contract/2"
         self.assert_reports("schema is")
+
+    def test_read_checkouts_cannot_return_as_a_shopify_scope(self):
+        scopes = package(self.contract, "shopify")["required_provider_permissions"]["scopes"]
+        scopes.append({"permission": "read_checkouts", "kind": "access_scope", "required_for": "r", "basis": "b"})
+        scopes.sort(key=lambda scope: scope["permission"])
+        self.assert_reports("shopify: required_provider_permissions drifted")
+
+    def test_missing_stripe_endpoint(self):
+        permissions = package(self.contract, "stripe")["required_provider_permissions"]
+        permissions["read_endpoints"].remove("/v1/subscription_items")
+        self.assert_reports("stripe: required_provider_permissions drifted")
+
+    def test_new_stripe_stream_needs_a_key_resource(self):
+        with mock.patch.dict(uc.STRIPE_ENDPOINT_RESOURCES):
+            del uc.STRIPE_ENDPOINT_RESOURCES["/v1/subscription_items"]
+            with self.assertRaisesRegex(uc.ContractError, "/v1/subscription_items"):
+                uc.static_package("stripe", uc.load_matrix())
+
+    def test_conflicting_defaults_must_be_recorded(self):
+        flags = package(self.contract, "stripe")["required_feature_flags"]
+        del next(flag for flag in flags if flag["name"] == "stripe__using_credit_notes")["package_source_default"]
+        self.assert_reports("stripe: malformed feature flag")
 
 
 class LiveDrift(unittest.TestCase):
@@ -198,8 +317,169 @@ class DatabaseRead(unittest.TestCase):
         )
 
     def test_refuses_an_unexpected_empty_relation(self):
-        with self.assertRaisesRegex(SystemExit, "unexpected empty relation klaviyo_fivetran.list"):
+        with self.assertRaisesRegex(uc.ContractError, "unexpected empty relation klaviyo_fivetran.list"):
             self.read("select 'a', 1 where false")
+
+    def test_rejects_an_unsupported_schema_name_before_any_query(self):
+        db = mock.Mock()
+        for schema in ('klaviyo"fivetran', "klaviyo; drop", ""):
+            with self.assertRaisesRegex(uc.ContractError, "unsupported SQL identifier"):
+                uc.read_relations(db, schema, {}, "klaviyo")
+        db.execute.assert_not_called()
+
+    def test_rejects_an_unsupported_relation_name(self):
+        import duckdb
+
+        with tempfile.TemporaryDirectory() as folder, duckdb.connect(str(Path(folder) / "t.duckdb")) as db:
+            db.execute("create schema klaviyo_fivetran")
+            db.execute('create view klaviyo_fivetran."li st" as select 1 as id')
+            with self.assertRaisesRegex(uc.ContractError, "unsupported SQL identifier 'li st'"):
+                uc.read_relations(db, "klaviyo_fivetran", {"li st": {}}, "klaviyo")
+
+    def test_reports_an_invalid_database_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "broken.duckdb"
+            path.write_text("this is not a DuckDB database\n" * 400)
+            with self.assertRaisesRegex(uc.ContractError, "KLAVIYO_DUCKDB: cannot read broken.duckdb") as caught:
+                uc.read_database("klaviyo", str(path), "klaviyo_fivetran", {})
+        self.assertNotIn("\n", str(caught.exception))
+
+
+class VersionParsing(unittest.TestCase):
+    def installed(self, version_line):
+        with tempfile.TemporaryDirectory() as folder:
+            return uc.installed_version(write_installed_package(folder, "shopify", version_line))
+
+    def test_installed_version_keeps_prerelease_and_build_suffixes(self):
+        self.assertEqual(self.installed('version: "1.12.0-rc.1"'), "1.12.0-rc.1")
+        self.assertEqual(self.installed("version: '1.12.0+build.1'"), "1.12.0+build.1")
+        self.assertEqual(self.installed("version:   1.12.0-rc.1+build.7   # pinned"), "1.12.0-rc.1+build.7")
+        self.assertEqual(self.installed("version: '1.12.0'"), "1.12.0")
+        self.assertEqual(self.installed('version: "1.12.0 # not a comment"'), "1.12.0 # not a comment")
+
+    def test_installed_version_is_none_without_a_version(self):
+        self.assertIsNone(self.installed("profile: x"))
+
+    def test_lockfile_versions_keep_prerelease_and_build_suffixes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            lock = Path(folder) / "package-lock.yml"
+            lock.write_text(
+                "packages:\n"
+                "  - name: shopify\n"
+                "    package: fivetran/shopify\n"
+                "    version: 1.12.0-rc.1 # candidate\n"
+                "  - package: fivetran/stripe\n"
+                '    version: "1.12.0+build.1"\n'
+                "  - package: fivetran/klaviyo\n"
+                "    version: 'true'\n"
+                "sha1_hash: abc123\n"
+            )
+            pins, sha1 = uc.read_package_pins(lock)
+        self.assertEqual([pin["version"] for pin in pins], ["1.12.0-rc.1", "1.12.0+build.1", "true"])
+        self.assertEqual(sha1, "abc123")
+
+
+class CommandLine(unittest.TestCase):
+    """Every expected failure ends in a short message on stderr and a nonzero exit, never a traceback."""
+
+    def assert_clean_failure(self, result, fragment):
+        code, stderr = result
+        self.assertEqual(code, 1, stderr)
+        self.assertIn(fragment, stderr)
+        self.assertNotIn("Traceback", stderr)
+        for line in stderr.splitlines():
+            self.assertTrue(line.startswith("upstream contract: "), line)
+
+    def installed_packages(self, folder, **overrides):
+        versions = {provider: expected[1] for provider, expected in EXPECTED.items()} | overrides
+        return {
+            provider: write_installed_package(folder, provider, f"version: '{version}'")
+            for provider, version in versions.items()
+        }
+
+    def test_verify_exits_nonzero_on_a_prerelease_install(self):
+        with tempfile.TemporaryDirectory() as folder:
+            installed = self.installed_packages(folder, shopify="1.12.0-rc.1")
+            with mock.patch.object(uc, "INSTALLED_PACKAGE_DIRS", installed):
+                result = run_main("--verify")
+        self.assert_clean_failure(result, "shopify: version drift, installed fivetran/shopify is 1.12.0-rc.1")
+        self.assertIn("locks 1.12.0", result[1])
+
+    def test_update_refuses_a_prerelease_install(self):
+        with tempfile.TemporaryDirectory() as folder:
+            installed = self.installed_packages(folder, stripe="1.12.0+build.1")
+            before = uc.CONTRACT_PATH.read_bytes()
+            with mock.patch.object(uc, "INSTALLED_PACKAGE_DIRS", installed):
+                result = run_main("--update")
+        self.assert_clean_failure(result, "stripe: version drift, installed fivetran/stripe is 1.12.0+build.1")
+        self.assertEqual(uc.CONTRACT_PATH.read_bytes(), before)
+
+    def test_malformed_contract_json(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "upstream-dbt-contract.json"
+            path.write_text('{"schema": "archway.upstream-dbt-contract/1", "packages": [')
+            with mock.patch.object(uc, "CONTRACT_PATH", path):
+                for mode in ("--verify-static", "--verify"):
+                    self.assert_clean_failure(run_main(mode), "upstream-dbt-contract.json is not valid JSON")
+
+    def test_contract_that_is_not_an_object(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "upstream-dbt-contract.json"
+            path.write_text("[]\n")
+            with mock.patch.object(uc, "CONTRACT_PATH", path):
+                self.assert_clean_failure(run_main("--verify-static"), "must be a JSON object")
+
+    def test_missing_contract(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with mock.patch.object(uc, "CONTRACT_PATH", Path(folder) / "absent.json"):
+                self.assert_clean_failure(run_main("--verify-static"), "absent.json is missing")
+
+    def test_missing_schema_var(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder)
+            for name in ("packages.yml", "package-lock.yml"):
+                (project / name).write_text((uc.PROJECT_DIRS["stripe"] / name).read_text())
+            (project / "dbt_project.yml").write_text("name: x\nvars:\n  stripe__using_subscription_history: true\n")
+            with mock.patch.dict(uc.PROJECT_DIRS, {"stripe": project}):
+                for mode in ("--verify-static", "--verify", "--update"):
+                    self.assert_clean_failure(run_main(mode), "dbt_project.yml must set the stripe_schema var")
+
+    def test_missing_database_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            environment = {f"{provider.upper()}_DUCKDB": str(Path(folder) / "absent.duckdb") for provider in EXPECTED}
+            with mock.patch.object(uc, "INSTALLED_PACKAGE_DIRS", self.installed_packages(folder)), \
+                    mock.patch.dict(os.environ, environment):
+                self.assert_clean_failure(
+                    run_main("--verify"), "KLAVIYO_DUCKDB must name the built klaviyo reporting database"
+                )
+
+    def test_missing_duckdb_module(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "some.duckdb"
+            path.write_bytes(b"")
+            with mock.patch.dict(sys.modules, {"duckdb": None}):
+                with self.assertRaisesRegex(uc.ContractError, "need the duckdb Python module"):
+                    uc.read_database("klaviyo", str(path), "klaviyo_fivetran", {})
+
+    def test_unreadable_input_file(self):
+        with mock.patch.object(uc, "MATRIX_PATH", uc.REPO / "docs" / "absent-matrix.json"):
+            self.assert_clean_failure(run_main("--verify-static"), "cannot read docs/absent-matrix.json")
+
+
+class Identifiers(unittest.TestCase):
+    def test_quotes_a_supported_identifier(self):
+        self.assertEqual(uc.quote_ident("order"), '"order"')
+        self.assertEqual(uc.quote_ident("_fivetran_synced"), '"_fivetran_synced"')
+        self.assertEqual(uc.quote_ident("Shopify_Fivetran2"), '"Shopify_Fivetran2"')
+
+    def test_rejects_unsupported_identifiers(self):
+        rejected = (
+            'foo"bar', "foo;drop", '""', "", " ", "foo bar", " foo", "foo\n", "foo\x00", "foo\tbar",
+            "1foo", "foo-bar", "foo.bar", "föö", None, 7,
+        )
+        for name in rejected:
+            with self.subTest(name=name), self.assertRaisesRegex(uc.ContractError, "unsupported SQL identifier"):
+                uc.quote_ident(name)
 
 
 if __name__ == "__main__":

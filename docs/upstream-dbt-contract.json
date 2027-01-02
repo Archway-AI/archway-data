@@ -768,43 +768,53 @@
           "value": "klaviyo_fivetran"
         }
       ],
-      "required_provider_permissions": [
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "campaigns:read",
-          "required_for": "GET /api/campaigns"
-        },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "events:read",
-          "required_for": "GET /api/events"
-        },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "flows:read",
-          "required_for": "GET /api/flows"
-        },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "lists:read",
-          "required_for": "GET /api/lists"
-        },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "metrics:read",
-          "required_for": "GET /api/metrics"
-        },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "profiles:read",
-          "required_for": "GET /api/profiles"
-        },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "segments:read",
-          "required_for": "GET /api/segments"
-        }
-      ],
+      "required_provider_permissions": {
+        "auth_mechanism": "KLAVIYO_PRIVATE_KEY (private API key with read access to each scope)",
+        "scopes": [
+          {
+            "basis": "Derived from the endpoints the native pack reads. Check the name in the Klaviyo API key settings.",
+            "kind": "api_key_scope",
+            "permission": "campaigns:read",
+            "required_for": "GET /api/campaigns"
+          },
+          {
+            "basis": "Derived from the endpoints the native pack reads. Check the name in the Klaviyo API key settings.",
+            "kind": "api_key_scope",
+            "permission": "events:read",
+            "required_for": "GET /api/events"
+          },
+          {
+            "basis": "Derived from the endpoints the native pack reads. Check the name in the Klaviyo API key settings.",
+            "kind": "api_key_scope",
+            "permission": "flows:read",
+            "required_for": "GET /api/flows"
+          },
+          {
+            "basis": "Derived from the endpoints the native pack reads. Check the name in the Klaviyo API key settings.",
+            "kind": "api_key_scope",
+            "permission": "lists:read",
+            "required_for": "GET /api/lists"
+          },
+          {
+            "basis": "Derived from the endpoints the native pack reads. Check the name in the Klaviyo API key settings.",
+            "kind": "api_key_scope",
+            "permission": "metrics:read",
+            "required_for": "GET /api/metrics"
+          },
+          {
+            "basis": "Derived from the endpoints the native pack reads. Check the name in the Klaviyo API key settings.",
+            "kind": "api_key_scope",
+            "permission": "profiles:read",
+            "required_for": "GET /api/profiles"
+          },
+          {
+            "basis": "Derived from the endpoints the native pack reads. Check the name in the Klaviyo API key settings.",
+            "kind": "api_key_scope",
+            "permission": "segments:read",
+            "required_for": "GET /api/segments"
+          }
+        ]
+      },
       "tested_cycles": [
         1,
         2
@@ -818,7 +828,19 @@
       "fivetran_schema": "shopify_fivetran",
       "known_semantic_differences": [
         {
-          "archway": "The view needs read_checkouts and permission to manage abandoned checkouts. It omits the resume URL, which Shopify returns only with access to all four protected customer fields.",
+          "archway": "On this revision docs/shopify-guide.md still lists read_checkouts for abandoned checkouts. That is not the Shopify requirement, which is read_orders with the manage_abandoned_checkouts user permission.",
+          "evidence": "docs/shopify-guide.md",
+          "fivetran": "Fivetran's Shopify app requests its own scopes.",
+          "topic": "Abandoned checkout scope in the Shopify guide"
+        },
+        {
+          "archway": "Shopify 2026-10 serves abandonedCheckouts to read_orders with the manage_abandoned_checkouts user permission. On this revision the Shopify scope check in crates/archway-data-ops/src/probes.rs still requires read_checkouts for the abandoned_checkouts stream. That is not the Shopify requirement. The check reports read_checkouts as missing for a token that Shopify accepts.",
+          "evidence": "crates/archway-data-ops/src/probes.rs",
+          "fivetran": "Fivetran's Shopify app requests its own scopes.",
+          "topic": "Abandoned checkout scope preflight"
+        },
+        {
+          "archway": "The view needs the read_orders scope and the manage_abandoned_checkouts user permission. It omits the resume URL, which Shopify returns only with access to all four protected customer fields.",
           "evidence": "docs/shopify-guide.md",
           "fivetran": "ABANDONED_CHECKOUT includes abandoned_checkout_url.",
           "topic": "Abandoned checkouts"
@@ -830,7 +852,7 @@
           "topic": "GraphQL line IDs in REST models"
         },
         {
-          "archway": "The locations stream needs the separate read_locations scope.",
+          "archway": "The locations stream needs read_locations or read_markets_home.",
           "evidence": "docs/shopify-guide.md",
           "fivetran": "LOCATION syncs with the connector's granted scopes.",
           "topic": "Locations"
@@ -2494,60 +2516,80 @@
         },
         {
           "name": "shopify_gql_using_abandoned_checkout",
+          "package_model_default": true,
+          "package_source_default": true,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "shopify_gql_using_collection_rule",
+          "package_model_default": false,
+          "package_source_default": false,
           "set_by": "package_default",
           "state": "disabled",
           "value": false
         },
         {
           "name": "shopify_gql_using_customer_visit",
+          "package_model_default": true,
+          "package_source_default": true,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "shopify_gql_using_discount_code_app",
+          "package_model_default": false,
+          "package_source_default": false,
           "set_by": "package_default",
           "state": "disabled",
           "value": false
         },
         {
           "name": "shopify_gql_using_fulfillment_event",
+          "package_model_default": false,
+          "package_source_default": true,
           "set_by": "package_default",
           "state": "disabled",
           "value": false
         },
         {
           "name": "shopify_gql_using_fulfillment_order_line_item",
+          "package_model_default": true,
+          "package_source_default": true,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "shopify_gql_using_fulfillment_tracking_info",
+          "package_model_default": false,
+          "package_source_default": true,
           "set_by": "package_default",
           "state": "disabled",
           "value": false
         },
         {
           "name": "shopify_gql_using_metafield",
+          "package_model_default": true,
+          "package_source_default": true,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "shopify_gql_using_product_variant_media",
+          "package_model_default": false,
+          "package_source_default": false,
           "set_by": "package_default",
           "state": "disabled",
           "value": false
         },
         {
           "name": "shopify_gql_using_return",
+          "package_model_default": false,
+          "package_source_default": false,
           "set_by": "package_default",
           "state": "disabled",
           "value": false
@@ -2560,114 +2602,152 @@
         },
         {
           "name": "shopify_using_abandoned_checkout",
+          "package_model_default": true,
+          "package_source_default": null,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "shopify_using_all_metafields",
+          "package_model_default": true,
+          "package_source_default": null,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "shopify_using_collection_metafields",
+          "package_model_default": true,
+          "package_source_default": null,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "shopify_using_customer_metafields",
+          "package_model_default": true,
+          "package_source_default": null,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "shopify_using_discount_code_app",
+          "package_model_default": false,
+          "package_source_default": false,
           "set_by": "package_default",
           "state": "disabled",
           "value": false
         },
         {
           "name": "shopify_using_fulfillment_event",
+          "package_model_default": false,
+          "package_source_default": null,
           "set_by": "package_default",
           "state": "disabled",
           "value": false
         },
         {
           "name": "shopify_using_metafield",
+          "package_model_default": true,
+          "package_source_default": null,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "shopify_using_order_metafields",
+          "package_model_default": true,
+          "package_source_default": null,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "shopify_using_product_metafields",
+          "package_model_default": true,
+          "package_source_default": null,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "shopify_using_product_variant_media",
+          "package_model_default": false,
+          "package_source_default": false,
           "set_by": "package_default",
           "state": "disabled",
           "value": false
         },
         {
           "name": "shopify_using_product_variant_metafields",
+          "package_model_default": true,
+          "package_source_default": null,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "shopify_using_shop_metafields",
+          "package_model_default": true,
+          "package_source_default": null,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         }
       ],
-      "required_provider_permissions": [
-        {
-          "basis": "docs/shopify-guide.md#authorize-the-shopify-app",
-          "permission": "read_all_orders",
-          "required_for": "Order history older than 60 days, in addition to read_orders"
-        },
-        {
-          "basis": "docs/shopify-guide.md#authorize-the-shopify-app",
-          "permission": "read_checkouts",
-          "required_for": "Abandoned checkouts, with permission to manage abandoned checkouts"
-        },
-        {
-          "basis": "docs/shopify-guide.md#authorize-the-shopify-app",
-          "permission": "read_customers",
-          "required_for": "Customers"
-        },
-        {
-          "basis": "docs/shopify-guide.md#authorize-the-shopify-app",
-          "permission": "read_inventory",
-          "required_for": "Inventory items and levels"
-        },
-        {
-          "basis": "docs/shopify-guide.md#authorize-the-shopify-app",
-          "permission": "read_locations",
-          "required_for": "Locations"
-        },
-        {
-          "basis": "docs/shopify-guide.md#authorize-the-shopify-app",
-          "permission": "read_orders",
-          "required_for": "Orders, lines, shipping, transactions, refunds and their children"
-        },
-        {
-          "basis": "docs/shopify-guide.md#authorize-the-shopify-app",
-          "permission": "read_products",
-          "required_for": "Products, variants and collections"
-        }
-      ],
+      "required_provider_permissions": {
+        "api_version": "2026-10",
+        "auth_mechanism": "SHOPIFY_ACCESS_TOKEN (Admin API access token with the access scopes below)",
+        "scopes": [
+          {
+            "basis": "https://shopify.dev/docs/api/admin-graphql/2026-10/queries/abandonedCheckouts",
+            "kind": "user_permission",
+            "permission": "manage_abandoned_checkouts",
+            "required_for": "Abandoned checkouts, in addition to the read_orders access scope. It is a Shopify user permission, not an app access scope."
+          },
+          {
+            "basis": "https://shopify.dev/docs/api/usage/access-scopes",
+            "kind": "access_scope",
+            "permission": "read_all_orders",
+            "required_for": "Order history older than 60 days, in addition to read_orders"
+          },
+          {
+            "basis": "https://shopify.dev/docs/api/usage/access-scopes",
+            "kind": "access_scope",
+            "permission": "read_customers",
+            "required_for": "Customers"
+          },
+          {
+            "basis": "https://shopify.dev/docs/api/usage/access-scopes",
+            "kind": "access_scope",
+            "permission": "read_inventory",
+            "required_for": "Inventory items and levels"
+          },
+          {
+            "alternatives": [
+              "read_markets_home"
+            ],
+            "basis": "https://shopify.dev/docs/api/admin-graphql/2026-10/queries/locations",
+            "kind": "access_scope",
+            "permission": "read_locations",
+            "required_for": "Locations. Shopify accepts read_locations or read_markets_home."
+          },
+          {
+            "basis": "https://shopify.dev/docs/api/usage/access-scopes",
+            "kind": "access_scope",
+            "permission": "read_orders",
+            "required_for": "Orders, lines, shipping, transactions, refunds and their children, and abandoned checkouts"
+          },
+          {
+            "basis": "https://shopify.dev/docs/api/usage/access-scopes",
+            "kind": "access_scope",
+            "permission": "read_products",
+            "required_for": "Products, variants and collections"
+          }
+        ]
+      },
       "tested_cycles": [
         1,
         2
@@ -2918,7 +2998,7 @@
           "topic": "Coupled invoice tables"
         },
         {
-          "archway": "The credit_note view is populated, but the tested contract keeps the package default, so no upstream model reads it.",
+          "archway": "The credit_note view is populated. The package models default the switch to false and its source YAML defaults it to true, so the tested contract defines the source and no upstream model reads it.",
           "evidence": "examples/dbt_upstream_shopify/README.md",
           "fivetran": "The package builds credit note models only with stripe__using_credit_notes: true.",
           "topic": "Credit notes"
@@ -4266,54 +4346,72 @@
       "required_feature_flags": [
         {
           "name": "fivetran_using_source_casing",
+          "package_model_default": false,
+          "package_source_default": null,
           "set_by": "package_default",
           "state": "disabled",
           "value": false
         },
         {
           "name": "stripe__using_coupons",
+          "package_model_default": true,
+          "package_source_default": true,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "stripe__using_credit_notes",
+          "package_model_default": false,
+          "package_source_default": true,
           "set_by": "package_default",
           "state": "disabled",
           "value": false
         },
         {
           "name": "stripe__using_invoice_line_sub_filter",
+          "package_model_default": true,
+          "package_source_default": null,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "stripe__using_invoices",
+          "package_model_default": true,
+          "package_source_default": true,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "stripe__using_livemode",
+          "package_model_default": true,
+          "package_source_default": null,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "stripe__using_payment_method",
+          "package_model_default": true,
+          "package_source_default": true,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "stripe__using_payouts",
+          "package_model_default": true,
+          "package_source_default": true,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "stripe__using_subscription_discounts",
+          "package_model_default": true,
+          "package_source_default": true,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
@@ -4326,12 +4424,16 @@
         },
         {
           "name": "stripe__using_subscriptions",
+          "package_model_default": true,
+          "package_source_default": null,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
         },
         {
           "name": "stripe__using_transfers",
+          "package_model_default": true,
+          "package_source_default": true,
           "set_by": "package_default",
           "state": "enabled",
           "value": true
@@ -4343,68 +4445,55 @@
           "value": "stripe_fivetran"
         }
       ],
-      "required_provider_permissions": [
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "read balance_transactions",
-          "required_for": "GET /v1/balance_transactions"
+      "required_provider_permissions": {
+        "auth_mechanism": "STRIPE_API_KEY (standard secret key or restricted API key rak_* with Read access)",
+        "basis": "Resource names follow https://docs.stripe.com/keys/permissions-reference. A restricted API key needs Read access to each resource. A standard secret key needs nothing further. These are restricted API key resources, not Stripe Apps permissions. The endpoints are read from the native pack.",
+        "read_endpoint_resources": {
+          "/v1/balance_transactions": "Balance",
+          "/v1/charges": "Charges and Refunds",
+          "/v1/credit_notes": "Credit Notes",
+          "/v1/customers": "Customers",
+          "/v1/disputes": "Disputes",
+          "/v1/invoices": "Invoices",
+          "/v1/invoices/{invoice_id}/lines": "Invoices",
+          "/v1/payment_intents": "Payment Intents",
+          "/v1/payouts": "Payouts",
+          "/v1/prices": "Prices",
+          "/v1/products": "Products",
+          "/v1/refunds": "Charges and Refunds",
+          "/v1/subscription_items": "Subscriptions",
+          "/v1/subscriptions": "Subscriptions"
         },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "read charges",
-          "required_for": "GET /v1/charges"
-        },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "read credit_notes",
-          "required_for": "GET /v1/credit_notes"
-        },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "read customers",
-          "required_for": "GET /v1/customers"
-        },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "read disputes",
-          "required_for": "GET /v1/disputes"
-        },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "read invoices",
-          "required_for": "GET /v1/invoices"
-        },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "read payment_intents",
-          "required_for": "GET /v1/payment_intents"
-        },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "read payouts",
-          "required_for": "GET /v1/payouts"
-        },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "read prices",
-          "required_for": "GET /v1/prices"
-        },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "read products",
-          "required_for": "GET /v1/products"
-        },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "read refunds",
-          "required_for": "GET /v1/refunds"
-        },
-        {
-          "basis": "Derived from the endpoints the native pack reads. Check the name in the provider's key settings.",
-          "permission": "read subscriptions",
-          "required_for": "GET /v1/subscriptions"
-        }
-      ],
+        "read_endpoints": [
+          "/v1/balance_transactions",
+          "/v1/charges",
+          "/v1/credit_notes",
+          "/v1/customers",
+          "/v1/disputes",
+          "/v1/invoices",
+          "/v1/invoices/{invoice_id}/lines",
+          "/v1/payment_intents",
+          "/v1/payouts",
+          "/v1/prices",
+          "/v1/products",
+          "/v1/refunds",
+          "/v1/subscription_items",
+          "/v1/subscriptions"
+        ],
+        "restricted_key_read_resources": [
+          "Balance",
+          "Charges and Refunds",
+          "Credit Notes",
+          "Customers",
+          "Disputes",
+          "Invoices",
+          "Payment Intents",
+          "Payouts",
+          "Prices",
+          "Products",
+          "Subscriptions"
+        ]
+      },
       "tested_cycles": [
         1,
         2
