@@ -663,74 +663,29 @@ class RustCommentStripping(unittest.TestCase):
                 else:
                     self.assertNotIn("Abandoned checkout scope preflight", titles)
 
-    def test_guide_negated_read_checkouts_is_not_flagged(self):
-        self.assertFalse(
-            uc.guide_requires_read_checkouts("Shopify has no `read_checkouts` scope for `abandonedCheckouts`.\n")
-        )
-        self.assertFalse(
-            uc.guide_requires_read_checkouts("Do not grant `read_checkouts`.\n")
-        )
-        self.assertFalse(
-            uc.guide_requires_read_checkouts("Shopify has no\n`read_checkouts` scope.\n")
-        )
-        self.assertFalse(
-            uc.guide_requires_read_checkouts("Do not grant `write_orders` or\n`read_checkouts`.\n")
-        )
-        self.assertFalse(
-            uc.guide_requires_read_checkouts("Shopify does not support\n`read_checkouts`.\n")
-        )
-        self.assertFalse(
-            uc.guide_requires_read_checkouts(
-                "Do not grant `write_orders`, `read_checkouts`, or `read_customers`.\n"
-            )
-        )
-        self.assertFalse(
-            uc.guide_requires_read_checkouts(
-                "If you do not have `write_orders`, `read_products`, or `read_checkouts`, contact support.\n"
-            )
-        )
-        self.assertFalse(
-            uc.guide_requires_read_checkouts(
-                "If you do not have `write_orders`, `read_checkouts`, or `read_products`, contact support.\n"
-            )
-        )
-        self.assertTrue(
-            uc.guide_requires_read_checkouts("| Abandoned checkouts | `read_checkouts` |\n")
-        )
-        self.assertTrue(
-            uc.guide_requires_read_checkouts("Grant `read_checkouts` for abandoned checkouts.\n")
-        )
-        self.assertTrue(
-            uc.guide_requires_read_checkouts(
-                "Shopify has no `read_checkouts` scope. Still grant `read_checkouts`.\n"
-            )
-        )
-        self.assertTrue(
-            uc.guide_requires_read_checkouts(
-                "Do not grant `write_orders`, but grant `read_checkouts`.\n"
-            )
-        )
-        self.assertTrue(
-            uc.guide_requires_read_checkouts(
-                "- Do not grant `write_orders`\n- Grant `read_checkouts`\n"
-            )
-        )
-        self.assertTrue(
-            uc.guide_requires_read_checkouts(
-                "Do not grant `read_checkouts`; grant `read_checkouts` for legacy apps.\n"
-            )
-        )
-        self.assertTrue(
-            uc.guide_requires_read_checkouts(
-                "If you do not have `write_orders`, you must grant `read_checkouts`.\n"
-            )
-        )
-        self.assertTrue(
-            uc.guide_requires_read_checkouts(
-                "If you do not have `write_orders`, `read_checkouts` is required.\n"
-            )
-        )
+    def test_guide_requires_read_checkouts_is_fail_closed(self):
+        # Standalone factual disclaimers (including line-wrapped) are exempt.
+        for exempt in (
+            "Shopify has no `read_checkouts` scope for `abandonedCheckouts`.\n",
+            "Shopify has no\n`read_checkouts` scope.\n",
+            "Shopify does not support `read_checkouts`.\n",
+        ):
+            with self.subTest(exempt=exempt):
+                self.assertFalse(uc.guide_requires_read_checkouts(exempt))
 
+        # Every table row, positive requirement, conditional, list item, or compound sentence fails closed.
+        for flagged in (
+            "| Abandoned checkouts | `read_checkouts` |\n",
+            "Grant `read_checkouts` for abandoned checkouts.\n",
+            "Shopify has no `read_checkouts` scope. Still grant `read_checkouts`.\n",
+            "Shopify has no `read_checkouts` scope, but grant `read_checkouts`.\n",
+            "Do not grant `write_orders`, but grant `read_checkouts`.\n",
+            "- Do not grant `write_orders`\n- Grant `read_checkouts`\n",
+            "- If you do not have `write_orders`, `read_checkouts` is required.\n",
+            "If you do not have `write_orders`, `read_checkouts` or `read_products` is required.\n",
+        ):
+            with self.subTest(flagged=flagged):
+                self.assertTrue(uc.guide_requires_read_checkouts(flagged))
 
 if __name__ == "__main__":
     unittest.main()

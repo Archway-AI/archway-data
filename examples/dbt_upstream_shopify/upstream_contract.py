@@ -538,24 +538,19 @@ def has_match_arm(tokens, pattern_key, target_value):
     return False
 
 
-LIST_ITEM_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
-CLAUSE_SPLIT_RE = re.compile(
-    r"[.!?;|:]|,?\s+\b(?:but|however|instead|rather|yet|except)\b"
-    r"|,(?!\s*(?:or|nor)\b|\s*`)"
-    r"|(?:\band\b|\bthen\b)\s+(?:still\s+)?(?:grant|request|require|add|enable|use|include)\b",
-    re.IGNORECASE,
-)
-CLAUSE_NEGATION_RE = re.compile(
-    r"\b(?:no|not|never|without|avoid|omit|drop|remove|don't|do\s+not|does\s+not|need\s+not)\b",
+# Fail-closed disclaimer matcher: only an unambiguous standalone sentence stating that
+# Shopify has no / does not support `read_checkouts` (with no secondary clause or list
+# instructing operators to grant it) is exempt from triggering guide drift.
+EXEMPT_READ_CHECKOUTS_SENTENCE = re.compile(
+    r"^Shopify\s+(?:has\s+no|does\s+not\s+(?:have|require|support|use))\s+(?:a\s+)?"
+    r"`read_checkouts`(?:\s+scope)?(?:\s+for\s+`[A-Za-z0-9_]+`)?\.?$",
     re.IGNORECASE,
 )
 
 
 def guide_requires_read_checkouts(guide_text):
-    """Return True when the Shopify guide instructs operators to grant read_checkouts."""
-    # Split Markdown into table rows, headings, list items, and whitespace-collapsed paragraphs
-    # so line-wrapped negations ("Shopify has no\n`read_checkouts` scope.") stay joined while
-    # adjacent list items remain independent.
+    """Fail-closed check: return True if docs/shopify-guide.md mentions `read_checkouts`
+    anywhere outside an unambiguous standalone statement that Shopify has no such scope."""
     blocks = []
     paragraph = []
     for raw_line in guide_text.splitlines():
@@ -569,37 +564,20 @@ def guide_requires_read_checkouts(guide_text):
                 blocks.append(" ".join(paragraph))
                 paragraph = []
             blocks.append(stripped)
-        elif LIST_ITEM_RE.match(stripped):
-            if paragraph:
-                blocks.append(" ".join(paragraph))
-                paragraph = []
-            paragraph.append(stripped)
         else:
             paragraph.append(stripped)
     if paragraph:
         blocks.append(" ".join(paragraph))
 
     for block in blocks:
-        for match in re.finditer(r"`read_checkouts`", block):
-            # Include the opening backtick so the comma lookahead sees `, `read_checkouts`` as a list item.
-            prefix = block[: match.start() + 1]
-            after = block[match.end() :]
-            # Restrict negation lookback to the current clause without breaking shared negations
-            # like "Do not grant `write_orders`, `read_checkouts`, or `read_customers`."
-            tail = CLAUSE_SPLIT_RE.split(prefix)[-1]
-            if "," in tail and re.match(r"^\s*(?:if|when|unless)\b", tail, re.IGNORECASE):
-                after_comma = tail.rsplit(",", 1)[-1]
-                continues_list = bool(
-                    re.match(r"^\s*(?:or|nor)\b", after_comma, re.IGNORECASE)
-                    or re.match(r"^\s*(?:,\s*(?:`|(?:or|nor)\b)|(?:or|nor)\b)", after, re.IGNORECASE)
-                )
-                if not continues_list:
-                    tail = after_comma
-            if CLAUSE_NEGATION_RE.search(tail):
+        if "`read_checkouts`" not in block:
+            continue
+        for sentence in re.split(r"(?<=[.!?])\s+", block):
+            if "`read_checkouts`" not in sentence:
                 continue
-            return True
+            if not EXEMPT_READ_CHECKOUTS_SENTENCE.fullmatch(sentence.strip()):
+                return True
     return False
-
 
 def base_discrepancies(provider):
     """Disclose where this revision of the repository still disagrees with the provider requirement."""
