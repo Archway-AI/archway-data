@@ -1074,3 +1074,474 @@ async fn window_replacement_commits_all_pages_together_and_preserves_other_parti
     .unwrap();
     assert_eq!(totals(), (5, "25.0000".into()));
 }
+
+#[test]
+fn window_receipt_keeps_thirty_new_york_dates_across_dst_and_midnight() {
+    use archway_data_rest::{ReplaceWindowReceipt, RestStreamSpec};
+    let stream: RestStreamSpec = serde_json::from_value(json!({
+        "name":"daily","write_disposition":"merge",
+        "replace_window":{"date_column":"date","lookback_days":30,"exact_window_days":30,
+            "timezone":"America/New_York","include_today":false}
+    }))
+    .unwrap();
+    for (instant, start, end) in [
+        // The last EST second of 03-07, then 03-08, the 23-hour spring-forward day.
+        ("2026-03-08T04:59:59Z", "2026-02-05", "2026-03-07"),
+        ("2026-03-08T05:00:00Z", "2026-02-06", "2026-03-08"),
+        ("2026-03-09T03:59:59Z", "2026-02-06", "2026-03-08"),
+        ("2026-03-09T04:00:00Z", "2026-02-07", "2026-03-09"),
+        ("2026-03-20T12:00:00Z", "2026-02-18", "2026-03-20"),
+        // The last EDT second of 10-31, then 11-01, the 25-hour fall-back day.
+        ("2026-11-01T03:59:59Z", "2026-10-01", "2026-10-31"),
+        ("2026-11-01T04:00:00Z", "2026-10-02", "2026-11-01"),
+        ("2026-11-02T04:59:59Z", "2026-10-02", "2026-11-01"),
+        ("2026-11-02T05:00:00Z", "2026-10-03", "2026-11-02"),
+        ("2026-11-15T12:00:00Z", "2026-10-16", "2026-11-15"),
+    ] {
+        let receipt = ReplaceWindowReceipt::at(&stream, instant.parse().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            receipt,
+            ReplaceWindowReceipt {
+                effective_timezone: "America/New_York".into(),
+                window_start: start.parse().unwrap(),
+                window_end: end.parse().unwrap(),
+                include_today: false,
+                discovered_account_timezone: None,
+                timezone_mismatch: false,
+            },
+            "{instant}"
+        );
+        assert_eq!((receipt.window_end - receipt.window_start).num_days(), 30);
+    }
+    let plain = RestStreamSpec {
+        name: "plain".into(),
+        ..RestStreamSpec::default()
+    };
+    assert_eq!(
+        ReplaceWindowReceipt::at(&plain, chrono::Utc::now()).unwrap(),
+        None
+    );
+}
+
+/// A Google Ads source reduced to `streams`, served by one GAQL endpoint: the customer
+/// query returns `zones` as account time zones, a report query returns `report`.
+async fn google_ads(streams: &[&str], zones: &[&str], report: Vec<Value>) -> RestSourceSpec {
+    use axum::routing::post;
+    let pack = archway_data_rest::generate_erd_pack("google_ads").unwrap();
+    let mut spec = pack.spec;
+    spec.streams.retain(|s| streams.contains(&s.name.as_str()));
+    spec.auth = archway_data_rest::AuthSpec::None;
+    let accounts: Vec<Value> = zones
+        .iter()
+        .enumerate()
+        .map(|(i, zone)| json!({"customer":{"id":(123 + i).to_string(),"timeZone":zone}}))
+        .collect();
+    let app = Router::new().fallback(post(move |Json(body): Json<Value>| async move {
+        let query = body["query"].as_str().unwrap();
+        let results = if query.contains("segments.date") {
+            report
+        } else {
+            accounts
+        };
+        Json(json!({"results":results}))
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    spec
+}
+
+async fn sync_ads(
+    spec: &RestSourceSpec,
+    timezone: Option<&str>,
+    path: &Path,
+) -> archway_data_rest::RestSyncReceipt {
+    let mut env = BTreeMap::from([("GOOGLE_ADS_CUSTOMER_ID".to_owned(), "123".to_owned())]);
+    if let Some(zone) = timezone {
+        env.insert("GOOGLE_ADS_TIMEZONE".into(), zone.into());
+    }
+    let options = ExecutionOptions {
+        allow_loopback_http: true,
+        max_retries: 0,
+        ..Default::default()
+    };
+    RestSourceExecutor::sync(spec, &env, path, "ads", options)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_empty_ads_report_clears_only_its_thirty_local_days() {
+    use archway_data_rest::ReplaceWindowReceipt;
+    use chrono::{Days, FixedOffset, NaiveDate, Utc};
+    // Tokyo keeps UTC+9 all year, so its local date needs no time zone database here.
+    let tokyo_today = || {
+        Utc::now()
+            .with_timezone(&FixedOffset::east_opt(9 * 3600).unwrap())
+            .date_naive()
+    };
+    let seeded_on = tokyo_today();
+    let seeded: Vec<NaiveDate> = (0..=32).map(|age| seeded_on - Days::new(age)).collect();
+    let rows = seeded
+        .iter()
+        .map(|date| {
+            json!({"customer":{"id":"123"},"metrics":{"clicks":"1","impressions":"1",
+                "costMicros":"1","conversions":0.0,"conversionsValue":0.0,"interactions":"1"},
+                "segments":{"date":date.to_string(),"device":"DESKTOP","adNetworkType":"SEARCH"}})
+        })
+        .collect();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap().join("google.duckdb");
+    let seed = google_ads(&["account_stats"], &[], rows).await;
+    sync_ads(&seed, Some("Asia/Tokyo"), &path).await;
+
+    let empty = google_ads(&["account_stats"], &[], vec![]).await;
+    let receipt = sync_ads(&empty, Some("Asia/Tokyo"), &path).await;
+    let after = tokyo_today();
+    assert_eq!(receipt.rows_loaded, 0);
+    let stream = &receipt.streams[0];
+    let window = stream.replace_window_applied.clone().unwrap();
+    assert!(
+        [seeded_on, after].contains(&window.window_end),
+        "{window:?}"
+    );
+    assert_eq!(
+        window,
+        ReplaceWindowReceipt {
+            effective_timezone: "Asia/Tokyo".into(),
+            window_start: window.window_end - Days::new(30),
+            window_end: window.window_end,
+            include_today: false,
+            discovered_account_timezone: None,
+            timezone_mismatch: false,
+        }
+    );
+    assert!(stream.warnings.is_empty());
+    let json = serde_json::to_value(stream).unwrap();
+    assert_eq!(
+        json["replace_window_applied"],
+        json!({"effective_timezone":"Asia/Tokyo",
+               "window_start":window.window_start.to_string(),
+               "window_end":window.window_end.to_string(),"include_today":false,
+               "discovered_account_timezone":null,"timezone_mismatch":false})
+    );
+    assert!(json.get("warnings").is_none());
+    assert!(json.get("replace_window").is_none());
+
+    let db = Connection::open(&path).unwrap();
+    let mut stmt = db
+        .prepare("SELECT CAST(date AS VARCHAR) FROM ads.account_stats ORDER BY date DESC")
+        .unwrap();
+    let left: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let kept: Vec<String> = seeded
+        .iter()
+        .filter(|d| !(window.window_start..window.window_end).contains(d))
+        .map(NaiveDate::to_string)
+        .collect();
+    assert_eq!(left, kept);
+    assert_eq!(left.len(), 3, "the local today and two older dates survive");
+}
+
+#[tokio::test]
+async fn a_report_zone_that_differs_from_the_account_zone_is_flagged() {
+    const UTC_WARNING: &str = "replace_window uses UTC calendar days but accounts.time_zone is \
+        America/New_York; set the replace_window timezone to America/New_York so the replaced \
+        days match the account's report days";
+    for (configured, zones, discovered, mismatch, warning) in [
+        // The pack default is UTC: a New York account would shift every report day.
+        (
+            None,
+            &["America/New_York"][..],
+            Some("America/New_York"),
+            true,
+            Some(UTC_WARNING),
+        ),
+        (
+            Some("America/New_York"),
+            &["America/New_York"],
+            Some("America/New_York"),
+            false,
+            None,
+        ),
+        // Another name for the same zone is not a mismatch.
+        (None, &["Etc/UTC"], Some("Etc/UTC"), false, None),
+        (Some("UTC"), &["", " "], None, false, None),
+        // Several account zones name no single zone, and one of them must differ.
+        (
+            Some("America/New_York"),
+            &["America/New_York", "Europe/London"],
+            None,
+            true,
+            Some(
+                "replace_window uses America/New_York calendar days but accounts.time_zone \
+                 lists several time zones; sync each account with its own replace_window timezone",
+            ),
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap().join("google.duckdb");
+        let spec = google_ads(&["accounts", "account_stats"], zones, vec![]).await;
+        let receipt = sync_ads(&spec, configured, &path).await;
+        let [accounts, stats] = &receipt.streams[..] else {
+            panic!("expected two stream receipts");
+        };
+        assert_eq!(accounts.replace_window_applied, None);
+        assert!(
+            serde_json::to_value(accounts)
+                .unwrap()
+                .get("replace_window_applied")
+                .is_none()
+        );
+        let window = stats.replace_window_applied.as_ref().unwrap();
+        assert_eq!(
+            window.effective_timezone,
+            configured.unwrap_or("UTC"),
+            "{zones:?}"
+        );
+        assert_eq!(
+            window.discovered_account_timezone.as_deref(),
+            discovered,
+            "{zones:?}"
+        );
+        assert_eq!(window.timezone_mismatch, mismatch, "{zones:?}");
+        assert_eq!(
+            stats.warnings,
+            warning.map(String::from).into_iter().collect::<Vec<_>>()
+        );
+    }
+}
+
+const GA4_ZONE: &str = "America/Los_Angeles";
+const GA4_TABLES: [&str; 4] = [
+    "property_daily_metrics",
+    "traffic_acquisition",
+    "page_performance",
+    "ecommerce_items",
+];
+
+fn los_angeles_today() -> chrono::NaiveDate {
+    let zone = archway_data_core::parse_iana_timezone(GA4_ZONE).unwrap();
+    chrono::Utc::now().with_timezone(&zone).date_naive()
+}
+
+/// The generated `ga4` pack against one Data API endpoint. Every `runReport` answers
+/// with one row per date in `days`, each metric set to `metric`, shaped by the
+/// dimensions and metrics the request names. An empty `days` is an empty report, which
+/// the Data API sends without a `rows` member. Requests are logged as `(path, body)`.
+async fn ga4(
+    days: Vec<chrono::NaiveDate>,
+    metric: &'static str,
+    log: Arc<Mutex<Vec<(String, Value)>>>,
+) -> RestSourceSpec {
+    use axum::{http::Uri, routing::post};
+    let mut spec = archway_data_rest::generate_erd_pack("ga4").unwrap().spec;
+    spec.auth = archway_data_rest::AuthSpec::None;
+    let app = Router::new().fallback(post(move |uri: Uri, Json(body): Json<Value>| async move {
+        log.lock()
+            .unwrap()
+            .push((uri.path().to_owned(), body.clone()));
+        let first_page = body["offset"] == json!(0) || body["offset"] == json!("0");
+        let values = |names: &Value, first: Option<String>, rest: &str| -> Vec<Value> {
+            let count = names.as_array().unwrap().len();
+            (0..count)
+                .map(|i| match (i, &first) {
+                    (0, Some(first)) => json!({"value": first}),
+                    _ => json!({"value": rest}),
+                })
+                .collect()
+        };
+        let rows: Vec<Value> = days
+            .iter()
+            .filter(|_| first_page)
+            .map(|day| {
+                let date = day.format("%Y%m%d").to_string();
+                json!({"dimensionValues": values(&body["dimensions"], Some(date), "synthetic"),
+                       "metricValues": values(&body["metrics"], None, metric)})
+            })
+            .collect();
+        let mut report = json!({"dimensionHeaders": body["dimensions"],
+            "metricHeaders": body["metrics"], "rowCount": days.len()});
+        if !days.is_empty() {
+            report["rows"] = json!(rows);
+        }
+        Json(report)
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    spec
+}
+
+/// `(date, sessions)` of every row in a GA4 report table, newest first.
+fn ga4_rows(path: &Path, table: &str) -> Vec<(String, i64)> {
+    let db = Connection::open(path).unwrap();
+    let mut stmt = db
+        .prepare(&format!(
+            "SELECT CAST(date AS VARCHAR), {} FROM warehouse.{table} ORDER BY date DESC",
+            if table == "ecommerce_items" {
+                "items_viewed"
+            } else if table == "page_performance" {
+                "screen_page_views"
+            } else {
+                "sessions"
+            }
+        ))
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[tokio::test]
+async fn the_ga4_pack_replaces_exactly_thirty_local_days_in_its_configured_zone() {
+    // A Los Angeles midnight can pass once while the fixture runs, so a second attempt
+    // always sees one local day from start to finish.
+    for _ in 0..2 {
+        if ga4_replace_window_fixture(los_angeles_today()).await {
+            return;
+        }
+    }
+    panic!("a Los Angeles midnight passed during both attempts");
+}
+
+/// Seeds a fresh database, then syncs a partial and an empty report, and checks each
+/// against `today`, the Los Angeles date the caller read just before. Returns `false`
+/// without asserting as soon as that date has moved on, so the caller can start over.
+async fn ga4_replace_window_fixture(today: chrono::NaiveDate) -> bool {
+    use archway_data_rest::{ReplaceWindowReceipt, RestError};
+    use chrono::{Days, NaiveDate};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap().join("ga4.duckdb");
+    let env = BTreeMap::from([
+        ("GA4_PROPERTY_ID".to_owned(), "properties/123".to_owned()),
+        ("GA4_TIMEZONE".to_owned(), GA4_ZONE.to_owned()),
+    ]);
+    let options = || ExecutionOptions {
+        allow_loopback_http: true,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let day = |age: u64| today - Days::new(age);
+    // `[local_today - 30d, local_today)` in the configured zone: the local today is
+    // excluded, and the window is exactly 30 days.
+    let window = ReplaceWindowReceipt {
+        effective_timezone: GA4_ZONE.into(),
+        window_start: day(30),
+        window_end: today,
+        include_today: false,
+        discovered_account_timezone: None,
+        timezone_mismatch: false,
+    };
+    // What the tables hold, per date, carried from one sync to the next.
+    let mut expected: BTreeMap<NaiveDate, i64> = BTreeMap::new();
+
+    // A full seed (the local today and 32 days back), a partial report that omits most
+    // of the window, then an empty report.
+    for (ages, metric) in [
+        ((0..=32).collect::<Vec<u64>>(), "1"),
+        (vec![1, 15], "9"),
+        (vec![], "0"),
+    ] {
+        let days: Vec<NaiveDate> = ages.iter().map(|age| day(*age)).collect();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let spec = ga4(days.clone(), metric, log.clone()).await;
+        let synced = RestSourceExecutor::sync(&spec, &env, &path, "warehouse", options()).await;
+        // The sync read its own today between the caller's reading and this one, so an
+        // unchanged date here proves it used `today`.
+        if los_angeles_today() != today {
+            return false;
+        }
+        let receipt = match synced {
+            Err(RestError::Response("report crossed local midnight")) => return false,
+            synced => synced.unwrap(),
+        };
+
+        let names: Vec<&str> = receipt
+            .streams
+            .iter()
+            .map(|s| s.stream_name.as_str())
+            .collect();
+        assert_eq!(names, GA4_TABLES);
+        let serialized = serde_json::to_value(&receipt).unwrap();
+        for (i, stream) in receipt.streams.iter().enumerate() {
+            assert_eq!(stream.replace_window_applied.as_ref(), Some(&window));
+            assert_eq!(
+                stream.rows_loaded,
+                days.len() as u64,
+                "{}",
+                stream.stream_name
+            );
+            assert!(stream.warnings.is_empty());
+            let json = &serialized["streams"][i];
+            assert_eq!(
+                json["replace_window_applied"],
+                json!({"effective_timezone": GA4_ZONE,
+                       "window_start": window.window_start.to_string(),
+                       "window_end": window.window_end.to_string(),
+                       "include_today": false,
+                       "discovered_account_timezone": null,
+                       "timezone_mismatch": false})
+            );
+            assert!(json.get("replace_window").is_none(), "{json}");
+        }
+
+        // Every report asked the property for the 30 complete days before its today.
+        let requests = log.lock().unwrap().clone();
+        assert_eq!(requests.len(), 4);
+        for (request_path, body) in &requests {
+            assert_eq!(request_path, "/v1beta/properties/123:runReport");
+            assert_eq!(
+                body["dateRanges"],
+                json!([{"startDate": "30daysAgo", "endDate": "yesterday"}])
+            );
+        }
+
+        // The window's days are replaced by the report. Days outside it are kept.
+        expected.retain(|day, _| !(window.window_start..window.window_end).contains(day));
+        let value: i64 = metric.parse().unwrap();
+        expected.extend(days.iter().map(|day| (*day, value)));
+        let stored: Vec<(String, i64)> = expected
+            .iter()
+            .rev()
+            .map(|(day, value)| (day.to_string(), *value))
+            .collect();
+        for table in GA4_TABLES {
+            assert_eq!(ga4_rows(&path, table), stored, "{table} after {ages:?}");
+        }
+        // The exact edges: the local today and the 31st day back survive, the 30th day
+        // back is replaced.
+        let seeded = |age: u64| expected.get(&day(age)).copied();
+        match ages.len() {
+            33 => assert_eq!(expected.len(), 33),
+            2 => {
+                assert_eq!(
+                    [
+                        seeded(0),
+                        seeded(1),
+                        seeded(15),
+                        seeded(30),
+                        seeded(31),
+                        seeded(32)
+                    ],
+                    [Some(1), Some(9), Some(9), None, Some(1), Some(1)]
+                );
+                assert_eq!(expected.len(), 5);
+            }
+            _ => {
+                assert_eq!(
+                    expected.keys().copied().collect::<Vec<_>>(),
+                    [32, 31, 0].map(day)
+                );
+            }
+        }
+    }
+    true
+}
