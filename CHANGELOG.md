@@ -13,8 +13,10 @@ and [Semantic Versioning](https://semver.org/).
   read-only, list its tables and compatibility views, and list the raw
   generations in the ledger. The MCP tools `data_commerce_metrics` and
   `data_generate_from_openapi` return per-currency commerce metrics (exact
-  `DECIMAL(18,4)` Shopify totals, ad spend, and MER, with
-  `approximate_source_fields` when Google Ads `conversions_value` is blended)
+  `DECIMAL(18,4)` Shopify totals, ad spend, and MER, while
+  `attributed_ad_revenue` and `blended_roas` inherit upstream `DOUBLE`
+  precision from `google_ads.conversions_value` listed in
+  `approximate_source_fields` when Google Ads is blended)
   and preview or write OpenAPI-generated packs. (#41)
 - The read-only dashboard serves the `/studio` commerce and migration
   cockpit. `demo --open` serves the dashboard and opens `/studio` in the
