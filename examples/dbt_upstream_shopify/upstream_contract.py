@@ -539,9 +539,13 @@ def has_match_arm(tokens, pattern_key, target_value):
 
 
 LIST_ITEM_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
+CLAUSE_SPLIT_RE = re.compile(
+    r"[.!?;|:]|,?\s+\b(?:but|however|instead|rather|yet|except)\b"
+    r"|(?:,|\band\b|\bthen\b)\s+(?:still\s+)?(?:grant|request|require|add|enable|use|include)\b",
+    re.IGNORECASE,
+)
 CLAUSE_NEGATION_RE = re.compile(
-    r"\b(?:no|not|never|without|avoid|omit|drop|remove|don't|do\s+not|does\s+not|need\s+not)\b"
-    r"\s*(?:(?:grant|request|require|add|enable|use|need|have|include|has|scope|scopes|for|a|an|the|any|such|as)\s+)*$",
+    r"\b(?:no|not|never|without|avoid|omit|drop|remove|don't|do\s+not|does\s+not|need\s+not)\b",
     re.IGNORECASE,
 )
 
@@ -577,8 +581,9 @@ def guide_requires_read_checkouts(guide_text):
     for block in blocks:
         for match in re.finditer(r"`read_checkouts`", block):
             prefix = block[: match.start()]
-            # Restrict negation lookback to the current clause after punctuation, backticks, or "but".
-            tail = re.split(r"[.!?;,|`:]|\bbut\b", prefix, flags=re.IGNORECASE)[-1]
+            # Restrict negation lookback to the current clause without breaking shared negations
+            # like "Do not grant `write_orders` or `read_checkouts`."
+            tail = CLAUSE_SPLIT_RE.split(prefix)[-1]
             if CLAUSE_NEGATION_RE.search(tail):
                 continue
             return True
