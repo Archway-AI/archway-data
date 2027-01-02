@@ -85,6 +85,10 @@ pub trait SnowflakeTransport: Send {
         auth: SnowflakeAuth<'_>,
     ) -> Result<(), TransportError>;
     /// Only a journal lookup returns data, the committed request fingerprint.
+    ///
+    /// `AuthFailed` and `PermissionDenied` mean Snowflake refused the statement before
+    /// executing it. After Snowflake accepts a statement, a failure to confirm its outcome,
+    /// including a 401 or 403 while polling, must be `CommitUncertain`.
     fn execute(
         &mut self,
         statement: SnowflakeStatement<'_>,
@@ -519,7 +523,9 @@ impl SnowflakeDestination {
 }
 
 /// True when Snowflake refused a statement before running it, so a failed `DROP TABLE`
-/// left its stage in place. Any other failure may have arrived after the drop executed.
+/// left its stage in place. [`SnowflakeTransport::execute`] returns `AuthFailed` and
+/// `PermissionDenied` only for that pre-execution rejection. Any other failure may have
+/// arrived after the drop executed.
 fn drop_rejected_before_execution(code: TransportErrorCode) -> bool {
     match code {
         TransportErrorCode::AuthFailed | TransportErrorCode::PermissionDenied => true,

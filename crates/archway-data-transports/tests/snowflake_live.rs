@@ -6,8 +6,8 @@ use std::{
 };
 
 use archway_data_destinations::{
-    DestinationBackend, DestinationError, DestinationPublishRequest, SnowflakeConfig,
-    SnowflakeDestination, TransportErrorCode, WriteMode,
+    CompatViewsPlan, DestinationBackend, DestinationError, DestinationPublishRequest,
+    SnowflakeConfig, SnowflakeDestination, TransportErrorCode, WriteMode,
 };
 use archway_data_transports::LiveSnowflakeTransport;
 use axum::{
@@ -326,4 +326,185 @@ async fn signed_jwt_and_async_statements() {
         PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap(),
     ))
     .await;
+}
+
+/// Answers lookups, stage loads and commits. `handle_sql` statements are accepted with a
+/// statement handle whose poll answers `poll`; compatibility view statements fail.
+struct Accepting {
+    handle_sql: &'static str,
+    poll: StatusCode,
+    initial: Option<StatusCode>,
+    drops: usize,
+    polls: usize,
+}
+type SharedAccepting = Arc<Mutex<Accepting>>;
+
+async fn accepting_submit(
+    State(state): State<SharedAccepting>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let mut state = state.lock().unwrap();
+    if let Some(status) = state.initial {
+        return (status, Json(json!({"message":"synthetic"})));
+    }
+    let sql = body["statement"].as_str().unwrap();
+    if sql.starts_with("DROP TABLE") {
+        state.drops += 1;
+    }
+    if sql.starts_with(state.handle_sql) {
+        return (
+            StatusCode::ACCEPTED,
+            Json(json!({"statementHandle":"accepted-1"})),
+        );
+    }
+    if sql.starts_with("CREATE SCHEMA") {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"message":"synthetic"})),
+        );
+    }
+    if sql.ends_with("COMMIT") {
+        return (
+            StatusCode::OK,
+            Json(json!({"statementHandles":["stmt-0"],"sqlState":"00000"})),
+        );
+    }
+    (StatusCode::OK, Json(json!({"data":[],"sqlState":"00000"})))
+}
+
+async fn accepting_poll(State(state): State<SharedAccepting>) -> (StatusCode, Json<Value>) {
+    let mut state = state.lock().unwrap();
+    state.polls += 1;
+    (state.poll, Json(json!({"message":"synthetic"})))
+}
+
+async fn accepting_destination(
+    handle_sql: &'static str,
+    poll: StatusCode,
+) -> (
+    SharedAccepting,
+    SnowflakeDestination,
+    DestinationPublishRequest,
+    tempfile::TempDir,
+    tokio::task::JoinHandle<()>,
+) {
+    let state = Arc::new(Mutex::new(Accepting {
+        handle_sql,
+        poll,
+        initial: None,
+        drops: 0,
+        polls: 0,
+    }));
+    let router = Router::new()
+        .route("/api/v2/statements", post(accepting_submit))
+        .route("/api/v2/statements/accepted-1", get(accepting_poll))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    let path = std::fs::canonicalize(temp.path())
+        .unwrap()
+        .join("src.duckdb");
+    duckdb::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE events(id BIGINT NOT NULL); INSERT INTO events VALUES (1)")
+        .unwrap();
+    let config = SnowflakeConfig {
+        account: "org-account".into(),
+        warehouse: "WH".into(),
+        database: "DB".into(),
+        schema: "RAW".into(),
+        role: None,
+        user_env: "SF_USER".into(),
+        private_key_pem_env: None,
+        oauth_token_env: Some("OAUTH".into()),
+        endpoint_override: Some(endpoint),
+    };
+    let env = BTreeMap::from([
+        ("SF_USER".into(), "writer".into()),
+        ("OAUTH".into(), "synthetic".into()),
+    ]);
+    let dest = SnowflakeDestination::new(
+        config,
+        &env,
+        Some(Box::new(
+            LiveSnowflakeTransport::new()
+                .unwrap()
+                .with_poll_timeout(Duration::from_secs(5)),
+        )),
+    )
+    .unwrap();
+    let request = DestinationPublishRequest::new("shop", path).with_publish_id("accepted");
+    (state, dest, request, temp, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn submission_rejection_is_pre_execution_but_poll_rejection_is_uncertain() {
+    for (status, rejected) in [
+        (StatusCode::UNAUTHORIZED, TransportErrorCode::AuthFailed),
+        (StatusCode::FORBIDDEN, TransportErrorCode::PermissionDenied),
+    ] {
+        let (state, mut dest, request, _temp, task) =
+            accepting_destination("SELECT REQUEST_FINGERPRINT", status).await;
+        let error = dest.publish(&request).unwrap_err();
+        assert!(
+            matches!(&error, DestinationError::Transport(f) if f.code == TransportErrorCode::CommitUncertain),
+            "a {status} poll of an accepted statement cannot prove it never ran: {error:?}"
+        );
+        assert_eq!(state.lock().unwrap().polls, 1);
+        state.lock().unwrap().initial = Some(status);
+        let error = dest.publish(&request).unwrap_err();
+        assert!(
+            matches!(&error, DestinationError::Transport(f) if f.code == rejected),
+            "a {status} submission is refused before execution: {error:?}"
+        );
+        assert_eq!(state.lock().unwrap().polls, 1);
+        task.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stage_drop_rejected_while_polling_never_promises_previous_data() {
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+        let (state, mut dest, request, _temp, task) =
+            accepting_destination("DROP TABLE", status).await;
+        let request = request.with_compat_views(Some(CompatViewsPlan {
+            view_schema: "SHOP_FIVETRAN".into(),
+            schema_statement: "CREATE SCHEMA IF NOT EXISTS DB.SHOP_FIVETRAN".into(),
+            drop_statements: Vec::new(),
+            create_statements: vec![
+                "CREATE OR REPLACE VIEW DB.SHOP_FIVETRAN.EVENTS AS SELECT * FROM DB.RAW.EVENTS"
+                    .into(),
+            ],
+            view_count: 1,
+        }));
+        assert!(matches!(
+            dest.publish(&request),
+            Err(DestinationError::Transport(f)) if f.code == TransportErrorCode::TransportFailed
+        ));
+        let (drops, polls) = {
+            let state = state.lock().unwrap();
+            (state.drops, state.polls)
+        };
+        assert_eq!((drops, polls), (1, 1));
+        let v = dest.post_publish_verification().unwrap();
+        assert!(
+            v.recovery_steps.iter().any(|s| s.starts_with(
+                "DROP TABLE cleanup of the stages for events had an uncertain outcome"
+            )),
+            "{status}: {:?}",
+            v.recovery_steps
+        );
+        assert!(
+            !v.recovery_steps
+                .iter()
+                .any(|s| s.contains("stages are retained")
+                    || s.contains("swap the retained stages back")
+                    || s.contains("retained stage holds the previous data")),
+            "{status}: no step promises a stage that Snowflake may have dropped: {:?}",
+            v.recovery_steps
+        );
+        task.abort();
+    }
 }
