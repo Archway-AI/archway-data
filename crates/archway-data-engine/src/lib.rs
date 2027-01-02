@@ -3,11 +3,13 @@
 
 pub mod dag;
 pub mod reconcile;
+pub mod shadow_diff;
 pub mod sql_guard;
 pub mod store_views;
 
 pub use dag::*;
 pub use reconcile::*;
+pub use shadow_diff::*;
 pub use store_views::*;
 
 use archway_data_core::{refuse_symlink, refuse_symlink_components};
