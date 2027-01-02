@@ -91,19 +91,24 @@ and [Semantic Versioning](https://semver.org/).
   The receipt's `stripe_sweep_freshness` records the unresolved counts,
   floors, and whether the window widened. (#55)
 - [docs/compatibility-matrix.md](docs/compatibility-matrix.md) and its
-  JSON version attribute each pack capability to a dated commit, exercised
-  streams, and API revision. (#55)
+  JSON version attribute each pack's verification level and verified
+  streams, plus any recorded commit SHA or pinned API revision where
+  available. (#55)
 - `archway-data-bench --soak --extended` runs 24 cycles with 4 `SIGKILL`
   recoveries and read-only and blocked-directory disk failure drills. Each
   cycle records `cycle_metrics`, and the run enforces `resource_budgets`.
   Soak and `--shopify-e2e` reports embed `provenance` with `git_commit`,
   `git_dirty`, `cli_binary_sha256`, and `bench_binary_sha256`. (#56)
-- Reconcile adds `period_currency_money_parity` and
-  `identity_coverage_parity` checks with exact decimal tolerance.
+- Reconcile adds `period_currency_money_parity`, which compares
+  per-period, per-currency money totals within an exact decimal tolerance,
+  and `identity_coverage_parity`, which compares identifier sets exactly.
   `reconcile.reference_metadata` binds a DuckDB reference file by
-  `reference_sha256` or `reference_sha256_env`. `reconcile --strict` and MCP
-  `data_reconcile {"strict": true}` require `financially_verified` and list
-  `financial_certification_gaps` otherwise. (#57)
+  `reference_sha256` or `reference_sha256_env`; a BigQuery reference has no
+  file digest. `reconcile --strict` and MCP `data_reconcile {"strict": true}`
+  require `financially_verified`: `mismatch` and `error` stay, and `ok` or
+  `skipped` becomes `unverified`. Configured checks below the grade list
+  `financial_certification_gaps`; a connector with no configured checks
+  returns `unverified` without them. (#57)
 - `verify-contents` reports expected table `coverage` from the
   `rest_source` spec. A missing root or nested child table fails with exit
   1. (#57)
@@ -141,10 +146,12 @@ and [Semantic Versioning](https://semver.org/).
 - Reconcile reads paginated `order_adjustments` rows, so refunds with more
   than 100 adjustments reconcile. The embedded first-100 snapshot remains a
   fail-closed fallback. (#46)
-- Google Ads and GA4 `replace_window` streams validate the provider time
-  zone before deleting rows. `timezone_mismatch_policy` defaults to
-  `fail_closed`, so a mismatch now stops the report load and keeps the
-  previous rows. Set the IANA zone in `GOOGLE_ADS_TIMEZONE` or
+- Google Ads and GA4 `replace_window` streams check discovered provider
+  time zone metadata before deleting rows. `timezone_mismatch_policy`
+  defaults to `fail_closed`, so a discovered zone that disagrees with the
+  configured zone now stops the report load and keeps the previous rows.
+  When the provider returns no time zone metadata, the replacement proceeds
+  in the configured zone. Set the IANA zone in `GOOGLE_ADS_TIMEZONE` or
   `GA4_TIMEZONE`, or opt into `use_discovered` or `warn_only`. (#55)
 - `financially_verified` now requires independent period, currency, and
   identity parity with fresh reference provenance. A scalar count and sum
