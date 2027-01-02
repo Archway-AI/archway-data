@@ -548,28 +548,55 @@ EXEMPT_READ_CHECKOUTS_SENTENCE = re.compile(
 )
 
 
+NON_PROSE_LINE_RE = re.compile(r"^(?:[|#>]|[-*+]\s+|\d+[.)]\s+|```|~~~)")
+
+
 def guide_requires_read_checkouts(guide_text):
     """Fail-closed check: return True if docs/shopify-guide.md mentions `read_checkouts`
-    anywhere outside an unambiguous standalone statement that Shopify has no such scope."""
-    blocks = []
+    anywhere outside an unambiguous standalone prose sentence stating Shopify has no such scope."""
+    prose_blocks = []
     paragraph = []
+    in_fence = False
+    in_list = False
     for raw_line in guide_text.splitlines():
         stripped = raw_line.strip()
+        if stripped.startswith(("```", "~~~")):
+            if paragraph:
+                prose_blocks.append(" ".join(paragraph))
+                paragraph = []
+            in_fence = not in_fence
+            in_list = False
+            if "`read_checkouts`" in stripped:
+                return True
+            continue
+        if in_fence:
+            if "`read_checkouts`" in stripped:
+                return True
+            continue
         if not stripped:
             if paragraph:
-                blocks.append(" ".join(paragraph))
+                prose_blocks.append(" ".join(paragraph))
                 paragraph = []
-        elif stripped.startswith(("|", "#")):
+            in_list = False
+            continue
+        if NON_PROSE_LINE_RE.match(stripped) or (not paragraph and raw_line.startswith(("    ", "\t"))):
             if paragraph:
-                blocks.append(" ".join(paragraph))
+                prose_blocks.append(" ".join(paragraph))
                 paragraph = []
-            blocks.append(stripped)
-        else:
-            paragraph.append(stripped)
+            if re.match(r"^(?:[-*+]\s+|\d+[.)]\s+)", stripped):
+                in_list = True
+            if "`read_checkouts`" in stripped:
+                return True
+            continue
+        if in_list:
+            if "`read_checkouts`" in stripped:
+                return True
+            continue
+        paragraph.append(stripped)
     if paragraph:
-        blocks.append(" ".join(paragraph))
+        prose_blocks.append(" ".join(paragraph))
 
-    for block in blocks:
+    for block in prose_blocks:
         if "`read_checkouts`" not in block:
             continue
         for sentence in re.split(r"(?<=[.!?])\s+", block):

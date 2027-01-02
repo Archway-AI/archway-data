@@ -683,6 +683,8 @@ class RustCommentStripping(unittest.TestCase):
             "- Do not grant `write_orders`\n- Grant `read_checkouts`\n",
             "- If you do not have `write_orders`, `read_checkouts` is required.\n",
             "If you do not have `write_orders`, `read_checkouts` or `read_products` is required.\n",
+            "1. Shopify has no `read_checkouts` scope.\n",
+            "| Legacy apps | Required. Shopify does not require `read_checkouts`. Our app does. |\n",
         ):
             with self.subTest(flagged=flagged):
                 self.assertTrue(uc.guide_requires_read_checkouts(flagged))
