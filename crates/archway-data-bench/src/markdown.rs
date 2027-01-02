@@ -216,6 +216,7 @@ pub(super) fn shopify_e2e_markdown(r: &shopify_e2e::Report) -> String {
         shopify_verdict(r.parity_ok),
     );
     shopify_counts(&mut out, &r.rows);
+    r.provenance.markdown(&mut out);
     let _ = writeln!(out, "| GraphQL pages served | {} |", r.pages);
     let _ = writeln!(out, "| HTTP 429 retries recovered | {} |", r.http_429s);
     let _ = writeln!(out, "| Sync wall time (ms) | {:.3} |", r.sync_ms);
@@ -283,6 +284,11 @@ mod tests {
     fn shopify_e2e_markdown_preserves_decimal_precision_and_failed_checks() {
         let mut report = shopify_e2e::Report {
             schema: "archway.bench-shopify-e2e/1",
+            provenance: crate::provenance::Provenance::record(
+                &std::env::current_exe().unwrap(),
+                "shopify-e2e-1000".into(),
+            )
+            .unwrap(),
             host: ShopifyHost {
                 os: "linux",
                 arch: "x86_64",
@@ -318,6 +324,10 @@ mod tests {
         for expected in [
             "## Shopify GraphQL end-to-end sync and reconciliation benchmark",
             "linux x86_64 (Test CPU) · 4 logical CPUs · release profile · **Parity failed**",
+            "| Workload ID | shopify-e2e-1000 |",
+            "| Git commit | ",
+            "| CLI SHA-256 | ",
+            "| Bench SHA-256 | ",
             "| Sync wall time (ms) | 150.125 |",
             "| Reconcile wall time (ms) | 99.875 |",
             "| Total wall time (ms) | 250.000 |",

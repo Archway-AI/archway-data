@@ -12,6 +12,7 @@ pub mod manifest_scale;
 mod markdown;
 pub use markdown::{markdown, shopify_markdown};
 pub mod parity;
+mod provenance;
 pub mod shopify_100k;
 mod shopify_e2e;
 mod soak;
@@ -223,7 +224,7 @@ pub fn run_with(config: Config, faults: &Faults) -> Result<Report, String> {
     })
 }
 
-const USAGE: &str = "usage: archway-data-bench [--json | --markdown] [--quick] [--soak [--cycles N] [--orders-per-cycle N] [--binary PATH] | --shopify-e2e | --shopify-100k [--orders <N>] [--runs <N>]]";
+const USAGE: &str = "usage: archway-data-bench [--json | --markdown] [--quick] [--soak [--extended | [--cycles N] [--orders-per-cycle N]] [--binary PATH] | --shopify-e2e | --shopify-100k [--orders <N>] [--runs <N>]]";
 
 fn parse_count(value: Option<String>, flag: &str, max: usize) -> Result<usize, String> {
     value
@@ -255,6 +256,7 @@ pub fn cli_main(
     let mut shopify = false;
     let mut e2e = false;
     let mut soak = false;
+    let mut extended = false;
     let mut cycles = None;
     let mut batch = None;
     let mut binary = None;
@@ -273,6 +275,7 @@ pub fn cli_main(
             "--shopify-100k" => shopify = true,
             "--shopify-e2e" => e2e = true,
             "--soak" => soak = true,
+            "--extended" => extended = true,
             "--binary" => {
                 let Some(path) = args
                     .next()
@@ -317,7 +320,7 @@ pub fn cli_main(
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
-                    "{USAGE}\n\n--soak runs 6 cycles of 500 orders, or 4 of 60 with --quick. It needs at least 3 cycles, 2 orders per cycle, and a sibling archway-data or --binary PATH."
+                    "{USAGE}\n\n--soak runs 6 cycles of 500 orders, 4 of 60 with --quick, or 24 of 500 with --extended. It needs at least 3 cycles, 2 orders per cycle, and a sibling archway-data or --binary PATH."
                 );
                 return 0;
             }
@@ -326,6 +329,13 @@ pub fn cli_main(
                 return 2;
             }
         }
+    }
+    if extended && (!soak || quick || cycles.is_some() || batch.is_some()) {
+        let _ = writeln!(
+            diag,
+            "--extended requires --soak and excludes --quick, --cycles and --orders-per-cycle. {USAGE}"
+        );
+        return 2;
     }
     if !soak && (cycles.is_some() || batch.is_some() || binary.is_some()) {
         let _ = writeln!(
@@ -343,8 +353,9 @@ pub fn cli_main(
         return 2;
     }
     let rendered = if soak {
-        let cycles = cycles.unwrap_or(if quick { 4 } else { 6 });
-        let batch = batch.unwrap_or(if quick { 60 } else { 500 });
+        let profile = soak::Profile::new(quick, extended, cycles, batch);
+        let cycles = profile.cycles;
+        let batch = profile.batch;
         if (cycles * batch).div_ceil(soak::page_size(batch)) > 1_000 {
             let _ = writeln!(
                 diag,
@@ -352,7 +363,7 @@ pub fn cli_main(
             );
             return 2;
         }
-        soak::run(cycles, batch, binary).and_then(|report| {
+        soak::run(profile, binary).and_then(|report| {
             let text = match format {
                 Format::Json => format!(
                     "{}\n",

@@ -1,5 +1,6 @@
 //! Loopback GraphQL extraction through the sibling archway-data binary.
 use crate::fixtures::{err, manifest_document, scratch};
+use crate::provenance::Provenance;
 use crate::shopify_100k::{
     Cents, MoneyTotals, RowCounts, ShopifyHost, linux_vmhwm, order, ps_rss, totals,
 };
@@ -170,10 +171,7 @@ fn serve(listener: TcpListener, pages: &[Vec<u8>]) -> Result<usize, String> {
     Ok(throttles)
 }
 
-fn cli(root: &Path, args: &[&str], peak: &mut u64) -> Result<Value, String> {
-    let binary = std::env::current_exe()
-        .map_err(err)?
-        .with_file_name("archway-data");
+fn cli(binary: &Path, root: &Path, args: &[&str], peak: &mut u64) -> Result<Value, String> {
     let mut stdout = tempfile::tempfile_in(root).map_err(err)?;
     let mut child = Command::new(binary)
         .env_clear()
@@ -239,6 +237,7 @@ fn cpu_model() -> Option<String> {
 #[derive(Debug, Serialize)]
 pub(super) struct Report {
     pub(super) schema: &'static str,
+    pub(super) provenance: Provenance,
     pub(super) host: ShopifyHost,
     pub(super) rows: RowCounts,
     pub(super) pages: usize,
@@ -274,6 +273,10 @@ impl Report {
 pub(super) fn run(quick: bool) -> Result<Report, String> {
     let dir = scratch()?;
     let orders = if quick { QUICK_ORDERS } else { 10_000 };
+    let binary = std::env::current_exe()
+        .map_err(err)?
+        .with_file_name("archway-data");
+    let provenance = Provenance::record(&binary, format!("shopify-e2e-{orders}"))?;
     let rows = RowCounts::for_orders(orders);
     let mut cents = Cents::default();
     let mut pages = Vec::new();
@@ -306,7 +309,7 @@ pub(super) fn run(quick: bool) -> Result<Report, String> {
     let start = Instant::now();
     let http_429s = thread::scope(|scope| {
         let server = scope.spawn(|| serve(listener, &pages));
-        let sync = cli(&dir.root, &["sync", "--force"], &mut peak);
+        let sync = cli(&binary, &dir.root, &["sync", "--force"], &mut peak);
         // Wake accept if sync failed before the last request.
         if !server.is_finished() {
             drop(TcpStream::connect(addr));
@@ -325,7 +328,7 @@ pub(super) fn run(quick: bool) -> Result<Report, String> {
         return Err("missing 429 retry".into());
     }
     let sync_ms = ms_since(start);
-    let receipt = cli(&dir.root, &["reconcile"], &mut peak)?;
+    let receipt = cli(&binary, &dir.root, &["reconcile"], &mut peak)?;
     let wall_ms = ms_since(start);
     if peak == 0 {
         return Err("unable to measure CLI peak RSS".into());
@@ -351,6 +354,7 @@ pub(super) fn run(quick: bool) -> Result<Report, String> {
         .collect();
     Ok(Report {
         schema: "archway.bench-shopify-e2e/1",
+        provenance,
         host: ShopifyHost {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
