@@ -1423,3 +1423,61 @@ fn an_unremovable_stale_resume_or_backfill_copy_fails_closed_and_keeps_its_token
     cli(&root, &sync, 0);
     assert!(!token.exists() && !db.exists());
 }
+
+// Wave 8B round 3: an unsafe promotion intent path never shields an orphaned erasure
+// stage from the publish sweep.
+
+#[test]
+fn publish_sweeps_an_orphaned_erasure_stage_before_failing_on_a_symlinked_intent() {
+    let api = Api::new(30);
+    let url = api.serve();
+    let (_tmp, root) = project(&url, "duckdb");
+    cli(&root, &["sync", "--manifest", MANIFEST, "--force"], 0);
+    set_destination(&root, lake(&root));
+    let dir = root.join("work/duckdb");
+    let prod = dir.join("sales.duckdb");
+    let stage = dir.join("sales.erasure-stage.duckdb");
+    let stage_wal = dir.join("sales.erasure-stage.duckdb.wal");
+    let intent = dir.join("sales.promote-intent.json");
+    let target = root.join("elsewhere.json");
+    const TARGET: &[u8] = b"{\"connector\": \"sales\"}";
+    fs::write(&target, TARGET).unwrap();
+    std::os::unix::fs::symlink(&target, &intent).unwrap();
+    let generation = sha256(&prod);
+    let before = raw_generation(&root);
+    for extra in [&[][..], &["--allow-unverified-generation"][..]] {
+        // A full private copy of the raw data (and a WAL) left by a killed erasure
+        // verification, beside a promotion intent path that is a symlink.
+        fs::copy(&prod, &stage).unwrap();
+        fs::write(&stage_wal, b"orphan").unwrap();
+        let published = files_under(&root.join("lake"));
+        let refused = publish(&root, extra, 2);
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("unsafe promotion intent path"),
+            "{extra:?}: {refused}"
+        );
+        // The stage and its WAL were swept first; the symlinked intent then failed the
+        // publish without being followed, removed or published past.
+        assert!(!stage.exists(), "{extra:?}: the erasure stage survived");
+        assert!(
+            !stage_wal.exists(),
+            "{extra:?}: the erasure stage WAL survived"
+        );
+        assert!(fs::symlink_metadata(&intent).unwrap().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), TARGET, "{extra:?}");
+        assert_eq!(
+            files_under(&root.join("lake")),
+            published,
+            "{extra:?}: published past the symlinked intent"
+        );
+        assert_eq!(sha256(&prod), generation, "{extra:?}");
+        assert_eq!(raw_generation(&root), before, "{extra:?}: wrote the ledger");
+    }
+    // Once the operator removes the symlink, the publish succeeds.
+    fs::remove_file(&intent).unwrap();
+    publish(&root, &[], 0);
+    assert_eq!(snapshots_left(&root), 0);
+}

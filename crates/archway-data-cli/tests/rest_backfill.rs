@@ -81,6 +81,8 @@ struct Shop {
     /// Only orders with an id below this value exist yet.
     visible_below: AtomicI64,
     requests: Mutex<Vec<(String, BTreeMap<String, String>)>>,
+    /// Run once, on the next order page request, before it is answered.
+    on_orders: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Shop {
@@ -99,6 +101,7 @@ impl Shop {
             ignore_upper_bound: AtomicBool::new(false),
             visible_below: AtomicI64::new(i64::MAX),
             requests: Mutex::new(Vec::new()),
+            on_orders: Mutex::new(None),
         }
     }
 
@@ -112,6 +115,9 @@ impl Shop {
 
     fn respond(&self, path: &str, query: &BTreeMap<String, String>) -> (u16, Value) {
         if path == "/admin/orders.json" {
+            if let Some(hook) = self.on_orders.lock().unwrap().take() {
+                hook();
+            }
             let min = query.get("updated_at_min").map_or("", String::as_str);
             let max = match query.get("updated_at_max") {
                 Some(max) if !self.ignore_upper_bound.load(Ordering::SeqCst) => max.as_str(),
@@ -2387,4 +2393,78 @@ fn a_symlinked_staging_token_blocks_live_sync_as_unreadable() {
             .file_type()
             .is_symlink()
     );
+}
+
+#[test]
+fn an_unremovable_truncated_scratch_copy_fails_a_bounded_run_instead_of_exiting_ok() {
+    // Eight orders a day against a 20-order window cap: the first four-day chunk is
+    // truncated, so its unit is discarded and the chunk would split right before the
+    // max_chunks bound ends the run without `finish`.
+    let noon = |i: i64| EPOCH_START + (i / 8) * 86_400 + 43_200 + (i % 8) * 60;
+    let shop = Arc::new(Shop::at((0..64).map(noon)));
+    let url = shop.serve();
+    let backfill = json!({"enabled": true, "start_date": "2024-01-01", "end_date": "2024-01-08",
+                          "chunk_days": 4, "order": "oldest_first"});
+    let (_tmp, root) = project(&url, 10, 2, backfill);
+    let dir = root.join("work/duckdb");
+    // While the chunk loads, its scratch copy becomes a non-empty directory (the load
+    // keeps writing the moved file it already opened), so no unlink can discard it.
+    let blocker = Arc::new(Mutex::new(None::<PathBuf>));
+    {
+        let (dir, moved, blocker) = (dir.clone(), root.join("moved.duckdb"), blocker.clone());
+        *shop.on_orders.lock().unwrap() = Some(Box::new(move || {
+            let scratch = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| {
+                    let name = p.file_name().unwrap().to_str().unwrap();
+                    name.starts_with("shop.staging.") && name.ends_with(".duckdb")
+                })
+                .expect("the unit's scratch copy exists while it loads");
+            fs::rename(&scratch, &moved).unwrap();
+            fs::create_dir(&scratch).unwrap();
+            fs::write(scratch.join("keep"), b"keep").unwrap();
+            *blocker.lock().unwrap() = Some(scratch);
+        }));
+    }
+    let backfill = ["backfill", "--manifest", MANIFEST];
+    let failed = cli(&root, &[&backfill[..], &["--max-chunks", "1"]].concat(), 1);
+    let row = &failed["connectors"][0];
+    assert_eq!(row["status"], "failed", "{row}");
+    assert!(
+        row["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot remove a staged raw database"),
+        "{row}"
+    );
+    assert_eq!(row["chunks_failed_this_run"], 1, "{row}");
+    assert_eq!(row["chunks_split_this_run"], 0, "{row}");
+    let blocked = blocker.lock().unwrap().take().expect("the hook ran");
+    assert!(blocked.is_dir(), "the blocker was removed");
+    // The chunk failed instead of splitting, and production was never written.
+    let ledger = chunks(&root);
+    assert!(ledger.iter().all(|c| c.2 != "split"), "{ledger:?}");
+    assert!(
+        ledger
+            .iter()
+            .any(|c| c.0 == "2024-01-01" && c.1 == "2024-01-04" && c.2 == "failed"),
+        "{ledger:?}"
+    );
+    assert!(!dir.join("shop.duckdb").exists());
+
+    // Once the blocker is gone, the failed chunk is retried and the backfill converges.
+    fs::remove_dir_all(&blocked).unwrap();
+    let done = cli(&root, &backfill, 0);
+    assert_eq!(done["connectors"][0]["status"], "ok", "{done}");
+    assert_eq!(
+        scalar(&db(&root), "SELECT count(*) FROM src_shop.orders"),
+        64
+    );
+    let leftovers: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("shop.staging."))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }

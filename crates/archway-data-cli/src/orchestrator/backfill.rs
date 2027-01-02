@@ -601,8 +601,7 @@ impl<'a> Orchestrator<'a> {
                 let load = match staged.load(&workers.handle, interval) {
                     Ok(load) => load,
                     Err(e) => {
-                        staged.discard();
-                        outcome = Err(e);
+                        outcome = Err(crate::native::with_cleanup(e, staged.discard()));
                         break;
                     }
                 };
@@ -630,8 +629,12 @@ impl<'a> Orchestrator<'a> {
                     }
                     continue;
                 }
-                // Truncated: the partial unit never reaches the staging database.
-                staged.discard();
+                // Truncated: the partial unit never reaches the staging database, and a
+                // scratch copy that cannot be removed fails the chunk before any split.
+                if let Err(e) = staged.discard() {
+                    outcome = Err(e);
+                    break;
+                }
                 if start < end {
                     // Multi-day: split by days in the ledger and retry each half.
                     outcome = Ok(true);
@@ -767,6 +770,24 @@ impl<'a> Orchestrator<'a> {
                 }
             }
             t.observation = observation;
+        }
+        // Every unit removed its scratch copy strictly or failed on it, and `finish` does
+        // too. A run that stops without `finish` (bounded, yielded or failed) confirms it
+        // strictly here, so an unremovable scratch copy never survives a run reported ok.
+        if let Err(e) = staged.discard() {
+            let e = scrub_tail(
+                &format!("backfill_scratch_cleanup_failed: {e}"),
+                &self.secrets,
+                300,
+            );
+            // Counted once: a run that already failed keeps its count and its first error.
+            t.error = Some(match t.error.take() {
+                Some(first) if t.failed > 0 => format!("{first}; {e}"),
+                _ => {
+                    t.failed += 1;
+                    e
+                }
+            });
         }
         Ok(t)
     }

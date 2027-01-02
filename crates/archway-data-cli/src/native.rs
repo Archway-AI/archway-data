@@ -264,7 +264,7 @@ fn sibling(path: &Path, tag: &str) -> Result<PathBuf, String> {
 
 /// `error`, extended with the failure of the cleanup that followed it (if any), so a
 /// cleanup failure is never lost behind the error that triggered it.
-fn with_cleanup(error: String, cleanup: Result<(), String>) -> String {
+pub(crate) fn with_cleanup(error: String, cleanup: Result<(), String>) -> String {
     match cleanup {
         Ok(()) => error,
         Err(kept) => format!("{error}; {kept}"),
@@ -339,8 +339,9 @@ fn resume_paths(prod: &Path) -> Result<(PathBuf, PathBuf), String> {
 /// or its WAL, a full private copy of the raw data left by a killed
 /// `erasure verify-legacy-key`) strictly, then reconcile a pending promotion intent
 /// ([`recover_interrupted_promotion`]). A stage that cannot be removed fails the publish.
-/// Touches nothing (no lock, no ledger) when neither a stage nor an intent is present,
-/// and opens the ledger only to record an installed generation.
+/// An unsafe intent path fails the publish only after the stage is swept. Touches nothing
+/// (no lock, no ledger) when neither a stage nor an intent is present, and opens the
+/// ledger only to record an installed generation.
 pub(crate) fn reconcile_pending_promotion(
     manifest: &StoreManifest,
     connector: &ConnectorSpec,
@@ -351,8 +352,12 @@ pub(crate) fn reconcile_pending_promotion(
         return Ok(());
     }
     let stage = erasure_stage_path(prod)?;
-    let mut pending = false;
-    for path in [intent_path(prod)?, wal(&stage), stage] {
+    // An unsafe intent path must not abort before an orphaned stage is swept: it counts
+    // as pending, and [`recover_interrupted_promotion`] removes the stage before it
+    // validates the intent path (and fails on it) under the lock.
+    let intent = intent_path(prod);
+    let mut pending = intent.is_err();
+    for path in intent.into_iter().chain([wal(&stage), stage]) {
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             // Anything but a definite absence is recovered (or fails) under the lock.
@@ -1006,9 +1011,6 @@ pub(crate) struct BackfillStage {
     /// The staging database differs from production and must be promoted.
     dirty: bool,
     provenance: Provenance,
-    /// A scratch removal by [`Self::discard`] that failed: every later unit and the
-    /// promotion fail on it (the next run's orphan cleanup retries the removal strictly).
-    scratch_error: std::cell::RefCell<Option<String>>,
     _lock: OperationLock,
 }
 
@@ -1137,7 +1139,6 @@ impl BackfillStage {
             chunks: Vec::new(),
             dirty: false,
             provenance,
-            scratch_error: std::cell::RefCell::new(None),
             _lock: lock,
         };
         if valid && let Some(listed) = listed {
@@ -1199,17 +1200,8 @@ impl BackfillStage {
             .map_err(|_| "cannot write the backfill staging token".into())
     }
 
-    /// A scratch removal that failed earlier in this run, if any.
-    fn check_scratch(&self) -> Result<(), String> {
-        match self.scratch_error.borrow().as_ref() {
-            Some(e) => Err(e.clone()),
-            None => Ok(()),
-        }
-    }
-
     /// Start a unit of work from the staging database.
     pub(crate) fn begin(&self) -> Result<(), String> {
-        self.check_scratch()?;
         copy_db(&self.staged, &self.scratch)
     }
 
@@ -1242,12 +1234,11 @@ impl BackfillStage {
         })
     }
 
-    /// Drop the current unit of work, strictly. A failed removal is kept and fails every
-    /// later unit and the promotion of this run.
-    pub(crate) fn discard(&self) {
-        if let Err(e) = remove_db_files_strict(&self.scratch) {
-            self.scratch_error.borrow_mut().get_or_insert(e);
-        }
+    /// Drop the current unit of work (or confirm none is left), strictly: anything but
+    /// absence of the scratch copy and its WAL afterwards is returned, and the caller
+    /// fails on it.
+    pub(crate) fn discard(&mut self) -> Result<(), String> {
+        remove_db_files_strict(&self.scratch)
     }
 
     /// Commit the current unit into the staging database (never into production). A
@@ -1316,8 +1307,7 @@ impl BackfillStage {
         gate: Gate<'_>,
     ) -> Result<Option<String>, String> {
         // This run's scratch copy is removed explicitly (strictly), never left to `Drop`.
-        self.check_scratch()?;
-        remove_db_files_strict(&self.scratch)?;
+        self.discard()?;
         if !self.dirty {
             self.drop_staging()?;
             return Ok(None);
