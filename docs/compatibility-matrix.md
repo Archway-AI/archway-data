@@ -41,6 +41,39 @@ Generated from the built-in packs (`archway.compatibility-matrix/1`). Do not edi
 | [tiktok_ads](#tiktok_ads) | offline_raw | `archway.rest-source/1` | - | 4 | - |
 | [zendesk](#zendesk) | offline_typed | `archway.rest-source/2` | `zendesk_fivetran` | 4 | - |
 
+## Capabilities
+
+A `duckdb_verified_typed` pack replays its fixtures into typed DuckDB tables and compatibility views. An `offline_raw` pack replays them into raw tables. A `live_verified` provider contract means the maintainers checked the pack's requests and responses against the provider's API. Complete extraction is `live_uncapped_verified` after a maintainer run read every stream without record or page caps, and `live_preview_verified` when the live run was a capped preview. The live runs happen outside this repository, so its offline tests do not reproduce them. A `ci_2cycle_verified` pack builds its upstream Fivetran dbt package in hosted CI over two sync cycles. `opt_in_available` means the pack has an SCD2 history profile. The API revision is the provider API version that the pack's requests send.
+
+| Pack | Schema replay | Provider contract | Complete extraction | Upstream dbt | SCD2 history | API revision |
+| --- | --- | --- | --- | --- | --- | --- |
+| [asana](#asana) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `1.0` |
+| [braze](#braze) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | - |
+| [ga4](#ga4) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v1beta` |
+| [github](#github) | offline_raw | offline_fixture | offline_only | not_applicable | current_state_only | `2022-11-28` |
+| [gong](#gong) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v2` |
+| [google_ads](#google_ads) | duckdb_verified_typed | live_verified | live_uncapped_verified | not_applicable | opt_in_available | `v24` |
+| [google_search_console](#google_search_console) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v3` |
+| [gorgias](#gorgias) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | - |
+| [hubspot](#hubspot) | offline_raw | offline_fixture | offline_only | not_applicable | current_state_only | `v3` |
+| [intercom](#intercom) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `2.19` |
+| [jira](#jira) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `3` |
+| [klaviyo](#klaviyo) | duckdb_verified_typed | live_verified | live_preview_verified | ci_2cycle_verified | current_state_only | `2026-10-15` |
+| [linear](#linear) | offline_raw | offline_fixture | offline_only | not_applicable | current_state_only | - |
+| [loop_returns](#loop_returns) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v1` |
+| [meta_ads](#meta_ads) | duckdb_verified_typed | live_verified | live_preview_verified | not_applicable | opt_in_available | `v27.0` |
+| [notion](#notion) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `2026-03-11` |
+| [posthog](#posthog) | offline_raw | offline_fixture | offline_only | not_applicable | current_state_only | - |
+| [postscript](#postscript) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v2` |
+| [recharge](#recharge) | duckdb_verified_typed | live_verified | live_preview_verified | not_applicable | opt_in_available | `2021-11` |
+| [salesforce](#salesforce) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v63.0` |
+| [shipbob](#shipbob) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `1.0` |
+| [shopify](#shopify) | duckdb_verified_typed | live_verified | offline_only | ci_2cycle_verified | current_state_only | `2026-10` |
+| [shopify_bulk](#shopify_bulk) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `2026-10` |
+| [stripe](#stripe) | duckdb_verified_typed | live_verified | live_uncapped_verified | ci_2cycle_verified | opt_in_available | `2024-10-28.acacia` |
+| [tiktok_ads](#tiktok_ads) | offline_raw | offline_fixture | offline_only | not_applicable | current_state_only | `v1.3` |
+| [zendesk](#zendesk) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | `v2` |
+
 ## asana
 
 Baseline: <https://fivetran.com/docs/connectors/applications/asana/connector-schema>
