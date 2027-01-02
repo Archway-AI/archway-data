@@ -122,7 +122,7 @@ fn checks(rows: RowCounts, expected: &MoneyTotals) -> Vec<Value> {
     checks
 }
 
-fn request(socket: &TcpStream) -> Result<Value, String> {
+pub(super) fn request(socket: &TcpStream) -> Result<Value, String> {
     let mut input = BufReader::new(socket.take(16 * 1024));
     let mut lines = input.by_ref().lines();
     let head = lines.next().ok_or("missing HTTP request")?.map_err(err)?;
