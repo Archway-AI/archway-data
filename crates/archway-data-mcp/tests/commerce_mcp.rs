@@ -254,8 +254,8 @@ fn tools_list_advertises_both_new_tools_with_closed_schemas() {
         .handle_value(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
         .unwrap();
     let tools = response["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
-    assert_eq!(archway_data_mcp::tools::TOOL_NAMES.len(), 13);
+    assert_eq!(tools.len(), 14);
+    assert_eq!(archway_data_mcp::tools::TOOL_NAMES.len(), 14);
     let find = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap().clone();
     let commerce = find("data_commerce_metrics");
     let schema = &commerce["inputSchema"];

@@ -263,12 +263,17 @@ fn stdio_lifecycle_initialize_through_every_tool() {
 
     let tools = responses[2]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    // The two commerce tools need Shopify data and an OpenAPI document; they are exercised
-    // end to end in tests/commerce_mcp.rs.
+    // The commerce tools need Shopify data and an OpenAPI document, and the shadow diff
+    // needs two snapshots; they are exercised end to end in tests/commerce_mcp.rs and
+    // tests/shadow_diff_mcp.rs.
     let mut expected: Vec<&str> = calls.iter().map(|(n, _)| *n).collect();
-    expected.extend(["data_commerce_metrics", "data_generate_from_openapi"]);
+    expected.extend([
+        "data_commerce_metrics",
+        "data_generate_from_openapi",
+        "data_shadow_diff",
+    ]);
     assert_eq!(names, expected);
-    assert_eq!(names.len(), 13);
+    assert_eq!(names.len(), 14);
     for t in tools {
         assert_eq!(t["inputSchema"]["type"], "object");
         assert_eq!(t["inputSchema"]["additionalProperties"], false);

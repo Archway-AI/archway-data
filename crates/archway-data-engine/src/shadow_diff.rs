@@ -1,5 +1,6 @@
 use crate::{EngineError, check_source, ident, literal, valid_identifier, wal_path};
 use archway_data_core::pyfmt::{hex_lower, sha256_hex};
+use archway_data_core::trusted_system_root;
 use duckdb::{Config, Connection, params};
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -136,6 +137,11 @@ pub struct ShadowDiffOptions {
     pub tables: Vec<ShadowTableSpec>,
     pub tolerance: Decimal,
     pub sample_limit: usize,
+    /// Identity the caller pinned for `archway_db` (e.g. at MCP confinement); the run
+    /// fails with [`EngineError::Changed`] unless the file still has it, before and after.
+    pub pinned_archway: Option<FileIdentity>,
+    /// Same as `pinned_archway`, for `reference_db`.
+    pub pinned_reference: Option<FileIdentity>,
 }
 
 impl Default for ShadowDiffOptions {
@@ -149,6 +155,8 @@ impl Default for ShadowDiffOptions {
             tables: Vec::new(),
             tolerance: Decimal::ZERO,
             sample_limit: 10,
+            pinned_archway: None,
+            pinned_reference: None,
         }
     }
 }
@@ -210,29 +218,7 @@ pub struct ShadowMoneyComparison {
     pub within_tolerance: bool,
 }
 
-// Expand only the two macOS system links. Leave all user components for symlink checks.
-#[cfg(any(target_os = "macos", test))]
-fn macos_system_root(path: &Path) -> PathBuf {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    if bytes.starts_with(b"/tmp/") || bytes.starts_with(b"/var/") {
-        let mut expanded = std::ffi::OsString::from("/private");
-        expanded.push(path);
-        return expanded.into();
-    }
-    path.to_path_buf()
-}
-
-#[cfg(target_os = "macos")]
-fn trusted_system_root(path: &Path) -> PathBuf {
-    macos_system_root(path)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn trusted_system_root(path: &Path) -> PathBuf {
-    path.to_path_buf()
-}
-
-fn file_digest(path: &Path) -> Result<(String, Metadata), EngineError> {
+pub(crate) fn file_digest(path: &Path) -> Result<(String, Metadata), EngineError> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -253,20 +239,53 @@ fn file_digest(path: &Path) -> Result<(String, Metadata), EngineError> {
     Ok((hex_lower(&digest.finalize()), metadata))
 }
 
-fn verify_snapshot(path: &Path, before: &Metadata) -> Result<(), EngineError> {
+/// A file's pinned identity: device, inode, length, modification and change times and the
+/// full SHA-256 of its bytes. Two captures are equal only if nothing observable changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub len: u64,
+    pub mtime_ns: i128,
+    pub ctime_ns: i128,
+    pub sha256: String,
+}
+
+impl FileIdentity {
+    fn of(sha256: String, metadata: &Metadata) -> Self {
+        let ns = |secs: i64, nsec: i64| i128::from(secs) * 1_000_000_000 + i128::from(nsec);
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            len: metadata.len(),
+            mtime_ns: ns(metadata.mtime(), metadata.mtime_nsec()),
+            ctime_ns: ns(metadata.ctime(), metadata.ctime_nsec()),
+            sha256,
+        }
+    }
+
+    /// Hash `path` (never following a final symlink) and record its metadata.
+    pub fn capture(path: &Path) -> Result<Self, EngineError> {
+        let (sha256, metadata) = file_digest(path)?;
+        Ok(Self::of(sha256, &metadata))
+    }
+}
+
+/// The identity captured before a read-only pass, re-checked after the database closed:
+/// the path is still a plain file with no WAL, its metadata is unchanged, and a fresh
+/// full-file SHA-256 equals the first. Any difference is [`EngineError::Changed`].
+pub(crate) fn verify_snapshot(path: &Path, before: &FileIdentity) -> Result<(), EngineError> {
     check_source(path)?;
     if wal_path(path).try_exists()? {
         return Err(EngineError::ActiveWal);
     }
     let after = path.symlink_metadata()?;
-    if before.dev() != after.dev()
-        || before.ino() != after.ino()
-        || before.len() != after.len()
-        || before.modified()? != after.modified()?
-        || before.ctime() != after.ctime()
-        || before.ctime_nsec() != after.ctime_nsec()
+    // Cheap metadata first, then the full digest, which catches same-size rewrites whose
+    // timestamps were restored.
+    if FileIdentity::of(before.sha256.clone(), &after) != *before
+        || FileIdentity::capture(path)? != *before
     {
-        return Err(EngineError::File);
+        return Err(EngineError::Changed);
     }
     Ok(())
 }
@@ -631,12 +650,22 @@ pub fn shadow_diff(options: &ShadowDiffOptions) -> Result<ShadowDiffReport, Engi
     if wal_path(&a).try_exists()? || wal_path(&r).try_exists()? {
         return Err(EngineError::ActiveWal);
     }
-    let (archway_db_sha256, a_meta) = file_digest(&a)?;
-    let (reference_db_sha256, r_meta) = if a == r {
-        (archway_db_sha256.clone(), a_meta.clone())
+    let a_id = FileIdentity::capture(&a)?;
+    let r_id = if a == r {
+        a_id.clone()
     } else {
-        file_digest(&r)?
+        FileIdentity::capture(&r)?
     };
+    for (pinned, actual) in [
+        (&options.pinned_archway, &a_id),
+        (&options.pinned_reference, &r_id),
+    ] {
+        if pinned.as_ref().is_some_and(|pin| pin != actual) {
+            return Err(EngineError::Changed);
+        }
+    }
+    let archway_db_sha256 = a_id.sha256.clone();
+    let reference_db_sha256 = r_id.sha256.clone();
     let config = Config::default()
         .with("autoinstall_known_extensions", "false")?
         .enable_autoload_extension(false)?
@@ -644,7 +673,7 @@ pub fn shadow_diff(options: &ShadowDiffOptions) -> Result<ShadowDiffReport, Engi
         .threads(1)?;
     let db = Connection::open_in_memory_with_flags(config)?;
     db.execute_batch(&format!("ATTACH {} AS archway (READ_ONLY)", literal(&a)?))?;
-    let reference_catalog = if a_meta.dev() == r_meta.dev() && a_meta.ino() == r_meta.ino() {
+    let reference_catalog = if a_id.dev == r_id.dev && a_id.ino == r_id.ino {
         "archway"
     } else {
         db.execute_batch(&format!("ATTACH {} AS reference (READ_ONLY)", literal(&r)?))?;
@@ -676,8 +705,9 @@ pub fn shadow_diff(options: &ShadowDiffOptions) -> Result<ShadowDiffReport, Engi
             spec,
         )?);
     }
-    verify_snapshot(&a, &a_meta)?;
-    verify_snapshot(&r, &r_meta)?;
+    db.close().map_err(|_| EngineError::Database)?;
+    verify_snapshot(&a, &a_id)?;
+    verify_snapshot(&r, &r_id)?;
     let tables_compared = tables
         .iter()
         .filter(|t| matches!(t.status, "match" | "mismatch"))
@@ -795,24 +825,4 @@ pub fn render_shadow_diff_markdown(report: &ShadowDiffReport) -> String {
     }
     md.push_str("\nThe certificate excludes customer rows and raw keys. JSON key samples contain only SHA-256 hashes.\n");
     md
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn macos_system_root_preserves_every_component_below_the_system_root() {
-        for root in ["/tmp", "/var"] {
-            let input = format!("{root}/link/../data.duckdb");
-            assert_eq!(
-                macos_system_root(Path::new(&input)),
-                PathBuf::from(format!("/private{input}"))
-            );
-        }
-        assert_eq!(
-            macos_system_root(Path::new("/private/tmp/data.duckdb")),
-            PathBuf::from("/private/tmp/data.duckdb")
-        );
-    }
 }

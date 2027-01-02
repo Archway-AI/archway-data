@@ -29,8 +29,8 @@ pub use cron_eval::{
 };
 pub use error::CoreError;
 pub use fs_safe::{
-    atomic_write_0600, read_regular_file_bounded, refuse_symlink, refuse_symlink_components,
-    resolve_lenient,
+    atomic_write_0600, expand_macos_system_root, read_regular_file_bounded, refuse_symlink,
+    refuse_symlink_components, resolve_lenient, trusted_system_root,
 };
 pub use lock::{
     ConnectorLock, LOCK_SIDECAR_SUFFIX, OperationLock, lock_sidecar_path,
