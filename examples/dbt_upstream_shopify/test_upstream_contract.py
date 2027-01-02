@@ -705,6 +705,16 @@ class RustCommentStripping(unittest.TestCase):
                 "Do not grant `read_checkouts`; grant `read_checkouts` for legacy apps.\n"
             )
         )
+        self.assertTrue(
+            uc.guide_requires_read_checkouts(
+                "If you do not have `write_orders`, you must grant `read_checkouts`.\n"
+            )
+        )
+        self.assertTrue(
+            uc.guide_requires_read_checkouts(
+                "If you do not have `write_orders`, `read_checkouts` is required.\n"
+            )
+        )
 
 
 if __name__ == "__main__":
