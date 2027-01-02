@@ -404,7 +404,9 @@ fn generated_shopify_checks_use_the_provider_count_and_refund_adjustment() {
         CREATE TABLE src_shopify.refunds AS SELECT 2 id, 1 order_id,
             '{"orderAdjustments":{"nodes":[{"reason":"RETURN_FEE","amountSet":{"shopMoney":{"amount":"-2.00"}}}],"pageInfo":{"hasNextPage":false}}}' _archway_raw_json;
         CREATE TABLE src_shopify.order_line_refunds AS SELECT 2 refund_id, 40.00 subtotal;
-        CREATE TABLE src_shopify.order_adjustments (refund_id BIGINT, reason VARCHAR, amount DECIMAL(18,4));"#,
+        CREATE TABLE src_shopify.order_adjustments (
+            id BIGINT, refund_id BIGINT, reason VARCHAR, amount DECIMAL(18,4), _archway_raw_json VARCHAR
+        );"#,
     );
     let reconcile = |count: Option<&str>, exit| {
         let mut cmd = cli();
@@ -434,8 +436,16 @@ fn generated_shopify_checks_use_the_provider_count_and_refund_adjustment() {
         "UPDATE src_shopify.refunds SET _archway_raw_json = replace(_archway_raw_json, 'false', 'true')",
     );
     assert_eq!(reconcile(Some("1"), 2)["status"], "error");
-    // Paginated child rows replace the truncated embedded snapshot.
-    execute("INSERT INTO src_shopify.order_adjustments VALUES (2, 'RETURN_FEE', -2.00)");
+    // An uncertified partial normalized child set must not satisfy a truncated refund snapshot.
+    execute("INSERT INTO src_shopify.order_adjustments VALUES (1, 2, 'RETURN_FEE', -2.00, '{}')");
+    assert_eq!(reconcile(Some("1"), 2)["status"], "error");
+    // Paginated child rows (>100 distinct IDs with terminal completion count) replace the truncated snapshot.
+    execute(
+        r#"INSERT INTO src_shopify.order_adjustments
+         SELECT i, 2, 'RETURN_FEE', 0.00,
+                CASE WHEN i = 101 THEN '{"_archway_complete_adjustments":101}' ELSE '{}' END
+         FROM range(2, 102) t(i)"#,
+    );
     assert_eq!(reconcile(Some("1"), 0)["status"], "ok");
     execute(
         "DELETE FROM src_shopify.orders; DELETE FROM src_shopify.order_line_items;
