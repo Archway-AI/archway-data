@@ -54,7 +54,8 @@ use crate::util::{
 };
 use crate::{
     DestinationBackend, DestinationCapability, DestinationPublishReceipt,
-    DestinationPublishRequest, WriteMode,
+    DestinationPublishRequest, PostPublishVerification, PublishProgress, WriteMode,
+    settle_verification,
 };
 
 const VERSION_HINT: &str = "version-hint.text";
@@ -141,6 +142,7 @@ pub struct IcebergParquetDestination {
     credential_env: String,
     credential_present: bool,
     fault: Option<IcebergFaultPoint>,
+    last_verification: Option<PostPublishVerification>,
 }
 
 impl IcebergParquetDestination {
@@ -166,6 +168,7 @@ impl IcebergParquetDestination {
                 .get(credential_env)
                 .is_some_and(|v| !v.trim().is_empty()),
             fault: None,
+            last_verification: None,
         })
     }
 
@@ -181,6 +184,7 @@ impl IcebergParquetDestination {
             credential_env: String::new(),
             credential_present: false,
             fault: None,
+            last_verification: None,
         })
     }
 
@@ -239,6 +243,7 @@ impl IcebergParquetDestination {
         &self,
         root: &Path,
         req: &DestinationPublishRequest,
+        progress: &mut PublishProgress,
     ) -> Result<DestinationPublishReceipt> {
         let started = Instant::now();
         req.validate()?;
@@ -267,6 +272,7 @@ impl IcebergParquetDestination {
                 Ok((t, cols))
             })
             .collect::<Result<_>>()?;
+        progress.plan(typed.iter().map(|(t, _)| t.name.as_str()));
 
         create_dir_0700_all(root)?;
         let ns_root = root.join(&req.connector_name);
@@ -462,6 +468,7 @@ impl IcebergParquetDestination {
         let pointer_body = serde_json::to_vec_pretty(&pointer)
             .map_err(|_| DestinationError::Catalog("cannot encode pointer".into()))?;
         atomic_replace_0600(&commits_dir.join(CURRENT_POINTER), &pointer_body)?;
+        progress.commit_point_passed();
         receipt
             .checksums
             .insert(format!("{}/{commit_rel}", req.connector_name), commit_sha);
@@ -471,6 +478,7 @@ impl IcebergParquetDestination {
         // Per-table pointers follow the namespace commit.
         for (i, (table, meta_dir, version)) in hints.iter().enumerate() {
             atomic_replace_0600(&meta_dir.join(VERSION_HINT), version.to_string().as_bytes())?;
+            progress.visible(table);
             receipt
                 .table_outcomes
                 .insert(table.clone(), "committed".into());
@@ -482,6 +490,7 @@ impl IcebergParquetDestination {
         let publish_path = ns_root.join(&receipt_rel);
         receipt.manifest_path = Some(publish_path.to_string_lossy().into_owned());
         receipt.wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        receipt.ensure_verification();
         let body = serde_json::to_vec_pretty(&receipt)
             .map_err(|_| DestinationError::Io("cannot encode receipt".into()))?;
         atomic_replace_0600(&publish_path, &body)?;
@@ -522,7 +531,14 @@ impl DestinationBackend for IcebergParquetDestination {
             ));
         }
         let root = self.local_root()?.to_path_buf();
-        self.publish_local(&root, request)
+        let mut progress = PublishProgress::default();
+        let mut result = self.publish_local(&root, request, &mut progress);
+        self.last_verification = Some(settle_verification("iceberg", &progress, &mut result));
+        result
+    }
+
+    fn post_publish_verification(&self) -> Option<PostPublishVerification> {
+        self.last_verification.clone()
     }
 }
 

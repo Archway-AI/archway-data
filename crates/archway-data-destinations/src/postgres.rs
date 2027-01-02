@@ -55,7 +55,8 @@ use crate::util::{
 };
 use crate::{
     CompatViewsPlan, DestinationBackend, DestinationCapability, DestinationPublishReceipt,
-    DestinationPublishRequest, WriteMode,
+    DestinationPublishRequest, PostPublishVerification, PublishProgress, WriteMode,
+    settle_verification,
 };
 
 /// Rows per `INSERT` statement (also the streaming batch size).
@@ -353,6 +354,7 @@ pub struct PostgresDestination {
     schema_prefix: String,
     dsn: Option<String>,
     transport: Option<Box<dyn PostgresTransport>>,
+    last_verification: Option<PostPublishVerification>,
 }
 
 impl std::fmt::Debug for PostgresDestination {
@@ -1469,6 +1471,7 @@ impl PostgresDestination {
             schema_prefix: schema_prefix.clone(),
             dsn: env.get(dsn_env).cloned(),
             transport,
+            last_verification: None,
         })
     }
 
@@ -1485,6 +1488,7 @@ impl PostgresDestination {
     fn publish_inner(
         &mut self,
         req: &DestinationPublishRequest,
+        progress: &mut PublishProgress,
     ) -> Result<DestinationPublishReceipt> {
         let started = Instant::now();
         req.validate()?;
@@ -1543,6 +1547,7 @@ impl PostgresDestination {
                 })
                 .collect::<Vec<_>>(),
         );
+        progress.plan(plans.iter().map(|p| p.table.name.as_str()));
         let transport = self
             .transport
             .as_mut()
@@ -1761,6 +1766,10 @@ impl PostgresDestination {
             Ok(())
         };
         let result = run(transport, &mut receipt);
+        if receipt.replayed {
+            // An earlier publish with this ID committed the tables.
+            progress.all_visible();
+        }
         if result.is_err() || (receipt.replayed && compat.is_none()) {
             let _ = transport
                 .execute_batch(&[PostgresStatement::new("ROLLBACK", PostgresOp::Rollback)]);
@@ -1768,9 +1777,15 @@ impl PostgresDestination {
         } else {
             transport
                 .execute_batch(&[PostgresStatement::new("COMMIT", PostgresOp::Commit)])
-                .map_err(|_| DestinationError::CommitUncertain {
-                    publish_id: req.publish_id.clone(),
+                .map_err(|_| {
+                    for table in progress.planned().to_vec() {
+                        progress.uncertain(&table);
+                    }
+                    DestinationError::CommitUncertain {
+                        publish_id: req.publish_id.clone(),
+                    }
                 })?;
+            progress.all_visible();
             if let Some(plan) = compat {
                 receipt.compat_views_applied = plan.view_count;
             }
@@ -1811,8 +1826,17 @@ impl DestinationBackend for PostgresDestination {
         if self.transport.is_none() {
             return Err(DestinationError::TransportUnavailable("postgres".into()));
         }
-        self.publish_inner(request)
-            .map_err(|e| e.scrub(&self.secrets()))
+        let mut progress = PublishProgress::default();
+        let mut result = self.publish_inner(request, &mut progress);
+        let mut verification = settle_verification("postgres", &progress, &mut result);
+        let secrets = self.secrets();
+        verification.scrub(&secrets);
+        self.last_verification = Some(verification);
+        result.map_err(|e| e.scrub(&secrets))
+    }
+
+    fn post_publish_verification(&self) -> Option<PostPublishVerification> {
+        self.last_verification.clone()
     }
 }
 

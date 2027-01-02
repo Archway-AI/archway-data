@@ -640,6 +640,14 @@ pub(crate) fn credential_secrets<'a>(values: impl Iterator<Item = &'a String>) -
     secrets.into_iter().collect()
 }
 
+pub(crate) fn scrub_verification<'a>(
+    mut verification: crate::PostPublishVerification,
+    values: impl Iterator<Item = &'a String>,
+) -> crate::PostPublishVerification {
+    verification.scrub(&credential_secrets(values));
+    verification
+}
+
 pub(crate) fn scrub_publish<'a>(
     result: Result<crate::DestinationPublishReceipt>,
     values: impl Iterator<Item = &'a String>,

@@ -220,6 +220,19 @@ impl DestinationError {
         }
     }
 
+    /// True for the classes a backend raises only while validating its configuration or
+    /// request, before it writes anything. Used only when the backend reported no progress.
+    pub fn is_before_any_write(&self) -> bool {
+        matches!(
+            self,
+            DestinationError::InvalidConfig(_)
+                | DestinationError::MissingEnv(_)
+                | DestinationError::Symlink(_)
+                | DestinationError::Unsupported(_)
+                | DestinationError::TransportUnavailable(_)
+        )
+    }
+
     /// Redact every occurrence of every secret (and its encoded variants supplied by the
     /// caller) from the error's message payload. Defence in depth: transport failures
     /// carry no free text at all.

@@ -66,7 +66,8 @@ use crate::fingerprint::{FingerprintTable, request_fingerprint};
 use crate::util::{publish_token, require_env, require_identifier, sha256_file};
 use crate::{
     DestinationBackend, DestinationCapability, DestinationPublishReceipt,
-    DestinationPublishRequest, WriteMode,
+    DestinationPublishRequest, PostPublishVerification, PublishProgress, WriteMode,
+    settle_verification,
 };
 
 /// Maximum size of inline or file-backed credential JSON.
@@ -315,6 +316,7 @@ pub struct BigQueryDestination {
     credential: Option<String>,
     staging_root: Option<PathBuf>,
     transport: Option<Box<dyn BigQueryTransport>>,
+    last_verification: Option<PostPublishVerification>,
 }
 
 impl std::fmt::Debug for BigQueryDestination {
@@ -857,6 +859,7 @@ impl BigQueryDestination {
             credential: env.get(credential_env).cloned(),
             staging_root: None,
             transport,
+            last_verification: None,
         })
     }
 
@@ -988,6 +991,7 @@ impl BigQueryDestination {
     fn publish_inner(
         &mut self,
         req: &DestinationPublishRequest,
+        progress: &mut PublishProgress,
     ) -> Result<DestinationPublishReceipt> {
         let started = Instant::now();
         let dataset = target_dataset(&req.connector_name)?;
@@ -1044,6 +1048,7 @@ impl BigQueryDestination {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        progress.plan(runs.iter().map(|r| r.file.table.as_str()));
         let finals: BTreeSet<&str> = runs.iter().map(|r| r.file.table.as_str()).collect();
         if let Some(r) = runs.iter().find(|r| finals.contains(r.stage.as_str())) {
             return Err(DestinationError::InvalidConfig(format!(
@@ -1093,6 +1098,9 @@ impl BigQueryDestination {
                 .into_iter()
                 .find(|r| r.outcome == BigQueryJobOutcome::Succeeded)
                 .map(|r| r.journal);
+            if run.committed.is_some() {
+                progress.visible(&table);
+            }
             if run.committed.is_none() {
                 let (loads, next) =
                     plan.history(transport, &table, &run.stage, BigQueryJobPhase::Load)?;
@@ -1143,6 +1151,7 @@ impl BigQueryDestination {
             DestinationPublishReceipt::new("bigquery", req, format!("bq-{}", req.publish_id));
         if runs.iter().all(|r| r.committed.is_some()) {
             receipt.replayed = true;
+            progress.views_pending_if(req.compat_views_plan().is_some());
             return plan.finish(transport, req, receipt, &runs, started);
         }
 
@@ -1316,6 +1325,7 @@ impl BigQueryDestination {
                         return Err(tx_err("copy_job")(e));
                     }
                     _ => {
+                        progress.uncertain(&run.file.table);
                         return Err(DestinationError::CommitUncertain {
                             publish_id: req.publish_id.clone(),
                         });
@@ -1323,6 +1333,7 @@ impl BigQueryDestination {
                 }
             }
             run.committed = Some(journal);
+            progress.visible(&run.file.table);
             receipt
                 .table_outcomes
                 .insert(run.file.table.clone(), "committed".into());
@@ -1331,6 +1342,7 @@ impl BigQueryDestination {
         // Post-commit, best-effort cleanup: failures are warnings, not publish failures.
         let mut warnings = cleanup(transport, &project, &dataset, &owned);
         receipt.warnings.append(&mut warnings);
+        progress.views_pending_if(req.compat_views_plan().is_some());
         plan.finish(transport, req, receipt, &runs, started)
     }
 }
@@ -1405,7 +1417,16 @@ impl DestinationBackend for BigQueryDestination {
             return Err(DestinationError::TransportUnavailable("bigquery".into()));
         }
         let secrets = self.secrets();
-        self.publish_inner(request).map_err(|e| e.scrub(&secrets))
+        let mut progress = PublishProgress::default();
+        let mut result = self.publish_inner(request, &mut progress);
+        let mut verification = settle_verification("bigquery", &progress, &mut result);
+        verification.scrub(&secrets);
+        self.last_verification = Some(verification);
+        result.map_err(|e| e.scrub(&secrets))
+    }
+
+    fn post_publish_verification(&self) -> Option<PostPublishVerification> {
+        self.last_verification.clone()
     }
 }
 

@@ -22,10 +22,58 @@ A failed publish can leave visible changes. For a retry, keep the same publish I
 | Snowflake | Each replacement swap commits separately. Append and journal writes share a transaction. View statements run after the journal commit. | The mock retains both swapped tables and the first view statement on failure. Retry reapplies both views without reloading the tables. | `SnowflakeConfig`, `with_snowflake_transport` |
 | ClickHouse | A table exchange or insert commits separately from its journal entry. A missing acknowledgement can require manual inspection. | Transport tests cover the protocol. No compatibility views or independent live reader here. | `ClickHouseConfig`, `with_clickhouse_transport` |
 | Parquet Lake | The immutable publish manifest commits the set of parts. Unreferenced files can remain after failure. | A fresh DuckDB connection reads the local manifest's Parquet part and checks the schema, four distinct orders and a total of 153.75. | `ParquetLakeConfig`, `with_parquet_lake_transport` for object storage |
-| Apache Iceberg v2 | Local readers follow the atomic namespace pointer in `current.json`. Per-table version hints can lag. A publish interrupted before that pointer moves leaves its `v<N>.metadata.json` behind as an orphan. | The test reads the table as a standard Iceberg v2 reader, without `current.json` or any `archway.*` property. It takes the metadata version from `version-hint.text`, picks the snapshot, decodes the Avro manifest list and each manifest, and queries only the Parquet files they list. It checks field IDs, row counts and `DECIMAL(12,2)` totals for the first snapshot (four orders, 153.75) and the replacement (five orders, 155.00). After an interrupted publish the hint still resolves the replacement. A reader that takes the highest metadata file instead of the hint would read the uncommitted snapshot. The Avro decoder is test code. External Iceberg engines and remote catalogs remain untested. | `catalog_uri`, `warehouse`, `credential_env` |
+| Apache Iceberg v2 | Local readers follow the atomic namespace pointer in `current.json`. Per-table version hints can lag. A publish interrupted before that pointer moves leaves its `v<N>.metadata.json` behind as an orphan. | The test reads the table as a standard Iceberg v2 reader, without `current.json` or any `archway.*` property. It takes the metadata version from `version-hint.text`, picks the snapshot, decodes the Avro manifest list and each manifest, and queries only the Parquet files they list. It checks field IDs, row counts and `DECIMAL(12,2)` totals for the first snapshot (four orders, 153.75) and the replacement (five orders, 155.00). After an interrupted publish the hint still resolves the replacement. A reader that takes the highest metadata file instead of the hint would read the uncommitted snapshot. The [external reader CI job](#independent-iceberg-reader-in-ci) repeats this with pinned PyIceberg 0.12.0 against tables the `archway-data` binary publishes. Remote REST catalogs need live credentials and stay unverified by an external engine. | `catalog_uri`, `warehouse`, `credential_env` |
 | Archway Parquet snapshot catalog (`ducklake`) | One SQLite or PostgreSQL transaction registers references to immutable files. SQLite creates a snapshot on each call. PostgreSQL replays a matching ID. | [Archway catalog tests](../crates/archway-data-destinations/tests/ducklake.rs) check snapshot visibility and time travel. Upstream DuckLake attachment is unsupported. | `catalog_dsn_env`, `data_path`, `with_ducklake_catalog_transport` for PostgreSQL |
 
 Both mock failures return `apply_compat_views` with `PermissionDenied`. Check the tables and earlier views before assuming that a failed publish left the destination unchanged.
+
+### Independent Iceberg reader in CI
+
+The `iceberg-external-reader` job in [CI](../.github/workflows/ci.yml) reads local Iceberg v2 tables with PyIceberg instead of project code. [`examples/iceberg_external_verify`](../examples/iceberg_external_verify) pins `pyiceberg[pyarrow]==0.12.0` and `pyarrow==27.0.0` with every transitive dependency hash-locked, and installs wheels only. `verify_iceberg.py` publishes three generations with `archway-data publish --live` to a `file://` catalog, then opens the table directory with `StaticTable.from_metadata`. PyIceberg follows `version-hint.text` to the metadata file, the Avro manifest list, the Avro manifests and the Parquet files. The script never parses Avro and never reads `current.json`, a receipt or an `archway.*` property to decide what to read. It checks four scenarios.
+
+| Scenario | What PyIceberg must read |
+| --- | --- |
+| Current snapshot | Five rows, the seven column names, Iceberg types (`long` required, `int`, `decimal(12,2)`, `timestamp`, `boolean`, `string`) and their Arrow types, and `sum(total_price)` exactly `Decimal("155.00")`. |
+| Time travel | `scan(snapshot_id=...)` returns three orders totalling 60.75 for generation 1 with its original schema, and five orders totalling 155.00 for generation 2, where order 1002 changed from 20.25 to 40.50. |
+| Schema evolution | Generation 3 adds the optional `channel_tag` column under a new field ID, keeps every earlier field ID and preserves the generation 2 rows. |
+| Interrupted publication | The publisher is stopped at its `BeforeNamespaceCommit` fault point, leaving a newer `v<N>.metadata.json` that `version-hint.text` does not reference. PyIceberg still reads generation 3. Opening the orphan directly would read seven uncommitted orders totalling 999.99. The next `publish` commits past the orphan. |
+
+The fault point has no CLI flag, so the `iceberg_external_fixture` example in `archway-data-destinations` runs the same publisher library for the interrupted generation. It also writes the synthetic source DuckDB files with the DuckDB library the binary links. To run the check locally:
+
+```sh
+cargo build --locked -p archway-data-cli --bin archway-data
+cargo build --locked -p archway-data-destinations --example iceberg_external_fixture
+python3.12 -m venv /tmp/pyiceberg && /tmp/pyiceberg/bin/python -m pip install \
+  --only-binary=:all: --require-hashes --no-deps -r examples/iceberg_external_verify/requirements.txt
+/tmp/pyiceberg/bin/python -I -B examples/iceberg_external_verify/verify_iceberg.py \
+  --archway-data target/debug/archway-data --fixture target/debug/examples/iceberg_external_fixture
+```
+
+### Post-publication verification
+
+Capabilities describe what a destination can leave visible. `post_publish_verification` records what one attempt did leave visible. A successful `archway.destination-publish/1` receipt carries it, and `DestinationBackend::post_publish_verification()` returns it after a failure. In an `archway.auto-publish/1` report, a failed target carries it next to its `error`. Receipts journaled before this field existed still deserialize. The field holds table names and fixed text only.
+
+| Field | Meaning |
+| --- | --- |
+| `verification_mode` | How the outcome was established (see below). |
+| `verified_tables` | Tables this publish committed and verified. |
+| `visible_before_failure` | Tables that became visible to destination readers before the failure. |
+| `uncommitted_or_pending` | Tables that did not commit, or whose commit outcome is unknown. |
+| `manual_intervention_required` | An operator must inspect the destination before retrying. |
+| `recovery_steps` | Ordered recovery steps. Empty after a verified publish. |
+
+| Kind | Mode after success | What a failure reports |
+| --- | --- | --- |
+| `postgres` | `transactional_readback` | `no_visible_change` after a rollback. A lost `COMMIT` acknowledgement lists every table as pending and requires inspection. |
+| `bigquery` | `load_row_count_and_job_journal` | Tables whose copy job committed are visible. The rest are pending. A lost copy acknowledgement that job history cannot reconcile requires inspection. |
+| `snowflake` | `staged_journal_transaction` | A failed stage load changes nothing. A failed replacement commit lists every table as pending and requires inspection, because each `SWAP` commits on its own. Tables stay visible when a view statement fails. |
+| `clickhouse` | `per_table_journal` | Earlier tables are visible. A table exchanged or appended without its journal row is pending and requires inspection. |
+| `iceberg` (local) | `metadata_and_journal` | Before the namespace commit nothing is visible and the new files are orphans. After it, tables whose `version-hint.text` moved are visible and lagging tables are pending until the next publish rolls them forward. |
+| `parquet_lake` | `manifest_and_part_digest` | Nothing is visible until the manifest commits. An uncertain manifest write lists every table as pending and requires inspection. |
+| `ducklake` | `catalog_transaction` | `no_visible_change`, because one catalog transaction commits every table. |
+| `duckdb` | `pinned_source_digest` | Not applicable. |
+
+A failure that leaves something visible or uncertain reports `unverified_partial`. A failure that leaves nothing visible reports `no_visible_change`. When a publisher reports no progress, such as the remote Iceberg publisher, an auto-publish report derives the evidence from the destination's capabilities and lists every requested table as pending. The [adapter tests](../crates/archway-data-destinations/tests/post_publish_verification.rs) inject partial failures into the BigQuery, Snowflake, ClickHouse, Iceberg and PostgreSQL publishers and check each field.
 
 ### Machine-readable capabilities
 

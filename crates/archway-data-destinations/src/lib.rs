@@ -38,6 +38,7 @@ pub mod postgres;
 pub mod router;
 pub mod snowflake;
 pub mod util;
+pub mod verification;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -85,6 +86,7 @@ pub use snowflake::{
     InMemorySnowflakeTransport, SnowflakeConfig, SnowflakeDestination, SnowflakeTransport,
 };
 pub use util::{PinnedSource, StorageLocation, is_safe_identifier, is_valid_publish_id};
+pub use verification::{PostPublishVerification, PublishProgress, verification_mode_for_kind};
 
 pub(crate) type SharedTransport<T> = Arc<std::sync::Mutex<Box<T>>>;
 
@@ -474,6 +476,10 @@ pub struct PublishReceiptHeader {
         deserialize_with = "known_capabilities"
     )]
     pub destination_capabilities: Option<DestinationCapabilities>,
+    /// What this publish verifiably left visible. `None` on a receipt journaled before
+    /// verification was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_publish_verification: Option<PostPublishVerification>,
 }
 
 impl From<&str> for PublishReceiptHeader {
@@ -482,6 +488,7 @@ impl From<&str> for PublishReceiptHeader {
             schema: schema.into(),
             compat_views_applied: 0,
             destination_capabilities: None,
+            post_publish_verification: None,
         }
     }
 }
@@ -573,11 +580,25 @@ impl DestinationPublishReceipt {
         {
             *field = scrub_str(field, secrets);
         }
+        if let Some(verification) = &mut self.schema.post_publish_verification {
+            verification.scrub(secrets);
+        }
         for map in [&mut self.checksums, &mut self.table_outcomes] {
             *map = std::mem::take(map)
                 .into_iter()
                 .map(|(key, value)| (scrub_str(&key, secrets), value))
                 .collect();
+        }
+    }
+
+    /// Record a verified outcome for every published table unless the backend already
+    /// recorded its own verification.
+    pub fn ensure_verification(&mut self) {
+        if self.schema.post_publish_verification.is_none() {
+            self.schema.post_publish_verification = Some(PostPublishVerification::verified(
+                &self.destination_kind,
+                &self.tables_published,
+            ));
         }
     }
 
@@ -625,4 +646,30 @@ pub trait DestinationBackend {
     /// Publish the request's tables; fails closed on any error.
     fn publish(&mut self, request: &DestinationPublishRequest)
     -> Result<DestinationPublishReceipt>;
+    /// What the last publish attempt verifiably left visible, also after it failed. `None`
+    /// before the first attempt or when the backend does not track progress.
+    fn post_publish_verification(&self) -> Option<PostPublishVerification> {
+        None
+    }
+}
+
+/// Finish one attempt: attach the verification to a successful receipt, or derive it from
+/// `progress` after a failure. Returns the verification to keep for
+/// [`DestinationBackend::post_publish_verification`].
+pub(crate) fn settle_verification(
+    kind: &str,
+    progress: &PublishProgress,
+    result: &mut Result<DestinationPublishReceipt>,
+) -> PostPublishVerification {
+    match result {
+        Ok(receipt) => {
+            receipt.ensure_verification();
+            receipt
+                .schema
+                .post_publish_verification
+                .clone()
+                .unwrap_or_default()
+        }
+        Err(error) => PostPublishVerification::after_failure(kind, progress, error),
+    }
 }

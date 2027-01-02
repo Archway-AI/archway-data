@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     DestinationBackend, DestinationCapabilities, DestinationError, DestinationPublishReceipt,
-    DestinationPublishRequest, DestinationRouter, ExtendedDestinationSpec, WriteMode,
-    capabilities_for_kind, capabilities_for_spec, util::sha256_hex,
+    DestinationPublishRequest, DestinationRouter, ExtendedDestinationSpec, PostPublishVerification,
+    WriteMode, capabilities_for_kind, capabilities_for_spec, util::sha256_hex,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +33,11 @@ pub trait TargetPublisher {
         spec: &Self::Spec,
         request: DestinationPublishRequest,
     ) -> crate::Result<DestinationPublishReceipt>;
+    /// What the last [`Self::publish_target`] verifiably left visible. `None` makes
+    /// [`publish_to_targets`] derive the evidence from [`Self::capabilities`].
+    fn last_verification(&self) -> Option<PostPublishVerification> {
+        None
+    }
 }
 
 impl TargetPublisher for DestinationRouter {
@@ -56,7 +61,15 @@ impl TargetPublisher for DestinationRouter {
         spec: &Self::Spec,
         request: DestinationPublishRequest,
     ) -> crate::Result<DestinationPublishReceipt> {
-        self.route_extended(spec)?.publish(&request)
+        self.last_verification = None;
+        let mut routed = self.route_extended(spec)?;
+        let result = routed.publish(&request);
+        self.last_verification = routed.post_publish_verification();
+        result
+    }
+
+    fn last_verification(&self) -> Option<PostPublishVerification> {
+        self.last_verification.clone()
     }
 }
 
@@ -68,6 +81,10 @@ pub struct TargetPublishOutcome {
     pub ok: bool,
     pub receipt: Option<DestinationPublishReceipt>,
     pub error: Option<String>,
+    /// What a failed target verifiably left visible. A successful target carries it in
+    /// its receipt instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_publish_verification: Option<PostPublishVerification>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,13 +149,31 @@ pub fn publish_to_targets<P: TargetPublisher>(
             request.tables.clone_from(&target.tables);
             router.publish_target(&target.spec, request)
         };
-        let (receipt, error) = match result {
+        let (receipt, error, verification) = match result {
             Ok(mut receipt) => {
                 receipt.destination_capabilities = Some(router.capabilities(&target.spec));
+                receipt.ensure_verification();
                 receipt.scrub(&secrets);
-                (Some(receipt), None)
+                (Some(receipt), None, None)
             }
-            Err(e) => (None, Some(scrub(&e.to_string()))),
+            Err(e) => {
+                let mut verification = router
+                    .last_verification()
+                    .filter(|v| !v.is_verified())
+                    .unwrap_or_else(|| {
+                        let tables = target.tables.as_deref().unwrap_or_default();
+                        if e.is_before_any_write() {
+                            PostPublishVerification::rejected_before_write(tables)
+                        } else {
+                            PostPublishVerification::unknown_progress(
+                                &router.capabilities(&target.spec),
+                                tables,
+                            )
+                        }
+                    });
+                verification.scrub(&secrets);
+                (None, Some(scrub(&e.to_string())), Some(verification))
+            }
         };
         results.push(TargetPublishOutcome {
             name: scrub(&target.name),
@@ -147,6 +182,7 @@ pub fn publish_to_targets<P: TargetPublisher>(
             ok: receipt.is_some(),
             receipt,
             error,
+            post_publish_verification: verification,
         });
     }
     let targets_ok = results.iter().filter(|r| r.ok).count();

@@ -7,8 +7,9 @@ use crate::export::{TextRow, for_each_text_batch};
 use crate::util::{derive_uuid, publish_token, quote_ident, require_env, require_identifier};
 use crate::{
     DestinationBackend, DestinationCapability, DestinationError, DestinationPublishReceipt,
-    DestinationPublishRequest, FingerprintTable, Result, SharedTransport, SourceTable,
-    TransportError, TransportErrorCode, WriteMode, inspect_source, request_fingerprint,
+    DestinationPublishRequest, FingerprintTable, PostPublishVerification, PublishProgress, Result,
+    SharedTransport, SourceTable, TransportError, TransportErrorCode, WriteMode, inspect_source,
+    request_fingerprint, settle_verification,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -244,6 +245,7 @@ pub struct SnowflakeDestination {
     config: SnowflakeConfig,
     credentials: BTreeMap<String, String>,
     transport: Option<SharedTransport<dyn SnowflakeTransport>>,
+    last_verification: Option<PostPublishVerification>,
 }
 
 impl SnowflakeDestination {
@@ -272,6 +274,7 @@ impl SnowflakeDestination {
             config,
             credentials,
             transport,
+            last_verification: None,
         })
     }
 
@@ -303,7 +306,11 @@ impl SnowflakeDestination {
         }
     }
 
-    fn publish_inner(&self, req: &DestinationPublishRequest) -> Result<DestinationPublishReceipt> {
+    fn publish_inner(
+        &self,
+        req: &DestinationPublishRequest,
+        progress: &mut PublishProgress,
+    ) -> Result<DestinationPublishReceipt> {
         let started = Instant::now();
         req.validate()?;
         let auth = self.auth()?;
@@ -319,6 +326,7 @@ impl SnowflakeDestination {
             .iter()
             .map(|t| Stage::plan(t, &scope, pinned.path(), &req.source_schema))
             .collect::<Result<Vec<_>>>()?;
+        progress.plan(stages.iter().map(|stage| stage.table.name.as_str()));
         let fingerprint = request_fingerprint(
             req.write_mode,
             &stages
@@ -361,6 +369,7 @@ impl SnowflakeDestination {
                 ));
             }
             receipt.replayed = true;
+            progress.all_visible();
         } else {
             let mut created = Vec::new();
             let load = (|| -> Result<()> {
@@ -407,7 +416,14 @@ impl SnowflakeDestination {
                     },
                 );
                 commit.statement_count = statements.len();
-                client.execute(commit).map_err(|err| {
+                let committed = client.execute(commit);
+                if committed.is_err() && req.write_mode == WriteMode::Replace {
+                    // Each SWAP commits on its own, so any of them may already be visible.
+                    for stage in &stages {
+                        progress.uncertain(&stage.table.name);
+                    }
+                }
+                committed.map_err(|err| {
                     if err.code == TransportErrorCode::CommitUncertain {
                         DestinationError::CommitUncertain {
                             publish_id: req.publish_id.clone(),
@@ -436,8 +452,10 @@ impl SnowflakeDestination {
                 }
             }
             load?;
+            progress.all_visible();
         }
         if let Some(plan) = req.compat_views_plan() {
+            progress.views_pending();
             for sql in plan.statements() {
                 client
                     .execute(SnowflakeStatement::new(sql, Operation::CompatView))
@@ -481,13 +499,25 @@ impl DestinationBackend for SnowflakeDestination {
         self.auth().map(|_| ())
     }
     fn publish(&mut self, req: &DestinationPublishRequest) -> Result<DestinationPublishReceipt> {
-        let secrets = self
+        let mut progress = PublishProgress::default();
+        let mut result = self.publish_inner(req, &mut progress);
+        let verification = settle_verification("snowflake", &progress, &mut result);
+        let secrets: Vec<&String> = self
             .config
             .secret_env_names()
             .into_iter()
             .flatten()
-            .filter_map(|name| self.credentials.get(name));
-        crate::util::scrub_publish(self.publish_inner(req), secrets)
+            .filter_map(|name| self.credentials.get(name))
+            .collect();
+        self.last_verification = Some(crate::util::scrub_verification(
+            verification,
+            secrets.iter().copied(),
+        ));
+        crate::util::scrub_publish(result, secrets.into_iter())
+    }
+
+    fn post_publish_verification(&self) -> Option<PostPublishVerification> {
+        self.last_verification.clone()
     }
 }
 

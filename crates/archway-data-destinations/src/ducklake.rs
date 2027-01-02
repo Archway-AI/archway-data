@@ -48,8 +48,9 @@ use crate::util::{
 };
 use crate::{
     DestinationBackend, DestinationCapability, DestinationPublishReceipt,
-    DestinationPublishRequest, FingerprintTable, SharedTransport, SourceColumn, TransportError,
-    TransportErrorCode, WriteMode, request_fingerprint,
+    DestinationPublishRequest, FingerprintTable, PostPublishVerification, PublishProgress,
+    SharedTransport, SourceColumn, TransportError, TransportErrorCode, WriteMode,
+    request_fingerprint, settle_verification,
 };
 
 /// Default catalog file name under `data_path`.
@@ -310,6 +311,7 @@ pub struct DuckLakeDestination {
     data: StorageLocation,
     catalog: std::result::Result<CatalogLocation, DestinationError>,
     remote: Option<Remote>,
+    last_verification: Option<PostPublishVerification>,
 }
 
 impl std::fmt::Debug for DuckLakeDestination {
@@ -391,6 +393,7 @@ impl DuckLakeDestination {
             data,
             catalog,
             remote: None,
+            last_verification: None,
         })
     }
 
@@ -705,14 +708,25 @@ impl DestinationBackend for DuckLakeDestination {
         &mut self,
         request: &DestinationPublishRequest,
     ) -> Result<DestinationPublishReceipt> {
-        let result = self.preflight().and_then(|()| self.publish_local(request));
+        let mut result = self.preflight().and_then(|()| self.publish_local(request));
+        // One catalog transaction commits every table, so a failure leaves none visible.
+        let mut progress = PublishProgress::default();
+        progress.plan(request.tables.iter().flatten());
+        let mut verification = settle_verification("ducklake", &progress, &mut result);
         if let Ok(CatalogLocation::RemotePostgres(dsn)) = &self.catalog {
             let secrets = crate::postgres::dsn_secrets(dsn);
+            verification.scrub(&secrets);
+            self.last_verification = Some(verification);
             let mut receipt = result.map_err(|err| err.scrub(&secrets))?;
             receipt.scrub(&secrets);
             return Ok(receipt);
         }
+        self.last_verification = Some(verification);
         result
+    }
+
+    fn post_publish_verification(&self) -> Option<PostPublishVerification> {
+        self.last_verification.clone()
     }
 }
 

@@ -56,6 +56,7 @@ pub struct DestinationRouter {
     postgres: Option<Box<dyn PostgresTransport>>,
     bigquery: Option<Box<dyn BigQueryTransport>>,
     bigquery_staging_root: Option<std::path::PathBuf>,
+    pub(crate) last_verification: Option<crate::PostPublishVerification>,
 }
 
 impl std::fmt::Debug for DestinationRouter {
@@ -80,6 +81,7 @@ impl DestinationRouter {
             postgres: None,
             bigquery: None,
             bigquery_staging_root: None,
+            last_verification: None,
         }
     }
 
@@ -250,5 +252,11 @@ impl DestinationBackend for RoutedDestination {
     ) -> Result<DestinationPublishReceipt> {
         let secrets = &self.secrets;
         self.backend.publish(request).map_err(|e| e.scrub(secrets))
+    }
+
+    fn post_publish_verification(&self) -> Option<crate::PostPublishVerification> {
+        let mut verification = self.backend.post_publish_verification()?;
+        verification.scrub(&self.secrets);
+        Some(verification)
     }
 }
