@@ -107,7 +107,7 @@ class CommittedContract(unittest.TestCase):
     def test_shopify_discloses_the_read_checkouts_preflight_on_this_base(self):
         probes = (uc.REPO / uc.PROBES).read_text()
         differences = package(self.contract, "shopify")["known_semantic_differences"]
-        disclosed = [entry for entry in differences if entry["evidence"] == uc.PROBES]
+        disclosed = [entry for entry in differences if entry["topic"] == "Abandoned checkout scope preflight"]
         # The disclosure exists exactly while the scope preflight still asks for read_checkouts.
         self.assertEqual(bool(disclosed), '=> "read_checkouts"' in probes)
         for entry in disclosed:
@@ -116,12 +116,26 @@ class CommittedContract(unittest.TestCase):
             self.assertIn("manage_abandoned_checkouts", entry["archway"])
             self.assertIn("not the Shopify requirement", entry["archway"])
 
+    def test_shopify_discloses_the_locations_preflight_on_this_base(self):
+        probes = (uc.REPO / uc.PROBES).read_text()
+        differences = package(self.contract, "shopify")["known_semantic_differences"]
+        disclosed = [entry for entry in differences if entry["topic"] == "Locations scope preflight"]
+        # The disclosure exists exactly while the scope preflight asks for read_locations alone.
+        strict = bool(re.search(r'"locations"\s*=>\s*"read_locations"', probes)) and "read_markets_home" not in probes
+        self.assertEqual(len(disclosed), int(strict))
+        for entry in disclosed:
+            self.assertEqual(entry["evidence"], uc.PROBES)
+            self.assertIn("read_locations", entry["archway"])
+            self.assertIn("does not accept read_markets_home", entry["archway"])
+
     def test_stripe_separates_key_resources_from_endpoints(self):
         permissions = package(self.contract, "stripe")["required_provider_permissions"]
         self.assertEqual(
             permissions["auth_mechanism"],
-            "STRIPE_API_KEY (standard secret key or restricted API key rak_* with Read access)",
+            "STRIPE_API_KEY (standard secret key or restricted API key rk_* with Read access)",
         )
+        # Stripe restricted API keys start with rk_live_ or rk_test_.
+        self.assertNotIn("rak_", uc.render(self.contract))
         self.assertNotIn("scopes", permissions)
         text = uc.render(permissions)
         for synthesized in ("read prices", "read balance_transactions", "read charges"):
@@ -223,6 +237,39 @@ class StaticDrift(unittest.TestCase):
         scopes.append({"permission": "read_checkouts", "kind": "access_scope", "required_for": "r", "basis": "b"})
         scopes.sort(key=lambda scope: scope["permission"])
         self.assert_reports("shopify: required_provider_permissions drifted")
+
+    def preflight_topics(self, probes):
+        """List the scope preflight disclosures the generator derives from the given probes.rs text."""
+        real = uc.read_text
+
+        def read(path):
+            return probes if Path(path) == uc.REPO / uc.PROBES else real(path)
+
+        with mock.patch.object(uc, "read_text", read):
+            return [topic for topic, _, _, evidence in uc.base_discrepancies("shopify") if evidence == uc.PROBES]
+
+    def test_locations_preflight_disclosure_follows_probes(self):
+        strict = 'match name {\n    "locations" => "read_locations",\n    _ => continue,\n}\n'
+        self.assertEqual(self.preflight_topics(strict), ["Locations scope preflight"])
+        self.assertEqual(self.preflight_topics(strict.replace("=> ", "=>\n        ")), ["Locations scope preflight"])
+        # Accepting read_markets_home anywhere in the scope check clears the disclosure.
+        accepting = strict + 'const LOCATION_SCOPES: [&str; 2] = ["read_locations", "read_markets_home"];\n'
+        self.assertEqual(self.preflight_topics(accepting), [])
+        self.assertEqual(self.preflight_topics('"locations" => "read_locations|read_markets_home",\n'), [])
+        self.assertEqual(self.preflight_topics("fn required_shopify_scopes() {}\n"), [])
+        both = strict + '"abandoned_checkouts" | "checkouts" => "read_checkouts",\n'
+        self.assertEqual(
+            self.preflight_topics(both), ["Locations scope preflight", "Abandoned checkout scope preflight"]
+        )
+        self.assertEqual(uc.base_discrepancies("stripe"), [])
+
+    def test_stale_locations_disclosure_is_drift(self):
+        differences = package(self.contract, "shopify")["known_semantic_differences"]
+        kept = [entry for entry in differences if entry["topic"] != "Locations scope preflight"]
+        if len(kept) == len(differences):
+            self.skipTest("probes.rs accepts read_markets_home on this base")
+        differences[:] = kept
+        self.assert_reports("shopify: known_semantic_differences drifted")
 
     def test_missing_stripe_endpoint(self):
         permissions = package(self.contract, "stripe")["required_provider_permissions"]
@@ -428,6 +475,57 @@ class CommandLine(unittest.TestCase):
             path.write_text("[]\n")
             with mock.patch.object(uc, "CONTRACT_PATH", path):
                 self.assert_clean_failure(run_main("--verify-static"), "must be a JSON object")
+
+    def verify_static(self, edit):
+        """Run --verify-static on a copy of the committed contract after one edit."""
+        contract = uc.read_contract()
+        edit(contract)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "upstream-dbt-contract.json"
+            path.write_text(uc.render(contract))
+            with mock.patch.object(uc, "CONTRACT_PATH", path):
+                return run_main("--verify-static")
+
+    def test_wrongly_typed_collections(self):
+        def put(path, value):
+            def edit(contract):
+                node = package(contract, "shopify")
+                for key in path[:-1]:
+                    node = node[key]
+                node[path[-1]] = value
+            return edit
+
+        def replace_package(contract):
+            contract["packages"][1] = "shopify"
+
+        cases = [
+            (put(["relations"], None), "shopify: relations must be a list, found null"),
+            (put(["relations"], {"order": {}}), "shopify: relations must be a list"),
+            (put(["relations", 0], "abandoned_checkout"), "shopify: relations: each entry must be an object"),
+            (put(["relations", 0, "name"], ["a"]), "shopify: relations: each name must be a string"),
+            (put(["relations", 0, "columns"], None), "shopify.abandoned_checkout: columns must be a list, found null"),
+            (put(["relations", 0, "columns", 0], "id"), "shopify.abandoned_checkout: columns: each entry must be an object"),
+            (put(["relations", 0, "columns", 0, "name"], {}), "shopify.abandoned_checkout: columns: each name must be a string"),
+            (put(["relations", 0, "columns"], []), "shopify.abandoned_checkout: columns must be a non-empty list"),
+            (put(["relations", 0, "soft_delete_column"], ["id"]), "soft_delete_column must be a string"),
+            (put(["package"], None), "shopify: package must be an object, found null"),
+            (put(["package", "version"], 1.12), "shopify: package.version must be a string, found 1.12"),
+            (put(["unsupported_fivetran_tables"], None), "shopify: unsupported_fivetran_tables must be a list"),
+            (put(["unsupported_fivetran_tables", 0], 7), "shopify: unsupported_fivetran_tables: each entry must be an object"),
+            (put(["required_feature_flags"], "none"), "shopify: required_feature_flags must be a list"),
+            (put(["required_feature_flags", 0], None), "shopify: required_feature_flags: each entry must be an object"),
+            (put(["required_provider_permissions"], []), "shopify: required_provider_permissions must be an object"),
+            (put(["known_semantic_differences"], None), "shopify: known_semantic_differences must be a list"),
+            (put(["known_semantic_differences", 0], "x"), "shopify: known_semantic_differences: each entry must be an object"),
+            (put(["known_semantic_differences", 0, "evidence"], 7), "each evidence must be a string"),
+            (replace_package, "packages must be a list of objects"),
+            (lambda contract: contract.update(packages=None), "packages must be a list of objects"),
+        ]
+        for edit, fragment in cases:
+            with self.subTest(fragment=fragment):
+                result = self.verify_static(edit)
+                self.assert_clean_failure(result, fragment)
+                self.assertEqual(len(result[1].splitlines()), 1, result[1])
 
     def test_missing_contract(self):
         with tempfile.TemporaryDirectory() as folder:

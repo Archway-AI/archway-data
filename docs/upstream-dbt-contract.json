@@ -858,6 +858,12 @@
           "topic": "Locations"
         },
         {
+          "archway": "Shopify 2026-10 serves locations to read_locations or read_markets_home. On this revision the Shopify scope check in crates/archway-data-ops/src/probes.rs requires read_locations for the locations stream and does not accept read_markets_home. That is narrower than the Shopify requirement. The check reports read_locations as missing for a token that holds read_markets_home instead.",
+          "evidence": "crates/archway-data-ops/src/probes.rs",
+          "fivetran": "Fivetran's Shopify app requests its own scopes.",
+          "topic": "Locations scope preflight"
+        },
+        {
           "archway": "Units added by an order edit are part of order_line.quantity and are booked on the original sale date. Shopify SalesAgreement records and their happenedAt timestamps are not modeled.",
           "evidence": "docs/shopify-guide.md",
           "fivetran": "Fivetran resyncs the mutable order and order_line rows on updated_at.",
@@ -4446,7 +4452,7 @@
         }
       ],
       "required_provider_permissions": {
-        "auth_mechanism": "STRIPE_API_KEY (standard secret key or restricted API key rak_* with Read access)",
+        "auth_mechanism": "STRIPE_API_KEY (standard secret key or restricted API key rk_* with Read access)",
         "basis": "Resource names follow https://docs.stripe.com/keys/permissions-reference. A restricted API key needs Read access to each resource. A standard secret key needs nothing further. These are restricted API key resources, not Stripe Apps permissions. The endpoints are read from the native pack.",
         "read_endpoint_resources": {
           "/v1/balance_transactions": "Balance",

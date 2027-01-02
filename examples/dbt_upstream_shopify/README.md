@@ -102,11 +102,12 @@ YAML. `value` and `state` follow the model default when the package has one.
   `manage_abandoned_checkouts`. Locations need `read_locations` or
   `read_markets_home`. Shopify does not require `read_checkouts`.
   `known_semantic_differences` names each file in this repository that still
-  lists `read_checkouts`.
+  lists `read_checkouts`, and the scope preflight while it asks for
+  `read_locations` without accepting `read_markets_home`.
 - Stripe lists `read_endpoints`, every path the pack reads, taken from the
   pack source. `restricted_key_read_resources` names the restricted API key
-  resources that need Read access. These are not Stripe Apps permissions. A
-  standard secret key needs nothing further.
+  resources that need Read access. A restricted key starts with `rk_`. These
+  are not Stripe Apps permissions. A standard secret key needs nothing further.
 - Klaviyo lists the seven private API key scopes.
 
 The unsupported tables come from the package's own source definitions in
@@ -125,7 +126,8 @@ It exits nonzero on a package version change, a missing view, a column, type
 or nullability change, an empty view, or an upstream table that the contract
 does not list. The installed version must equal the locked version exactly,
 so `1.12.0-rc.1` does not pass for `1.12.0`. Each failure is one line on
-stderr that starts with `upstream contract:`. After an intended change,
+stderr that starts with `upstream contract:`. A contract whose lists, objects
+or names have the wrong JSON type fails the same way. After an intended change,
 regenerate the file and commit it:
 
 ```bash

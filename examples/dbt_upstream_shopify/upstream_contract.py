@@ -78,7 +78,7 @@ SHOPIFY_PERMISSIONS = [
         "admin-graphql/{version}/queries/abandonedCheckouts", (),
     ),
 ]
-STRIPE_AUTH = "STRIPE_API_KEY (standard secret key or restricted API key rak_* with Read access)"
+STRIPE_AUTH = "STRIPE_API_KEY (standard secret key or restricted API key rk_* with Read access)"
 STRIPE_BASIS = (
     "Resource names follow https://docs.stripe.com/keys/permissions-reference. A restricted API key needs "
     "Read access to each resource. A standard secret key needs nothing further. These are restricted API key "
@@ -408,13 +408,29 @@ def provider_permissions(provider):
     }
 
 
+LOCATIONS_PREFLIGHT = re.compile(r'"locations"\s*=>\s*"read_locations"')
+
+
 def base_discrepancies(provider):
     """Disclose where this revision of the repository still disagrees with the provider requirement."""
     if provider != "shopify":
         return []
     requirement = "read_orders with the manage_abandoned_checkouts user permission"
     entries = []
-    if '=> "read_checkouts"' in read_text(REPO / PROBES):
+    probes = read_text(REPO / PROBES)
+    if LOCATIONS_PREFLIGHT.search(probes) and "read_markets_home" not in probes:
+        entries.append(
+            (
+                "Locations scope preflight",
+                "Fivetran's Shopify app requests its own scopes.",
+                f"Shopify {shopify_api_version()} serves locations to read_locations or read_markets_home. On this "
+                f"revision the Shopify scope check in {PROBES} requires read_locations for the locations stream and "
+                "does not accept read_markets_home. That is narrower than the Shopify requirement. The check "
+                "reports read_locations as missing for a token that holds read_markets_home instead.",
+                PROBES,
+            )
+        )
+    if '=> "read_checkouts"' in probes:
         entries.append(
             (
                 "Abandoned checkout scope preflight",
@@ -716,6 +732,38 @@ RELATION_KEYS = {
 UNSUPPORTED_KEYS = {"name", "origin", "package_source", "reason", "impact"}
 
 
+JSON_KINDS = {list: "a list", dict: "an object", str: "a string"}
+
+
+def expect(value, kind, label):
+    """Refuse a contract value of the wrong JSON type before anything sorts, hashes or iterates it."""
+    if not isinstance(value, kind):
+        fail(f"{label} must be {JSON_KINDS[kind]}, found {json.dumps(value, sort_keys=True)[:80]}")
+    return value
+
+
+def expect_entries(value, label, key="name"):
+    """Require a list of objects that each hold a string under the given key."""
+    for entry in expect(value, list, label):
+        expect(expect(entry, dict, f"{label}: each entry").get(key), str, f"{label}: each {key}")
+    return value
+
+
+def expect_package_types(package, where):
+    """Require the JSON type of every nested collection that the checks below sort, hash or iterate."""
+    for key in ("name", "version"):
+        expect(expect(package["package"], dict, f"{where}: package").get(key), str, f"{where}: package.{key}")
+    for relation in expect_entries(package["relations"], f"{where}: relations"):
+        label = f"{where}.{relation['name']}"
+        expect_entries(relation.get("columns"), f"{label}: columns")
+        if "soft_delete_column" in relation:
+            expect(relation["soft_delete_column"], str, f"{label}: soft_delete_column")
+    expect_entries(package["unsupported_fivetran_tables"], f"{where}: unsupported_fivetran_tables")
+    expect_entries(package["required_feature_flags"], f"{where}: required_feature_flags")
+    expect(package["required_provider_permissions"], dict, f"{where}: required_provider_permissions")
+    expect_entries(package["known_semantic_differences"], f"{where}: known_semantic_differences", "evidence")
+
+
 def is_sorted(entries, key="name"):
     names = [entry[key] for entry in entries]
     return names == sorted(set(names))
@@ -738,6 +786,7 @@ def structure_errors(contract):
         if set(package) != PACKAGE_KEYS:
             errors.append(f"{where}: keys differ by {sorted(set(package) ^ PACKAGE_KEYS)}")
             continue
+        expect_package_types(package, where)
         if not is_sorted(package["relations"]) or not package["relations"]:
             errors.append(f"{where}: relations must be a non-empty list sorted by unique name")
         for relation in package["relations"]:
@@ -767,7 +816,7 @@ def structure_errors(contract):
                 errors.append(f"{label}: deletion_semantics must match the presence of _fivetran_deleted")
             if (relation["deletion_semantics"] == "soft_delete_column") != ("soft_delete_column" in relation):
                 errors.append(f"{label}: soft_delete_column is required for, and only for, that deletion mode")
-            if relation.get("soft_delete_column", next(iter(names), None)) not in names:
+            if "soft_delete_column" in relation and relation["soft_delete_column"] not in names:
                 errors.append(f"{label}: soft_delete_column {relation['soft_delete_column']!r} is not a column")
         unsupported = package["unsupported_fivetran_tables"]
         if not is_sorted(unsupported):
@@ -794,11 +843,7 @@ def structure_errors(contract):
             if set(flag) != keys or flag["state"] not in ("enabled", "disabled", "set"):
                 errors.append(f"{where}: malformed feature flag {flag}")
         permissions = package["required_provider_permissions"]
-        if (
-            not isinstance(permissions, dict)
-            or not permissions.get("auth_mechanism")
-            or not (permissions.get("scopes") or permissions.get("read_endpoints"))
-        ):
+        if not permissions.get("auth_mechanism") or not (permissions.get("scopes") or permissions.get("read_endpoints")):
             errors.append(f"{where}: required_provider_permissions needs an auth_mechanism and scopes or read_endpoints")
         if not package["known_semantic_differences"]:
             errors.append(f"{where}: known semantic differences must not be empty")
