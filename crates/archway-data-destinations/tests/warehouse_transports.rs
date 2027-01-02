@@ -3363,6 +3363,10 @@ fn iceberg_capabilities_follow_the_catalog_the_spec_names() {
     for catalog in [
         "https://catalog.example.invalid/api",
         "http://127.0.0.1:8181",
+        // URL schemes are case-insensitive, and manifest validation keeps the URI as written.
+        "HTTPS://catalog.example.com/api",
+        "HttpS://catalog.example.com/api",
+        "HTTP://127.0.0.1:8181",
     ] {
         let capabilities = capabilities_for_spec(&remote_iceberg_spec(catalog));
         assert_eq!(capabilities, remote, "{catalog}");

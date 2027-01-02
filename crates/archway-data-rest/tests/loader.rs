@@ -1401,7 +1401,21 @@ fn ga4_rows(path: &Path, table: &str) -> Vec<(String, i64)> {
 
 #[tokio::test]
 async fn the_ga4_pack_replaces_exactly_thirty_local_days_in_its_configured_zone() {
-    use archway_data_rest::ReplaceWindowReceipt;
+    // A Los Angeles midnight can pass once while the fixture runs, so a second attempt
+    // always sees one local day from start to finish.
+    for _ in 0..2 {
+        if ga4_replace_window_fixture(los_angeles_today()).await {
+            return;
+        }
+    }
+    panic!("a Los Angeles midnight passed during both attempts");
+}
+
+/// Seeds a fresh database, then syncs a partial and an empty report, and checks each
+/// against `today`, the Los Angeles date the caller read just before. Returns `false`
+/// without asserting as soon as that date has moved on, so the caller can start over.
+async fn ga4_replace_window_fixture(today: chrono::NaiveDate) -> bool {
+    use archway_data_rest::{ReplaceWindowReceipt, RestError};
     use chrono::{Days, NaiveDate};
 
     let temp = tempfile::tempdir().unwrap();
@@ -1415,9 +1429,19 @@ async fn the_ga4_pack_replaces_exactly_thirty_local_days_in_its_configured_zone(
         max_retries: 0,
         ..Default::default()
     };
+    let day = |age: u64| today - Days::new(age);
+    // `[local_today - 30d, local_today)` in the configured zone: the local today is
+    // excluded, and the window is exactly 30 days.
+    let window = ReplaceWindowReceipt {
+        effective_timezone: GA4_ZONE.into(),
+        window_start: day(30),
+        window_end: today,
+        include_today: false,
+        discovered_account_timezone: None,
+        timezone_mismatch: false,
+    };
     // What the tables hold, per date, carried from one sync to the next.
     let mut expected: BTreeMap<NaiveDate, i64> = BTreeMap::new();
-    let mut boundaries_checked = 0;
 
     // A full seed (the local today and 32 days back), a partial report that omits most
     // of the window, then an empty report.
@@ -1426,14 +1450,19 @@ async fn the_ga4_pack_replaces_exactly_thirty_local_days_in_its_configured_zone(
         (vec![1, 15], "9"),
         (vec![], "0"),
     ] {
-        let before = los_angeles_today();
-        let days: Vec<NaiveDate> = ages.iter().map(|age| before - Days::new(*age)).collect();
+        let days: Vec<NaiveDate> = ages.iter().map(|age| day(*age)).collect();
         let log = Arc::new(Mutex::new(Vec::new()));
         let spec = ga4(days.clone(), metric, log.clone()).await;
-        let receipt = RestSourceExecutor::sync(&spec, &env, &path, "warehouse", options())
-            .await
-            .unwrap();
-        let after = los_angeles_today();
+        let synced = RestSourceExecutor::sync(&spec, &env, &path, "warehouse", options()).await;
+        // The sync read its own today between the caller's reading and this one, so an
+        // unchanged date here proves it used `today`.
+        if los_angeles_today() != today {
+            return false;
+        }
+        let receipt = match synced {
+            Err(RestError::Response("report crossed local midnight")) => return false,
+            synced => synced.unwrap(),
+        };
 
         let names: Vec<&str> = receipt
             .streams
@@ -1441,21 +1470,6 @@ async fn the_ga4_pack_replaces_exactly_thirty_local_days_in_its_configured_zone(
             .map(|s| s.stream_name.as_str())
             .collect();
         assert_eq!(names, GA4_TABLES);
-        let window = receipt.streams[0].replace_window_applied.clone().unwrap();
-        // `[local_today - 30d, local_today)` in the configured zone: the local today is
-        // excluded, and the window is exactly 30 days.
-        assert!([before, after].contains(&window.window_end), "{window:?}");
-        assert_eq!(
-            window,
-            ReplaceWindowReceipt {
-                effective_timezone: GA4_ZONE.into(),
-                window_start: window.window_end - Days::new(30),
-                window_end: window.window_end,
-                include_today: false,
-                discovered_account_timezone: None,
-                timezone_mismatch: false,
-            }
-        );
         let serialized = serde_json::to_value(&receipt).unwrap();
         for (i, stream) in receipt.streams.iter().enumerate() {
             assert_eq!(stream.replace_window_applied.as_ref(), Some(&window));
@@ -1502,35 +1516,32 @@ async fn the_ga4_pack_replaces_exactly_thirty_local_days_in_its_configured_zone(
         for table in GA4_TABLES {
             assert_eq!(ga4_rows(&path, table), stored, "{table} after {ages:?}");
         }
-        // The exact edges, when no Los Angeles midnight passed during this sync: the
-        // local today and the 31st day back survive, the 30th day back is replaced.
-        if before == after {
-            let seeded = |age: u64| expected.get(&(before - Days::new(age))).copied();
-            match ages.len() {
-                33 => assert_eq!(expected.len(), 33),
-                2 => {
-                    assert_eq!(
-                        [
-                            seeded(0),
-                            seeded(1),
-                            seeded(15),
-                            seeded(30),
-                            seeded(31),
-                            seeded(32)
-                        ],
-                        [Some(1), Some(9), Some(9), None, Some(1), Some(1)]
-                    );
-                    assert_eq!(expected.len(), 5);
-                }
-                _ => {
-                    assert_eq!(
-                        expected.keys().copied().collect::<Vec<_>>(),
-                        [32, 31, 0].map(|age| before - Days::new(age))
-                    );
-                }
+        // The exact edges: the local today and the 31st day back survive, the 30th day
+        // back is replaced.
+        let seeded = |age: u64| expected.get(&day(age)).copied();
+        match ages.len() {
+            33 => assert_eq!(expected.len(), 33),
+            2 => {
+                assert_eq!(
+                    [
+                        seeded(0),
+                        seeded(1),
+                        seeded(15),
+                        seeded(30),
+                        seeded(31),
+                        seeded(32)
+                    ],
+                    [Some(1), Some(9), Some(9), None, Some(1), Some(1)]
+                );
+                assert_eq!(expected.len(), 5);
             }
-            boundaries_checked += 1;
+            _ => {
+                assert_eq!(
+                    expected.keys().copied().collect::<Vec<_>>(),
+                    [32, 31, 0].map(day)
+                );
+            }
         }
     }
-    assert!(boundaries_checked >= 2, "a local midnight passed twice");
+    true
 }

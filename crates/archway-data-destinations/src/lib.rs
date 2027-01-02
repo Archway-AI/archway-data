@@ -276,14 +276,23 @@ pub fn remote_iceberg_capabilities() -> DestinationCapabilities {
     }
 }
 
+/// Whether an Iceberg `catalog_uri` names a remote REST catalog: an `http://` or
+/// `https://` URI. The scheme matches in any ASCII case, because manifest validation
+/// accepts `HTTPS://` and keeps the URI as written.
+pub fn is_rest_catalog_uri(catalog_uri: &str) -> bool {
+    ["http://", "https://"].iter().any(|scheme| {
+        catalog_uri
+            .get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+    })
+}
+
 /// The atomicity and recovery contract of the destination `spec` names. An Iceberg spec
-/// with an `http://` or `https://` catalog is a REST catalog. Every other spec reports
+/// whose catalog [`is_rest_catalog_uri`] is a REST catalog. Every other spec reports
 /// [`capabilities_for_kind`] of its kind.
 pub fn capabilities_for_spec(spec: &DestinationSpec) -> DestinationCapabilities {
     match spec {
-        DestinationSpec::Iceberg { catalog_uri, .. }
-            if catalog_uri.starts_with("https://") || catalog_uri.starts_with("http://") =>
-        {
+        DestinationSpec::Iceberg { catalog_uri, .. } if is_rest_catalog_uri(catalog_uri) => {
             remote_iceberg_capabilities()
         }
         spec => capabilities_for_kind(spec.kind()),

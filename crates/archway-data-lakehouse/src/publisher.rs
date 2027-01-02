@@ -1360,7 +1360,7 @@ impl RemoteIcebergBackend {
     /// URI, or loopback `http://` under the test flag, and an `s3://` / `gs://` warehouse).
     pub fn handles(spec: &DestinationSpec) -> bool {
         matches!(spec, DestinationSpec::Iceberg { catalog_uri, warehouse, .. }
-            if (catalog_uri.starts_with("https://") || catalog_uri.starts_with("http://"))
+            if archway_data_destinations::is_rest_catalog_uri(catalog_uri)
                 && (warehouse.starts_with("s3://") || warehouse.starts_with("gs://")))
     }
 
@@ -1665,6 +1665,62 @@ mod tests {
             manifest_list_bytes: 30,
             chain_sha256: "d".repeat(64),
             metadata_location: None,
+        }
+    }
+
+    #[test]
+    fn a_catalog_scheme_in_any_case_routes_to_the_remote_backend() {
+        let env = BTreeMap::from([(
+            "ARCHWAY_ICEBERG_CREDENTIALS".to_string(),
+            serde_json::json!({
+                "s3_access_key_id": "synthetic-access-key",
+                "s3_secret_access_key": "synthetic-secret-key",
+            })
+            .to_string(),
+        )]);
+        let http = HttpOptions {
+            allow_insecure_loopback_for_tests: true,
+            ..HttpOptions::default()
+        };
+        for catalog_uri in [
+            "https://catalog.example.com/api",
+            "HTTPS://catalog.example.com/api",
+            "HttpS://catalog.example.com/api",
+            "http://127.0.0.1:8181",
+            "HTTP://127.0.0.1:8181",
+        ] {
+            let spec = DestinationSpec::Iceberg {
+                catalog_uri: catalog_uri.into(),
+                warehouse: "s3://lake/warehouse".into(),
+                credential_env: "ARCHWAY_ICEBERG_CREDENTIALS".into(),
+            };
+            assert!(RemoteIcebergBackend::handles(&spec), "{catalog_uri}");
+            assert_eq!(
+                archway_data_destinations::capabilities_for_spec(&spec),
+                remote_iceberg_capabilities(),
+                "{catalog_uri}"
+            );
+            let backend = RemoteIcebergBackend::from_spec(
+                &spec,
+                &env,
+                http,
+                PublishJournal::ephemeral_in_memory(),
+            )
+            .unwrap();
+            backend.preflight().unwrap();
+        }
+        // The local filesystem catalog and a non-object-store warehouse stay out.
+        for (catalog_uri, warehouse) in [
+            ("file:///synthetic/warehouse", "/synthetic/warehouse"),
+            ("", "/synthetic/warehouse"),
+            ("HTTPS://catalog.example.com/api", "/synthetic/warehouse"),
+        ] {
+            let spec = DestinationSpec::Iceberg {
+                catalog_uri: catalog_uri.into(),
+                warehouse: warehouse.into(),
+                credential_env: "ARCHWAY_ICEBERG_CREDENTIALS".into(),
+            };
+            assert!(!RemoteIcebergBackend::handles(&spec), "{catalog_uri}");
         }
     }
 
