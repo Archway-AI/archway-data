@@ -29,7 +29,7 @@ Both mock failures return `apply_compat_views` with `PermissionDenied`. Check th
 
 ### Machine-readable capabilities
 
-Each `archway.destination-publish/1` receipt carries `destination_capabilities` for its destination kind. `capabilities_for_kind` in `archway_data_destinations` returns the same values without a publish. `visible_steps` lists the steps of one publish that become visible separately, in order. A failure can leave every earlier step visible. `supports_idempotent_retry` is true only when repeating a committed publish ID with the same input never duplicates rows. `supports_compat_views` is true for the publishers that accept `apply_compat_views`.
+Each `archway.destination-publish/1` receipt carries `destination_capabilities` for its destination, including each target receipt inside an `archway.auto-publish/1` report and a replayed publish. `capabilities_for_spec` in `archway_data_destinations` returns the same values for a manifest destination without a publish. `capabilities_for_kind` takes only the kind, so for `iceberg` it describes the local filesystem catalog. `visible_steps` lists the steps of one publish that become visible separately, in order. A failure can leave every earlier step visible. `supports_idempotent_retry` is true only when repeating a committed publish ID with the same input never duplicates rows. `supports_compat_views` is true for the publishers that accept `apply_compat_views`.
 
 | Kind | `atomicity_scope` | `visible_steps` | `recovery_mode` | `supports_idempotent_retry` | `supports_compat_views` |
 | --- | --- | --- | --- | --- | --- |
@@ -38,11 +38,16 @@ Each `archway.destination-publish/1` receipt carries `destination_capabilities` 
 | `bigquery` | `per_table_load_then_views` | `table_copy_per_table`, `dataset_and_view_statements` | `retry_same_publish_id` | true | true |
 | `snowflake` | `staged_copy_then_views` | `replacement_swap_per_table`, `append_and_journal_transaction`, `view_statements` | `retry_same_publish_id` | true | true |
 | `clickhouse` | `data_and_journal_separate_commits` | `table_exchange_or_insert`, `journal_entry_per_table` | `inspect_destination_then_retry_same_publish_id` | false | false |
-| `iceberg` | `atomic_metadata_swap_per_table` | `data_and_metadata_files`, `namespace_commit_pointer`, `version_hint_per_table` | `next_publish_rolls_forward_version_hints` | false | false |
+| `iceberg` (local filesystem catalog) | `per_table_version_hint_and_namespace_commit` | `data_and_metadata_files`, `namespace_commit_pointer`, `version_hint_per_table` | `next_publish_rolls_forward_version_hints` | false | false |
+| `iceberg` (remote REST catalog) | `per_table_rest_commit_with_journal` | `namespace_created_if_missing`, `empty_table_created_if_missing`, `parquet_and_manifest_upload_per_table`, `durable_journal_entry_per_table`, `rest_catalog_commit_per_table` | `journal_and_snapshot_history_reconciliation` | true | false |
 | `ducklake` | `single_catalog_transaction` | `immutable_data_files`, `catalog_snapshot_transaction` | `retry_publish` | false | false |
 | `parquet_lake` | `immutable_publish_manifest` | `parquet_parts`, `publish_manifest` | `retry_same_publish_id_unreferenced_parts_may_remain` | true | false |
 
-ClickHouse reports no idempotent retry because a table can commit without its journal row. Iceberg adds a snapshot on every publish. The `ducklake` SQLite catalog also adds a snapshot on every call, and only its PostgreSQL catalog replays a publish ID.
+ClickHouse reports no idempotent retry because a table can commit without its journal row.
+
+The two Iceberg rows differ by `catalog_uri`. An empty or `file://` catalog is the local filesystem catalog. It writes data and metadata files, moves the namespace pointer in `current.json`, then updates each table's `version-hint.text`. It adds a snapshot on every publish, also when the publish ID repeats, so it reports no idempotent retry. An `http://` or `https://` catalog is a remote REST catalog, published with `publish --live`. It creates the namespace if missing. Then for each table it creates a missing table empty, uploads the Parquet file, manifest and manifest list, records the attempt in the durable journal under `state_root/publish-journals/`, and commits through the catalog. Tables commit one at a time, so a failure can leave earlier tables committed, a new table empty, and uploaded files unreferenced. A retry with the same publish ID and input reconciles the journal against each table's snapshot history and replays a committed table without uploading or committing again. Remote Iceberg supports `write_mode` `replace` only.
+
+The `ducklake` SQLite catalog also adds a snapshot on every call, and only its PostgreSQL catalog replays a publish ID.
 
 [Hosted CI](../.github/workflows/ci.yml) runs five compatibility tests and the [lease test](../crates/archway-data-ledger/tests/leases.rs) on PostgreSQL 17. Cargo ignores them by default. To run them locally, use a disposable server on loopback with the `lease_test` role and the `postgres` database. Adjust the port if needed.
 

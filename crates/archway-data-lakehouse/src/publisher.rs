@@ -52,9 +52,10 @@ use std::time::{Duration, Instant};
 
 use archway_data_core::OperationLock;
 use archway_data_destinations::{
-    DESTINATION_PUBLISH_SCHEMA, DestinationBackend, DestinationCapability, DestinationError,
-    DestinationPublishReceipt, DestinationPublishRequest, PinnedSource, SourceTable, WriteMode,
-    inspect_source, is_safe_identifier, is_valid_publish_id,
+    DESTINATION_PUBLISH_SCHEMA, DestinationBackend, DestinationCapabilities, DestinationCapability,
+    DestinationError, DestinationPublishReceipt, DestinationPublishRequest, PinnedSource,
+    SourceTable, WriteMode, inspect_source, is_safe_identifier, is_valid_publish_id,
+    remote_iceberg_capabilities,
 };
 use archway_data_manifest::DestinationSpec;
 use serde::{Deserialize, Serialize};
@@ -131,6 +132,11 @@ pub struct RemoteIcebergPublishReceipt {
     pub schema: String,
     /// Always `iceberg`.
     pub destination_kind: String,
+    /// Always [`remote_iceberg_capabilities`], for a fresh publish and a replay alike. A
+    /// stored value is never read back, so a receipt written before capabilities were
+    /// recorded carries them too.
+    #[serde(skip_deserializing, default = "remote_iceberg_capabilities")]
+    pub destination_capabilities: DestinationCapabilities,
     /// Connector.
     pub connector_name: String,
     /// Publish id.
@@ -168,7 +174,7 @@ pub struct RemoteIcebergPublishReceipt {
 impl RemoteIcebergPublishReceipt {
     /// Project onto the shared [`DestinationPublishReceipt`].
     pub fn to_destination_receipt(&self) -> DestinationPublishReceipt {
-        DestinationPublishReceipt {
+        let mut receipt = DestinationPublishReceipt {
             schema: DESTINATION_PUBLISH_SCHEMA.into(),
             destination_kind: "iceberg".into(),
             connector_name: self.connector_name.clone(),
@@ -204,7 +210,9 @@ impl RemoteIcebergPublishReceipt {
                 })
                 .collect(),
             warnings: self.warnings.clone(),
-        }
+        };
+        receipt.destination_capabilities = Some(self.destination_capabilities.clone());
+        receipt
     }
 }
 
@@ -1000,6 +1008,7 @@ impl RemoteIcebergPublisher {
         let mut receipt = RemoteIcebergPublishReceipt {
             schema: DESTINATION_PUBLISH_SCHEMA.into(),
             destination_kind: "iceberg".into(),
+            destination_capabilities: remote_iceberg_capabilities(),
             connector_name: request.connector_name.clone(),
             publish_id: request.publish_id.clone(),
             catalog_uri: self.catalog.base_uri(),
@@ -1630,5 +1639,101 @@ mod tests {
             iceberg_request_fingerprint(&req("main"), &ns, &tables, "abd")
         );
         assert!(is_sha256_hex(&a));
+    }
+
+    fn table_commit(replayed: bool) -> RemoteTableCommit {
+        RemoteTableCommit {
+            namespace: vec!["shop".into()],
+            table: "orders".into(),
+            table_uuid: "uuid-1".into(),
+            created: !replayed,
+            replayed,
+            schema_id: 0,
+            schema_evolved: false,
+            previous_snapshot_id: None,
+            snapshot_id: 7_001,
+            sequence_number: 1,
+            rows: 2,
+            data_file: "s3://lake/shop/orders/data/7001.parquet".into(),
+            data_sha256: "a".repeat(64),
+            data_bytes: 10,
+            manifest: "s3://lake/shop/orders/metadata/m0.avro".into(),
+            manifest_sha256: "b".repeat(64),
+            manifest_bytes: 20,
+            manifest_list: "s3://lake/shop/orders/metadata/snap-7001.avro".into(),
+            manifest_list_sha256: "c".repeat(64),
+            manifest_list_bytes: 30,
+            chain_sha256: "d".repeat(64),
+            metadata_location: None,
+        }
+    }
+
+    #[test]
+    fn remote_receipts_carry_rest_catalog_capabilities_on_publish_and_replay() {
+        let remote = remote_iceberg_capabilities();
+        assert_eq!(remote.atomicity_scope, "per_table_rest_commit_with_journal");
+        assert_ne!(
+            remote,
+            archway_data_destinations::capabilities_for_kind("iceberg")
+        );
+        for replayed in [false, true] {
+            let receipt = RemoteIcebergPublishReceipt {
+                schema: DESTINATION_PUBLISH_SCHEMA.into(),
+                destination_kind: "iceberg".into(),
+                destination_capabilities: remote_iceberg_capabilities(),
+                connector_name: "shop".into(),
+                publish_id: "run-1".into(),
+                catalog_uri: "https://catalog.example.invalid/api".into(),
+                warehouse: "s3://lake".into(),
+                namespace: vec!["shop".into()],
+                namespace_outcome: "existing".into(),
+                source_sha256: "e".repeat(64),
+                tables_published: vec!["orders".into()],
+                rows_exported: 2,
+                bytes_written: 60,
+                wall_ms: 1,
+                checksums: BTreeMap::new(),
+                tables: vec![table_commit(replayed)],
+                replayed,
+                request_fingerprint: "f".repeat(64),
+                warnings: Vec::new(),
+            };
+            let mut json = serde_json::to_value(&receipt).unwrap();
+            assert_eq!(
+                json["destination_capabilities"],
+                serde_json::to_value(&remote).unwrap()
+            );
+
+            // A receipt stored before capabilities were recorded reads back with them,
+            // and a stored value cannot replace them.
+            json.as_object_mut()
+                .unwrap()
+                .remove("destination_capabilities");
+            let legacy: RemoteIcebergPublishReceipt = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(legacy, receipt);
+            json["destination_capabilities"] =
+                serde_json::json!({"atomicity_scope": "fully_atomic"});
+            let foreign: RemoteIcebergPublishReceipt = serde_json::from_value(json).unwrap();
+            assert_eq!(foreign, receipt);
+
+            let shared = legacy.to_destination_receipt();
+            assert_eq!(shared.replayed, replayed);
+            assert_eq!(shared.destination_capabilities, Some(remote.clone()));
+            let shared = serde_json::to_value(&shared).unwrap();
+            assert_eq!(
+                shared["destination_capabilities"],
+                serde_json::json!({
+                    "atomicity_scope": "per_table_rest_commit_with_journal",
+                    "visible_steps": ["namespace_created_if_missing",
+                        "empty_table_created_if_missing", "parquet_and_manifest_upload_per_table",
+                        "durable_journal_entry_per_table", "rest_catalog_commit_per_table"],
+                    "recovery_mode": "journal_and_snapshot_history_reconciliation",
+                    "supports_idempotent_retry": true, "supports_compat_views": false,
+                })
+            );
+            // The shared receipt keeps them through a journal.
+            let journaled: DestinationPublishReceipt = serde_json::from_value(shared).unwrap();
+            assert_eq!(journaled.destination_capabilities, Some(remote.clone()));
+        }
     }
 }

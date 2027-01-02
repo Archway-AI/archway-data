@@ -213,7 +213,7 @@ pub struct StreamSyncReceipt {
     pub truncated: bool,
     /// The report days this run replaced. Present only for a `replace_window` stream.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub replace_window: Option<ReplaceWindowReceipt>,
+    pub replace_window_applied: Option<ReplaceWindowReceipt>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -941,7 +941,7 @@ impl RestSourceExecutor {
                 pages_fetched,
                 truncated,
                 requests_made: session.http.requests_made - requests,
-                replace_window,
+                replace_window_applied: replace_window,
                 warnings: warning.into_iter().collect(),
             });
         }

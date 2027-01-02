@@ -5,8 +5,9 @@ use archway_data_core::scrub_str;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    DestinationBackend, DestinationError, DestinationPublishReceipt, DestinationPublishRequest,
-    DestinationRouter, ExtendedDestinationSpec, WriteMode, util::sha256_hex,
+    DestinationBackend, DestinationCapabilities, DestinationError, DestinationPublishReceipt,
+    DestinationPublishRequest, DestinationRouter, ExtendedDestinationSpec, WriteMode,
+    capabilities_for_kind, capabilities_for_spec, util::sha256_hex,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +25,9 @@ pub trait TargetPublisher {
     type Spec;
 
     fn secrets(&self, spec: &Self::Spec) -> Vec<String>;
+    /// The contract of the destination `spec` names. [`publish_to_targets`] records it
+    /// on the target's receipt, also when the publisher replayed a receipt without one.
+    fn capabilities(&self, spec: &Self::Spec) -> DestinationCapabilities;
     fn publish_target(
         &mut self,
         spec: &Self::Spec,
@@ -36,6 +40,15 @@ impl TargetPublisher for DestinationRouter {
 
     fn secrets(&self, spec: &Self::Spec) -> Vec<String> {
         self.extended_secrets(spec)
+    }
+
+    fn capabilities(&self, spec: &Self::Spec) -> DestinationCapabilities {
+        match spec {
+            ExtendedDestinationSpec::Manifest(spec) => capabilities_for_spec(spec),
+            ExtendedDestinationSpec::ClickHouse(_) => capabilities_for_kind("clickhouse"),
+            ExtendedDestinationSpec::Snowflake(_) => capabilities_for_kind("snowflake"),
+            ExtendedDestinationSpec::ParquetLake(_) => capabilities_for_kind("parquet_lake"),
+        }
     }
 
     fn publish_target(
@@ -121,6 +134,7 @@ pub fn publish_to_targets<P: TargetPublisher>(
         };
         let (receipt, error) = match result {
             Ok(mut receipt) => {
+                receipt.destination_capabilities = Some(router.capabilities(&target.spec));
                 receipt.scrub(&secrets);
                 (Some(receipt), None)
             }

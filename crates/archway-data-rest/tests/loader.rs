@@ -1202,7 +1202,7 @@ async fn an_empty_ads_report_clears_only_its_thirty_local_days() {
     let after = tokyo_today();
     assert_eq!(receipt.rows_loaded, 0);
     let stream = &receipt.streams[0];
-    let window = stream.replace_window.clone().unwrap();
+    let window = stream.replace_window_applied.clone().unwrap();
     assert!(
         [seeded_on, after].contains(&window.window_end),
         "{window:?}"
@@ -1221,13 +1221,14 @@ async fn an_empty_ads_report_clears_only_its_thirty_local_days() {
     assert!(stream.warnings.is_empty());
     let json = serde_json::to_value(stream).unwrap();
     assert_eq!(
-        json["replace_window"],
+        json["replace_window_applied"],
         json!({"effective_timezone":"Asia/Tokyo",
                "window_start":window.window_start.to_string(),
                "window_end":window.window_end.to_string(),"include_today":false,
                "discovered_account_timezone":null,"timezone_mismatch":false})
     );
     assert!(json.get("warnings").is_none());
+    assert!(json.get("replace_window").is_none());
 
     let db = Connection::open(&path).unwrap();
     let mut stmt = db
@@ -1290,14 +1291,14 @@ async fn a_report_zone_that_differs_from_the_account_zone_is_flagged() {
         let [accounts, stats] = &receipt.streams[..] else {
             panic!("expected two stream receipts");
         };
-        assert_eq!(accounts.replace_window, None);
+        assert_eq!(accounts.replace_window_applied, None);
         assert!(
             serde_json::to_value(accounts)
                 .unwrap()
-                .get("replace_window")
+                .get("replace_window_applied")
                 .is_none()
         );
-        let window = stats.replace_window.as_ref().unwrap();
+        let window = stats.replace_window_applied.as_ref().unwrap();
         assert_eq!(
             window.effective_timezone,
             configured.unwrap_or("UTC"),
@@ -1314,4 +1315,222 @@ async fn a_report_zone_that_differs_from_the_account_zone_is_flagged() {
             warning.map(String::from).into_iter().collect::<Vec<_>>()
         );
     }
+}
+
+const GA4_ZONE: &str = "America/Los_Angeles";
+const GA4_TABLES: [&str; 4] = [
+    "property_daily_metrics",
+    "traffic_acquisition",
+    "page_performance",
+    "ecommerce_items",
+];
+
+fn los_angeles_today() -> chrono::NaiveDate {
+    let zone = archway_data_core::parse_iana_timezone(GA4_ZONE).unwrap();
+    chrono::Utc::now().with_timezone(&zone).date_naive()
+}
+
+/// The generated `ga4` pack against one Data API endpoint. Every `runReport` answers
+/// with one row per date in `days`, each metric set to `metric`, shaped by the
+/// dimensions and metrics the request names. An empty `days` is an empty report, which
+/// the Data API sends without a `rows` member. Requests are logged as `(path, body)`.
+async fn ga4(
+    days: Vec<chrono::NaiveDate>,
+    metric: &'static str,
+    log: Arc<Mutex<Vec<(String, Value)>>>,
+) -> RestSourceSpec {
+    use axum::{http::Uri, routing::post};
+    let mut spec = archway_data_rest::generate_erd_pack("ga4").unwrap().spec;
+    spec.auth = archway_data_rest::AuthSpec::None;
+    let app = Router::new().fallback(post(move |uri: Uri, Json(body): Json<Value>| async move {
+        log.lock()
+            .unwrap()
+            .push((uri.path().to_owned(), body.clone()));
+        let first_page = body["offset"] == json!(0) || body["offset"] == json!("0");
+        let values = |names: &Value, first: Option<String>, rest: &str| -> Vec<Value> {
+            let count = names.as_array().unwrap().len();
+            (0..count)
+                .map(|i| match (i, &first) {
+                    (0, Some(first)) => json!({"value": first}),
+                    _ => json!({"value": rest}),
+                })
+                .collect()
+        };
+        let rows: Vec<Value> = days
+            .iter()
+            .filter(|_| first_page)
+            .map(|day| {
+                let date = day.format("%Y%m%d").to_string();
+                json!({"dimensionValues": values(&body["dimensions"], Some(date), "synthetic"),
+                       "metricValues": values(&body["metrics"], None, metric)})
+            })
+            .collect();
+        let mut report = json!({"dimensionHeaders": body["dimensions"],
+            "metricHeaders": body["metrics"], "rowCount": days.len()});
+        if !days.is_empty() {
+            report["rows"] = json!(rows);
+        }
+        Json(report)
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    spec.base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    spec
+}
+
+/// `(date, sessions)` of every row in a GA4 report table, newest first.
+fn ga4_rows(path: &Path, table: &str) -> Vec<(String, i64)> {
+    let db = Connection::open(path).unwrap();
+    let mut stmt = db
+        .prepare(&format!(
+            "SELECT CAST(date AS VARCHAR), {} FROM warehouse.{table} ORDER BY date DESC",
+            if table == "ecommerce_items" {
+                "items_viewed"
+            } else if table == "page_performance" {
+                "screen_page_views"
+            } else {
+                "sessions"
+            }
+        ))
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[tokio::test]
+async fn the_ga4_pack_replaces_exactly_thirty_local_days_in_its_configured_zone() {
+    use archway_data_rest::ReplaceWindowReceipt;
+    use chrono::{Days, NaiveDate};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap().join("ga4.duckdb");
+    let env = BTreeMap::from([
+        ("GA4_PROPERTY_ID".to_owned(), "properties/123".to_owned()),
+        ("GA4_TIMEZONE".to_owned(), GA4_ZONE.to_owned()),
+    ]);
+    let options = || ExecutionOptions {
+        allow_loopback_http: true,
+        max_retries: 0,
+        ..Default::default()
+    };
+    // What the tables hold, per date, carried from one sync to the next.
+    let mut expected: BTreeMap<NaiveDate, i64> = BTreeMap::new();
+    let mut boundaries_checked = 0;
+
+    // A full seed (the local today and 32 days back), a partial report that omits most
+    // of the window, then an empty report.
+    for (ages, metric) in [
+        ((0..=32).collect::<Vec<u64>>(), "1"),
+        (vec![1, 15], "9"),
+        (vec![], "0"),
+    ] {
+        let before = los_angeles_today();
+        let days: Vec<NaiveDate> = ages.iter().map(|age| before - Days::new(*age)).collect();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let spec = ga4(days.clone(), metric, log.clone()).await;
+        let receipt = RestSourceExecutor::sync(&spec, &env, &path, "warehouse", options())
+            .await
+            .unwrap();
+        let after = los_angeles_today();
+
+        let names: Vec<&str> = receipt
+            .streams
+            .iter()
+            .map(|s| s.stream_name.as_str())
+            .collect();
+        assert_eq!(names, GA4_TABLES);
+        let window = receipt.streams[0].replace_window_applied.clone().unwrap();
+        // `[local_today - 30d, local_today)` in the configured zone: the local today is
+        // excluded, and the window is exactly 30 days.
+        assert!([before, after].contains(&window.window_end), "{window:?}");
+        assert_eq!(
+            window,
+            ReplaceWindowReceipt {
+                effective_timezone: GA4_ZONE.into(),
+                window_start: window.window_end - Days::new(30),
+                window_end: window.window_end,
+                include_today: false,
+                discovered_account_timezone: None,
+                timezone_mismatch: false,
+            }
+        );
+        let serialized = serde_json::to_value(&receipt).unwrap();
+        for (i, stream) in receipt.streams.iter().enumerate() {
+            assert_eq!(stream.replace_window_applied.as_ref(), Some(&window));
+            assert_eq!(
+                stream.rows_loaded,
+                days.len() as u64,
+                "{}",
+                stream.stream_name
+            );
+            assert!(stream.warnings.is_empty());
+            let json = &serialized["streams"][i];
+            assert_eq!(
+                json["replace_window_applied"],
+                json!({"effective_timezone": GA4_ZONE,
+                       "window_start": window.window_start.to_string(),
+                       "window_end": window.window_end.to_string(),
+                       "include_today": false,
+                       "discovered_account_timezone": null,
+                       "timezone_mismatch": false})
+            );
+            assert!(json.get("replace_window").is_none(), "{json}");
+        }
+
+        // Every report asked the property for the 30 complete days before its today.
+        let requests = log.lock().unwrap().clone();
+        assert_eq!(requests.len(), 4);
+        for (request_path, body) in &requests {
+            assert_eq!(request_path, "/v1beta/properties/123:runReport");
+            assert_eq!(
+                body["dateRanges"],
+                json!([{"startDate": "30daysAgo", "endDate": "yesterday"}])
+            );
+        }
+
+        // The window's days are replaced by the report. Days outside it are kept.
+        expected.retain(|day, _| !(window.window_start..window.window_end).contains(day));
+        let value: i64 = metric.parse().unwrap();
+        expected.extend(days.iter().map(|day| (*day, value)));
+        let stored: Vec<(String, i64)> = expected
+            .iter()
+            .rev()
+            .map(|(day, value)| (day.to_string(), *value))
+            .collect();
+        for table in GA4_TABLES {
+            assert_eq!(ga4_rows(&path, table), stored, "{table} after {ages:?}");
+        }
+        // The exact edges, when no Los Angeles midnight passed during this sync: the
+        // local today and the 31st day back survive, the 30th day back is replaced.
+        if before == after {
+            let seeded = |age: u64| expected.get(&(before - Days::new(age))).copied();
+            match ages.len() {
+                33 => assert_eq!(expected.len(), 33),
+                2 => {
+                    assert_eq!(
+                        [
+                            seeded(0),
+                            seeded(1),
+                            seeded(15),
+                            seeded(30),
+                            seeded(31),
+                            seeded(32)
+                        ],
+                        [Some(1), Some(9), Some(9), None, Some(1), Some(1)]
+                    );
+                    assert_eq!(expected.len(), 5);
+                }
+                _ => {
+                    assert_eq!(
+                        expected.keys().copied().collect::<Vec<_>>(),
+                        [32, 31, 0].map(|age| before - Days::new(age))
+                    );
+                }
+            }
+            boundaries_checked += 1;
+        }
+    }
+    assert!(boundaries_checked >= 2, "a local midnight passed twice");
 }

@@ -199,3 +199,95 @@ fn documented_quickstart_commands_run_offline_with_stable_json() {
         5
     );
 }
+
+fn files_under(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files_under(&path, found);
+        } else {
+            found.push(path);
+        }
+    }
+}
+
+#[test]
+fn documented_init_bundle_validates_and_plans_offline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let connectors = ["shopify", "klaviyo", "meta_ads", "google_ads", "stripe"];
+
+    // The README and docs/quickstart.md command, run from the parent of `shop`.
+    let init = archway(
+        &root,
+        &["init", "--dir", "shop", "--bundle", "shopify-growth"],
+    );
+    assert_eq!(init["directory"], "shop");
+    assert_eq!(init["manifest_path"], "shop/store-manifest.json");
+    let created = names_of(&init["files"]);
+    for connector in connectors {
+        for file in ["source.rest.json", "erd-audit.json", "compat_views.sql"] {
+            let path = format!("shop/sources/{connector}/{file}");
+            assert!(created.contains(&path), "init did not report {path}");
+        }
+    }
+    assert_eq!(created.len(), connectors.len() * 3 + 3, "{created:?}");
+
+    let shop = root.join("shop");
+    let manifest = shop.join("store-manifest.json");
+    let manifest = manifest.to_str().unwrap();
+
+    let validate = archway(&root, &["validate", "--manifest", manifest]);
+    assert_eq!(validate["schema"], "archway.sync-manifest/2");
+    assert_eq!(validate["status"], "ok");
+    assert_eq!(validate["connectors"], 5);
+    assert_eq!(validate["enabled_connectors"], json!(connectors));
+
+    let plan = archway(&root, &["plan", "--manifest", manifest]);
+    assert_eq!(plan["command"], "plan");
+    assert_eq!(names(&plan["connectors"], "name"), connectors);
+    assert_eq!(names(&plan["connectors"], "kind"), ["rest_source"; 5]);
+    for connector in plan["connectors"].as_array().unwrap() {
+        assert_eq!(connector["enabled"], true, "{connector}");
+    }
+
+    // Nothing the commands wrote, the ledger included, holds a value from the
+    // environment.
+    let mut files = Vec::new();
+    files_under(&shop, &mut files);
+    assert!(files.len() >= created.len(), "{files:?}");
+    for file in &files {
+        let bytes = std::fs::read(file).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        for (_, value) in canaries() {
+            assert!(
+                !text.contains(value.as_str()),
+                "{} holds a secret",
+                file.display()
+            );
+        }
+    }
+    // Every template line is a variable name with no value.
+    let template = std::fs::read_to_string(shop.join(".env.example")).unwrap();
+    assert!(template.contains("SHOPIFY_ACCESS_TOKEN=\n"), "{template}");
+    for line in template.lines() {
+        let (name, value) = line.split_once('=').unwrap();
+        assert!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit()),
+            "{line}"
+        );
+        assert!(matches!(value, "" | " # optional"), "{line}");
+    }
+}
+
+fn names_of(items: &Value) -> Vec<String> {
+    items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item.as_str().unwrap().to_string())
+        .collect()
+}

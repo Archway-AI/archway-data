@@ -1,6 +1,7 @@
 //! Stripe settles balance transactions long after creation. A sync revisits only those
 //! created inside the lookback, so a wider historical sweep converges an older settlement
-//! in place, and the unresolved-objects query names what is still unsettled.
+//! in place, and the unresolved-objects query names what is still pending settlement. An
+//! object in a terminal status, failed or not, is never pending.
 
 use std::{
     collections::BTreeMap,
@@ -25,6 +26,9 @@ const NEWEST: i64 = 1_767_225_600;
 const DAY_120: i64 = NEWEST - 120 * DAY;
 const PAYOUT_CREATED: i64 = NEWEST - 10 * DAY;
 const DISPUTE_CREATED: i64 = NEWEST - 200 * DAY;
+/// Older than every pending object, so a terminal object counted by mistake would also
+/// move `oldest_created_at`.
+const TERMINAL_CREATED: i64 = NEWEST - 900 * DAY;
 
 fn list(data: Vec<Value>) -> Json<Value> {
     Json(json!({"object":"list","has_more":false,"data":data}))
@@ -75,6 +79,8 @@ async fn stripe(settled: bool, log: Log) -> String {
                            "arrival_date":PAYOUT_CREATED + 2 * DAY,"created":PAYOUT_CREATED}),
                     json!({"id":"po_canceled","amount":5,"currency":"usd","status":"canceled",
                            "created":PAYOUT_CREATED - DAY}),
+                    json!({"id":"po_failed","amount":7,"currency":"usd","status":"failed",
+                           "created":TERMINAL_CREATED}),
                 ])
             }),
         )
@@ -87,6 +93,11 @@ async fn stripe(settled: bool, log: Log) -> String {
                            "created":DISPUTE_CREATED}),
                     json!({"id":"dp_lost","charge":"ch_2","amount":100,"currency":"usd",
                            "status":"lost","created":DISPUTE_CREATED - DAY}),
+                    json!({"id":"dp_won","charge":"ch_3","amount":100,"currency":"usd",
+                           "status":"won","created":TERMINAL_CREATED}),
+                    json!({"id":"dp_warning_closed","charge":"ch_4","amount":100,
+                           "currency":"usd","status":"warning_closed",
+                           "created":TERMINAL_CREATED - DAY}),
                 ])
             }),
         );
@@ -164,7 +175,9 @@ async fn a_wider_sweep_converges_a_day_120_settlement_that_the_default_lookback_
     let path = temp.path().canonicalize().unwrap().join("stripe.duckdb");
     let default = erd_blueprint("stripe").unwrap();
 
-    // The first sync reads every object: each type has one object still in flight.
+    // The first sync reads every object: each type has one object still in flight. The
+    // failed payout and the closed disputes are older and terminal, so they are neither
+    // counted nor the oldest pending object.
     assert_eq!(sync(&default, false, &path).await, None);
     assert_eq!(
         unresolved(&path),
@@ -197,6 +210,87 @@ async fn a_wider_sweep_converges_a_day_120_settlement_that_the_default_lookback_
         FROM raw.balance_transaction_fees";
     assert_eq!(stored(&path, fees), (2, 2, "txn_new".into()));
     assert_eq!(unresolved(&path), report((0, None), (0, None), (0, None)));
+    let terminal = "SELECT (SELECT count(*) FROM raw.payouts WHERE status = 'failed'),
+        (SELECT count(*) FROM raw.disputes WHERE status IN ('won', 'lost', 'warning_closed')),
+        'stored'";
+    assert_eq!(stored(&path, terminal), (1, 4, "stored".into()));
+}
+
+#[test]
+fn only_statuses_that_can_still_settle_are_pending() {
+    const OLD: &str = "2020-01-01 00:00:00+00";
+    const RECENT: &str = "2025-06-01 00:00:00+00";
+    // `(table, status, pending)`. Terminal rows are older than pending ones.
+    let statuses: [(&str, Option<&str>, bool); 18] = [
+        ("balance_transactions", Some("available"), false),
+        ("balance_transactions", Some("pending"), true),
+        ("balance_transactions", None, true),
+        ("payouts", Some("paid"), false),
+        ("payouts", Some("canceled"), false),
+        ("payouts", Some("failed"), false),
+        ("payouts", Some("pending"), true),
+        ("payouts", Some("in_transit"), true),
+        ("payouts", None, true),
+        ("disputes", Some("won"), false),
+        ("disputes", Some("lost"), false),
+        ("disputes", Some("warning_closed"), false),
+        ("disputes", Some("needs_response"), true),
+        ("disputes", Some("under_review"), true),
+        ("disputes", Some("warning_needs_response"), true),
+        ("disputes", Some("warning_under_review"), true),
+        ("disputes", Some("prevented"), true),
+        ("disputes", None, true),
+    ];
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE SCHEMA raw;
+         CREATE TABLE raw.balance_transactions (status VARCHAR, created_at TIMESTAMPTZ);
+         CREATE TABLE raw.payouts (status VARCHAR, created_at TIMESTAMPTZ);
+         CREATE TABLE raw.disputes (status VARCHAR, created_at TIMESTAMPTZ);",
+    )
+    .unwrap();
+    let sql = ErdBlueprint::stripe_unresolved_financial_objects_sql("raw");
+    // 2025-06-01T00:00:00Z, the `RECENT` instant.
+    const RECENT_EPOCH: i64 = 1_748_736_000;
+    let pending_in = |table: &str| -> (i64, Option<i64>) {
+        db.query_row(
+            &format!(
+                "SELECT unresolved_count, CAST(epoch(oldest_created_at) AS BIGINT)
+                 FROM ({sql}) WHERE object_type = '{table}'"
+            ),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    // Each status on its own, so one wrong status cannot hide behind another.
+    for (table, status, pending) in statuses {
+        let created = if pending { RECENT } else { OLD };
+        db.execute(
+            &format!("INSERT INTO raw.{table} VALUES (?, CAST(? AS TIMESTAMPTZ))"),
+            duckdb::params![status, created],
+        )
+        .unwrap();
+        let expected = if pending {
+            (1, Some(RECENT_EPOCH))
+        } else {
+            (0, None)
+        };
+        assert_eq!(pending_in(table), expected, "{table} {status:?}");
+        db.execute(&format!("DELETE FROM raw.{table}"), []).unwrap();
+    }
+    // All together: a historical terminal failure never anchors the oldest pending date.
+    for (table, status, pending) in statuses {
+        let created = if pending { RECENT } else { OLD };
+        db.execute(
+            &format!("INSERT INTO raw.{table} VALUES (?, CAST(? AS TIMESTAMPTZ))"),
+            duckdb::params![status, created],
+        )
+        .unwrap();
+    }
+    for (table, count) in [("balance_transactions", 2), ("payouts", 3), ("disputes", 6)] {
+        assert_eq!(pending_in(table), (count, Some(RECENT_EPOCH)), "{table}");
+    }
 }
 
 #[test]
@@ -249,7 +343,8 @@ fn the_unresolved_query_quotes_its_schema() {
            CREATE TABLE "odd ""schema""".disputes (status VARCHAR, created_at TIMESTAMPTZ);
            INSERT INTO "odd ""schema""".balance_transactions VALUES
              (NULL, TIMESTAMPTZ '2025-01-01 00:00:00+00'), ('available', TIMESTAMPTZ '2024-01-01 00:00:00+00');
-           INSERT INTO "odd ""schema""".payouts VALUES ('failed', TIMESTAMPTZ '2025-02-01 00:00:00+00');"#,
+           INSERT INTO "odd ""schema""".payouts VALUES
+             ('failed', TIMESTAMPTZ '2025-02-01 00:00:00+00'), ('in_transit', TIMESTAMPTZ '2025-03-01 00:00:00+00');"#,
     )
     .unwrap();
     let sql = ErdBlueprint::stripe_unresolved_financial_objects_sql(r#"odd "schema""#);

@@ -66,8 +66,12 @@ impl ErdBlueprint {
 
     /// Read-only DuckDB SQL with one row per financial object type: `object_type`,
     /// `unresolved_count` and `oldest_created_at` (`NULL` when nothing is unresolved).
-    /// A balance transaction is unresolved until `available`, a payout until `paid` or
-    /// `canceled`, and a dispute until `won` or `lost`. A missing status is unresolved.
+    ///
+    /// Unresolved means pending settlement: a later sync can still change the object. A
+    /// balance transaction is pending until `available`, a payout until `paid`,
+    /// `canceled` or `failed`, and a dispute until `won`, `lost` or `warning_closed`. A
+    /// terminal failure is converged, so an old failed payout never holds
+    /// `oldest_created_at` back. A missing status is pending.
     pub fn stripe_unresolved_financial_objects_sql(source_schema: &str) -> String {
         let schema = format!("\"{}\"", source_schema.replace('"', "\"\""));
         [
@@ -77,11 +81,11 @@ impl ErdBlueprint {
             ),
             (
                 "payouts",
-                "(status IS NULL OR status NOT IN ('paid', 'canceled'))",
+                "(status IS NULL OR status NOT IN ('paid', 'canceled', 'failed'))",
             ),
             (
                 "disputes",
-                "(status IS NULL OR status NOT IN ('won', 'lost'))",
+                "(status IS NULL OR status NOT IN ('won', 'lost', 'warning_closed'))",
             ),
         ]
         .map(|(table, unresolved)| {

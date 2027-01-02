@@ -17,11 +17,12 @@ use archway_data_destinations::{
     BigQueryCopyJob, BigQueryDestination, BigQueryLoadJob, BigQueryTransport, CompatViewsPlan,
     DESTINATION_KINDS, DestinationBackend, DestinationCapabilities, DestinationCapability,
     DestinationError, DestinationPublishReceipt, DestinationPublishRequest, DestinationRouter,
-    IcebergFaultPoint, IcebergParquetDestination, InMemoryBigQueryTransport,
-    InMemoryPostgresTransport, InMemorySnowflakeTransport, PostgresDestination, PostgresOp,
-    PostgresTableNames, RoutedDestination, SnowflakeConfig, SnowflakeTransport, TransportError,
-    TransportErrorCode, TransportFailure, WriteDisposition, WriteMode, capabilities_for_kind,
-    inspect_source,
+    ExtendedDestinationSpec, IcebergFaultPoint, IcebergParquetDestination,
+    InMemoryBigQueryTransport, InMemoryPostgresTransport, InMemorySnowflakeTransport,
+    PostgresDestination, PostgresOp, PostgresTableNames, PublishTarget, RoutedDestination,
+    SnowflakeConfig, SnowflakeTransport, TransportError, TransportErrorCode, TransportFailure,
+    WriteDisposition, WriteMode, auto_publish::TargetPublisher, capabilities_for_kind,
+    capabilities_for_spec, inspect_source, publish_to_targets, remote_iceberg_capabilities,
 };
 use archway_data_manifest::DestinationSpec;
 use common::{scratch, shop_db};
@@ -2567,139 +2568,189 @@ fn independent_parquet_reader_checks_manifest_part_schema_rows_and_money() {
 }
 
 /// Avro object container reader written from the Avro 1.11 spec. It decodes every record
-/// against the writer schema embedded in the file header.
+/// against the writer schema embedded in the file header and rejects malformed input.
 struct AvroCursor<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
+type AvroResult<T> = Result<T, String>;
+
 impl<'a> AvroCursor<'a> {
-    fn take(&mut self, n: usize) -> &'a [u8] {
-        let out = &self.bytes[self.pos..self.pos + n];
-        self.pos += n;
-        out
+    fn take(&mut self, n: usize) -> AvroResult<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|end| *end <= self.bytes.len());
+        let end = end.ok_or_else(|| format!("Avro data truncated at byte {}", self.pos))?;
+        let out = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(out)
     }
 
-    fn long(&mut self) -> i64 {
+    fn long(&mut self) -> AvroResult<i64> {
         let mut zigzag = 0u64;
         for shift in (0..64).step_by(7) {
-            let byte = self.take(1)[0];
+            let byte = self.take(1)?[0];
+            // The tenth byte holds bit 63 only: more payload or a continuation overflows.
+            if shift == 63 && byte > 0x01 {
+                return Err("Avro varint overflows 64 bits".into());
+            }
             zigzag |= u64::from(byte & 0x7f) << shift;
             if byte & 0x80 == 0 {
-                return (zigzag >> 1) as i64 ^ -((zigzag & 1) as i64);
+                return Ok((zigzag >> 1) as i64 ^ -((zigzag & 1) as i64));
             }
         }
-        panic!("Avro varint longer than 64 bits");
+        Err("Avro varint overflows 64 bits".into())
     }
 
-    fn len(&mut self) -> usize {
-        usize::try_from(self.long()).unwrap()
+    fn len(&mut self) -> AvroResult<usize> {
+        let n = self.long()?;
+        usize::try_from(n).map_err(|_| format!("negative Avro length {n}"))
     }
 
-    fn string(&mut self) -> String {
-        let n = self.len();
-        String::from_utf8(self.take(n).to_vec()).unwrap()
+    fn string(&mut self) -> AvroResult<String> {
+        let n = self.len()?;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|e| e.to_string())
     }
 
-    fn block_count(&mut self) -> usize {
-        let count = self.long();
+    fn block_count(&mut self) -> AvroResult<usize> {
+        let count = self.long()?;
         if count < 0 {
-            self.long();
+            self.long()?;
         }
-        usize::try_from(count.unsigned_abs()).unwrap()
+        usize::try_from(count.unsigned_abs()).map_err(|e| e.to_string())
     }
 
-    fn blocks(&mut self, mut item: impl FnMut(&mut Self)) {
+    fn blocks(&mut self, mut item: impl FnMut(&mut Self) -> AvroResult<()>) -> AvroResult<()> {
         loop {
-            let count = self.block_count();
+            let count = self.block_count()?;
             if count == 0 {
-                return;
+                return Ok(());
             }
-            (0..count).for_each(|_| item(self));
+            for _ in 0..count {
+                item(self)?;
+            }
         }
     }
 
-    fn datum(&mut self, schema: &Value) -> Value {
+    fn datum(&mut self, schema: &Value) -> AvroResult<Value> {
+        let unsupported = || format!("unsupported Avro schema {schema}");
         let ty = match schema {
             Value::Array(branches) => {
-                let branch = self.len();
-                return self.datum(&branches[branch]);
+                let branch = self.len()?;
+                let branch = branches
+                    .get(branch)
+                    .ok_or("Avro union branch out of range")?;
+                return self.datum(branch);
             }
-            Value::Object(object) => &object["type"],
+            Value::Object(object) => object.get("type").ok_or_else(unsupported)?,
             primitive => primitive,
         };
-        match ty.as_str() {
+        Ok(match ty.as_str() {
             Some("null") => Value::Null,
-            Some("boolean") => match self.take(1)[0] {
+            Some("boolean") => match self.take(1)?[0] {
                 0 => json!(false),
                 1 => json!(true),
-                other => panic!("Avro boolean byte {other}"),
+                other => return Err(format!("Avro boolean byte {other}")),
             },
-            Some("int" | "long") => json!(self.long()),
-            Some("float") => json!(f32::from_le_bytes(self.take(4).try_into().unwrap())),
-            Some("double") => json!(f64::from_le_bytes(self.take(8).try_into().unwrap())),
-            Some("string") => json!(self.string()),
+            Some("int" | "long") => json!(self.long()?),
+            Some("float") => json!(f32::from_le_bytes(self.take(4)?.try_into().unwrap())),
+            Some("double") => json!(f64::from_le_bytes(self.take(8)?.try_into().unwrap())),
+            Some("string") => json!(self.string()?),
             Some("bytes") => {
-                let n = self.len();
-                json!(self.take(n))
+                let n = self.len()?;
+                json!(self.take(n)?)
             }
-            Some("fixed") => json!(self.take(schema["size"].as_u64().unwrap() as usize)),
-            Some("enum") => schema["symbols"][self.len()].clone(),
-            Some("record") => Value::Object(
-                schema["fields"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|f| (f["name"].as_str().unwrap().into(), self.datum(&f["type"])))
-                    .collect(),
-            ),
+            Some("fixed") => {
+                let size = schema["size"].as_u64().ok_or_else(unsupported)?;
+                json!(self.take(size as usize)?)
+            }
+            Some("enum") => {
+                let symbol = self.len()?;
+                let symbol = schema["symbols"].get(symbol);
+                symbol.ok_or("Avro enum symbol out of range")?.clone()
+            }
+            Some("record") => {
+                let mut record = serde_json::Map::new();
+                for field in schema["fields"].as_array().ok_or_else(unsupported)? {
+                    let name = field["name"].as_str().ok_or_else(unsupported)?;
+                    record.insert(name.into(), self.datum(&field["type"])?);
+                }
+                Value::Object(record)
+            }
             Some("array") => {
                 let mut items = Vec::new();
-                self.blocks(|r| items.push(r.datum(&schema["items"])));
+                self.blocks(|r| {
+                    items.push(r.datum(&schema["items"])?);
+                    Ok(())
+                })?;
                 Value::Array(items)
             }
             Some("map") => {
                 let mut entries = serde_json::Map::new();
                 self.blocks(|r| {
-                    let key = r.string();
-                    entries.insert(key, r.datum(&schema["values"]));
-                });
+                    let key = r.string()?;
+                    entries.insert(key, r.datum(&schema["values"])?);
+                    Ok(())
+                })?;
                 Value::Object(entries)
             }
-            _ if !ty.is_string() => self.datum(ty),
-            _ => panic!("unsupported Avro schema {schema}"),
-        }
+            _ if !ty.is_string() => self.datum(ty)?,
+            _ => return Err(unsupported()),
+        })
     }
 }
 
-fn read_avro_ocf(path: &Path) -> (BTreeMap<String, String>, Vec<Value>) {
-    let bytes = fs::read(path).unwrap();
-    let mut r = AvroCursor {
-        bytes: &bytes,
-        pos: 0,
-    };
-    assert_eq!(r.take(4), b"Obj\x01", "{}", path.display());
+fn decode_avro_ocf(bytes: &[u8]) -> AvroResult<(BTreeMap<String, String>, Vec<Value>)> {
+    let mut r = AvroCursor { bytes, pos: 0 };
+    if r.take(4)? != b"Obj\x01" {
+        return Err("not an Avro object container file".into());
+    }
     let mut meta = BTreeMap::new();
     r.blocks(|r| {
-        let key = r.string();
-        meta.insert(key, r.string());
-    });
-    let sync = r.take(16);
-    assert_eq!(
-        meta.get("avro.codec").map_or("null", String::as_str),
-        "null"
-    );
-    let schema: Value = serde_json::from_str(&meta["avro.schema"]).unwrap();
+        let key = r.string()?;
+        let value = r.string()?;
+        meta.insert(key, value);
+        Ok(())
+    })?;
+    let sync = r.take(16)?;
+    let codec = meta.get("avro.codec").map_or("null", String::as_str);
+    if codec != "null" {
+        return Err(format!("unsupported Avro codec {codec}"));
+    }
+    let schema = meta
+        .get("avro.schema")
+        .ok_or("Avro file without a schema")?;
+    let schema: Value = serde_json::from_str(schema).map_err(|e| e.to_string())?;
     let mut records = Vec::new();
     while r.pos < bytes.len() {
-        let count = r.len();
-        let size = r.len();
-        let end = r.pos + size;
-        (0..count).for_each(|_| records.push(r.datum(&schema)));
-        assert_eq!(r.pos, end, "Avro block size");
-        assert_eq!(r.take(16), sync, "Avro sync marker");
+        let count = r.len()?;
+        let size = r.len()?;
+        // Decode inside the declared block only, so a wrong size cannot borrow bytes
+        // from the sync marker or the next block.
+        let mut block = AvroCursor {
+            bytes: r.take(size)?,
+            pos: 0,
+        };
+        for _ in 0..count {
+            records.push(block.datum(&schema)?);
+        }
+        if block.pos != size {
+            return Err(format!(
+                "Avro block declares {size} bytes but its {count} records use {}",
+                block.pos
+            ));
+        }
+        if r.take(16)? != sync {
+            return Err("Avro sync marker mismatch".into());
+        }
     }
-    (meta, records)
+    Ok((meta, records))
+}
+
+fn read_avro_ocf(path: &Path) -> (BTreeMap<String, String>, Vec<Value>) {
+    decode_avro_ocf(&fs::read(path).unwrap()).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
 fn local_path(uri: &Value) -> PathBuf {
@@ -2742,6 +2793,17 @@ fn version_hint(table: &Path) -> u64 {
         .unwrap()
 }
 
+/// The data files one manifest contributes to its snapshot: entries that are `EXISTING`
+/// (0) or `ADDED` (1). A `DELETED` (2) entry names a file the snapshot no longer holds.
+fn live_data_files(manifest: &Path) -> Vec<Value> {
+    let (_, entries) = read_avro_ocf(manifest);
+    entries
+        .into_iter()
+        .filter(|entry| entry["status"] != 2)
+        .map(|mut entry| entry["data_file"].take())
+        .collect()
+}
+
 fn standard_snapshot(table: &Path, version: u64, snapshot_id: Option<i64>) -> StandardSnapshot {
     let metadata = read_json(table.join(format!("metadata/v{version}.metadata.json")));
     assert_eq!(metadata["format-version"], 2);
@@ -2774,9 +2836,7 @@ fn standard_snapshot(table: &Path, version: u64, snapshot_id: Option<i64>) -> St
             manifest["content"], 0,
             "this reader applies no delete files"
         );
-        let (_, entries) = read_avro_ocf(&local_path(&manifest["manifest_path"]));
-        for entry in entries.iter().filter(|e| e["status"] != 2) {
-            let file = &entry["data_file"];
+        for file in live_data_files(&local_path(&manifest["manifest_path"])) {
             assert_eq!(file["content"], 0);
             assert!(
                 file["file_format"]
@@ -2818,6 +2878,201 @@ fn assert_orders_snapshot(snap: &StandardSnapshot, table: &Path, rows: i64, amou
     verify_orders_part(part, rows, amount);
 }
 
+fn avro_long(out: &mut Vec<u8>, value: i64) {
+    let mut zigzag = ((value << 1) ^ (value >> 63)) as u64;
+    while zigzag >= 0x80 {
+        out.push(zigzag as u8 | 0x80);
+        zigzag >>= 7;
+    }
+    out.push(zigzag as u8);
+}
+
+fn avro_string(out: &mut Vec<u8>, value: &str) {
+    avro_long(out, value.len() as i64);
+    out.extend_from_slice(value.as_bytes());
+}
+
+const SYNTHETIC_SYNC: [u8; 16] = *b"synthetic-sync-0";
+
+/// One manifest entry as the Iceberg v2 `manifest_entry` fields this reader uses:
+/// `(status, file_path, record_count)`.
+type SyntheticEntry = (i64, &'static str, i64);
+
+const SYNTHETIC_ENTRIES: [SyntheticEntry; 3] = [
+    (0, "file:///synthetic/data/existing.parquet", 4),
+    (1, "file:///synthetic/data/added.parquet", 1),
+    (2, "file:///synthetic/data/deleted.parquet", 100),
+];
+
+fn synthetic_entry(out: &mut Vec<u8>, (status, file_path, record_count): SyntheticEntry) {
+    avro_long(out, status);
+    avro_long(out, 1); // snapshot_id: the `long` branch of ["null", "long"]
+    avro_long(out, 7_001);
+    avro_long(out, 0); // data_file.content
+    avro_string(out, file_path);
+    avro_string(out, "PARQUET");
+    avro_long(out, record_count);
+}
+
+/// A manifest as an Avro object container file, one block per slice of `blocks`. Built
+/// with its own encoder, not the publisher's.
+fn synthetic_manifest(blocks: &[&[SyntheticEntry]]) -> Vec<u8> {
+    let schema = json!({"type": "record", "name": "manifest_entry", "fields": [
+        {"name": "status", "type": "int", "field-id": 0},
+        {"name": "snapshot_id", "type": ["null", "long"], "field-id": 1},
+        {"name": "data_file", "field-id": 2, "type": {"type": "record", "name": "r2", "fields": [
+            {"name": "content", "type": "int", "field-id": 134},
+            {"name": "file_path", "type": "string", "field-id": 100},
+            {"name": "file_format", "type": "string", "field-id": 101},
+            {"name": "record_count", "type": "long", "field-id": 103},
+        ]}},
+    ]});
+    let mut out = b"Obj\x01".to_vec();
+    avro_long(&mut out, 2);
+    avro_string(&mut out, "avro.schema");
+    avro_string(&mut out, &schema.to_string());
+    avro_string(&mut out, "avro.codec");
+    avro_string(&mut out, "null");
+    avro_long(&mut out, 0);
+    out.extend_from_slice(&SYNTHETIC_SYNC);
+    for entries in blocks {
+        let mut block = Vec::new();
+        entries.iter().for_each(|e| synthetic_entry(&mut block, *e));
+        avro_long(&mut out, entries.len() as i64);
+        avro_long(&mut out, block.len() as i64);
+        out.extend_from_slice(&block);
+        out.extend_from_slice(&SYNTHETIC_SYNC);
+    }
+    out
+}
+
+#[test]
+fn manifest_reader_keeps_existing_and_added_entries_and_drops_deleted_ones() {
+    let [existing, added, deleted] = SYNTHETIC_ENTRIES;
+    let bytes = synthetic_manifest(&[&[existing], &[added, deleted]]);
+    let (meta, entries) = decode_avro_ocf(&bytes).unwrap();
+    assert_eq!(meta["avro.codec"], "null");
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (
+                e["status"].as_i64().unwrap(),
+                e["snapshot_id"].as_i64().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [(0, 7_001), (1, 7_001), (2, 7_001)]
+    );
+
+    let s = scratch();
+    let manifest = s.root.join("synthetic-m0.avro");
+    fs::write(&manifest, &bytes).unwrap();
+    let live = live_data_files(&manifest);
+    let paths: Vec<&str> = live
+        .iter()
+        .map(|f| f["file_path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, [existing.1, added.1]);
+    let records: i64 = live
+        .iter()
+        .map(|f| f["record_count"].as_i64().unwrap())
+        .sum();
+    assert_eq!(
+        records, 5,
+        "the deleted entry's 100 records are not counted"
+    );
+    assert!(live.iter().all(|f| f["file_format"] == "PARQUET"));
+}
+
+#[test]
+fn avro_varints_reject_an_overflowing_tenth_byte() {
+    let long = |bytes: &[u8]| AvroCursor { bytes, pos: 0 }.long();
+    let nine = [0xff; 9];
+    // Ten bytes reach bit 63: i64::MIN and i64::MAX are the two largest encodings.
+    let min = [&nine[..], &[0x01]].concat();
+    let max = [&[0xfe][..], &nine[1..], &[0x01]].concat();
+    for (bytes, value) in [(&min, i64::MIN), (&max, i64::MAX)] {
+        assert_eq!(long(bytes), Ok(value));
+        let mut encoded = Vec::new();
+        avro_long(&mut encoded, value);
+        assert_eq!(&encoded, bytes);
+    }
+    for tenth in [0x02, 0x7f, 0x80, 0x81, 0xff] {
+        let result = long(&[&nine[..], &[tenth, 0x00]].concat());
+        assert_eq!(
+            result,
+            Err("Avro varint overflows 64 bits".into()),
+            "{tenth:#04x}"
+        );
+    }
+    assert!(long(&nine).unwrap_err().contains("truncated"));
+
+    // The same check guards a block header inside a container file.
+    let mut file = synthetic_manifest(&[]);
+    file.extend_from_slice(&[&nine[..], &[0x02]].concat());
+    assert_eq!(
+        decode_avro_ocf(&file).unwrap_err(),
+        "Avro varint overflows 64 bits"
+    );
+}
+
+#[test]
+fn avro_container_rejects_a_corrupt_sync_marker_and_an_inconsistent_block_size() {
+    let [existing, added, deleted] = SYNTHETIC_ENTRIES;
+    let valid = synthetic_manifest(&[&[existing], &[added, deleted]]);
+    assert_eq!(decode_avro_ocf(&valid).unwrap().1.len(), 3);
+
+    // Flip one bit of the marker that closes the last block, then of the first block's.
+    let mut corrupt = valid.clone();
+    *corrupt.last_mut().unwrap() ^= 0x01;
+    assert_eq!(
+        decode_avro_ocf(&corrupt).unwrap_err(),
+        "Avro sync marker mismatch"
+    );
+    let one_block = synthetic_manifest(&[&[existing]]);
+    let mut corrupt = valid.clone();
+    corrupt[one_block.len() - 16] ^= 0x80;
+    assert_eq!(
+        decode_avro_ocf(&corrupt).unwrap_err(),
+        "Avro sync marker mismatch"
+    );
+
+    // A block whose declared byte size disagrees with its records, in both directions.
+    let mut record = Vec::new();
+    synthetic_entry(&mut record, existing);
+    let header = synthetic_manifest(&[]);
+    for (declared, extra) in [(record.len() + 3, 3), (record.len() - 3, 0)] {
+        let mut file = header.clone();
+        avro_long(&mut file, 1);
+        avro_long(&mut file, declared as i64);
+        file.extend_from_slice(&record);
+        file.extend_from_slice(&vec![0; extra]);
+        file.extend_from_slice(&SYNTHETIC_SYNC);
+        let error = decode_avro_ocf(&file).unwrap_err();
+        assert!(
+            error.contains("Avro block declares") || error.contains("truncated"),
+            "{declared}: {error}"
+        );
+    }
+    // A declared size larger than the file is refused before any record is read.
+    let mut file = header.clone();
+    avro_long(&mut file, 1);
+    avro_long(&mut file, i64::MAX);
+    file.extend_from_slice(&record);
+    assert!(decode_avro_ocf(&file).unwrap_err().contains("truncated"));
+
+    let mut truncated = valid.clone();
+    truncated.truncate(valid.len() - 1);
+    assert!(
+        decode_avro_ocf(&truncated)
+            .unwrap_err()
+            .contains("truncated")
+    );
+    assert_eq!(
+        decode_avro_ocf(b"Obj\x02rest").unwrap_err(),
+        "not an Avro object container file"
+    );
+}
+
 #[test]
 fn standard_iceberg_reader_traverses_avro_manifests_with_time_travel_and_a_faulted_publish() {
     let s = scratch();
@@ -2833,13 +3088,17 @@ fn standard_iceberg_reader_traverses_avro_manifests_with_time_travel_and_a_fault
         .unwrap();
     let req = DestinationPublishRequest::new("shop", &source).with_tables(["orders"]);
     let receipt = dest.publish(&req).unwrap();
+    let local = capabilities_for_spec(&local_iceberg_spec(&warehouse));
+    assert_eq!(receipt.destination_capabilities, Some(local.clone()));
     assert_eq!(
-        receipt.destination_capabilities,
-        Some(capabilities_for_kind("iceberg"))
+        (local.atomicity_scope, local.supports_idempotent_retry),
+        ("per_table_version_hint_and_namespace_commit", false)
     );
     common::exec(&source, "INSERT INTO orders VALUES (5, NULL, 1.25, NULL)");
-    dest.publish(&req.clone().with_publish_id("batch-2"))
+    let second = dest
+        .publish(&req.clone().with_publish_id("batch-2"))
         .unwrap();
+    assert_eq!(second.destination_capabilities, Some(local));
 
     let orders = warehouse.join("shop/orders");
     assert_eq!(metadata_versions(&orders), [1, 2]);
@@ -2905,6 +3164,35 @@ type Capabilities = (
     bool,
 );
 
+/// `(atomicity_scope, visible_steps, recovery_mode)` of an Iceberg REST catalog.
+const REMOTE_ICEBERG: (&str, &[&str], &str) = (
+    "per_table_rest_commit_with_journal",
+    &[
+        "namespace_created_if_missing",
+        "empty_table_created_if_missing",
+        "parquet_and_manifest_upload_per_table",
+        "durable_journal_entry_per_table",
+        "rest_catalog_commit_per_table",
+    ],
+    "journal_and_snapshot_history_reconciliation",
+);
+
+fn local_iceberg_spec(warehouse: &Path) -> DestinationSpec {
+    DestinationSpec::Iceberg {
+        catalog_uri: String::new(),
+        warehouse: format!("file://{}", warehouse.display()),
+        credential_env: "ICEBERG_TOKEN".into(),
+    }
+}
+
+fn remote_iceberg_spec(catalog_uri: &str) -> DestinationSpec {
+    DestinationSpec::Iceberg {
+        catalog_uri: catalog_uri.into(),
+        warehouse: "s3://synthetic-lake/warehouse".into(),
+        credential_env: "ICEBERG_TOKEN".into(),
+    }
+}
+
 const CAPABILITIES: [Capabilities; 8] = [
     (
         "duckdb",
@@ -2952,7 +3240,7 @@ const CAPABILITIES: [Capabilities; 8] = [
     ),
     (
         "iceberg",
-        "atomic_metadata_swap_per_table",
+        "per_table_version_hint_and_namespace_commit",
         &[
             "data_and_metadata_files",
             "namespace_commit_pointer",
@@ -3008,8 +3296,12 @@ fn every_destination_kind_reports_its_documented_capabilities() {
             "{kind}"
         );
         let steps: Vec<String> = visible_steps.iter().map(|s| format!("`{s}`")).collect();
+        let label = match kind {
+            "iceberg" => "`iceberg` (local filesystem catalog)".to_owned(),
+            kind => format!("`{kind}`"),
+        };
         let row = format!(
-            "| `{kind}` | `{atomicity_scope}` | {} | `{recovery_mode}` | {retry} | {views} |",
+            "| {label} | `{atomicity_scope}` | {} | `{recovery_mode}` | {retry} | {views} |",
             steps.join(", ")
         );
         assert!(docs.contains(&row), "docs/destinations.md lacks {row}");
@@ -3018,6 +3310,27 @@ fn every_destination_kind_reports_its_documented_capabilities() {
         capabilities_for_kind("parquet"),
         capabilities_for_kind("parquet_lake")
     );
+    let (atomicity_scope, visible_steps, recovery_mode) = REMOTE_ICEBERG;
+    let remote = remote_iceberg_capabilities();
+    assert_eq!(
+        remote,
+        DestinationCapabilities {
+            atomicity_scope,
+            visible_steps: visible_steps.to_vec(),
+            recovery_mode,
+            supports_idempotent_retry: true,
+            supports_compat_views: false,
+        }
+    );
+    let steps: Vec<String> = visible_steps.iter().map(|s| format!("`{s}`")).collect();
+    let row = format!(
+        "| `iceberg` (remote REST catalog) | `{atomicity_scope}` | {} | `{recovery_mode}` | true | false |",
+        steps.join(", ")
+    );
+    assert!(docs.contains(&row), "docs/destinations.md lacks {row}");
+    assert!(docs.contains(
+        "| `iceberg` (local filesystem catalog) | `per_table_version_hint_and_namespace_commit` |"
+    ));
     // Only the publishers that take `apply_compat_views` claim compatibility views.
     let with_views: Vec<&str> = DESTINATION_KINDS
         .into_iter()
@@ -3033,7 +3346,39 @@ fn every_destination_kind_reports_its_documented_capabilities() {
 }
 
 #[test]
-fn publish_receipts_carry_the_capabilities_of_their_destination_kind() {
+fn iceberg_capabilities_follow_the_catalog_the_spec_names() {
+    let local = capabilities_for_kind("iceberg");
+    let remote = remote_iceberg_capabilities();
+    assert_ne!(local, remote);
+    for spec in [
+        local_iceberg_spec(Path::new("/synthetic/warehouse")),
+        DestinationSpec::Iceberg {
+            catalog_uri: "file:///synthetic/warehouse".into(),
+            warehouse: "/synthetic/warehouse".into(),
+            credential_env: "ICEBERG_TOKEN".into(),
+        },
+    ] {
+        assert_eq!(capabilities_for_spec(&spec), local, "{spec:?}");
+    }
+    for catalog in [
+        "https://catalog.example.invalid/api",
+        "http://127.0.0.1:8181",
+    ] {
+        let capabilities = capabilities_for_spec(&remote_iceberg_spec(catalog));
+        assert_eq!(capabilities, remote, "{catalog}");
+        assert!(capabilities.supports_idempotent_retry);
+    }
+    // Every other spec reports its kind.
+    for spec in [pg_spec("analytics"), bq_spec("synthetic-proj", "US")] {
+        assert_eq!(
+            capabilities_for_spec(&spec),
+            capabilities_for_kind(spec.kind())
+        );
+    }
+}
+
+#[test]
+fn publish_receipts_carry_the_capabilities_of_their_destination() {
     let s = scratch();
     let source = s.root.join("shop.duckdb");
     shop_db(&source);
@@ -3044,31 +3389,34 @@ fn publish_receipts_carry_the_capabilities_of_their_destination_kind() {
         raw_subdir: "duckdb".into(),
         analytics_subdir: "analytics".into(),
     };
-    let receipts = [duckdb, pg_spec("analytics")].map(|spec| {
+    let iceberg = local_iceberg_spec(&s.root.join("warehouse"));
+    let receipts = [duckdb, pg_spec("analytics"), iceberg].map(|spec| {
         let receipt = router.route(&spec).unwrap().publish(&req).unwrap();
         assert_eq!(receipt.destination_kind, spec.kind());
-        receipt
+        (spec, receipt)
     });
 
-    for receipt in receipts {
+    for (spec, receipt) in receipts {
         let kind = receipt.destination_kind.clone();
+        let expected = capabilities_for_spec(&spec);
+        assert_eq!(expected, capabilities_for_kind(&kind), "{kind}");
         assert_eq!(
             receipt.destination_capabilities,
-            Some(capabilities_for_kind(&kind)),
+            Some(expected.clone()),
             "{kind}"
         );
         let json = serde_json::to_value(&receipt).unwrap();
         assert_eq!(json["schema"], "archway.destination-publish/1");
         assert_eq!(
             json["destination_capabilities"],
-            serde_json::to_value(capabilities_for_kind(&kind)).unwrap()
+            serde_json::to_value(&expected).unwrap()
         );
         // A journaled receipt reads back unchanged.
         let journaled: DestinationPublishReceipt = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(journaled, receipt);
 
         // A receipt journaled before capabilities existed still reads, and is completed
-        // from its destination kind.
+        // from its destination.
         let mut legacy = json.clone();
         legacy
             .as_object_mut()
@@ -3076,12 +3424,144 @@ fn publish_receipts_carry_the_capabilities_of_their_destination_kind() {
             .remove("destination_capabilities");
         let legacy: DestinationPublishReceipt = serde_json::from_value(legacy).unwrap();
         assert_eq!(legacy.destination_capabilities, None);
-        assert_eq!(legacy.with_destination_capabilities(), receipt);
+        assert_eq!(legacy.with_capabilities_for_spec(&spec), receipt);
 
         // Capabilities this version does not define are dropped, not trusted.
-        let mut foreign = json;
+        let mut foreign = json.clone();
         foreign["destination_capabilities"]["atomicity_scope"] = json!("fully_atomic");
         let foreign: DestinationPublishReceipt = serde_json::from_value(foreign).unwrap();
         assert_eq!(foreign.destination_capabilities, None);
+
+        // A remote Iceberg receipt keeps its own capabilities through a journal.
+        if kind == "iceberg" {
+            let remote = remote_iceberg_spec("https://catalog.example.invalid/api");
+            let remote = receipt.clone().with_capabilities_for_spec(&remote);
+            assert_eq!(
+                remote.destination_capabilities,
+                Some(remote_iceberg_capabilities())
+            );
+            let journaled: DestinationPublishReceipt =
+                serde_json::from_value(serde_json::to_value(&remote).unwrap()).unwrap();
+            assert_eq!(journaled, remote);
+        }
     }
+}
+
+/// Replays receipts journaled before capabilities were recorded: every receipt it
+/// returns has `destination_capabilities: None`.
+struct LegacyJournalReplay;
+
+impl TargetPublisher for LegacyJournalReplay {
+    type Spec = DestinationSpec;
+
+    fn secrets(&self, _: &DestinationSpec) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn capabilities(&self, spec: &DestinationSpec) -> DestinationCapabilities {
+        capabilities_for_spec(spec)
+    }
+
+    fn publish_target(
+        &mut self,
+        spec: &DestinationSpec,
+        request: DestinationPublishRequest,
+    ) -> archway_data_destinations::Result<DestinationPublishReceipt> {
+        let legacy = json!({
+            "schema": "archway.destination-publish/1", "destination_kind": spec.kind(),
+            "connector_name": request.connector_name, "snapshot_id": "7001",
+            "publish_id": request.publish_id, "replayed": true,
+            "tables_published": ["orders"], "rows_exported": 4, "bytes_written": 0,
+            "manifest_path": null, "wall_ms": 0, "checksums": {},
+            "table_outcomes": {"orders": "replayed"}, "warnings": [],
+        });
+        let receipt: DestinationPublishReceipt = serde_json::from_value(legacy).unwrap();
+        assert_eq!(receipt.destination_capabilities, None);
+        Ok(receipt)
+    }
+}
+
+fn target<S>(name: &str, spec: S) -> PublishTarget<S> {
+    PublishTarget {
+        name: name.into(),
+        spec,
+        write_mode: WriteMode::Replace,
+        tables: Some(vec!["orders".into()]),
+        required: true,
+    }
+}
+
+#[test]
+fn automatic_publish_receipts_carry_the_capabilities_of_each_target() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let local = local_iceberg_spec(&s.root.join("warehouse"));
+    let remote = remote_iceberg_spec("https://catalog.example.invalid/api");
+
+    // Routed targets: each nested receipt reports its own destination.
+    let specs = [
+        DestinationSpec::DuckDb {
+            raw_subdir: "duckdb".into(),
+            analytics_subdir: "analytics".into(),
+        },
+        pg_spec("analytics"),
+        local.clone(),
+    ];
+    let targets: Vec<_> = specs
+        .iter()
+        .map(|spec| target(spec.kind(), ExtendedDestinationSpec::Manifest(spec.clone())))
+        .collect();
+    let mut router = DestinationRouter::new(env1(PG_ENV, &pg_dsn()))
+        .with_postgres_transport(Box::new(InMemoryPostgresTransport::new()));
+    {
+        let report = publish_to_targets("shop", &source, "run-1", &targets, &mut router);
+        assert!(report.all_required_ok, "{report:?}");
+        let json = serde_json::to_value(&report).unwrap();
+        for (i, spec) in specs.iter().enumerate() {
+            let expected = capabilities_for_spec(spec);
+            let receipt = report.results[i].receipt.as_ref().unwrap();
+            assert_eq!(receipt.destination_capabilities, Some(expected.clone()));
+            let nested = &json["results"][i]["receipt"]["destination_capabilities"];
+            assert!(!nested.is_null(), "{}", spec.kind());
+            assert_eq!(*nested, serde_json::to_value(&expected).unwrap());
+        }
+        assert_eq!(
+            json["results"][2]["receipt"]["destination_capabilities"]["atomicity_scope"],
+            "per_table_version_hint_and_namespace_commit"
+        );
+    }
+
+    // A publisher that replays legacy journal entries returns no capabilities: the
+    // report completes them from each target's spec, local and remote Iceberg alike.
+    let targets = [
+        target("lake_local", local),
+        target("lake_remote", remote),
+        target("warehouse", pg_spec("analytics")),
+    ];
+    let report = publish_to_targets("shop", &source, "run-2", &targets, &mut LegacyJournalReplay);
+    assert_eq!((report.targets_ok, report.targets_failed), (3, 0));
+    let json = serde_json::to_value(&report).unwrap();
+    let nested = |i: usize| json["results"][i]["receipt"]["destination_capabilities"].clone();
+    assert_eq!(
+        nested(0),
+        serde_json::to_value(capabilities_for_kind("iceberg")).unwrap()
+    );
+    assert_eq!(
+        nested(1),
+        json!({"atomicity_scope": REMOTE_ICEBERG.0, "visible_steps": REMOTE_ICEBERG.1,
+               "recovery_mode": REMOTE_ICEBERG.2, "supports_idempotent_retry": true,
+               "supports_compat_views": false})
+    );
+    assert_eq!(
+        nested(2),
+        serde_json::to_value(capabilities_for_kind("postgres")).unwrap()
+    );
+    for outcome in &report.results {
+        let receipt = outcome.receipt.as_ref().unwrap();
+        assert!(receipt.replayed && receipt.destination_capabilities.is_some());
+    }
+    // The report reads back with every nested capability intact.
+    let read: archway_data_destinations::AutoPublishReport = serde_json::from_value(json).unwrap();
+    assert_eq!(read, report);
 }

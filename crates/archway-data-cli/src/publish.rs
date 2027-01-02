@@ -17,12 +17,12 @@ use std::path::{Path, PathBuf};
 use archway_data_core::secrets::scrub_protocol_json;
 use archway_data_core::{refuse_symlink, scrub_str, secret_variants};
 use archway_data_destinations::{
-    AutoPublishReport, CompatViewsPlan, DestinationBackend, DestinationError,
-    DestinationPublishReceipt, DestinationPublishRequest, DestinationRouter, DuckLakeDestination,
-    PublishTarget, TransportError, TransportFailure,
+    AutoPublishReport, CompatViewsPlan, DestinationBackend, DestinationCapabilities,
+    DestinationError, DestinationPublishReceipt, DestinationPublishRequest, DestinationRouter,
+    DuckLakeDestination, PublishTarget, TransportError, TransportFailure,
     auto_publish::TargetPublisher,
     bigquery::target_dataset,
-    is_valid_publish_id,
+    capabilities_for_spec, is_valid_publish_id,
     postgres::{self, validate_postgres_dsn},
     publish_to_targets, snowflake,
 };
@@ -507,9 +507,7 @@ fn run_publish(
     let result = destination.publish(manifest, connector, request, seams);
     drop(snapshot);
     match result {
-        Ok(receipt) => {
-            // A remote Iceberg publish and a replayed older journal entry carry none yet.
-            let mut receipt = receipt.with_destination_capabilities();
+        Ok(mut receipt) => {
             // Report the database the operator named, not the private snapshot.
             if receipt.manifest_path.as_deref() == Some(&*published.to_string_lossy()) {
                 receipt.manifest_path = Some(source.to_string_lossy().into_owned());
@@ -592,17 +590,22 @@ impl<'a> ScopedDestination<'a> {
             request = request.with_compat_views(plan);
         }
         let router = DestinationRouter::new(self.env.clone());
-        if self.live {
+        let receipt = if self.live {
             publish_live(manifest, self.spec, &self.env, router, &request, seams)
         } else {
             publish_routed(router, self.spec, &request)
-        }
+        }?;
+        // `publish` and every automatic target pass through here. A receipt replayed
+        // from a journal written before capabilities were recorded carries none.
+        Ok(receipt.with_capabilities_for_spec(self.spec))
     }
 }
 
 struct AutoPublisher<'a> {
     manifest: &'a StoreManifest,
     connector: &'a ConnectorSpec,
+    #[cfg(test)]
+    seams: Seams<'a>,
 }
 
 impl<'a> TargetPublisher for AutoPublisher<'a> {
@@ -612,20 +615,24 @@ impl<'a> TargetPublisher for AutoPublisher<'a> {
         spec.secrets()
     }
 
+    fn capabilities(&self, spec: &Self::Spec) -> DestinationCapabilities {
+        capabilities_for_spec(spec.spec)
+    }
+
     fn publish_target(
         &mut self,
         spec: &Self::Spec,
         mut request: DestinationPublishRequest,
     ) -> Result<DestinationPublishReceipt, DestinationError> {
-        #[cfg(test)]
-        let seams = &LiveTestOverrides::default();
-        #[cfg(not(test))]
-        let seams = ();
         if self.connector.transform.is_none() {
             request
                 .source_schema
                 .clone_from(&self.connector.dataset_name);
         }
+        #[cfg(test)]
+        let seams = self.seams;
+        #[cfg(not(test))]
+        let seams = ();
         spec.publish(self.manifest, self.connector, request, seams)
     }
 }
@@ -640,6 +647,24 @@ pub(crate) fn auto_publish(
     run_id: &str,
     spec: Option<&NativeSpec>,
 ) -> AutoPublishReport {
+    #[cfg(test)]
+    let seams = LiveTestOverrides::default();
+    let mut publisher = AutoPublisher {
+        manifest,
+        connector,
+        #[cfg(test)]
+        seams: &seams,
+    };
+    auto_publish_with(env, run_id, spec, &mut publisher)
+}
+
+fn auto_publish_with<'a>(
+    env: &HashMap<String, String>,
+    run_id: &str,
+    spec: Option<&'a NativeSpec>,
+    publisher: &mut AutoPublisher<'a>,
+) -> AutoPublishReport {
+    let (manifest, connector) = (publisher.manifest, publisher.connector);
     // A successful transform requires its own output. Never fall back to raw
     // data when the configured analytics file is missing.
     let (raw, analytics) = source_paths(manifest, connector);
@@ -665,10 +690,7 @@ pub(crate) fn auto_publish(
         analytics.unwrap_or(raw),
         run_id,
         &targets,
-        &mut AutoPublisher {
-            manifest,
-            connector,
-        },
+        publisher,
     )
 }
 
@@ -1878,35 +1900,175 @@ mod tests {
         }
     }
 
-    #[test]
-    fn live_remote_iceberg_publish_against_loopback_mock_with_durable_journal() {
-        let lake: SharedLake = Arc::default();
+    /// What a REST catalog publish reports, written out so a change to it is deliberate.
+    fn remote_capabilities() -> Value {
+        json!({"atomicity_scope": "per_table_rest_commit_with_journal",
+               "visible_steps": ["namespace_created_if_missing", "empty_table_created_if_missing",
+                                 "parquet_and_manifest_upload_per_table",
+                                 "durable_journal_entry_per_table", "rest_catalog_commit_per_table"],
+               "recovery_mode": "journal_and_snapshot_history_reconciliation",
+               "supports_idempotent_retry": true, "supports_compat_views": false})
+    }
+
+    fn local_capabilities() -> Value {
+        json!({"atomicity_scope": "per_table_version_hint_and_namespace_commit",
+               "visible_steps": ["data_and_metadata_files", "namespace_commit_pointer",
+                                 "version_hint_per_table"],
+               "recovery_mode": "next_publish_rolls_forward_version_hints",
+               "supports_idempotent_retry": false, "supports_compat_views": false})
+    }
+
+    fn local_iceberg(t: &Tenant) -> DestinationSpec {
+        DestinationSpec::Iceberg {
+            catalog_uri: String::new(),
+            warehouse: format!("file://{}", t.root.join("warehouse").display()),
+            credential_env: "M3_ICEBERG_CREDENTIALS".into(),
+        }
+    }
+
+    /// A loopback object store and REST catalog, the spec that names them and its
+    /// credential environment.
+    fn remote_iceberg(lake: &SharedLake) -> (DestinationSpec, HashMap<String, String>) {
         let obj_url = serve(Router::new().fallback(obj_route).with_state(lake.clone()));
         let cat_url = serve(
             Router::new()
                 .fallback(catalog_route)
                 .with_state(lake.clone()),
         );
-        let mut t = Tenant::new();
-        t.set_destination(
-            "lake_live",
-            DestinationSpec::Iceberg {
-                catalog_uri: cat_url.clone(),
-                warehouse: WAREHOUSE.into(),
-                credential_env: "M3_ICEBERG_CREDENTIALS".into(),
-            },
-        );
-        let source = t.source_db();
         let credentials = json!({
             "catalog_token": CATALOG_TOKEN, "catalog_warehouse": "synthetic-warehouse",
             "s3_access_key_id": S3_ACCESS_KEY, "s3_secret_access_key": S3_SECRET_KEY,
             "s3_session_token": S3_SESSION_TOKEN, "s3_region": "us-east-1",
             "s3_endpoint": obj_url, "s3_addressing": "path",
         });
+        let spec = DestinationSpec::Iceberg {
+            catalog_uri: cat_url,
+            warehouse: WAREHOUSE.into(),
+            credential_env: "M3_ICEBERG_CREDENTIALS".into(),
+        };
         let env = HashMap::from([(
             "M3_ICEBERG_CREDENTIALS".to_string(),
             credentials.to_string(),
         )]);
+        (spec, env)
+    }
+
+    #[test]
+    fn local_iceberg_publish_reports_filesystem_catalog_capabilities_on_every_publish() {
+        let mut t = Tenant::new();
+        let spec = local_iceberg(&t);
+        assert_eq!(
+            serde_json::to_value(archway_data_destinations::capabilities_for_spec(&spec)).unwrap(),
+            local_capabilities()
+        );
+        t.set_destination("lake_live", spec);
+        let source = t.source_db();
+        let seams = LiveTestOverrides::default();
+        // Without and with `--live`, then the same publish ID again: the filesystem
+        // catalog never replays, so each publish commits a new snapshot.
+        let mut snapshots = BTreeSet::new();
+        for live in [false, true, true] {
+            let publish = PublishArgs {
+                live,
+                ..args("lake_live", &source)
+            };
+            let out = run_publish(&t.manifest, &HashMap::new(), publish, &seams).unwrap();
+            assert_eq!(out.code, 0, "{:?}", out.error);
+            let receipt = out.receipt.unwrap();
+            assert_eq!(receipt["destination_kind"], "iceberg");
+            assert_eq!(receipt["replayed"], false);
+            assert_eq!(receipt["table_outcomes"]["orders"], "committed");
+            assert_eq!(receipt["destination_capabilities"], local_capabilities());
+            snapshots.insert(receipt["snapshot_id"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(snapshots.len(), 3);
+    }
+
+    #[test]
+    fn auto_publish_receipts_carry_local_and_remote_iceberg_capabilities_through_replay() {
+        use archway_data_manifest::PublishTargetSpec;
+
+        let lake: SharedLake = Arc::default();
+        let mut t = Tenant::new();
+        let (remote, env) = remote_iceberg(&lake);
+        let target = |name: &str, live, destination| PublishTargetSpec {
+            name: name.into(),
+            live,
+            required: true,
+            apply_compat_views: false,
+            destination,
+            write_mode: Default::default(),
+            tables: Some(vec!["orders".into()]),
+        };
+        t.manifest.connectors[0].publish_targets = vec![
+            target("lake_local", false, local_iceberg(&t)),
+            target("lake_remote", true, remote),
+        ];
+        let source = t.source_db();
+        let connector = &t.manifest.connectors[0];
+        let (raw, _) = super::source_paths(&t.manifest, connector);
+        fs::create_dir_all(raw.parent().unwrap()).unwrap();
+        duckdb::Connection::open(&source)
+            .unwrap()
+            .execute_batch("CREATE SCHEMA src_m3; CREATE TABLE src_m3.orders AS FROM main.orders; DROP TABLE main.orders;")
+            .unwrap();
+        fs::rename(source, raw).unwrap();
+        let seams = LiveTestOverrides {
+            allow_insecure_loopback_for_tests: true,
+            ..LiveTestOverrides::default()
+        };
+
+        // The second run repeats the run ID: the REST catalog replays from its journal
+        // and snapshot history, the filesystem catalog commits again.
+        for replayed in [false, true] {
+            let mut publisher = super::AutoPublisher {
+                manifest: &t.manifest,
+                connector,
+                seams: &seams,
+            };
+            let report = super::auto_publish_with(&env, "run-1", None, &mut publisher);
+            let json = serde_json::to_value(&report).unwrap();
+            assert_no_secrets(&json.to_string());
+            assert!(report.all_required_ok, "{json}");
+            assert_eq!((report.targets_ok, report.targets_failed), (2, 0));
+            let [local, remote] = json["results"].as_array().unwrap().as_slice() else {
+                panic!("expected two target results: {json}");
+            };
+            assert_eq!(local["receipt"]["destination_kind"], "iceberg");
+            assert_eq!(local["receipt"]["replayed"], false);
+            assert_eq!(
+                local["receipt"]["destination_capabilities"],
+                local_capabilities()
+            );
+            assert_eq!(remote["receipt"]["destination_kind"], "iceberg");
+            assert_eq!(remote["receipt"]["replayed"], replayed);
+            assert_eq!(remote["receipt"]["rows_exported"], 2);
+            assert_eq!(
+                remote["receipt"]["destination_capabilities"],
+                remote_capabilities()
+            );
+            assert_eq!(lake.lock().unwrap().commits, 1);
+        }
+    }
+
+    #[test]
+    fn live_remote_iceberg_publish_against_loopback_mock_with_durable_journal() {
+        let lake: SharedLake = Arc::default();
+        let mut t = Tenant::new();
+        let (spec, env) = remote_iceberg(&lake);
+        let DestinationSpec::Iceberg {
+            catalog_uri: cat_url,
+            ..
+        } = spec.clone()
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            serde_json::to_value(archway_data_destinations::capabilities_for_spec(&spec)).unwrap(),
+            remote_capabilities()
+        );
+        t.set_destination("lake_live", spec);
+        let source = t.source_db();
         let seams = LiveTestOverrides {
             allow_insecure_loopback_for_tests: true,
             ..LiveTestOverrides::default()
@@ -1920,15 +2082,7 @@ mod tests {
         assert_eq!(receipt["destination_kind"], "iceberg");
         assert_eq!(receipt["rows_exported"], 2);
         assert_eq!(receipt["table_outcomes"]["orders"], "created_committed");
-        assert_eq!(
-            receipt["destination_capabilities"],
-            serde_json::to_value(archway_data_destinations::capabilities_for_kind("iceberg"))
-                .unwrap()
-        );
-        assert_eq!(
-            receipt["destination_capabilities"]["atomicity_scope"],
-            "atomic_metadata_swap_per_table"
-        );
+        assert_eq!(receipt["destination_capabilities"], remote_capabilities());
         assert_eq!(lake.lock().unwrap().commits, 1);
 
         // One durable, owner-only journal per destination inside state_root/publish-journals.
@@ -1954,7 +2108,10 @@ mod tests {
         // A retry with the same publish id reuses the journal and replays (no second commit).
         let out = run_publish(&t.manifest, &env, args("lake_live", &source), &seams).unwrap();
         assert_eq!(out.code, 0, "{:?}", out.error);
-        assert_eq!(out.receipt.unwrap()["replayed"], true);
+        let replay = out.receipt.unwrap();
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["table_outcomes"]["orders"], "replayed");
+        assert_eq!(replay["destination_capabilities"], remote_capabilities());
         assert_eq!(lake.lock().unwrap().commits, 1);
 
         // Without the loopback test seam the plain-HTTP catalog is refused (exit 2), scrubbed.

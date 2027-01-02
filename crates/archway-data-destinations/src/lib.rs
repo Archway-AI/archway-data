@@ -43,6 +43,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use archway_data_manifest::DestinationSpec;
 use serde::{Deserialize, Serialize};
 
 pub use auto_publish::{
@@ -118,8 +119,8 @@ pub const DESTINATION_KINDS: [&str; 8] = [
     "parquet_lake",
 ];
 
-/// What a failed or repeated publish to one destination kind can leave visible, and how
-/// to recover. The values restate the atomicity matrix in `docs/destinations.md`.
+/// What a failed or repeated publish to one destination can leave visible, and how to
+/// recover. The values restate the atomicity matrix in `docs/destinations.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DestinationCapabilities {
     /// The largest unit that becomes visible atomically.
@@ -164,12 +165,15 @@ fn known_capabilities<'de, D: serde::Deserializer<'de>>(
         DESTINATION_KINDS
             .into_iter()
             .map(capabilities_for_kind)
+            .chain([remote_iceberg_capabilities()])
             .find(|known| known.matches(&wire))
     }))
 }
 
 /// The atomicity and recovery contract of a destination kind. `parquet` is accepted for
-/// `parquet_lake`. An unknown kind promises nothing.
+/// `parquet_lake`. `iceberg` is the local filesystem catalog: the kind alone cannot name
+/// a REST catalog, so use [`capabilities_for_spec`] when the spec is known. An unknown
+/// kind promises nothing.
 pub fn capabilities_for_kind(kind: &str) -> DestinationCapabilities {
     let (atomicity_scope, visible_steps, recovery_mode, retry, views): (_, &[_], _, _, _) =
         match kind {
@@ -214,9 +218,10 @@ pub fn capabilities_for_kind(kind: &str) -> DestinationCapabilities {
                 false,
                 false,
             ),
-            // Every publish adds a snapshot, also when it repeats a publish ID.
+            // The namespace commit is the commit point and each table's version hint moves
+            // after it. Every publish adds a snapshot, also when it repeats a publish ID.
             "iceberg" => (
-                "atomic_metadata_swap_per_table",
+                "per_table_version_hint_and_namespace_commit",
                 &[
                     "data_and_metadata_files",
                     "namespace_commit_pointer",
@@ -249,6 +254,39 @@ pub fn capabilities_for_kind(kind: &str) -> DestinationCapabilities {
         recovery_mode,
         supports_idempotent_retry: retry,
         supports_compat_views: views,
+    }
+}
+
+/// The contract of an Iceberg REST catalog publish. Each table commits on its own
+/// through the catalog. The attempt is journaled before the commit, and a retry finds a
+/// committed publish ID in the table's snapshot history instead of committing again.
+pub fn remote_iceberg_capabilities() -> DestinationCapabilities {
+    DestinationCapabilities {
+        atomicity_scope: "per_table_rest_commit_with_journal",
+        visible_steps: vec![
+            "namespace_created_if_missing",
+            "empty_table_created_if_missing",
+            "parquet_and_manifest_upload_per_table",
+            "durable_journal_entry_per_table",
+            "rest_catalog_commit_per_table",
+        ],
+        recovery_mode: "journal_and_snapshot_history_reconciliation",
+        supports_idempotent_retry: true,
+        supports_compat_views: false,
+    }
+}
+
+/// The atomicity and recovery contract of the destination `spec` names. An Iceberg spec
+/// with an `http://` or `https://` catalog is a REST catalog. Every other spec reports
+/// [`capabilities_for_kind`] of its kind.
+pub fn capabilities_for_spec(spec: &DestinationSpec) -> DestinationCapabilities {
+    match spec {
+        DestinationSpec::Iceberg { catalog_uri, .. }
+            if catalog_uri.starts_with("https://") || catalog_uri.starts_with("http://") =>
+        {
+            remote_iceberg_capabilities()
+        }
+        spec => capabilities_for_kind(spec.kind()),
     }
 }
 
@@ -419,7 +457,7 @@ pub struct PublishReceiptHeader {
     /// Views created by this invocation, excluding schema and DROP statements.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub compat_views_applied: usize,
-    /// [`capabilities_for_kind`] of the receipt's destination kind. `None` on a receipt
+    /// [`capabilities_for_spec`] of the receipt's destination. `None` on a receipt
     /// journaled before capabilities were recorded.
     #[serde(
         default,
@@ -534,9 +572,9 @@ impl DestinationPublishReceipt {
         }
     }
 
-    /// Record [`capabilities_for_kind`] of this receipt's destination kind.
-    pub fn with_destination_capabilities(mut self) -> Self {
-        self.destination_capabilities = Some(capabilities_for_kind(&self.destination_kind));
+    /// Record [`capabilities_for_spec`] of the destination this receipt came from.
+    pub fn with_capabilities_for_spec(mut self, spec: &DestinationSpec) -> Self {
+        self.destination_capabilities = Some(capabilities_for_spec(spec));
         self
     }
 
