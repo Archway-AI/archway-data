@@ -696,6 +696,8 @@ class RustCommentStripping(unittest.TestCase):
             "- Scope\n\n  Shopify has no `read_checkouts` scope.\n",
             "- Scope\n#\u00a0Text\nShopify has no `read_checkouts` scope.\n",
             "~~~~\n~~~\n~~~~\u00a0\nShopify has no `read_checkouts` scope.\n~~~~\n",
+            "Shopify has no `read_checkouts` scope.\n- \n",
+            "Shopify has no `read_checkouts` scope.\n-\t\n",
         ):
             with self.subTest(flagged=flagged):
                 self.assertTrue(uc.guide_requires_read_checkouts(flagged))

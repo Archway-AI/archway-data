@@ -550,7 +550,7 @@ EXEMPT_READ_CHECKOUTS_SENTENCE = re.compile(
 
 FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
-BLOCK_START_RE = re.compile(r"^ {0,3}(?:>|[-*+][ \t]+|\d+[.)][ \t]+)")
+BLOCK_START_RE = re.compile(r"^ {0,3}(?:>|(?:[-*+]|\d+[.)])[ \t]+\S)")
 NON_PROSE_STRUCT_RE = re.compile(r"^(?:>|[-*+][ \t]+|\d+[.)][ \t]+|(?:=+|-+)[ \t]*$)")
 
 
