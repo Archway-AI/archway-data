@@ -514,3 +514,57 @@ fn key_and_attribute_values_never_reach_the_report() {
     assert!(table(shop, "metafields").monetary_totals.is_empty());
     assert_eq!(report.status, "ok");
 }
+
+#[test]
+fn scd2_rejects_hour_24_with_nonzero_fraction() {
+    let (_dir, mut target) = setup(
+        "CREATE TABLE h AS SELECT * FROM (VALUES
+           (1, '2026-01-01T24:00:00.123Z', NULL::VARCHAR, true),
+           (2, '2026-01-01T24:00:00.000000001Z', NULL::VARCHAR, true),
+           (3, '2026-01-01T23:59:59.123456789Z', NULL::VARCHAR, true),
+           (4, '2026-01-01T24:00:00.000000000Z', NULL::VARCHAR, true)
+         ) AS t(id, _archway_valid_from, _archway_valid_to, _archway_is_current);",
+    );
+    target.primary_keys.insert("h".into(), vec!["id".into()]);
+    let report = verify_connector_contents(&target).unwrap();
+    let h = table(&report, "h");
+    assert_eq!(h.status, "anomaly", "{h:?}");
+    assert_eq!(h.scd2_invalid_interval_rows, Some(2));
+}
+
+#[test]
+fn scd2_handles_business_keys_matching_internal_aliases() {
+    let (_dir, mut target) = setup(
+        "CREATE TABLE h AS SELECT * FROM (VALUES
+           (1, 10, '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', false),
+           (1, 10, '2026-01-02T00:00:00Z', NULL::VARCHAR, true)
+         ) AS t(_archway_version_start_utc_ns, s, _archway_valid_from, _archway_valid_to, _archway_is_current);",
+    );
+    target.primary_keys.insert(
+        "h".into(),
+        vec!["_archway_version_start_utc_ns".into(), "s".into()],
+    );
+    let report = verify_connector_contents(&target).unwrap();
+    let h = table(&report, "h");
+    assert_eq!(h.status, "ok", "{h:?}");
+    assert_eq!(h.duplicate_pk_rows, Some(0));
+    assert_eq!(h.scd2_overlap_rows, Some(0));
+    assert_eq!(h.scd2_multiple_active_rows, Some(0));
+}
+
+#[test]
+fn scd2_handles_far_future_dates_without_timestamp_overflow() {
+    let (_dir, mut target) = setup(
+        "CREATE TABLE h AS SELECT * FROM (VALUES
+           (1, DATE '2026-01-01', DATE '300000-01-01', false),
+           (1, DATE '300000-01-01', NULL::DATE, true)
+         ) AS t(id, _archway_valid_from, _archway_valid_to, _archway_is_current);",
+    );
+    target.primary_keys.insert("h".into(), vec!["id".into()]);
+    let report = verify_connector_contents(&target).unwrap();
+    let h = table(&report, "h");
+    assert_eq!(h.status, "ok", "{h:?}");
+    assert_eq!(h.duplicate_pk_rows, Some(0));
+    assert_eq!(h.scd2_overlap_rows, Some(0));
+    assert_eq!(h.scd2_invalid_interval_rows, Some(0));
+}

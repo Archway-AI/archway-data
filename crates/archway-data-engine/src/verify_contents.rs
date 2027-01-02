@@ -458,9 +458,6 @@ fn content_digest(
     Ok(hex_lower(&digest.finalize()))
 }
 
-/// Column alias of the normalized UTC start in the history version-key check.
-const VERSION_START: &str = "_archway_version_start_utc_ns";
-
 /// Largest `HUGEINT`: the end of an open-ended (`+∞`) interval in epoch nanoseconds.
 const OPEN_END_NS: &str = "170141183460469231731687303715884105727::HUGEINT";
 
@@ -484,7 +481,15 @@ fn utc_nanos(name: &str, data_type: &str) -> Option<String> {
     if data_type == "TIMESTAMP_NS" {
         return Some(finite(&col, &format!("epoch_ns({col})::HUGEINT")));
     }
-    if data_type.starts_with("TIMESTAMP") || data_type == "DATE" {
+    if data_type == "DATE" {
+        return Some(finite(
+            &col,
+            &format!(
+                "CAST(datediff('day', DATE '1970-01-01', {col}) AS HUGEINT) * 86400000000000::HUGEINT"
+            ),
+        ));
+    }
+    if data_type.starts_with("TIMESTAMP") {
         return Some(finite(&col, &micros(&format!("CAST({col} AS TIMESTAMP)"))));
     }
     if data_type != "VARCHAR" {
@@ -496,13 +501,19 @@ fn utc_nanos(name: &str, data_type: &str) -> Option<String> {
     let frac_ns =
         format!("CAST(rpad(regexp_extract({text}, '\\.([0-9]+)', 1), 9, '0') AS HUGEINT)");
     let instant = |cast: &str| {
+        let original = format!("TRY_CAST({text} AS {cast})");
         let parsed = format!("TRY_CAST({whole} AS {cast})");
-        finite(&parsed, &format!("{} + {frac_ns}", micros(&parsed)))
+        format!(
+            "CASE WHEN {original} IS NOT NULL AND isfinite({original}) AND isfinite({parsed})                   THEN {} + {frac_ns} END",
+            micros(&parsed)
+        )
     };
     // Only full ISO-8601 shapes: DuckDB's core `TIMESTAMP` cast would otherwise ignore a
-    // trailing zone name and read `... America/New_York` as UTC.
+    // trailing zone name and read `... America/New_York` as UTC, and stripping a fraction
+    // from `24:00:00.123Z` would otherwise turn invalid time past midnight into 24:00:00 + 123ms.
     let date = "[0-9]{4}-[0-9]{2}-[0-9]{2}";
-    let time = "[T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]{1,9})?)?";
+    let time =
+        "[T ](([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\\.[0-9]{1,9})?)?|24:00(:00(\\.0{1,9})?)?)";
     let offset = "\\s*([Zz]|[+-][0-9]{2}(:?[0-9]{2})?)";
     Some(format!(
         "CASE WHEN regexp_full_match({text}, '{date}{time}{offset}') THEN {} \
@@ -542,27 +553,34 @@ fn scd2(
     let (Some(s), Some(e)) = (utc_nanos(start.0, start.1), utc_nanos(end.0, end.1)) else {
         return Ok(Err("history interval columns have an unsupported type"));
     };
-    let bk = key_list(business);
+    let proj_keys: Vec<String> = (0..business.len()).map(|i| format!("__k{i}")).collect();
+    let select_bk = business
+        .iter()
+        .zip(&proj_keys)
+        .map(|(col, alias)| format!("{} AS {}", ident(col), ident(alias)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let bk = key_list(&proj_keys);
     let end_col = ident(end.0);
     let active = ident(active);
     let sql = format!(
         "WITH n AS (
-           SELECT {bk}, {s} AS s, {e} AS e, {end_col} IS NULL AS open_end,
-                  TRY_CAST({active} AS BOOLEAN) IS TRUE AS is_active
+           SELECT {select_bk}, {s} AS \"__s\", {e} AS \"__e\", {end_col} IS NULL AS \"__open_end\",
+                  TRY_CAST({active} AS BOOLEAN) IS TRUE AS \"__is_active\"
            FROM {relation}),
          v AS (
-           SELECT *, s IS NOT NULL AND (open_end OR (e IS NOT NULL AND e >= s)) AS valid,
-                  CASE WHEN open_end THEN {OPEN_END_NS} ELSE e END AS e_inf
+           SELECT *, \"__s\" IS NOT NULL AND (\"__open_end\" OR (\"__e\" IS NOT NULL AND \"__e\" >= \"__s\")) AS \"__valid\",
+                  CASE WHEN \"__open_end\" THEN {OPEN_END_NS} ELSE \"__e\" END AS \"__e_inf\"
            FROM n),
          o AS (
-           SELECT s, max(e_inf) OVER (PARTITION BY {bk} ORDER BY s, e_inf
-                    ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_end
-           FROM v WHERE valid AND e_inf > s)
+           SELECT \"__s\", max(\"__e_inf\") OVER (PARTITION BY {bk} ORDER BY \"__s\", \"__e_inf\"
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS \"__prev_end\"
+           FROM v WHERE \"__valid\" AND \"__e_inf\" > \"__s\")
          SELECT
            (SELECT coalesce(sum(k - 1), 0)::BIGINT FROM
-              (SELECT count(*) AS k FROM v WHERE is_active GROUP BY {bk})),
-           (SELECT count(*) FROM o WHERE prev_end IS NOT NULL AND s < prev_end),
-           (SELECT count(*) FROM v WHERE NOT valid)"
+              (SELECT count(*) AS k FROM v WHERE \"__is_active\" GROUP BY {bk})),
+           (SELECT count(*) FROM o WHERE \"__prev_end\" IS NOT NULL AND \"__s\" < \"__prev_end\"),
+           (SELECT count(*) FROM v WHERE NOT \"__valid\")"
     );
     let counts = db.query_row(&sql, [], |r| {
         Ok(HistoryCounts {
@@ -772,13 +790,18 @@ fn verify_table(
         if let Some((business, start, _, _)) = &history
             && let Some(start_ns) = utc_nanos(&start.0, &start.1)
         {
+            let proj_keys: Vec<String> = (0..business.len()).map(|i| format!("__k{i}")).collect();
+            let select_keys = business
+                .iter()
+                .zip(&proj_keys)
+                .map(|(col, alias)| format!("{} AS {}", ident(col), ident(alias)))
+                .collect::<Vec<_>>()
+                .join(", ");
             let version = format!(
-                "(SELECT {}, {start_ns} AS {} FROM {relation} WHERE {start_ns} IS NOT NULL)",
-                key_list(business),
-                ident(VERSION_START)
+                "(SELECT {select_keys}, {start_ns} AS \"__vstart\" FROM {relation} WHERE {start_ns} IS NOT NULL)",
             );
-            let mut version_key = business.clone();
-            version_key.push(VERSION_START.to_owned());
+            let mut version_key = proj_keys;
+            version_key.push("__vstart".to_owned());
             dups = duplicates(db, &version, &version_key)?.0;
         }
         report.duplicate_pk_rows = Some(dups);
