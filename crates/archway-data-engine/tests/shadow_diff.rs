@@ -474,9 +474,25 @@ fn preset_compares_shared_amounts_and_reports_one_sided_candidates() {
     );
     let md = render_shadow_diff_markdown(&report);
     assert!(md.contains("total_refunded") && md.contains("total_tax") && md.contains("UNSCOPED"));
+    // An explicitly requested one-sided money column goes through the coverage policy.
     let mut required = opts.preset.unwrap().table_spec("order").unwrap();
-    required.money_columns.push("total_refunded".into());
-    opts.tables.push(required);
+    required.money_columns.push("TOTAL_REFUNDED".into());
+    opts.tables.push(required.clone());
+    let report = shadow_diff(&opts).unwrap();
+    assert_eq!(report.verdict, "ready_to_cutover_partial");
+    assert_eq!(report.tables[0].spec.money_columns, ["total_price"]);
+    assert_eq!(
+        serde_json::to_value(&report.coverage).unwrap()["one_sided_money_columns"],
+        serde_json::json!([
+            {"table": "order", "column": "total_refunded", "present_on": "archway_only"},
+            {"table": "order", "column": "total_tax", "present_on": "reference_only"}
+        ])
+    );
+    opts.allow_partial = false;
+    assert_eq!(shadow_diff(&opts).unwrap().verdict, "incomplete");
+    // A requested money column on neither side is a typo, never a coverage gap.
+    required.money_columns.push("no_such_amount".into());
+    opts.tables = vec![required];
     assert!(matches!(shadow_diff(&opts), Err(EngineError::InvalidInput)));
 }
 

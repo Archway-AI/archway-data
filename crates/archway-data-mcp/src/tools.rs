@@ -13,7 +13,7 @@ use archway_data_core::{
     read_regular_file_bounded, refuse_symlink, refuse_symlink_components, scrub_json,
     secret_variants,
 };
-use archway_data_engine::{EngineError, VerificationLevel, run_reconcile, run_reconcile_strict};
+use archway_data_engine::{EngineError, run_reconcile, run_reconcile_strict};
 use archway_data_ledger::{
     ConnectorState, LEDGER_FILENAME, SyncLedger, parse_iso_utc, plan_backfill_chunks,
 };
@@ -155,7 +155,7 @@ pub fn descriptors(config: &McpServerConfig) -> Vec<Value> {
         }),
         json!({
             "name": "data_reconcile",
-            "description": "Run the manifest's configured parity checks live against read-only DuckDB (or the configured reference) and return the archway.reconcile-receipt/1 document. With strict true, the receipt is ok only at verification_level financially_verified (independent period_currency_money_parity and identity_coverage_parity against a reference with fresh reference_metadata); anything weaker is unverified with reason financial_verification_required and financial_certification_gaps. Never records results in the ledger, never sends a webhook and never writes files.",
+            "description": "Run the manifest's configured parity checks live against read-only DuckDB (or the configured reference) and return the archway.reconcile-receipt/1 document. With strict true, the receipt is ok only at verification_level financially_verified (independent period_currency_money_parity and identity_coverage_parity against a reference with fresh reference_metadata and, for a DuckDB reference file, a matching reference_sha256 digest); anything weaker, or a disabled reconcile, is unverified with reason financial_verification_required and financial_certification_gaps. Never records results in the ledger, never sends a webhook and never writes files.",
             "inputSchema": {"type": "object", "properties": {
                 "connector": connector_arg_schema(),
                 "strict": {"type": "boolean", "description": "Require financially_verified for an ok receipt (default false)."}
@@ -791,7 +791,7 @@ fn data_reconcile_summary(manifest: &StoreManifest, arguments: &Value) -> ToolRe
         .checks
         .iter()
         .filter(|c| names.contains(&c.connector.as_str()))
-        .map(|c| json!({"name": c.name, "connector": c.connector, "kind": c.kind.as_str(), "tolerance": c.tolerance}))
+        .map(|c| json!({"name": c.name, "connector": c.connector, "kind": c.kind.as_str(), "tolerance": c.tolerance.map(|t| t.normalize().to_string().parse::<serde_json::Number>().ok())}))
         .collect();
     let scan = newest_receipt(&manifest.receipt_dir, MAX_RECEIPT_ENTRIES)?;
     let latest = scan
@@ -932,13 +932,9 @@ fn data_reconcile(
         ),
         other => ToolError::new("reconcile_failed", other.to_string()),
     })?;
-    let certified = receipt.verification_level == VerificationLevel::FinanciallyVerified;
-    let mut receipt = serde_json::to_value(&receipt)
+    // The engine reports a disabled strict reconcile as unverified itself.
+    let receipt = serde_json::to_value(&receipt)
         .map_err(|_| ToolError::new("reconcile_failed", "cannot encode the reconcile receipt"))?;
-    // A disabled reconcile is `skipped` even in strict mode; strict never reports it passing.
-    if strict && !certified && receipt["status"] == "skipped" {
-        receipt["status"] = json!("unverified");
-    }
     Ok(json!({
         "contract": AGENT_SURFACE_CONTRACT,
         "tool": "data_reconcile",

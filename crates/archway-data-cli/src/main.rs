@@ -32,7 +32,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use archway_data_core::scrub_str;
-use archway_data_engine::{EngineError, VerificationLevel, run_reconcile, run_reconcile_strict};
+use archway_data_engine::{EngineError, run_reconcile, run_reconcile_strict};
 use archway_data_ledger::SyncLedger;
 use archway_data_manifest::{
     ConnectorKind, InvocationParams, StoreManifest, ensure_destination_enabled, load_manifest,
@@ -946,12 +946,8 @@ fn reconcile(path: &Path, env: &HashMap<String, String>, strict: bool) -> Result
         }
         Err(e) => return Err(CliError::failure(scrub_str(&e.to_string(), &secrets))),
     };
-    // Decide from the typed receipt, never from a redacted JSON map. Strict mode never
-    // passes below financial verification, including a disabled (`skipped`) reconcile.
-    let certified = receipt.verification_level == VerificationLevel::FinanciallyVerified;
-    if strict && !certified && receipt.status == "skipped" {
-        receipt.status = "unverified";
-    }
+    // Decide from the typed receipt, never from a redacted JSON map. The engine already
+    // reports a disabled strict reconcile as unverified and records it in the ledger.
     let code = reconcile_exit_code(receipt.status);
     // Only the variable labels are free text; re-scrub them with the CLI's wider secret set.
     // Every other field (`schema`, `status`, `kind`, `checks`, ...) is a fixed protocol literal.

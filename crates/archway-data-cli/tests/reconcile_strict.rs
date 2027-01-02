@@ -8,6 +8,7 @@ use std::process::{Command, Output, Stdio};
 use chrono::{SecondsFormat, Utc};
 use duckdb::Connection;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const ORDERS: &str = "CREATE TABLE orders AS SELECT * FROM (VALUES
     (1001, DATE '2026-01-15', 'USD', 100.00),
@@ -106,20 +107,37 @@ fn independent(checks: Value, metadata: bool) -> Value {
     if metadata {
         reconcile["reference_metadata"] = json!({
             "reference_id": "fivetran-shopify-export", "scope": "shop example, 2026",
-            "collected_at_utc": collected, "max_age_seconds": 3600
+            "collected_at_utc": collected, "max_age_seconds": 3600,
+            "reference_sha256_env": "REF_DB_SHA256"
         });
     }
     reconcile
 }
 
+fn sha256_of(path: &Path) -> String {
+    Sha256::digest(fs::read(path).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The CLI with `REF_DB` and `REF_DB_SHA256`, the digest of the reference file as it is now.
 fn cli(project: &Project, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_archway-data"));
     command
         .current_dir(&project.root)
         .env_clear()
         .env("REF_DB", project.reference())
+        .env("REF_DB_SHA256", sha256_of(&project.reference()))
         .args(args);
     command
+}
+
+/// Rewrite the manifest's `reconcile` block in place.
+fn edit_reconcile(project: &Project, edit: impl FnOnce(&mut Value)) {
+    let mut doc: Value = serde_json::from_slice(&fs::read(project.manifest()).unwrap()).unwrap();
+    edit(&mut doc["reconcile"]);
+    fs::write(project.manifest(), doc.to_string()).unwrap();
 }
 
 fn reconcile(project: &Project, strict: bool) -> (Option<i32>, Value) {
@@ -153,6 +171,10 @@ fn strict_reconcile_exits_zero_only_when_financially_verified() {
         receipt["reference_provenance"]["reference_id"],
         "fivetran-shopify-export"
     );
+    assert_eq!(
+        receipt["reference_provenance"]["reference_sha256"],
+        sha256_of(&certified.reference())
+    );
     assert!(receipt.get("financial_certification_gaps").is_none());
     assert_eq!(parity_status(&certified.root).as_deref(), Some("ok"));
 
@@ -181,7 +203,10 @@ fn strict_reconcile_exits_zero_only_when_financially_verified() {
     assert_eq!(receipt["verification_level"], "coverage_verified");
     assert_eq!(
         receipt["financial_certification_gaps"],
-        json!(["missing_reference_provenance"])
+        json!([
+            "missing_reference_provenance",
+            "missing_reference_digest_binding"
+        ])
     );
 
     // Local-only checks are internally consistent, never certified.
@@ -200,6 +225,93 @@ fn strict_reconcile_exits_zero_only_when_financially_verified() {
     let (code, receipt) = reconcile(&disabled, true);
     assert_eq!(code, Some(2), "{receipt}");
     assert_eq!(receipt["status"], "unverified");
+}
+
+#[test]
+fn strict_disabled_reconcile_overwrites_an_earlier_ok_parity_status() {
+    // Start from a certified run that left `ok` in the SQLite ledger.
+    let project = project(independent(certification_checks(), true));
+    let (code, receipt) = reconcile(&project, true);
+    assert_eq!(code, Some(0), "{receipt}");
+    assert_eq!(parity_status(&project.root).as_deref(), Some("ok"));
+
+    edit_reconcile(&project, |reconcile| reconcile["enabled"] = json!(false));
+    // Without --strict a disabled reconcile is skipped and leaves the ledger alone.
+    let (code, receipt) = reconcile(&project, false);
+    assert_eq!(code, Some(0), "{receipt}");
+    assert_eq!(receipt["status"], "skipped");
+    assert_eq!(receipt["reason"], "disabled");
+    assert_eq!(parity_status(&project.root).as_deref(), Some("ok"));
+
+    let (code, receipt) = reconcile(&project, true);
+    assert_eq!(code, Some(2), "{receipt}");
+    assert_eq!(receipt["status"], "unverified");
+    assert_eq!(receipt["verification_level"], "unverified");
+    assert_eq!(receipt["reason"], "financial_verification_required");
+    assert_eq!(
+        receipt["financial_certification_gaps"],
+        json!(["reconciliation_disabled"])
+    );
+    assert_eq!(receipt["checks"], json!([]));
+    assert_eq!(parity_status(&project.root).as_deref(), Some("unverified"));
+
+    // MCP strict reports the same receipt and still writes nothing.
+    let state = project.root.join("state");
+    archway_data_ledger::SyncLedger::open(&state)
+        .unwrap()
+        .record_parity_status("shop", "ok", Utc::now())
+        .unwrap();
+    let v = mcp_reconcile(&project, json!({"strict": true}));
+    assert_eq!(v["receipt"]["status"], "unverified", "{v}");
+    assert_eq!(v["receipt"]["reason"], "financial_verification_required");
+    assert_eq!(
+        v["receipt"]["financial_certification_gaps"],
+        json!(["reconciliation_disabled"])
+    );
+    assert_eq!(v["ledger_written"], false);
+    assert_eq!(parity_status(&project.root).as_deref(), Some("ok"));
+}
+
+#[test]
+fn a_substituted_reference_file_with_fresh_collection_time_exits_two() {
+    let project = project(independent(certification_checks(), true));
+    let digest = sha256_of(&project.reference());
+    edit_reconcile(&project, |reconcile| {
+        let meta = reconcile["reference_metadata"].as_object_mut().unwrap();
+        meta.remove("reference_sha256_env");
+        meta.insert("reference_sha256".into(), json!(digest));
+    });
+    let (code, receipt) = reconcile(&project, true);
+    assert_eq!(code, Some(0), "{receipt}");
+    assert_eq!(receipt["reference_provenance"]["reference_sha256"], digest);
+
+    // An older export with identical query results but different bytes, same fresh time.
+    fs::remove_file(project.reference()).unwrap();
+    Connection::open(project.reference())
+        .unwrap()
+        .execute_batch(&format!(
+            "{ORDERS}; CREATE TABLE older_export AS SELECT 1 AS x"
+        ))
+        .unwrap();
+    for strict in [false, true] {
+        let (code, receipt) = reconcile(&project, strict);
+        assert_eq!(code, Some(2), "{receipt}");
+        assert_eq!(receipt["status"], "unverified");
+        assert_eq!(receipt["reason"], "stale_reference");
+        assert_eq!(receipt["verification_level"], "unverified");
+        assert!(
+            receipt["financial_certification_gaps"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("reference_digest_mismatch"))
+        );
+        assert!(
+            receipt["reference_provenance"]
+                .get("reference_sha256")
+                .is_none()
+        );
+        assert_eq!(parity_status(&project.root).as_deref(), Some("unverified"));
+    }
 }
 
 fn mcp_reconcile(project: &Project, args: Value) -> Value {

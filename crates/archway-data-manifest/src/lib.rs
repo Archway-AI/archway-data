@@ -24,9 +24,12 @@ mod util;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
-pub use archway_data_core::json_strict::{StrictJsonError, parse_strict_json};
+pub use archway_data_core::json_strict::{
+    StrictJsonError, parse_strict_json, parse_strict_json_exact,
+};
 pub use destinations::*;
 pub use model::*;
 pub use providers::{
@@ -603,14 +606,9 @@ fn parse_reconcile(
         };
         let tolerance = match c.get("tolerance") {
             None => None,
-            Some(v) => match as_number(v) {
-                Some(t) if t.is_finite() && t >= 0.0 => Some(t),
-                _ => {
-                    return Err(err(
-                        "reconcile check tolerance must be finite and non-negative",
-                    ));
-                }
-            },
+            Some(v) => Some(exact_tolerance(v).ok_or_else(|| {
+                err("reconcile check tolerance must be a finite non-negative exact decimal")
+            })?),
         };
         let fallback_if_table_missing = match c.get("fallback_if_table_missing") {
             None => None,
@@ -638,6 +636,15 @@ fn parse_reconcile(
         None => None,
         raw => Some(parse_reference_metadata(raw)?),
     };
+    if reference_metadata
+        .as_ref()
+        .is_some_and(|meta| meta.reference_sha256.is_some())
+        && reference_kind.as_deref() != Some("duckdb")
+    {
+        return Err(err(
+            "reconcile.reference_metadata digest binding requires reference_kind duckdb",
+        ));
+    }
     Ok(ReconcileSpec {
         enabled,
         schedule,
@@ -646,6 +653,42 @@ fn parse_reconcile(
         checks: parsed,
         reference_metadata,
     })
+}
+
+/// Exactly 64 lowercase hexadecimal digits.
+pub fn is_sha256_hex(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// An exact, non-negative decimal tolerance from a JSON number's literal text or a
+/// plain decimal string (`"0.099999999999999999"`). Never rounds through `f64`: a value
+/// that [`Decimal`] cannot hold exactly is refused rather than approximated.
+fn exact_tolerance(value: &Value) -> Option<Decimal> {
+    let parsed = match value {
+        // The manifest is parsed with exact number text (`arbitrary_precision`).
+        Value::Number(n) => {
+            let text = n.to_string();
+            if text.contains(['e', 'E']) {
+                let scientific = Decimal::from_scientific(&text).ok()?;
+                // from_scientific silently drops digits beyond 28 places.
+                let mantissa = text.split(['e', 'E']).next()?;
+                Decimal::from_str_exact(mantissa).ok()?;
+                scientific
+            } else {
+                Decimal::from_str_exact(&text).ok()?
+            }
+        }
+        Value::String(text) => {
+            let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            if !digits(whole) || !digits(fraction) {
+                return None;
+            }
+            Decimal::from_str_exact(text).ok()?
+        }
+        _ => return None,
+    };
+    (parsed >= Decimal::ZERO).then_some(parsed)
 }
 
 /// Longest accepted reference freshness window (seven days).
@@ -662,6 +705,8 @@ fn parse_reference_metadata(raw: Option<&Value>) -> Result<ReferenceMetadataSpec
             "collected_at_utc",
             "collected_at_env",
             "max_age_seconds",
+            "reference_sha256",
+            "reference_sha256_env",
         ],
     )?;
     let reference_id = req_str(m, "reference_id", 256, false)?;
@@ -689,11 +734,32 @@ fn parse_reference_metadata(raw: Option<&Value>) -> Result<ReferenceMetadataSpec
             }
         },
     };
+    let reference_sha256 = match (m.get("reference_sha256"), m.get("reference_sha256_env")) {
+        (None, None) => None,
+        (Some(Value::String(digest)), None) if is_sha256_hex(digest) => {
+            Some(ReferenceDigest::Sha256(digest.clone()))
+        }
+        (Some(_), None) => {
+            return Err(err(
+                "reconcile.reference_metadata.reference_sha256 must be 64 lowercase hex digits",
+            ));
+        }
+        (None, Some(var)) => Some(ReferenceDigest::Env(validate_env_var_name(
+            Some(var),
+            "reconcile.reference_metadata.reference_sha256_env",
+        )?)),
+        (Some(_), Some(_)) => {
+            return Err(err(
+                "reconcile.reference_metadata accepts at most one of reference_sha256 or reference_sha256_env",
+            ));
+        }
+    };
     Ok(ReferenceMetadataSpec {
         reference_id,
         scope,
         collected_at,
         max_age_seconds,
+        reference_sha256,
     })
 }
 
@@ -1204,7 +1270,8 @@ fn parse_manifest_at(bytes: &[u8], base: &Path) -> Result<StoreManifest, Manifes
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|e| err(format!("manifest is unreadable or invalid JSON: {e}")))?;
-    let doc = parse_strict_json(text).map_err(|e| match e {
+    // Exact number text, so a decimal tolerance never rounds through f64.
+    let doc = parse_strict_json_exact(text).map_err(|e| match e {
         StrictJsonError::DuplicateKey(k) => {
             err(format!("manifest contains duplicate JSON key: {k}"))
         }

@@ -30,7 +30,10 @@ use wait_timeout::ChildExt;
 
 pub use self::sets::{BucketSummary, IdentitySummary};
 use self::values::{compare, number, scalar};
-use self::verification::{Graded, Provenance, grade, orders_count_freshness, reference_provenance};
+use self::verification::{
+    DigestBinding, Graded, Provenance, expected_digest, grade, orders_count_freshness,
+    pin_reference, reference_provenance,
+};
 pub use self::verification::{
     ReferenceFreshness, ReferenceProvenance, SHOPIFY_ORDERS_COUNT,
     SHOPIFY_ORDERS_COUNT_COLLECTED_AT, SHOPIFY_ORDERS_COUNT_MAX_AGE_SECONDS, VerificationLevel,
@@ -356,14 +359,12 @@ fn matches(
         return Ok(true);
     }
     let counts = check.kind == ReconcileCheckKind::RowCountParity;
+    // The manifest keeps the exact decimal; it never passes through f64.
     let tolerance = if counts {
-        0.0
+        rust_decimal::Decimal::ZERO
     } else {
-        check.tolerance.unwrap_or(0.0)
+        check.tolerance.unwrap_or_default()
     };
-    if !tolerance.is_finite() || tolerance < 0.0 {
-        return Err(EngineError::InvalidInput);
-    }
     compare(
         &scalar(local)?,
         &scalar(reference)?,
@@ -514,10 +515,7 @@ fn set_outcome(
 ) -> Outcome {
     let mut outcome = Outcome::new(Severity::Ok, independent);
     let ok = if check.kind == ReconcileCheckKind::PeriodCurrencyMoneyParity {
-        let tolerance = check.tolerance.unwrap_or(0.0);
-        if !tolerance.is_finite() || tolerance < 0.0 {
-            return Outcome::error();
-        }
+        let tolerance = check.tolerance.unwrap_or_default();
         sets::period_currency_parity(local, reference, &tolerance.to_string()).map(
             |(ok, summary)| {
                 outcome.buckets = Some(summary);
@@ -650,7 +648,9 @@ pub fn run_reconcile(
 
 /// [`run_reconcile`] that reports `ok` only at [`VerificationLevel::FinanciallyVerified`].
 /// A passing but weaker result becomes `unverified` with reason
-/// `financial_verification_required`, and the ledger records `unverified`.
+/// `financial_verification_required`, and the ledger records `unverified`. A disabled
+/// reconcile is `unverified` with the gap `reconciliation_disabled`, and the ledger records
+/// `unverified` for every enabled connector.
 pub fn run_reconcile_strict(
     manifest: &StoreManifest,
     env: &ReferenceEnv,
@@ -755,6 +755,9 @@ fn reconcile(
         checks: Vec::new(),
     };
     if !spec.enabled {
+        if strict {
+            return disabled_strict(manifest, ledger, receipt);
+        }
         return Ok(receipt);
     }
     if spec.checks.is_empty()
@@ -844,19 +847,55 @@ fn reconcile(
         Some(_) => Provenance::Stale,
     };
     let stale_metadata = provenance == Provenance::Stale;
+    // A fresh collection time says nothing about which file was read. Bind the reference
+    // DuckDB file to its declared digest: pin and hash it before any check opens it, and
+    // require the same generation and hash after every check has finished.
+    let reference_file = checks
+        .iter()
+        .any(|c| c.reference == ReconcileReference::DuckDb)
+        .then(|| Path::new(&scoped[&spec.reference_env[0]]));
+    let declared = spec
+        .reference_metadata
+        .as_ref()
+        .and_then(|meta| meta.reference_sha256.as_ref());
+    let pinned = match (reference_file, declared) {
+        (Some(path), Some(declared)) => Some(
+            expected_digest(declared, env)
+                .zip(pin_reference(path).ok())
+                .filter(|(expected, pin)| *expected == pin.sha256)
+                .map(|(_, pin)| pin),
+        ),
+        _ => None,
+    };
     let mut outcomes = evaluate(&checks, &scoped);
     debug_assert_eq!(outcomes.len(), checks.len());
+    let digest = match (reference_file, pinned) {
+        (None, _) => DigestBinding::NotRequired,
+        (Some(_), None) => DigestBinding::Missing,
+        (Some(path), Some(Some(pin))) if pin_reference(path).is_ok_and(|after| after == pin) => {
+            if let Some(provenance) = &mut receipt.reference_provenance {
+                provenance.reference_sha256 = Some(pin.sha256);
+            }
+            DigestBinding::Verified
+        }
+        (Some(_), Some(_)) => DigestBinding::Mismatch,
+    };
+    let digest_mismatch = digest == DigestBinding::Mismatch;
     for (planned, outcome) in checks.iter().zip(&mut outcomes) {
-        let stale = match planned.reference {
-            ReconcileReference::ProviderCount => stale_count,
-            ReconcileReference::Local => false,
-            _ => stale_metadata,
+        let (stale, reason) = match planned.reference {
+            ReconcileReference::ProviderCount => (stale_count, None),
+            ReconcileReference::Local => (false, None),
+            ReconcileReference::DuckDb if digest_mismatch => {
+                (true, Some(verification::GAP_DIGEST_MISMATCH))
+            }
+            _ => (stale_metadata, None),
         };
         if stale {
             *outcome = Outcome::new(Severity::StaleReference, false);
+            outcome.reason = reason;
         }
     }
-    let stale = stale_count || stale_metadata;
+    let stale = stale_count || stale_metadata || digest_mismatch;
     // Deterministic receipts: sort by check name. The sort is stable, so checks that
     // share a name keep manifest declaration order. Completion order never matters.
     let mut paired: Vec<_> = checks.into_iter().zip(outcomes).collect();
@@ -873,7 +912,7 @@ fn reconcile(
     (
         receipt.verification_level,
         receipt.financial_certification_gaps,
-    ) = grade(&graded, provenance);
+    ) = grade(&graded, provenance, digest);
     let mut statuses = HashMap::new();
     for (planned, outcome) in paired {
         let check = planned.spec;
@@ -912,6 +951,30 @@ fn reconcile(
     } else if strict && worst == Severity::UnverifiedEmpty && !financially_verified {
         receipt.reason = Some("financial_verification_required");
     }
+    Ok(receipt)
+}
+
+/// Strict mode with reconciliation disabled proves nothing: report `unverified`, and
+/// overwrite any earlier parity status of every enabled connector in the ledger.
+fn disabled_strict(
+    manifest: &StoreManifest,
+    ledger: Option<&SyncLedger>,
+    mut receipt: ReconcileReceipt,
+) -> Result<ReconcileReceipt, EngineError> {
+    let checked = Utc::now();
+    if let Some(ledger) = ledger {
+        for connector in manifest.connectors.iter().filter(|c| c.enabled) {
+            ledger.record_parity_status(
+                &connector.name,
+                Severity::UnverifiedEmpty.label(),
+                checked,
+            )?;
+        }
+    }
+    receipt.status = Severity::UnverifiedEmpty.label();
+    receipt.reason = Some("financial_verification_required");
+    receipt.checked_at_utc = Some(py_isoformat_utc(&checked));
+    receipt.financial_certification_gaps = vec![verification::GAP_RECONCILIATION_DISABLED];
     Ok(receipt)
 }
 

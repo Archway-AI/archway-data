@@ -4,10 +4,23 @@ use archway_data_manifest::{
     ReconcileCheckKind, ReconcileCheckSpec, StoreManifest, connector_db_path, parse_manifest_bytes,
 };
 use duckdb::{Connection, types::Value};
+use rust_decimal::Decimal;
 use serde_json::json;
 use std::fs;
 
 fn setup() -> (tempfile::TempDir, StoreManifest) {
+    let (dir, manifest) = setup_with_tolerance(None);
+    (dir, manifest.unwrap())
+}
+
+/// [`setup`] with `tolerance` spliced into the manifest as raw JSON text, so a number
+/// literal reaches the parser exactly as written, never through an f64.
+fn setup_with_tolerance(
+    tolerance: Option<&str>,
+) -> (
+    tempfile::TempDir,
+    Result<StoreManifest, archway_data_manifest::ManifestError>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let doc = json!({
@@ -24,35 +37,91 @@ fn setup() -> (tempfile::TempDir, StoreManifest) {
         }],
         "reconcile":{"enabled":true,"reference_kind":"duckdb","checks":[{
             "name":"revenue", "connector":"orders", "kind":"money_parity",
-            "duckdb_sql":"SELECT amount FROM totals", "reference_sql":"SELECT 1.00"
+            "duckdb_sql":"SELECT amount FROM totals", "reference_sql":"SELECT 1.00",
+            "tolerance":"__TOLERANCE__"
         }]}
     });
-    let manifest = parse_manifest_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap();
+    let text = serde_json::to_string(&doc).unwrap().replace(
+        r#","tolerance":"__TOLERANCE__""#,
+        &tolerance.map_or(String::new(), |t| format!(r#","tolerance":{t}"#)),
+    );
+    let manifest = match parse_manifest_bytes(text.as_bytes()) {
+        Ok(manifest) => manifest,
+        Err(e) => return (dir, Err(e)),
+    };
     let raw = connector_db_path(&manifest, &manifest.connectors[0]).unwrap();
     fs::create_dir_all(raw.parent().unwrap()).unwrap();
     Connection::open(raw)
         .unwrap()
         .execute_batch("CREATE TABLE totals AS SELECT 1.00 AS amount, 'private-id' AS id")
         .unwrap();
-    (dir, manifest)
+    (dir, Ok(manifest))
+}
+
+#[test]
+fn decimal_tolerance_never_rounds_through_f64() {
+    // Both spellings collapse to the same f64, so an f64 tolerance would accept 0.10.
+    assert_eq!("0.099999999999999999".parse::<f64>().unwrap(), 0.1);
+    let exact = Decimal::from_str_exact("0.099999999999999999").unwrap();
+    for raw in [
+        "0.099999999999999999",
+        "\"0.099999999999999999\"",
+        "9.9999999999999999e-2",
+    ] {
+        let (_dir, m) = setup_with_tolerance(Some(raw));
+        let mut m = m.unwrap();
+        assert_eq!(m.reconcile.checks[0].tolerance, Some(exact), "{raw}");
+        // The manifest serializes the tolerance back as the same exact JSON number.
+        assert!(
+            serde_json::to_string(&m.reconcile.checks[0])
+                .unwrap()
+                .contains(r#""tolerance":0.099999999999999999"#)
+        );
+        for (reference, expected) in [
+            ("1.10", "mismatch"),
+            ("0.90", "mismatch"),
+            ("1.0999", "ok"),
+            ("0.900000000000000001", "ok"),
+            ("1.099999999999999999", "ok"),
+            ("1.100000000000000000", "mismatch"),
+        ] {
+            m.reconcile.checks[0].reference_sql = Some(format!("SELECT {reference}"));
+            let receipt = run_reconcile(&m, &ReferenceEnv::new(), None, None).unwrap();
+            assert_eq!(receipt.status, expected, "{raw} vs {reference}");
+        }
+    }
+    for bad in [
+        "-0.01",
+        "\"-0.01\"",
+        "\"0.1e2\"",
+        "\" 0.1\"",
+        "\".5\"",
+        "\"1_0\"",
+        "\"NaN\"",
+        "1e-40",
+        "0.00000000000000000000000000001",
+        "true",
+        "null",
+    ] {
+        assert!(setup_with_tolerance(Some(bad)).1.is_err(), "{bad}");
+    }
 }
 
 #[test]
 fn exact_money_and_ledger() {
     let (_dir, mut m) = setup();
     let ledger = SyncLedger::open(&m.state_root).unwrap();
+    let cents = |n: i64| Decimal::new(n, 2);
     for (reference, tolerance, expected) in [
-        ("1.00", 0.0, "ok"),
-        ("1.01", 0.0, "mismatch"),
-        ("1.01", 0.01, "ok"),
-        ("0.99", 0.01, "ok"),
-        ("1.01", -0.01, "error"),
-        ("1.00", f64::NAN, "error"),
-        ("1.00", f64::INFINITY, "error"),
-        ("'NaN'", 0.0, "error"),
-        ("'Infinity'", 0.0, "error"),
-        ("NULL", 0.0, "error"),
-        ("1, 1", 0.0, "error"),
+        ("1.00", cents(0), "ok"),
+        ("1.01", cents(0), "mismatch"),
+        ("1.01", cents(1), "ok"),
+        ("0.99", cents(1), "ok"),
+        ("1.01", cents(-1), "error"),
+        ("'NaN'", cents(0), "error"),
+        ("'Infinity'", cents(0), "error"),
+        ("NULL", cents(0), "error"),
+        ("1, 1", cents(0), "error"),
     ] {
         let check = &mut m.reconcile.checks[0];
         check.reference_sql = Some(format!("SELECT {reference}"));
@@ -79,7 +148,7 @@ fn exact_money_and_ledger() {
             .status,
         "mismatch"
     );
-    m.reconcile.checks[0].tolerance = Some(0.01);
+    m.reconcile.checks[0].tolerance = Some(Decimal::new(1, 2));
     assert_eq!(
         run_reconcile(&m, &ReferenceEnv::new(), None, None)
             .unwrap()

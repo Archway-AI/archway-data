@@ -1,12 +1,22 @@
 //! What a reconciliation proves: reference freshness and provenance, the four
 //! verification levels, and the machine-readable gaps below financial certification.
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    fs::OpenOptions,
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
 
-use archway_data_manifest::{ReconcileCheckKind, ReferenceCollectedAt, ReferenceMetadataSpec};
+use archway_data_manifest::{
+    ReconcileCheckKind, ReferenceCollectedAt, ReferenceDigest, ReferenceMetadataSpec, is_sha256_hex,
+};
 use chrono::Utc;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use super::ReferenceEnv;
+use crate::{EngineError, check_source, wal_path};
 
 /// An optional exact ordersCount from the same shop, filters and snapshot as the load.
 pub const SHOPIFY_ORDERS_COUNT: &str = "SHOPIFY_ORDERS_COUNT";
@@ -33,7 +43,8 @@ pub enum VerificationLevel {
     /// is not certified per period and currency against an attributed, fresh reference.
     CoverageVerified,
     /// Independent `period_currency_money_parity` and `identity_coverage_parity` both
-    /// passed against a reference with fresh `reference_metadata` provenance.
+    /// passed against a reference with fresh `reference_metadata` provenance and, for a
+    /// DuckDB reference file, a verified `reference_sha256` digest binding.
     FinanciallyVerified,
 }
 
@@ -43,6 +54,9 @@ pub const GAP_PERIOD_CURRENCY: &str = "missing_period_currency_parity";
 pub const GAP_IDENTITY: &str = "missing_identity_coverage_parity";
 pub const GAP_PROVENANCE: &str = "missing_reference_provenance";
 pub const GAP_STALE_PROVENANCE: &str = "stale_reference_provenance";
+pub const GAP_RECONCILIATION_DISABLED: &str = "reconciliation_disabled";
+pub const GAP_DIGEST_MISSING: &str = "missing_reference_digest_binding";
+pub const GAP_DIGEST_MISMATCH: &str = "reference_digest_mismatch";
 
 /// Freshness of the independent reference. Rejected input is never echoed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -67,6 +81,10 @@ pub struct ReferenceProvenance {
     pub reference_id: String,
     pub scope: String,
     pub freshness: ReferenceFreshness,
+    /// SHA-256 of the independent reference DuckDB file, present only once the file was
+    /// pinned, matched the declared `reference_sha256` and stayed unchanged throughout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_sha256: Option<String>,
 }
 
 /// Grade a collection time: RFC 3339 with a zero UTC offset, not in the future, no
@@ -139,7 +157,87 @@ pub(super) fn reference_provenance(
             raw,
             Some(max_age).filter(|age| (1..=MAX_REFERENCE_MAX_AGE_SECONDS).contains(age)),
         ),
+        reference_sha256: None,
     }
+}
+
+/// The declared digest of the reference file, or `None` when the environment variable is
+/// unset, blank or not 64 lowercase hex digits (malformed never binds).
+pub(super) fn expected_digest(spec: &ReferenceDigest, env: &ReferenceEnv) -> Option<String> {
+    let text = match spec {
+        ReferenceDigest::Sha256(text) => text.as_str(),
+        ReferenceDigest::Env(name) => env.get(name)?.trim(),
+    };
+    is_sha256_hex(text).then(|| text.to_owned())
+}
+
+/// One generation of the reference DuckDB file and its content hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReferencePin {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+    pub sha256: String,
+}
+
+/// Pin the reference file: a regular non-symlink file with no active WAL, hashed through
+/// one `O_NOFOLLOW` descriptor whose identity matches the path before and after reading.
+pub(super) fn pin_reference(path: &Path) -> Result<ReferencePin, EngineError> {
+    check_source(path)?;
+    let linked = std::fs::symlink_metadata(path)?;
+    if !linked.file_type().is_file() {
+        return Err(EngineError::InvalidInput);
+    }
+    if wal_path(path).try_exists()? {
+        return Err(EngineError::ActiveWal);
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| EngineError::File)?;
+    let generation =
+        |m: &std::fs::Metadata| (m.dev(), m.ino(), m.size(), (m.mtime(), m.mtime_nsec()));
+    let before = file.metadata()?;
+    if !before.file_type().is_file() || (before.dev(), before.ino()) != (linked.dev(), linked.ino())
+    {
+        return Err(EngineError::InvalidInput);
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    if generation(&file.metadata()?) != generation(&before) {
+        return Err(EngineError::InvalidInput);
+    }
+    let (dev, ino, size, mtime) = generation(&before);
+    Ok(ReferencePin {
+        dev,
+        ino,
+        size,
+        mtime,
+        sha256: archway_data_core::pyfmt::hex_lower(&hasher.finalize()),
+    })
+}
+
+/// Whether the reference DuckDB file is bound to a verified digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DigestBinding {
+    /// No check reads an independent reference DuckDB file.
+    NotRequired,
+    /// A reference file is read, but `reference_metadata` declares no digest.
+    Missing,
+    /// The file matched the declared digest and stayed unchanged.
+    Verified,
+    /// The digest was malformed or unset, disagreed with the file, the file could not be
+    /// pinned (symlink, active WAL), or it changed while the checks ran.
+    Mismatch,
 }
 
 /// State of the reference provenance that independent money evidence relies on.
@@ -172,6 +270,7 @@ struct Evidence {
 pub(super) fn grade(
     results: &[Graded<'_>],
     provenance: Provenance,
+    digest: DigestBinding,
 ) -> (VerificationLevel, Vec<&'static str>) {
     let all_ok = !results.is_empty() && results.iter().all(|r| r.ok);
     let mut connectors: BTreeMap<&str, Evidence> = BTreeMap::new();
@@ -190,7 +289,8 @@ pub(super) fn grade(
             ReconcileCheckKind::MoneyParity | ReconcileCheckKind::SqlEquality => (),
         }
     }
-    let fresh = provenance == Provenance::Fresh;
+    let fresh = provenance == Provenance::Fresh
+        && matches!(digest, DigestBinding::NotRequired | DigestBinding::Verified);
     let level = if all_ok {
         connectors
             .values()
@@ -226,6 +326,11 @@ pub(super) fn grade(
         Provenance::Stale => gaps.push(GAP_STALE_PROVENANCE),
         Provenance::Fresh => (),
     }
+    match digest {
+        DigestBinding::Missing => gaps.push(GAP_DIGEST_MISSING),
+        DigestBinding::Mismatch => gaps.push(GAP_DIGEST_MISMATCH),
+        DigestBinding::NotRequired | DigestBinding::Verified => (),
+    }
     (level, gaps)
 }
 
@@ -250,16 +355,23 @@ mod tests {
             check(IdentityCoverageParity),
         ];
         assert_eq!(
-            grade(&full, Provenance::Fresh),
+            grade(&full, Provenance::Fresh, DigestBinding::Verified),
             (VerificationLevel::FinanciallyVerified, vec![])
         );
         assert_eq!(
-            grade(&full, Provenance::Missing),
+            grade(&full, Provenance::Missing, DigestBinding::NotRequired),
             (VerificationLevel::CoverageVerified, vec![GAP_PROVENANCE])
+        );
+        assert_eq!(
+            grade(&full, Provenance::Fresh, DigestBinding::Missing),
+            (
+                VerificationLevel::CoverageVerified,
+                vec![GAP_DIGEST_MISSING]
+            )
         );
         let scalar = [check(RowCountParity), check(MoneyParity)];
         assert_eq!(
-            grade(&scalar, Provenance::Fresh),
+            grade(&scalar, Provenance::Fresh, DigestBinding::Verified),
             (
                 VerificationLevel::CoverageVerified,
                 vec![GAP_PERIOD_CURRENCY, GAP_IDENTITY]
@@ -267,20 +379,20 @@ mod tests {
         );
         let money_only = [check(PeriodCurrencyMoneyParity)];
         assert_eq!(
-            grade(&money_only, Provenance::Fresh).0,
+            grade(&money_only, Provenance::Fresh, DigestBinding::Verified).0,
             VerificationLevel::InternallyConsistent
         );
         let mut failed = full;
         failed[0].ok = false;
         assert_eq!(
-            grade(&failed, Provenance::Fresh),
+            grade(&failed, Provenance::Fresh, DigestBinding::Verified),
             (
                 VerificationLevel::Unverified,
                 vec![GAP_CHECKS_NOT_OK, GAP_PERIOD_CURRENCY]
             )
         );
         assert_eq!(
-            grade(&[], Provenance::Fresh).0,
+            grade(&[], Provenance::Fresh, DigestBinding::Verified).0,
             VerificationLevel::Unverified
         );
     }

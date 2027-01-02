@@ -416,3 +416,56 @@ fn absolute_tempdir_paths_work_and_nested_symlinks_remain_refused() {
     );
     assert_eq!(bad.status.code(), Some(2), "{bad:?}");
 }
+
+#[test]
+fn explicit_one_sided_money_column_is_incomplete_unless_partial_results_are_allowed() {
+    let dir =
+        pair(r#"ALTER TABLE "order" ADD COLUMN total_discounts DECIMAL(18,4) DEFAULT 1.0000"#);
+    let args = [
+        "--archway-schema",
+        "shopify_fivetran",
+        "--reference-schema",
+        "shopify",
+        "--table",
+        "order:id",
+        "--money-col",
+        "order:total_price",
+        "--money-col",
+        "order:total_discounts",
+        "--date-col",
+        "order:created_at",
+        "--currency-col",
+        "order:currency",
+    ];
+    let out = run(dir.path(), &args, 1);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["schema"], "archway.shadow-diff/1");
+    assert_eq!(report["verdict"], "incomplete");
+    assert_eq!(report["coverage"]["complete"], false);
+    assert_eq!(
+        report["coverage"]["one_sided_money_columns"],
+        serde_json::json!([
+            {"table": "order", "column": "total_discounts", "present_on": "reference_only"}
+        ])
+    );
+    assert_eq!(order_table(&report)["status"], "match");
+    assert_eq!(
+        order_table(&report)["money_columns"],
+        serde_json::json!(["total_price"])
+    );
+
+    let out = run(dir.path(), &[&args[..], &["--allow-partial"]].concat(), 0);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["verdict"], "ready_to_cutover_partial");
+    assert_eq!(
+        report["coverage"]["one_sided_money_columns"][0]["present_on"],
+        "reference_only"
+    );
+
+    // A money column on neither side is a typo and still exits 2.
+    run(
+        dir.path(),
+        &[&args[..], &["--money-col", "order:no_such_amount"]].concat(),
+        2,
+    );
+}

@@ -142,14 +142,14 @@ Each reconcile receipt carries a `verification_level` that states what its passi
 
 | `verification_level` | Requires |
 | --- | --- |
-| `financially_verified` | Every check `ok`, and every participating connector has an independent `period_currency_money_parity` check and an independent `identity_coverage_parity` check, both nonempty, against a reference whose `reference_metadata` is fresh |
+| `financially_verified` | Every check `ok`, and every participating connector has an independent `period_currency_money_parity` check and an independent `identity_coverage_parity` check, both nonempty, against a reference whose `reference_metadata` is fresh and, for a separate DuckDB reference file, carries a `reference_sha256` digest that matches the file |
 | `coverage_verified` | Every check `ok`, and every participating connector has an independent `row_count_parity` (`SHOPIFY_ORDERS_COUNT`, a separate DuckDB reference file, BigQuery, or a runner) or an independent `identity_coverage_parity` |
 | `internally_consistent` | Every check `ok`, but at least one connector has no independent count or identity check |
 | `unverified` | Any other status, such as `mismatch`, `unverified`, `error`, or `skipped` |
 
 There are exactly these four levels. Each connector is graded on its own checks, and the receipt carries the weakest connector's level, so one connector's evidence never vouches for another connector. A scalar `money_parity` sum and a scalar count cannot see swapped accounting periods, swapped currencies, or substituted order IDs with the same count and total. Such a manifest reaches `coverage_verified` at most.
 
-Below `financially_verified` the receipt lists `financial_certification_gaps`. The values are `checks_not_ok`, `missing_period_currency_parity`, `missing_identity_coverage_parity`, `missing_reference_provenance`, and `stale_reference_provenance`. A certified receipt omits the field.
+Below `financially_verified` the receipt lists `financial_certification_gaps`. The values are `checks_not_ok`, `missing_period_currency_parity`, `missing_identity_coverage_parity`, `missing_reference_provenance`, `stale_reference_provenance`, `missing_reference_digest_binding`, `reference_digest_mismatch`, and `reconciliation_disabled`. A certified receipt omits the field.
 
 A DuckDB "reference" that is the raw database file itself is never independent.
 
@@ -166,6 +166,7 @@ Add both certification checks and describe the reference. Each check runs its `d
     "reference_id": "fivetran-shopify-export",
     "scope": "example shop, all orders through the export cutoff",
     "collected_at_env": "SHOPIFY_REFERENCE_COLLECTED_AT",
+    "reference_sha256_env": "SHOPIFY_REFERENCE_SHA256",
     "max_age_seconds": 86400
   },
   "checks": [
@@ -180,7 +181,7 @@ Add both certification checks and describe the reference. Each check runs its `d
 }
 ```
 
-A `period_currency_money_parity` query returns exactly three columns, a period key (text, date, or integer), a currency (text), and an amount. The check compares every `(period_key, currency)` bucket with exact decimal arithmetic and the check's optional `tolerance` per bucket. A bucket on only one side is a `mismatch` at any tolerance. A NULL period, currency, or amount, or a repeated bucket, is an `error` with a `reason` such as `null_currency` or `duplicate_bucket`. The check reports `buckets` with bucket counts, the mismatched and one-sided bucket counts, and `max_abs_delta`. It never reports a bucket key.
+A `period_currency_money_parity` query returns exactly three columns, a period key (text, date, or integer), a currency (text), and an amount. The check compares every `(period_key, currency)` bucket with exact decimal arithmetic and the check's optional `tolerance` per bucket. A `tolerance` is an exact decimal, written as a JSON number or a decimal string such as `"0.01"`. It never rounds through floating point, so `0.099999999999999999` rejects a delta of `0.10`. A value that needs more than 28 decimal places is refused. A bucket on only one side is a `mismatch` at any tolerance. A NULL period, currency, or amount, or a repeated bucket, is an `error` with a `reason` such as `null_currency` or `duplicate_bucket`. The check reports `buckets` with bucket counts, the mismatched and one-sided bucket counts, and `max_abs_delta`. It never reports a bucket key.
 
 An `identity_coverage_parity` query returns one column of entity IDs (text or integer). The check requires the two ID sets to be equal. A NULL or repeated ID is an `error`. It reports `identities` with `local_id_count`, `reference_id_count`, `local_only_count`, and `reference_only_count`. It never reports an ID. Integer IDs match their decimal text, so a numeric Fivetran `id` matches the same digits stored as text. Select the numeric part of a GraphQL ID on the side that stores `gid://` values.
 
@@ -188,15 +189,18 @@ For both kinds, empty results on both sides are `unverified_empty`, even against
 
 `reference_metadata` names the reference (`reference_id`) and what it covers (`scope`). Give exactly one of `collected_at_utc`, an RFC 3339 UTC time in the manifest, or `collected_at_env`, the name of a variable that holds it at run time. `max_age_seconds` ranges from 1 to 604800 and defaults to 86400. The receipt records `reference_provenance` with the ID, scope, and `freshness`. Without `reference_metadata`, an independent reference proves at most `coverage_verified`. A stale or malformed collection time fails closed like a stale order count. Each independent check shows `stale_reference`, the receipt status is `unverified` with reason `stale_reference`, and the gaps include `stale_reference_provenance`.
 
+A collection time alone does not say which file was read. To certify against a separate DuckDB reference file, bind its bytes with at most one of `reference_sha256`, 64 lowercase hex digits in the manifest, or `reference_sha256_env`, the name of a variable that holds them at run time. Only `reference_kind: "duckdb"` accepts a digest. Before any check opens the file, reconcile refuses a symlink or an active `.wal` and hashes the file through one descriptor. After the last check it requires the same device, inode, size, modification time, and SHA-256. Without a digest, a full fresh proof stops at `coverage_verified` with the gap `missing_reference_digest_binding`. A malformed, unset, or different digest, or a file that changed or could not be pinned, fails closed: each DuckDB reference check shows `stale_reference` with reason `reference_digest_mismatch`, the receipt is `unverified` with reason `stale_reference`, and the gaps include `reference_digest_mismatch`. An older export swapped in with a fresh `collected_at_utc` therefore never certifies. A verified receipt records the digest as `reference_provenance.reference_sha256`. A BigQuery reference or a caller-supplied runner reads no local file and needs no digest.
+
 ### Require financial verification
 
 ```sh
 SHOPIFY_REFERENCE_DB=/private/reference.duckdb \
 SHOPIFY_REFERENCE_COLLECTED_AT=2026-03-05T09:00:00Z \
+SHOPIFY_REFERENCE_SHA256="$(shasum -a 256 /private/reference.duckdb | cut -d' ' -f1)" \
   archway-data reconcile --manifest shop/store-manifest.json --strict
 ```
 
-With `--strict`, a receipt is `ok` and the command exits 0 only at `financially_verified`. A weaker passing result, or a disabled reconcile, becomes `unverified` with reason `financial_verification_required`, the ledger records `unverified`, and the command exits 2. A `mismatch` still exits 1. The MCP `data_reconcile` tool accepts `"strict": true` with the same rule. It stays read-only, writes nothing to the ledger, and sends no webhook. Library callers use `run_reconcile_strict`. `run_reconcile` and `reconcile` without `--strict` are unchanged.
+With `--strict`, a receipt is `ok` and the command exits 0 only at `financially_verified`. A weaker passing result becomes `unverified` with reason `financial_verification_required`, the ledger records `unverified`, and the command exits 2. A disabled reconcile (`"enabled": false`) is `unverified` with reason `financial_verification_required`, `verification_level` `unverified`, and the gap `reconciliation_disabled`. It records `unverified` for every enabled connector, replacing any earlier `ok`, and exits 2. A `mismatch` still exits 1. The MCP `data_reconcile` tool accepts `"strict": true` with the same rule and the same receipt. It stays read-only, writes nothing to the ledger, and sends no webhook. Library callers use `run_reconcile_strict`. `run_reconcile` and `reconcile` without `--strict` are unchanged.
 
 ### Reference freshness
 

@@ -5,13 +5,17 @@ use archway_data_engine::{
 };
 use archway_data_ledger::SyncLedger;
 use archway_data_manifest::{
-    ReconcileCheckKind, ReconcileCheckSpec, ReferenceCollectedAt, ReferenceMetadataSpec,
-    StoreManifest, connector_db_path, parse_manifest_bytes,
+    ReconcileCheckKind, ReconcileCheckSpec, ReferenceCollectedAt, ReferenceDigest,
+    ReferenceMetadataSpec, StoreManifest, connector_db_path, parse_manifest_bytes,
 };
 use chrono::{Duration, SecondsFormat, Utc};
 use duckdb::Connection;
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 const RAW: &str = "CREATE TABLE orders AS
     SELECT * FROM (VALUES (1, 60.00), (2, 40.00)) t(id, amount)";
@@ -318,7 +322,8 @@ fn scalar_independent_count_and_money_cap_at_coverage_verified() {
         json!([
             "missing_period_currency_parity",
             "missing_identity_coverage_parity",
-            "missing_reference_provenance"
+            "missing_reference_provenance",
+            "missing_reference_digest_binding"
         ])
     );
     assert!(value.get("reference_provenance").is_none());
@@ -341,7 +346,7 @@ fn scalar_independent_count_and_money_cap_at_coverage_verified() {
     );
 
     // Fresh provenance alone does not lift scalar checks to financial certification.
-    m.reconcile.reference_metadata = Some(metadata(inline(Duration::seconds(30))));
+    m.reconcile.reference_metadata = Some(bound(&reference, inline(Duration::seconds(30))));
     let receipt = run_reconcile(&m, &env, None, None).unwrap();
     assert_eq!(
         receipt.verification_level,
@@ -365,6 +370,7 @@ fn scalar_independent_count_and_money_cap_at_coverage_verified() {
     );
 
     // A "reference" that is the raw database itself is never independent.
+    m.reconcile.reference_metadata = None;
     m.reconcile.checks = vec![count_check(), money_check()];
     let raw = connector_db_path(&m, &m.connectors[0]).unwrap();
     let same = ReferenceEnv::from([("REF_DB".into(), raw.display().to_string())]);
@@ -485,7 +491,7 @@ fn financial_evidence_is_graded_per_connector() {
     }
     let reference = reference_db(&m, LEDGER);
     m.reconcile.reference_env = vec!["REF_DB".into()];
-    m.reconcile.reference_metadata = Some(metadata(inline(Duration::seconds(30))));
+    m.reconcile.reference_metadata = Some(bound(&reference, inline(Duration::seconds(30))));
     let env = ReferenceEnv::from([("REF_DB".into(), reference.display().to_string())]);
     // Connector A proves buckets and identity; connector B only scalar count and money.
     let b = |mut check: ReconcileCheckSpec| {
@@ -957,6 +963,23 @@ fn metadata(collected_at: ReferenceCollectedAt) -> ReferenceMetadataSpec {
         scope: "shop example, orders through 2026-02-28".into(),
         collected_at,
         max_age_seconds: None,
+        reference_sha256: None,
+    }
+}
+
+/// Lowercase hex SHA-256 of a file's bytes.
+fn sha256_of(path: &Path) -> String {
+    Sha256::digest(fs::read(path).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Provenance bound to the current bytes of the reference file at `path`.
+fn bound(path: &Path, collected_at: ReferenceCollectedAt) -> ReferenceMetadataSpec {
+    ReferenceMetadataSpec {
+        reference_sha256: Some(ReferenceDigest::Sha256(sha256_of(path))),
+        ..metadata(collected_at)
     }
 }
 
@@ -972,7 +995,7 @@ fn financial(reference: &str) -> (tempfile::TempDir, StoreManifest, ReferenceEnv
         .unwrap();
     let path = reference_db(&m, reference);
     m.reconcile.reference_env = vec!["REF_DB".into()];
-    m.reconcile.reference_metadata = Some(metadata(inline(Duration::seconds(30))));
+    m.reconcile.reference_metadata = Some(bound(&path, inline(Duration::seconds(30))));
     m.reconcile.checks = vec![
         fin_count_check(),
         money_check(),
@@ -1090,7 +1113,10 @@ fn missing_or_stale_reference_provenance_cannot_certify() {
     );
     assert_eq!(
         receipt.financial_certification_gaps,
-        ["missing_reference_provenance"]
+        [
+            "missing_reference_provenance",
+            "missing_reference_digest_binding"
+        ]
     );
     let strict = run_reconcile_strict(&m, &env, None, None).unwrap();
     assert_eq!(strict.status, "unverified");
@@ -1174,6 +1200,8 @@ fn complete_attributed_fresh_proof_is_financially_verified() {
     assert_eq!(provenance["freshness"]["source"], "reference_metadata");
     assert_eq!(provenance["freshness"]["status"], "fresh");
     assert_eq!(provenance["freshness"]["max_age_seconds"], 86_400);
+    let reference = PathBuf::from(&env["REF_DB"]);
+    assert_eq!(provenance["reference_sha256"], sha256_of(&reference));
     let period = check_json(&value, "orders_period_currency");
     assert_eq!(period["category"], "independent_parity");
     assert_eq!(period["reference"], "duckdb");
@@ -1199,9 +1227,10 @@ fn complete_attributed_fresh_proof_is_financially_verified() {
     );
 
     // The collection time may come from the environment instead of the manifest.
-    m.reconcile.reference_metadata = Some(metadata(ReferenceCollectedAt::Env(
-        "REF_COLLECTED_AT".into(),
-    )));
+    m.reconcile.reference_metadata = Some(bound(
+        &reference,
+        ReferenceCollectedAt::Env("REF_COLLECTED_AT".into()),
+    ));
     let mut with_time = env.clone();
     with_time.insert("REF_COLLECTED_AT".into(), rfc3339(Duration::seconds(5)));
     let strict = run_reconcile_strict(&m, &with_time, None, None).unwrap();
@@ -1360,6 +1389,39 @@ fn manifest_parses_certification_kinds_and_reference_metadata() {
     );
     assert_eq!(spec.max_age_seconds, Some(3600));
 
+    // An inline or environment digest binds the reference file; both are optional.
+    assert_eq!(spec.reference_sha256, None);
+    let digest = "0123456789abcdef".repeat(4);
+    for (key, value, expected) in [
+        (
+            "reference_sha256",
+            digest.as_str(),
+            ReferenceDigest::Sha256(digest.clone()),
+        ),
+        (
+            "reference_sha256_env",
+            "REF_DB_SHA256",
+            ReferenceDigest::Env("REF_DB_SHA256".into()),
+        ),
+    ] {
+        let mut bound = meta.clone();
+        bound[key] = json!(value);
+        let m = doc(
+            json!({"enabled":true,"reference_kind":"duckdb","reference_env":["REF_DB"],
+                           "checks":checks,"reference_metadata":bound}),
+        )
+        .unwrap();
+        let spec = m.reconcile.reference_metadata.unwrap();
+        assert_eq!(spec.reference_sha256, Some(expected));
+        // A digest binds a DuckDB reference file; any other reference kind refuses it.
+        assert!(
+            doc(json!({"enabled":true,"reference_kind":"bigquery",
+                       "reference_env":["GOOGLE_APPLICATION_CREDENTIALS"],
+                       "checks":checks,"reference_metadata":bound}))
+            .is_err()
+        );
+    }
+
     // A legacy manifest parses unchanged and serializes without the new key.
     let legacy = doc(json!({"enabled":true,"reference_kind":"duckdb","checks":[]})).unwrap();
     assert!(legacy.reconcile.reference_metadata.is_none());
@@ -1383,6 +1445,18 @@ fn manifest_parses_certification_kinds_and_reference_metadata() {
                "max_age_seconds":604801}),
         json!({"reference_id":"x","scope":"y","collected_at_utc":"2026-01-01T00:00:00Z",
                "extra":true}),
+        json!({"reference_id":"x","scope":"y","collected_at_utc":"2026-01-01T00:00:00Z",
+               "reference_sha256":"A".repeat(64)}),
+        json!({"reference_id":"x","scope":"y","collected_at_utc":"2026-01-01T00:00:00Z",
+               "reference_sha256":"a".repeat(63)}),
+        json!({"reference_id":"x","scope":"y","collected_at_utc":"2026-01-01T00:00:00Z",
+               "reference_sha256":"g".repeat(64)}),
+        json!({"reference_id":"x","scope":"y","collected_at_utc":"2026-01-01T00:00:00Z",
+               "reference_sha256":7}),
+        json!({"reference_id":"x","scope":"y","collected_at_utc":"2026-01-01T00:00:00Z",
+               "reference_sha256":"a".repeat(64),"reference_sha256_env":"REF_SHA"}),
+        json!({"reference_id":"x","scope":"y","collected_at_utc":"2026-01-01T00:00:00Z",
+               "reference_sha256_env":"not valid"}),
         json!("export-1"),
     ] {
         assert!(
@@ -1392,4 +1466,171 @@ fn manifest_parses_certification_kinds_and_reference_metadata() {
             "{bad}"
         );
     }
+}
+
+/// The DuckDB-reference checks of `value` show `stale_reference` with the digest reason.
+fn assert_digest_refused(m: &StoreManifest, env: &ReferenceEnv) {
+    let ledger = SyncLedger::open(&m.state_root).unwrap();
+    let receipt = run_reconcile(m, env, Some(&ledger), None).unwrap();
+    let value = json(&receipt);
+    assert_eq!(receipt.status, "unverified", "{value}");
+    assert_eq!(receipt.reason, Some("stale_reference"));
+    assert_eq!(receipt.verification_level, VerificationLevel::Unverified);
+    assert!(
+        receipt
+            .financial_certification_gaps
+            .contains(&"reference_digest_mismatch"),
+        "{value}"
+    );
+    for name in ["orders_period_currency", "orders_identity", "orders_money"] {
+        let check = check_json(&value, name);
+        assert_eq!(check["status"], "stale_reference", "{name}: {value}");
+        assert_eq!(check["reason"], "reference_digest_mismatch", "{name}");
+    }
+    assert!(
+        value["reference_provenance"]
+            .get("reference_sha256")
+            .is_none()
+    );
+    assert_eq!(
+        ledger
+            .get_connector_state("shop")
+            .unwrap()
+            .unwrap()
+            .last_parity_status
+            .as_deref(),
+        Some("unverified")
+    );
+    let strict = run_reconcile_strict(m, env, None, None).unwrap();
+    assert_eq!(strict.status, "unverified");
+    assert_ne!(
+        strict.verification_level,
+        VerificationLevel::FinanciallyVerified
+    );
+}
+
+#[test]
+fn substituted_reference_file_with_fresh_collection_time_is_never_financially_verified() {
+    // The manifest binds one reference export and a fresh collected_at_utc. Swapping in an
+    // older (or any other) DuckDB file keeps the fresh time, but never the certification.
+    let (_dir, m, env) = financial(LEDGER);
+    let receipt = run_reconcile(&m, &env, None, None).unwrap();
+    assert_eq!(
+        receipt.verification_level,
+        VerificationLevel::FinanciallyVerified,
+        "{}",
+        json(&receipt)
+    );
+    let path = PathBuf::from(&env["REF_DB"]);
+    let bound_digest = sha256_of(&path);
+    // Same query results, different file: only the digest binding can tell them apart.
+    reference_db(
+        &m,
+        &format!("{LEDGER}; CREATE TABLE older_export_marker AS SELECT 1 AS x"),
+    );
+    assert_ne!(sha256_of(&path), bound_digest);
+    let spec = m.reconcile.reference_metadata.as_ref().unwrap();
+    assert!(matches!(spec.collected_at, ReferenceCollectedAt::Utc(_)));
+    assert_digest_refused(&m, &env);
+
+    // An older export with different money is refused the same way, before any grading.
+    let older = ledger_rows(&[
+        (1001, "2026-01-15", "USD", "90.00"),
+        (1002, "2026-02-10", "USD", "80.00"),
+    ]);
+    reference_db(&m, &older);
+    assert_digest_refused(&m, &env);
+}
+
+#[test]
+fn missing_digest_binding_caps_a_full_fresh_proof_at_coverage_verified() {
+    let (_dir, mut m, env) = financial(LEDGER);
+    m.reconcile
+        .reference_metadata
+        .as_mut()
+        .unwrap()
+        .reference_sha256 = None;
+    let receipt = run_reconcile(&m, &env, None, None).unwrap();
+    let value = json(&receipt);
+    assert_eq!(receipt.status, "ok", "{value}");
+    assert_eq!(
+        receipt.verification_level,
+        VerificationLevel::CoverageVerified
+    );
+    assert_eq!(
+        receipt.financial_certification_gaps,
+        ["missing_reference_digest_binding"]
+    );
+    assert!(
+        value["reference_provenance"]
+            .get("reference_sha256")
+            .is_none()
+    );
+    let strict = run_reconcile_strict(&m, &env, None, None).unwrap();
+    assert_eq!(strict.status, "unverified");
+    assert_eq!(strict.reason, Some("financial_verification_required"));
+}
+
+#[test]
+fn environment_digest_must_be_present_well_formed_and_equal() {
+    let (_dir, mut m, env) = financial(LEDGER);
+    let path = PathBuf::from(&env["REF_DB"]);
+    let digest = sha256_of(&path);
+    m.reconcile
+        .reference_metadata
+        .as_mut()
+        .unwrap()
+        .reference_sha256 = Some(ReferenceDigest::Env("REF_DB_SHA256".into()));
+    let with = |value: &str| {
+        let mut env = env.clone();
+        env.insert("REF_DB_SHA256".into(), value.into());
+        env
+    };
+    let receipt = run_reconcile_strict(&m, &with(&format!(" {digest}\n")), None, None).unwrap();
+    assert_eq!(receipt.status, "ok", "{}", json(&receipt));
+    assert_eq!(
+        json(&receipt)["reference_provenance"]["reference_sha256"],
+        digest
+    );
+    assert_digest_refused(&m, &env);
+    for bad in [
+        String::new(),
+        "   ".into(),
+        digest.to_uppercase(),
+        digest[..63].into(),
+        "0".repeat(64),
+    ] {
+        assert_digest_refused(&m, &with(&bad));
+    }
+}
+
+#[test]
+fn a_symlinked_or_wal_backed_reference_file_cannot_certify() {
+    let (_dir, m, env) = financial(LEDGER);
+    let path = PathBuf::from(&env["REF_DB"]);
+    let wal = PathBuf::from(format!("{}.wal", path.display()));
+    fs::write(&wal, b"pending").unwrap();
+    let receipt = run_reconcile(&m, &env, None, None).unwrap();
+    assert_ne!(receipt.status, "ok", "{}", json(&receipt));
+    assert!(
+        receipt
+            .financial_certification_gaps
+            .contains(&"reference_digest_mismatch")
+    );
+    fs::remove_file(&wal).unwrap();
+
+    let link = path.with_file_name("reference-link.duckdb");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let linked = ReferenceEnv::from([("REF_DB".into(), link.display().to_string())]);
+    let receipt = run_reconcile(&m, &linked, None, None).unwrap();
+    assert_ne!(receipt.status, "ok", "{}", json(&receipt));
+    assert_ne!(
+        receipt.verification_level,
+        VerificationLevel::FinanciallyVerified
+    );
+    assert!(
+        receipt
+            .financial_certification_gaps
+            .contains(&"reference_digest_mismatch")
+    );
 }

@@ -341,38 +341,68 @@ fn columns(db: &Connection, catalog: &str, schema: &str) -> Result<Columns, Engi
     Ok(columns)
 }
 
+/// Record a money column present on only one side, without summing it on either side.
+fn record_one_sided(table: &mut ShadowTableReport, column: &str, on_archway: bool) {
+    let column = column.to_ascii_lowercase();
+    let side = if on_archway {
+        "archway_only"
+    } else {
+        "reference_only"
+    };
+    if table
+        .one_sided_present_on
+        .insert(column.clone(), side)
+        .is_none()
+    {
+        table.one_sided_money_columns.push(column);
+    }
+}
+
+/// `both_tables` is whether the table exists on both sides. Only then can a column be
+/// judged one-sided: an explicitly requested money column on exactly one side moves to
+/// the coverage report, while one on neither side stays requested and is refused later.
 fn infer_columns(
     table: &mut ShadowTableReport,
     preset: Option<&PresetTable>,
     left: &ColumnTypes,
     right: &ColumnTypes,
+    both_tables: bool,
 ) {
-    let spec = &mut table.spec;
+    if both_tables {
+        for column in std::mem::take(&mut table.spec.money_columns) {
+            let name = column.to_ascii_lowercase();
+            match (left.contains_key(&name), right.contains_key(&name)) {
+                (true, false) => record_one_sided(table, &name, true),
+                (false, true) => record_one_sided(table, &name, false),
+                _ => table.spec.money_columns.push(column),
+            }
+        }
+    }
     let shared = |column: &str| left.contains_key(column) && right.contains_key(column);
     let either = |column: &str| left.contains_key(column) || right.contains_key(column);
     if let Some(preset) = preset {
         for &column in preset.money {
             if left.contains_key(column) != right.contains_key(column) {
-                table.one_sided_money_columns.push(column.into());
-                let side = if left.contains_key(column) {
-                    "archway_only"
-                } else {
-                    "reference_only"
-                };
-                table.one_sided_present_on.insert(column.into(), side);
+                record_one_sided(table, column, left.contains_key(column));
             } else if shared(column)
-                && !spec
+                && !table
+                    .spec
                     .money_columns
                     .iter()
                     .any(|c| c.eq_ignore_ascii_case(column))
             {
-                spec.money_columns.push(column.into());
+                table.spec.money_columns.push(column.into());
             }
         }
-        table.one_sided_money_columns.sort();
-        if !spec.money_columns.is_empty() && spec.date_column.is_none() && either("created_at") {
-            spec.date_column = Some("created_at".into());
-        }
+    }
+    table.one_sided_money_columns.sort();
+    let spec = &mut table.spec;
+    if preset.is_some()
+        && !spec.money_columns.is_empty()
+        && spec.date_column.is_none()
+        && either("created_at")
+    {
+        spec.date_column = Some("created_at".into());
     }
     if !spec.money_columns.is_empty() && spec.currency_column.is_none() {
         spec.currency_column = if preset.is_none() && either("currency") {
@@ -607,6 +637,7 @@ fn compare_table(
         preset,
         a_cols.unwrap_or(&empty),
         r_cols.unwrap_or(&empty),
+        a_cols.is_some() && r_cols.is_some(),
     );
     let spec = &table.spec;
     if spec.money_columns.iter().any(|column| {

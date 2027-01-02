@@ -363,3 +363,44 @@ fn preset_coverage_gates_the_cutover_verdict() {
     assert_eq!(report["coverage"]["complete"], true);
     assert_eq!(tree(&fx.root), before, "the tool wrote or changed a file");
 }
+
+#[test]
+fn an_explicit_one_sided_money_column_goes_through_the_coverage_policy() {
+    let fx = fixture();
+    duckdb::Connection::open(fx.root.join("work/shadow/extra.duckdb"))
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE SCHEMA legacy; SET schema='legacy';
+             CREATE TABLE payments AS SELECT * FROM (VALUES
+               ('{PII}', DATE '2026-03-04', 'USD', 14.9900::DECIMAL(18,4), 1.00::DECIMAL(18,2)),
+               ('second@example.invalid', DATE '2026-03-04', 'EUR', 1.0000::DECIMAL(18,4), 0.00::DECIMAL(18,2))
+             ) AS t(id, paid_at, currency, amount, fee);
+             CHECKPOINT;"
+        ))
+        .unwrap();
+    let before = tree(&fx.root);
+    let mut request = args("shadow/extra.duckdb");
+    request["tables"][0]["money_columns"] = json!(["amount", "fee"]);
+    let (report, is_error) = call(&fx.server, request.clone());
+    assert!(!is_error, "{report}");
+    assert_eq!(report["schema"], "archway.shadow-diff/1");
+    assert_eq!(report["verdict"], "incomplete", "{report}");
+    assert_eq!(report["coverage"]["complete"], false);
+    assert_eq!(
+        report["coverage"]["one_sided_money_columns"],
+        json!([{"table": "payments", "column": "fee", "present_on": "reference_only"}])
+    );
+    assert_eq!(report["tables"][0]["status"], "match");
+    assert_eq!(report["tables"][0]["money_columns"], json!(["amount"]));
+
+    request["allow_partial"] = json!(true);
+    let (report, is_error) = call(&fx.server, request.clone());
+    assert!(!is_error, "{report}");
+    assert_eq!(report["verdict"], "ready_to_cutover_partial", "{report}");
+
+    // A money column on neither side is still refused as invalid input.
+    request["tables"][0]["money_columns"] = json!(["amount", "no_such_amount"]);
+    let (_, is_error) = call(&fx.server, request);
+    assert!(is_error);
+    assert_eq!(tree(&fx.root), before, "the tool wrote or changed a file");
+}

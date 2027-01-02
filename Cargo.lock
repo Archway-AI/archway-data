@@ -251,6 +251,7 @@ dependencies = [
  "archway-data-core",
  "chrono",
  "regex",
+ "rust_decimal",
  "rustix",
  "serde",
  "serde_json",

@@ -17,9 +17,19 @@ pub enum StrictJsonError {
     Syntax(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Numbers {
+    /// Finite-only, rounded through `f64` (the original manifest contract).
+    Float,
+    /// Finite-only, but keep the exact decimal text under `arbitrary_precision`.
+    FiniteExact,
+    /// Whatever serde_json's configured precision produces.
+    Preserve,
+}
+
 #[derive(Clone, Copy)]
 struct StrictVisitor {
-    preserve_numbers: bool,
+    numbers: Numbers,
 }
 
 impl<'de> DeserializeSeed<'de> for StrictVisitor {
@@ -103,7 +113,7 @@ impl<'de> Visitor<'de> for StrictVisitor {
         while let Some(key) = access.next_key::<ObjectKey>()? {
             let ObjectKey::Field(key) = key else {
                 let raw: String = access.next_value()?;
-                if self.preserve_numbers {
+                if self.numbers == Numbers::Preserve {
                     return raw
                         .parse::<Number>()
                         .map(Value::Number)
@@ -111,7 +121,14 @@ impl<'de> Visitor<'de> for StrictVisitor {
                 }
                 // Keep the manifest's original finite-number contract.
                 let value: f64 = serde_json::from_str(&raw).map_err(de::Error::custom)?;
-                return self.visit_f64(value);
+                let rounded = self.visit_f64(value)?;
+                if self.numbers == Numbers::FiniteExact {
+                    return raw
+                        .parse::<Number>()
+                        .map(Value::Number)
+                        .map_err(de::Error::custom);
+                }
+                return Ok(rounded);
             };
             if out.contains_key(&key) {
                 return Err(de::Error::custom(format!(
@@ -128,16 +145,24 @@ impl<'de> Visitor<'de> for StrictVisitor {
 
 /// Parse UTF-8 JSON with the manifest's finite-number policy and unique keys.
 pub fn parse_strict_json(text: &str) -> Result<Value, StrictJsonError> {
-    parse(text, false)
+    parse(text, Numbers::Float)
+}
+
+/// [`parse_strict_json`] that keeps each finite number's exact decimal text when
+/// serde_json's `arbitrary_precision` feature is on, so exact decimals (a reconcile
+/// tolerance, for example) never round through `f64`. Non-finite and out-of-range
+/// numbers are still refused.
+pub fn parse_strict_json_exact(text: &str) -> Result<Value, StrictJsonError> {
+    parse(text, Numbers::FiniteExact)
 }
 
 /// Reject duplicate keys while preserving serde_json's configured number precision.
 pub fn parse_unique_json(text: &str) -> Result<Value, StrictJsonError> {
-    parse(text, true)
+    parse(text, Numbers::Preserve)
 }
 
-fn parse(text: &str, preserve_numbers: bool) -> Result<Value, StrictJsonError> {
-    let visitor = StrictVisitor { preserve_numbers };
+fn parse(text: &str, numbers: Numbers) -> Result<Value, StrictJsonError> {
+    let visitor = StrictVisitor { numbers };
     let mut de = serde_json::Deserializer::from_str(text);
     let parsed = visitor
         .deserialize(&mut de)
