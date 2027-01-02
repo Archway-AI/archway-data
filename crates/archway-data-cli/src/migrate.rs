@@ -44,6 +44,10 @@ pub struct Args {
     /// Assessment output format.
     #[arg(long, value_parser = ["json", "text"], default_value = "json", requires = "assess")]
     format: String,
+    /// Accept that history-mode tables with an scd2 profile keep row versions only from
+    /// cutover on (earlier versions are not migrated). Tables without one stay blocked.
+    #[arg(long, requires = "assess")]
+    accept_prospective_history: bool,
 }
 
 impl Args {
@@ -604,7 +608,7 @@ mod assess {
 
     use archway_data_rest::{
         HttpMethod, PackCompatibility, ProjectPack, RestSourceSpec, RestStreamSpec,
-        SOURCE_SCHEMA_V2, pack_table_mapping, project_pack,
+        SOURCE_SCHEMA_V2, WriteDisposition, pack_table_mapping, project_pack,
     };
     use serde_json::{Value, json};
 
@@ -653,7 +657,20 @@ mod assess {
         schemas_enabled: Vec<String>,
         schemas_excluded: Vec<String>,
         modes: BTreeMap<&'static str, usize>,
+        /// Enabled tables that two recognized inventory locations declare with different
+        /// sync modes, by qualified name. Any makes the inventory incomplete.
+        conflicts: BTreeMap<String, BTreeSet<&'static str>>,
         inventory: Inventory,
+    }
+
+    /// How much a sync mode demands of the destination: history keeps every row version,
+    /// soft delete keeps deleted rows, live keeps neither. A conflict keeps the highest.
+    fn mode_rank(mode: &str) -> u8 {
+        match mode {
+            "history" => 2,
+            "live" => 0,
+            _ => 1,
+        }
     }
 
     /// Fivetran `sync_mode` to its bucket.
@@ -703,15 +720,30 @@ mod assess {
             };
             match (qualified, enabled) {
                 (Some(q), true) => {
-                    if !self
-                        .enabled_pairs
-                        .insert((schema.to_owned(), name.to_owned()))
-                    {
+                    let pair = (schema.to_owned(), name.to_owned());
+                    if !self.enabled_pairs.insert(pair.clone()) {
+                        // Declared again by another location. Equal modes agree; unequal
+                        // ones are never resolved by declaration order: the inventory is
+                        // conflicting, and the most demanding mode (history over soft
+                        // delete over live) stays, so no requirement is suppressed.
+                        let recorded = self.enabled_modes.get(&pair).copied().unwrap_or(mode);
+                        if recorded != mode {
+                            self.conflicts
+                                .entry(q)
+                                .or_default()
+                                .extend([recorded, mode]);
+                            if mode_rank(mode) > mode_rank(recorded) {
+                                self.enabled_modes.insert(pair, mode);
+                                if let Some(n) = self.modes.get_mut(recorded) {
+                                    *n -= 1;
+                                }
+                                *self.modes.entry(mode).or_default() += 1;
+                            }
+                        }
                         return;
                     }
                     self.enabled.push(q);
-                    self.enabled_modes
-                        .insert((schema.to_owned(), name.to_owned()), mode);
+                    self.enabled_modes.insert(pair, mode);
                 }
                 (Some(q), false) => {
                     if !self
@@ -918,14 +950,17 @@ mod assess {
             }
         }
 
-        /// `missing`, `empty` and `malformed` are incomplete. A well-formed inventory that
-        /// disables every table is `verified_no_enabled_tables`.
+        /// `missing`, `empty`, `malformed` and `conflicting` (one table declared with two
+        /// sync modes) are incomplete. A well-formed inventory that disables every table is
+        /// `verified_no_enabled_tables`.
         fn inventory_status(&self) -> &'static str {
             let inv = &self.inventory;
             if inv.sources == 0 {
                 "missing"
             } else if inv.malformed > 0 {
                 "malformed"
+            } else if !self.conflicts.is_empty() {
+                "conflicting"
             } else if inv.entries == 0 {
                 "empty"
             } else if self.enabled_count() == 0 {
@@ -1076,14 +1111,30 @@ mod assess {
 
     const BACKFILL_NOTE: &str = "Windows that hit a page, record or parent cap bisect automatically down to one day, and each half starts with a fresh budget. A child stream's page and record caps are one budget shared by every parent in the window, so a one-day window that still truncates needs higher caps. Use merge or insert_only dispositions while backfill is enabled.";
 
+    /// `history_mode_gaps[].coverage`: an scd2 profile keeps row versions from cutover on,
+    /// but versions Fivetran already holds are not migrated.
+    const PROSPECTIVE_ONLY: &str = "prospective_only";
+    /// `history_mode_gaps[].coverage`: nothing generated keeps row versions for the table.
+    const UNSUPPORTED_HISTORY: &str = "unsupported";
+
     /// Per-table status of every enabled upstream table against the native pack.
     #[derive(Default)]
     struct TableMap {
         supported: Vec<String>,
         unsupported: Vec<String>,
         history_gaps: Vec<Value>,
+        /// `(table, coverage)` of every history gap, in `history_gaps` order.
+        history_coverage: Vec<(String, &'static str)>,
         /// Streams a history gap's remedy puts on scd2 (directly or through the profile).
         scd2_streams: BTreeSet<String>,
+        /// History-mode tables whose Archway table already keeps row versions (scd2).
+        history_preserved: usize,
+        /// Enabled tables the Python adapter maps.
+        adapter_defined: usize,
+        /// Enabled tables with a DuckDB-verified compatibility view.
+        compat_views: usize,
+        /// Enabled tables whose deletes do not behave as they did upstream.
+        deletion_divergent: usize,
         deletion_gaps: Vec<Value>,
         statuses: BTreeMap<String, Value>,
     }
@@ -1207,7 +1258,7 @@ mod assess {
             match status {
                 "supported" => out.supported.push(qualified.clone()),
                 "unsupported" => out.unsupported.push(qualified.clone()),
-                _ => {}
+                _ => out.adapter_defined += 1,
             }
             let mut entry = json!({"status": status, "fivetran_sync_mode": mode});
             if let Some(&label) = tables.source_modes.get(&(schema.clone(), name.clone())) {
@@ -1224,16 +1275,50 @@ mod assess {
                 entry["history_mode"] = json!(t.history_mode);
                 if mode == "history" && t.history_mode != "scd2" {
                     let (remedy, scd2) = history_remedy(spec.as_ref(), pack.as_ref(), stream);
+                    // Only a profile-backed scd2 stream keeps row versions without a
+                    // hand-edited spec, and even then only from cutover on.
+                    let profiled = scd2.as_deref().is_some_and(|s| {
+                        pack.as_ref()
+                            .and_then(|p| p.table(s))
+                            .is_some_and(|t| t.history_mode == "scd2_available")
+                    });
+                    let coverage = if profiled {
+                        PROSPECTIVE_ONLY
+                    } else {
+                        UNSUPPORTED_HISTORY
+                    };
                     out.scd2_streams.extend(scd2);
+                    out.history_coverage.push((qualified.clone(), coverage));
                     out.history_gaps.push(json!({
                         "table": qualified, "archway_table": stream, "remedy": remedy,
+                        "coverage": coverage,
                     }));
                 }
+                out.history_preserved += usize::from(mode == "history" && t.history_mode == "scd2");
+                out.compat_views += usize::from(t.compat_view.is_some());
+                // A replaced table drops rows deleted upstream, as Fivetran's live mode
+                // does. Every other pairing keeps or flags deleted rows differently.
+                let replaces = mode == "live" && t.write_disposition == WriteDisposition::Replace;
+                out.deletion_divergent += usize::from(!replaces);
                 out.deletion_gaps.push(json!({
                     "table": qualified,
                     "fivetran_sync_mode": mode,
                     "archway_delete_semantics": t.delete_semantics,
                 }));
+            } else {
+                // No verified pack table: the delete behaviour is not established.
+                out.deletion_divergent += 1;
+                if mode == "history" && status != "unsupported" {
+                    out.history_coverage
+                        .push((qualified.clone(), UNSUPPORTED_HISTORY));
+                    out.history_gaps.push(json!({
+                        "table": qualified, "archway_table": name,
+                        "remedy": format!(
+                            "This connector has no native SCD2 mode for {name}. Snapshot the raw table or keep Fivetran for its history."
+                        ),
+                        "coverage": UNSUPPORTED_HISTORY,
+                    }));
+                }
             }
             out.statuses.insert(qualified, entry);
         }
@@ -1248,6 +1333,7 @@ mod assess {
         let mut totals: BTreeMap<&str, usize> = BTreeMap::new();
         let mut blocking = Vec::new();
         let mut inventory_gaps = Vec::new();
+        let mut history_gaps: Vec<(String, &'static str)> = Vec::new();
         for (i, item) in items.iter().enumerate() {
             let source = classify(&doc, item)?;
             let provider = source.provider();
@@ -1292,6 +1378,11 @@ mod assess {
             let inventory = tables.inventory_status();
             if !tables.inventory_complete() {
                 inventory_gaps.push(format!("{name}:inventory_{inventory}"));
+                // Each conflict names its table and every mode declared for it.
+                inventory_gaps.extend(tables.conflicts.iter().map(|(table, modes)| {
+                    let modes: Vec<&str> = modes.iter().copied().collect();
+                    format!("{name}:sync_mode_conflict:{table}({})", modes.join("|"))
+                }));
                 *totals.entry("incomplete_inventories").or_default() += 1;
             } else if tables.enabled_count() == 0 {
                 *totals
@@ -1302,6 +1393,15 @@ mod assess {
             *totals.entry("tables_unsupported").or_default() += map.unsupported.len();
             *totals.entry("unnamed_unmapped_tables").or_default() += unnamed_gap;
             *totals.entry("history_mode_gaps").or_default() += map.history_gaps.len();
+            *totals.entry("tables_adapter_defined").or_default() += map.adapter_defined;
+            *totals.entry("compat_views").or_default() += map.compat_views;
+            *totals.entry("history_preserved").or_default() += map.history_preserved;
+            *totals.entry("deletion_divergent").or_default() += map.deletion_divergent;
+            history_gaps.extend(
+                map.history_coverage
+                    .iter()
+                    .map(|(table, coverage)| (format!("{name}:{table}"), *coverage)),
+            );
             let paused = item.get("paused").and_then(Value::as_bool).unwrap_or(false);
             *totals.entry(classification).or_default() += 1;
             *totals.entry("paused").or_default() += usize::from(paused);
@@ -1355,17 +1455,89 @@ mod assess {
         if inventory_gaps.is_empty() && count("tables_enabled") == 0 {
             inventory_gaps.push("report:no_enabled_tables".to_owned());
         }
+        // History gaps: a profile-backed (prospective-only) gap blocks until the operator
+        // accepts the loss of earlier row versions; a gap nothing covers always blocks.
+        let accept = args.accept_prospective_history;
+        let prospective = history_gaps
+            .iter()
+            .filter(|(_, coverage)| *coverage == PROSPECTIVE_ONLY)
+            .count();
+        let mut history_blockers: Vec<String> = history_gaps
+            .iter()
+            .filter(|(_, coverage)| !(accept && *coverage == PROSPECTIVE_ONLY))
+            .map(|(table, coverage)| format!("{table} ({coverage})"))
+            .collect();
+        history_blockers.sort();
+        let accepted_history_loss = accept && prospective > 0;
+        // Every history-mode table is preserved, prospective-only or uncovered. A table
+        // with no Archway table at all is a missing table first, and uncovered here.
+        let history_tables = count("history_mode_tables");
+        let historical_coverage = if history_tables == 0 {
+            "not_required"
+        } else if history_tables > count("history_preserved") + prospective {
+            "unsupported_blocked"
+        } else if prospective == 0 {
+            "preserved"
+        } else if accept {
+            "prospective_only_accepted"
+        } else {
+            "prospective_only_blocked"
+        };
+        // Precedence: custom sources, then named missing tables, then unverifiable
+        // inventories, then unresolved history, then Python adapters.
         let readiness = if count("unsupported") > 0 {
             "needs_custom_sources"
         } else if count("tables_unsupported") > 0 {
             "blocked_missing_tables"
         } else if !inventory_gaps.is_empty() {
             "blocked_incomplete_inventory"
+        } else if historical_coverage.ends_with("_blocked") {
+            "blocked_history_gaps"
         } else if count("dlt_adapter") > 0 {
             "needs_python_adapters"
         } else {
             "ready"
         };
+        // The same verdict in the conclusions' own vocabulary.
+        let cutover_readiness = match readiness {
+            "needs_custom_sources" => "blocked_unsupported_connectors",
+            "needs_python_adapters" => "ready_with_python_adapter",
+            other => other,
+        };
+        let mapped = count("tables_supported") + count("tables_adapter_defined");
+        let table_mapping_coverage = match (mapped, count("tables_unsupported")) {
+            (0, _) => "unsupported",
+            (_, 0) => "complete",
+            _ => "partial",
+        };
+        let deletion_compatibility = if count("tables_enabled") == 0 {
+            "not_applicable"
+        } else if count("deletion_divergent") > 0 {
+            "divergent"
+        } else {
+            "compatible"
+        };
+        // Only compatibility-view availability is checked: no downstream model is ever
+        // executed, so this never claims the transformations are verified. Every mapped
+        // table having a view still leaves the models to be run against them.
+        let views = count("compat_views");
+        let transformation_compatibility = if mapped == 0 {
+            "unknown"
+        } else if views == 0 {
+            "none"
+        } else if views == mapped && count("tables_unsupported") == 0 {
+            "compat_views_available"
+        } else {
+            "partial_compat_views"
+        };
+        let conclusions = json!({
+            "inventory_completeness": if inventory_gaps.is_empty() { "complete" } else { "incomplete" },
+            "table_mapping_coverage": table_mapping_coverage,
+            "historical_coverage": historical_coverage,
+            "deletion_compatibility": deletion_compatibility,
+            "transformation_compatibility": transformation_compatibility,
+            "cutover_readiness": cutover_readiness,
+        });
         let checklist = [
             "Generate the project: archway-data migrate --from <platform> --input <export> --output-dir <dir>. Connectors start disabled.",
             "Set credentials and enable each connector. The connect --live-probe command skips disabled connectors. Run doctor and follow each connector's live_probe_recommendation.",
@@ -1380,8 +1552,11 @@ mod assess {
             "read_only": true,
             "files_written": 0,
             "readiness": readiness,
+            "conclusions": conclusions,
+            "accepted_history_loss": accepted_history_loss,
             "blocking_gaps": blocking,
             "inventory_gaps": inventory_gaps,
+            "history_blockers": history_blockers,
             "summary": {
                 "connectors": connectors.len(),
                 "native_rust": count("native_rust"),
@@ -1449,8 +1624,32 @@ mod assess {
                 list(&report["blocking_gaps"])
             ),
             format!("Inventory gaps: {}", list(&report["inventory_gaps"])),
-            String::new(),
+            format!("History blockers: {}", list(&report["history_blockers"])),
         ];
+        if report["conclusions"]["historical_coverage"] == "prospective_only_blocked" {
+            out.push("  An scd2 profile keeps row versions from cutover on only. To accept losing earlier versions, rerun with --accept-prospective-history.".to_owned());
+        }
+        if report["accepted_history_loss"] == true {
+            out.push("Accepted history loss: yes (row versions start at cutover)".to_owned());
+        }
+        out.push("Conclusions:".to_owned());
+        for (label, key) in [
+            ("inventory completeness", "inventory_completeness"),
+            ("table mapping coverage", "table_mapping_coverage"),
+            ("historical coverage", "historical_coverage"),
+            ("deletion compatibility", "deletion_compatibility"),
+            (
+                "transformation compatibility",
+                "transformation_compatibility",
+            ),
+            ("cutover readiness", "cutover_readiness"),
+        ] {
+            out.push(format!("  {label}: {}", s(&report["conclusions"][key])));
+        }
+        if report["conclusions"]["transformation_compatibility"] != "unknown" {
+            out.push("  (transformation compatibility checks compatibility views only; downstream models still require execution)".to_owned());
+        }
+        out.push(String::new());
         for c in report["connectors"].as_array().into_iter().flatten() {
             out.push(format!(
                 "- {} [{} -> {}]{}",

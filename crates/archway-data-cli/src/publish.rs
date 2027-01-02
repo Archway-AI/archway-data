@@ -268,8 +268,9 @@ fn copy_snapshot(source: &Path, to: &Path) -> Result<(), CliError> {
 /// snapshot (not `source`) is what the destination publishes, so a missing lock sidecar
 /// or a writer racing the publish cannot substitute other bytes.
 ///
-/// A promotion a crash interrupted after its rename (its durable intent still beside the
-/// raw database) is reconciled into the ledger first, so its verification is not lost.
+/// The caller has already run the mandatory recovery
+/// ([`crate::native::reconcile_pending_promotion`]), so a promotion a crash interrupted
+/// after its rename is recorded before it is verified.
 fn verify_generation(
     manifest: &StoreManifest,
     connector: &ConnectorSpec,
@@ -278,13 +279,6 @@ fn verify_generation(
     if connector.kind != ConnectorKind::RestSource {
         return Ok(Ok(None));
     }
-    crate::native::reconcile_pending_promotion(
-        manifest,
-        connector,
-        &source_paths(manifest, connector).0,
-        std::time::Duration::from_secs(120),
-    )
-    .map_err(CliError::failure)?;
     let ledger = archway_data_ledger::SyncLedger::open_read_only(&manifest.state_root)
         .map_err(|e| CliError::failure(format!("ledger error: {e}")))?;
     let spec = crate::native::spec_sha256(connector).map_err(CliError::failure)?;
@@ -473,6 +467,17 @@ fn run_publish(
         Some(path) => explicit_source(path)?,
         None => default_source(manifest, connector)?,
     };
+    // Mandatory for every publish, verified or not: an orphaned erasure stage (a full
+    // private copy of the raw data) is removed and a pending promotion reconciled, and a
+    // stage that cannot be removed fails the publish. --allow-unverified-generation only
+    // skips the generation check below.
+    crate::native::reconcile_pending_promotion(
+        manifest,
+        connector,
+        &source_paths(manifest, connector).0,
+        std::time::Duration::from_secs(120),
+    )
+    .map_err(CliError::failure)?;
     let verified = if args.allow_unverified_generation {
         Ok(None)
     } else {
