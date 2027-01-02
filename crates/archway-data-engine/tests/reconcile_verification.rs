@@ -1,7 +1,8 @@
 //! Four-level financial verification, independent reference freshness and provenance,
 //! and the period, currency and identity counterexamples that scalar parity misses.
 use archway_data_engine::{
-    ReconcileReceipt, ReferenceEnv, VerificationLevel, run_reconcile, run_reconcile_strict,
+    ReconcileProbe, ReconcileReceipt, ReferenceEnv, VerificationLevel, run_reconcile,
+    run_reconcile_probed, run_reconcile_strict,
 };
 use archway_data_ledger::SyncLedger;
 use archway_data_manifest::{
@@ -1633,4 +1634,138 @@ fn a_symlinked_or_wal_backed_reference_file_cannot_certify() {
             .financial_certification_gaps
             .contains(&"reference_digest_mismatch")
     );
+}
+
+/// Reconcile strictly while `poison` replaces the reference pathname between pinning and
+/// evaluation. With `restore`, the bound file is renamed back before the final source
+/// check. Returns the receipt and the file the checks were allowed to open.
+fn reconcile_with_swapped_reference(
+    m: &StoreManifest,
+    env: &ReferenceEnv,
+    poison: &str,
+    restore: bool,
+) -> (ReconcileReceipt, Option<PathBuf>) {
+    let path = PathBuf::from(&env["REF_DB"]);
+    let aside = path.with_file_name("reference-aside.duckdb");
+    let mut queried = None;
+    let receipt = run_reconcile_probed(m, env, true, &mut |stage| match stage {
+        ReconcileProbe::Evaluating { reference } => {
+            queried = reference.map(Path::to_path_buf);
+            fs::rename(&path, &aside).unwrap();
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(&format!("{poison}; CHECKPOINT"))
+                .unwrap();
+        }
+        ReconcileProbe::Evaluated if restore => {
+            fs::remove_file(&path).unwrap();
+            fs::rename(&aside, &path).unwrap();
+        }
+        ReconcileProbe::Evaluated => (),
+    })
+    .unwrap();
+    (receipt, queried)
+}
+
+#[test]
+fn a_reference_swapped_during_evaluation_is_never_queried() {
+    let forged = ledger_rows(&[
+        (1001, "2026-01-15", "USD", "80.00"),
+        (1002, "2026-02-10", "USD", "100.00"),
+    ]);
+    // The bound reference agrees with the load. A poison file that disagrees sits at the
+    // pathname for the whole evaluation and is gone before the final source check: the
+    // checks read only the verified snapshot, so the proof stands.
+    let (_dir, m, env) = financial(LEDGER);
+    let path = PathBuf::from(&env["REF_DB"]);
+    let digest = sha256_of(&path);
+    let (receipt, queried) = reconcile_with_swapped_reference(&m, &env, &forged, true);
+    assert_eq!(receipt.status, "ok", "{}", json(&receipt));
+    assert_eq!(
+        receipt.verification_level,
+        VerificationLevel::FinanciallyVerified
+    );
+    assert_eq!(
+        json(&receipt)["reference_provenance"]["reference_sha256"],
+        digest
+    );
+    let snapshot = queried.expect("a bound reference is queried through its snapshot");
+    assert_ne!(snapshot, path);
+    assert!(!snapshot.exists(), "the private snapshot outlived the run");
+
+    // The bound reference disagrees with the load. A forged file that agrees cannot
+    // inject its rows into the proof, even though it is swapped back out in time.
+    let (_dir, m, env) = financial(&forged);
+    let (receipt, _) = reconcile_with_swapped_reference(&m, &env, LEDGER, true);
+    let value = json(&receipt);
+    assert_eq!(receipt.status, "mismatch", "{value}");
+    assert_eq!(receipt.verification_level, VerificationLevel::Unverified);
+    assert_eq!(
+        check_json(&value, "orders_period_currency")["status"],
+        "mismatch"
+    );
+
+    // A swap that is still in place when the checks finish refuses the digest binding.
+    let (_dir, m, env) = financial(LEDGER);
+    let (receipt, _) = reconcile_with_swapped_reference(&m, &env, LEDGER, false);
+    let value = json(&receipt);
+    assert_eq!(receipt.status, "unverified", "{value}");
+    assert_eq!(receipt.reason, Some("stale_reference"));
+    assert!(
+        receipt
+            .financial_certification_gaps
+            .contains(&"reference_digest_mismatch")
+    );
+    assert!(
+        value["reference_provenance"]
+            .get("reference_sha256")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_reference_that_fails_its_digest_is_never_opened() {
+    let (_dir, mut m, env) = financial(LEDGER);
+    let path = PathBuf::from(&env["REF_DB"]);
+    m.reconcile
+        .reference_metadata
+        .as_mut()
+        .unwrap()
+        .reference_sha256 = Some(ReferenceDigest::Sha256("0".repeat(64)));
+    let mut evaluated = false;
+    let receipt = run_reconcile_probed(&m, &env, false, &mut |stage| {
+        if let ReconcileProbe::Evaluating { reference } = stage {
+            assert_eq!(reference, None, "a refused reference must not be opened");
+            evaluated = true;
+        }
+    })
+    .unwrap();
+    assert!(evaluated);
+    let value = json(&receipt);
+    assert_eq!(receipt.status, "unverified", "{value}");
+    assert!(
+        receipt
+            .financial_certification_gaps
+            .contains(&"reference_digest_mismatch")
+    );
+    for name in ["orders_period_currency", "orders_identity", "orders_money"] {
+        assert_eq!(
+            check_json(&value, name)["reason"],
+            "reference_digest_mismatch"
+        );
+    }
+    // Without a declared digest the named file is read directly, and never certifies.
+    m.reconcile
+        .reference_metadata
+        .as_mut()
+        .unwrap()
+        .reference_sha256 = None;
+    let mut queried = None;
+    run_reconcile_probed(&m, &env, false, &mut |stage| {
+        if let ReconcileProbe::Evaluating { reference } = stage {
+            queried = reference.map(Path::to_path_buf);
+        }
+    })
+    .unwrap();
+    assert_eq!(queried, Some(path));
 }

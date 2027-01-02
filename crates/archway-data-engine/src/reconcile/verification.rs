@@ -2,10 +2,10 @@
 //! verification levels, and the machine-readable gaps below financial certification.
 use std::{
     collections::BTreeMap,
-    fs::OpenOptions,
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    fs::{OpenOptions, Permissions},
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
 };
 
 use archway_data_manifest::{
@@ -14,6 +14,7 @@ use archway_data_manifest::{
 use chrono::Utc;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use tempfile::TempDir;
 
 use super::ReferenceEnv;
 use crate::{EngineError, check_source, wal_path};
@@ -171,19 +172,54 @@ pub(super) fn expected_digest(spec: &ReferenceDigest, env: &ReferenceEnv) -> Opt
     is_sha256_hex(text).then(|| text.to_owned())
 }
 
-/// One generation of the reference DuckDB file and its content hash.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ReferencePin {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime: (i64, i64),
-    pub sha256: String,
+type Generation = (u64, u64, u64, (i64, i64));
+
+fn generation(m: &std::fs::Metadata) -> Generation {
+    (m.dev(), m.ino(), m.size(), (m.mtime(), m.mtime_nsec()))
 }
 
-/// Pin the reference file: a regular non-symlink file with no active WAL, hashed through
-/// one `O_NOFOLLOW` descriptor whose identity matches the path before and after reading.
-pub(super) fn pin_reference(path: &Path) -> Result<ReferencePin, EngineError> {
+/// A private, byte-verified snapshot of the reference DuckDB file. Reference checks open
+/// only [`PinnedReference::snapshot`], never the operator's pathname, so replacing that
+/// pathname after pinning cannot change what DuckDB reads. Dropping the pin removes the
+/// snapshot and its `0700` directory.
+#[derive(Debug)]
+pub(super) struct PinnedReference {
+    source: Generation,
+    sha256: String,
+    snapshot: PathBuf,
+    _dir: TempDir,
+}
+
+impl PinnedReference {
+    /// Lowercase hex SHA-256 of exactly the bytes in the snapshot.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    /// The private copy every reference check queries.
+    pub fn snapshot(&self) -> &Path {
+        &self.snapshot
+    }
+
+    /// Device and inode of the operator's file the snapshot was copied from.
+    pub fn source_identity(&self) -> (u64, u64) {
+        (self.source.0, self.source.1)
+    }
+
+    /// Whether `path` still names the same quiescent generation that was copied: same
+    /// device, inode, size and modification time, still not a symlink, still no WAL.
+    pub fn source_unchanged(&self, path: &Path) -> bool {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.file_type().is_file() && generation(&m) == self.source)
+            && matches!(wal_path(path).try_exists(), Ok(false))
+    }
+}
+
+/// Pin the reference file: a regular non-symlink file with no active WAL, streamed
+/// through one `O_NOFOLLOW` descriptor into a new `0600` file in a private `0700`
+/// directory while hashing the copied bytes in the same pass. The source must keep the
+/// same identity, size and modification time, and still have no WAL, after the copy.
+pub(super) fn pin_reference(path: &Path) -> Result<PinnedReference, EngineError> {
     check_source(path)?;
     let linked = std::fs::symlink_metadata(path)?;
     if !linked.file_type().is_file() {
@@ -192,38 +228,52 @@ pub(super) fn pin_reference(path: &Path) -> Result<ReferencePin, EngineError> {
     if wal_path(path).try_exists()? {
         return Err(EngineError::ActiveWal);
     }
-    let mut file = OpenOptions::new()
+    let mut source = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|_| EngineError::File)?;
-    let generation =
-        |m: &std::fs::Metadata| (m.dev(), m.ino(), m.size(), (m.mtime(), m.mtime_nsec()));
-    let before = file.metadata()?;
+    let before = source.metadata()?;
     if !before.file_type().is_file() || (before.dev(), before.ino()) != (linked.dev(), linked.ino())
     {
         return Err(EngineError::InvalidInput);
     }
+    let dir = tempfile::Builder::new()
+        .prefix("archway-reconcile-ref-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?;
+    // The temporary root may sit behind a symlink (macOS `/var`); parity connections
+    // refuse symlinked components, so name the snapshot by its canonical path.
+    let snapshot = dir.path().canonicalize()?.join("reference.duckdb");
+    let mut copy = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&snapshot)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     loop {
-        let n = file.read(&mut buffer)?;
+        let n = source.read(&mut buffer)?;
         if n == 0 {
             break;
         }
         hasher.update(&buffer[..n]);
+        copy.write_all(&buffer[..n])?;
     }
-    if generation(&file.metadata()?) != generation(&before) {
+    copy.sync_all()?;
+    drop(copy);
+    let pin = PinnedReference {
+        source: generation(&before),
+        sha256: archway_data_core::pyfmt::hex_lower(&hasher.finalize()),
+        snapshot,
+        _dir: dir,
+    };
+    // A write or WAL checkpoint during the copy could leave a torn snapshot.
+    if generation(&source.metadata()?) != pin.source || !pin.source_unchanged(path) {
         return Err(EngineError::InvalidInput);
     }
-    let (dev, ino, size, mtime) = generation(&before);
-    Ok(ReferencePin {
-        dev,
-        ino,
-        size,
-        mtime,
-        sha256: archway_data_core::pyfmt::hex_lower(&hasher.finalize()),
-    })
+    Ok(pin)
 }
 
 /// Whether the reference DuckDB file is bound to a verified digest.
@@ -233,7 +283,8 @@ pub(super) enum DigestBinding {
     NotRequired,
     /// A reference file is read, but `reference_metadata` declares no digest.
     Missing,
-    /// The file matched the declared digest and stayed unchanged.
+    /// The private snapshot matched the declared digest, every check read only that
+    /// snapshot, and the source file stayed unchanged.
     Verified,
     /// The digest was malformed or unset, disagreed with the file, the file could not be
     /// pinned (symlink, active WAL), or it changed while the checks ran.
@@ -338,6 +389,58 @@ pub(super) fn grade(
 mod tests {
     use super::*;
     use ReconcileCheckKind::*;
+
+    fn duckdb_file(path: &Path, value: i64) {
+        duckdb::Connection::open(path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE t AS SELECT {value} AS x; CHECKPOINT"
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn verify_pinned_snapshot_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("reference.duckdb");
+        duckdb_file(&path, 1);
+        let original = std::fs::read(&path).unwrap();
+        let pin = pin_reference(&path).unwrap();
+        assert_eq!(
+            pin.sha256(),
+            archway_data_core::pyfmt::hex_lower(&Sha256::digest(&original))
+        );
+        assert_eq!(std::fs::read(pin.snapshot()).unwrap(), original);
+        assert_ne!(pin.snapshot(), path);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(pin.snapshot()), 0o600);
+        assert_eq!(mode(pin.snapshot().parent().unwrap()), 0o700);
+        assert!(pin.source_unchanged(&path));
+
+        // Replace the pathname with a poison database after pinning: the snapshot still
+        // yields only the verified bytes, and the swap is visible until it is undone.
+        let aside = root.join("aside.duckdb");
+        std::fs::rename(&path, &aside).unwrap();
+        duckdb_file(&path, 666);
+        assert!(!pin.source_unchanged(&path));
+        let rows = crate::reconcile::duckdb_rows(pin.snapshot(), "SELECT x FROM t").unwrap();
+        assert_eq!(rows, [[duckdb::types::Value::Int(1)]]);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&aside, &path).unwrap();
+        assert!(pin.source_unchanged(&path));
+
+        // A pending WAL, or a symlink, is never pinned; dropping a pin removes its copy.
+        let snapshot = pin.snapshot().to_owned();
+        drop(pin);
+        assert!(!snapshot.exists() && !snapshot.parent().unwrap().exists());
+        std::fs::write(wal_path(&path), b"pending").unwrap();
+        assert!(pin_reference(&path).is_err());
+        std::fs::remove_file(wal_path(&path)).unwrap();
+        let link = root.join("link.duckdb");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(pin_reference(&link).is_err());
+    }
 
     fn check(kind: ReconcileCheckKind) -> Graded<'static> {
         Graded {

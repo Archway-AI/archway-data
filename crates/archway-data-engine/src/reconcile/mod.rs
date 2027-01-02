@@ -31,8 +31,8 @@ use wait_timeout::ChildExt;
 pub use self::sets::{BucketSummary, IdentitySummary};
 use self::values::{compare, number, scalar};
 use self::verification::{
-    DigestBinding, Graded, Provenance, expected_digest, grade, orders_count_freshness,
-    pin_reference, reference_provenance,
+    DigestBinding, Graded, PinnedReference, Provenance, expected_digest, grade,
+    orders_count_freshness, pin_reference, reference_provenance,
 };
 pub use self::verification::{
     ReferenceFreshness, ReferenceProvenance, SHOPIFY_ORDERS_COUNT,
@@ -174,7 +174,8 @@ fn open_readonly_parity_db(path: &Path) -> Result<Connection, EngineError> {
         .access_mode(AccessMode::ReadOnly)?
         .enable_external_access(false)?
         .enable_autoload_extension(false)?
-        .threads(1)?;
+        .threads(1)?
+        .with("lock_configuration", "true")?;
     Ok(Connection::open_with_flags(path, config)?)
 }
 
@@ -411,11 +412,33 @@ fn projects_count(query: &sqlparser::ast::Query) -> bool {
     matches!(expr, Expr::Function(f) if f.name.0.last().is_some_and(|id| id.value.eq_ignore_ascii_case("count")))
 }
 
+/// The DuckDB file that `duckdb` reference checks may open.
+#[derive(Debug, Clone, Copy)]
+enum ReferenceFile<'a> {
+    /// No digest is declared: query the named file. This never certifies.
+    Live(&'a Path),
+    /// Query only the private snapshot whose bytes matched the declared digest.
+    Pinned(&'a PinnedReference),
+    /// The declared digest could not be verified: no check opens the reference.
+    Refused,
+}
+
+impl<'a> ReferenceFile<'a> {
+    fn queried(self) -> Option<&'a Path> {
+        match self {
+            ReferenceFile::Live(path) => Some(path),
+            ReferenceFile::Pinned(pin) => Some(pin.snapshot()),
+            ReferenceFile::Refused => None,
+        }
+    }
+}
+
 fn run_check(
     manifest: &StoreManifest,
     planned: &Check<'_>,
     scoped: &ReferenceEnv,
     runner: Option<&dyn ReferenceRunner>,
+    reference_file: Option<ReferenceFile<'_>>,
 ) -> Result<Outcome, EngineError> {
     use ReconcileReference::*;
     let check = planned.spec;
@@ -456,11 +479,18 @@ fn run_check(
         ),
         BigQuery => (bigquery_rows(manifest, sql, scoped)?, true),
         DuckDb => {
-            let other = Path::new(&scoped[&manifest.reconcile.reference_env[0]]);
+            // Independence is a property of the operator's file, not of its snapshot.
+            let (other, identity) = match reference_file.ok_or(EngineError::InvalidInput)? {
+                ReferenceFile::Live(other) => {
+                    let reference = other.metadata()?;
+                    (other, (reference.dev(), reference.ino()))
+                }
+                ReferenceFile::Pinned(pin) => (pin.snapshot(), pin.source_identity()),
+                ReferenceFile::Refused => return Err(EngineError::InvalidInput),
+            };
             let rows = duckdb_rows(other, &reference_query.to_string())?;
             let raw = path.metadata()?;
-            let reference = other.metadata()?;
-            let independent = (raw.dev(), raw.ino()) != (reference.dev(), reference.ino());
+            let independent = (raw.dev(), raw.ino()) != identity;
             (rows, independent)
         }
         ProviderCount | Local => {
@@ -669,15 +699,22 @@ fn reconcile_entry(
 ) -> Result<ReconcileReceipt, EngineError> {
     match reference_runner {
         // A caller-supplied runner need not be `Sync`: evaluate it sequentially.
-        Some(runner) => reconcile(manifest, env, ledger, true, strict, |checks, scoped| {
-            checks
-                .iter()
-                .map(|check| {
-                    run_check(manifest, check, scoped, Some(runner))
-                        .unwrap_or_else(|_| Outcome::error())
-                })
-                .collect()
-        }),
+        Some(runner) => reconcile(
+            manifest,
+            env,
+            ledger,
+            true,
+            strict,
+            |checks, scoped, reference_file| {
+                checks
+                    .iter()
+                    .map(|check| {
+                        run_check(manifest, check, scoped, Some(runner), reference_file)
+                            .unwrap_or_else(|_| Outcome::error())
+                    })
+                    .collect()
+            },
+        ),
         None => {
             // Local DuckDB references run in parallel; BigQuery stays one query at a time
             // so this entry point never multiplies remote quota use.
@@ -686,7 +723,7 @@ fn reconcile_entry(
             } else {
                 ReconcileOptions::default()
             };
-            reconcile_with_options(manifest, env, ledger, None, &options, strict)
+            reconcile_with_options(manifest, env, ledger, None, &options, strict, None)
         }
     }
 }
@@ -699,7 +736,47 @@ pub fn run_reconcile_with_options(
     reference_runner: Option<&(dyn ReferenceRunner + Sync)>,
     options: &ReconcileOptions,
 ) -> Result<ReconcileReceipt, EngineError> {
-    reconcile_with_options(manifest, env, ledger, reference_runner, options, false)
+    reconcile_with_options(
+        manifest,
+        env,
+        ledger,
+        reference_runner,
+        options,
+        false,
+        None,
+    )
+}
+
+/// A point in a reconciliation at which [`run_reconcile_probed`] calls its probe.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ReconcileProbe<'a> {
+    /// The checks are about to run. `reference` is the only DuckDB reference file they
+    /// may open: the private snapshot when a digest is bound, `None` when it was refused.
+    Evaluating { reference: Option<&'a Path> },
+    /// Every check has run; the source file has not been re-verified yet.
+    Evaluated,
+}
+
+/// Sequential reconciliation that calls `probe` around check evaluation, so tests can
+/// replace the reference pathname deterministically between pinning and the final
+/// source re-verification.
+#[doc(hidden)]
+pub fn run_reconcile_probed(
+    manifest: &StoreManifest,
+    env: &ReferenceEnv,
+    strict: bool,
+    probe: &mut dyn FnMut(ReconcileProbe<'_>),
+) -> Result<ReconcileReceipt, EngineError> {
+    reconcile_with_options(
+        manifest,
+        env,
+        None,
+        None,
+        &ReconcileOptions::sequential(),
+        strict,
+        Some(probe),
+    )
 }
 
 fn reconcile_with_options(
@@ -709,6 +786,7 @@ fn reconcile_with_options(
     reference_runner: Option<&(dyn ReferenceRunner + Sync)>,
     options: &ReconcileOptions,
     strict: bool,
+    mut probe: Option<&mut dyn FnMut(ReconcileProbe<'_>)>,
 ) -> Result<ReconcileReceipt, EngineError> {
     // The built-in BigQuery adapter costs a process and two I/O threads per query and
     // uses remote quota: keep it one query at a time, whatever the caller asked for.
@@ -725,11 +803,21 @@ fn reconcile_with_options(
         ledger,
         reference_runner.is_some(),
         strict,
-        |checks, scoped| {
-            evaluate_parallel(checks, max_parallel, |check| {
+        |checks, scoped, reference_file| {
+            if let Some(probe) = probe.as_mut() {
+                probe(ReconcileProbe::Evaluating {
+                    reference: reference_file.and_then(|r| r.queried()),
+                });
+            }
+            let outcomes = evaluate_parallel(checks, max_parallel, |check| {
                 let runner = reference_runner.map(|r| r as &dyn ReferenceRunner);
-                run_check(manifest, check, scoped, runner).unwrap_or_else(|_| Outcome::error())
-            })
+                run_check(manifest, check, scoped, runner, reference_file)
+                    .unwrap_or_else(|_| Outcome::error())
+            });
+            if let Some(probe) = probe.as_mut() {
+                probe(ReconcileProbe::Evaluated);
+            }
+            outcomes
         },
     )
 }
@@ -740,7 +828,7 @@ fn reconcile(
     ledger: Option<&SyncLedger>,
     has_runner: bool,
     strict: bool,
-    evaluate: impl FnOnce(&[Check<'_>], &ReferenceEnv) -> Vec<Outcome>,
+    evaluate: impl FnOnce(&[Check<'_>], &ReferenceEnv, Option<ReferenceFile<'_>>) -> Vec<Outcome>,
 ) -> Result<ReconcileReceipt, EngineError> {
     let spec = &manifest.reconcile;
     let mut receipt = ReconcileReceipt {
@@ -848,9 +936,10 @@ fn reconcile(
     };
     let stale_metadata = provenance == Provenance::Stale;
     // A fresh collection time says nothing about which file was read. Bind the reference
-    // DuckDB file to its declared digest: pin and hash it before any check opens it, and
-    // require the same generation and hash after every check has finished.
-    let reference_file = checks
+    // DuckDB file to its declared digest: copy it once into a private snapshot, hash
+    // exactly the copied bytes, and let checks open only that snapshot. A digest that
+    // cannot be verified refuses the reference before DuckDB ever opens it.
+    let reference_path = checks
         .iter()
         .any(|c| c.reference == ReconcileReference::DuckDb)
         .then(|| Path::new(&scoped[&spec.reference_env[0]]));
@@ -858,28 +947,35 @@ fn reconcile(
         .reference_metadata
         .as_ref()
         .and_then(|meta| meta.reference_sha256.as_ref());
-    let pinned = match (reference_file, declared) {
-        (Some(path), Some(declared)) => Some(
-            expected_digest(declared, env)
-                .zip(pin_reference(path).ok())
-                .filter(|(expected, pin)| *expected == pin.sha256)
-                .map(|(_, pin)| pin),
-        ),
+    let pinned = match (reference_path, declared) {
+        (Some(path), Some(declared)) => Some(expected_digest(declared, env).and_then(|expected| {
+            pin_reference(path)
+                .ok()
+                .filter(|pin| pin.sha256() == expected)
+        })),
         _ => None,
     };
-    let mut outcomes = evaluate(&checks, &scoped);
+    let reference_file = reference_path.map(|path| match &pinned {
+        None => ReferenceFile::Live(path),
+        Some(Some(pin)) => ReferenceFile::Pinned(pin),
+        Some(None) => ReferenceFile::Refused,
+    });
+    let mut outcomes = evaluate(&checks, &scoped, reference_file);
     debug_assert_eq!(outcomes.len(), checks.len());
-    let digest = match (reference_file, pinned) {
+    // The snapshot alone fixes what was read; also require the source to be the same
+    // quiescent generation so an operator-visible swap never certifies.
+    let digest = match (reference_path, &pinned) {
         (None, _) => DigestBinding::NotRequired,
         (Some(_), None) => DigestBinding::Missing,
-        (Some(path), Some(Some(pin))) if pin_reference(path).is_ok_and(|after| after == pin) => {
+        (Some(path), Some(Some(pin))) if pin.source_unchanged(path) => {
             if let Some(provenance) = &mut receipt.reference_provenance {
-                provenance.reference_sha256 = Some(pin.sha256);
+                provenance.reference_sha256 = Some(pin.sha256().to_owned());
             }
             DigestBinding::Verified
         }
         (Some(_), Some(_)) => DigestBinding::Mismatch,
     };
+    drop(pinned);
     let digest_mismatch = digest == DigestBinding::Mismatch;
     for (planned, outcome) in checks.iter().zip(&mut outcomes) {
         let (stale, reason) = match planned.reference {
