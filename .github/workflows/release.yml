@@ -271,6 +271,75 @@ jobs:
               handle.write("\n")
           PY
           (cd dist && sha256sum "archway-data-$TAG-sbom.spdx.json" >> SHA256SUMS.txt)
+      # Subjects are every release file except SHA256SUMS.txt, which lists this
+      # provenance file's own checksum; including it would be a digest cycle.
+      - name: Emit the deterministic in-toto SLSA provenance statement
+        working-directory: dist
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          env = os.environ
+          tag = env["TAG"]
+          commit = env["GITHUB_SHA"]
+          if not re.fullmatch(r"[0-9a-f]{40}", commit):
+              raise SystemExit("GITHUB_SHA is not a 40-character commit id")
+          out = Path(f"archway-data-{tag}-provenance.json")
+          expected = sorted(
+              [f"archway-data-{tag}-{t}.tar.gz" for t in (
+                  "aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")]
+              + [f"archway-data-{tag}-sbom.spdx.json", "archway-data.rb"]
+          )
+          present = sorted(p.name for p in Path(".").iterdir() if p.name not in ("SHA256SUMS.txt", out.name))
+          if present != expected:
+              raise SystemExit(f"Unexpected release files: {present} != {expected}")
+          server, repo = env["GITHUB_SERVER_URL"], env["GITHUB_REPOSITORY"]
+          run_id, attempt = env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"]
+          statement = {
+              "_type": "https://in-toto.io/Statement/v1",
+              "subject": [
+                  {"name": name, "digest": {"sha256": hashlib.sha256(Path(name).read_bytes()).hexdigest()}}
+                  for name in expected
+              ],
+              "predicateType": "https://slsa.dev/provenance/v1",
+              "predicate": {
+                  "buildDefinition": {
+                      "buildType": f"{server}/{repo}/release-provenance/v1",
+                      "externalParameters": {
+                          "tag": tag,
+                          "workflow": {"repository": f"{server}/{repo}", "path": ".github/workflows/release.yml",
+                                       "ref": env["GITHUB_REF"]},
+                      },
+                      "internalParameters": {
+                          "git_commit": commit,
+                          "git_ref": env["GITHUB_REF"],
+                          "workflow_ref": env["GITHUB_WORKFLOW_REF"],
+                          "workflow_run_id": run_id,
+                          "workflow_run_attempt": attempt,
+                          "event_name": env["GITHUB_EVENT_NAME"],
+                      },
+                      "resolvedDependencies": [
+                          {"uri": f"git+{server}/{repo}@{env['GITHUB_REF']}", "digest": {"gitCommit": commit}}
+                      ],
+                  },
+                  "runDetails": {
+                      "builder": {"id": f"{server}/{env['GITHUB_WORKFLOW_REF']}"},
+                      "metadata": {"invocationId": f"{server}/{repo}/actions/runs/{run_id}/attempts/{attempt}"},
+                  },
+              },
+          }
+          with out.open("w") as handle:
+              json.dump(statement, handle, sort_keys=True, indent=2)
+              handle.write("\n")
+          PY
+          sha256sum "archway-data-$TAG-provenance.json" >> SHA256SUMS.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-assets
@@ -291,43 +360,290 @@ jobs:
           - target: aarch64-apple-darwin
             runner: macos-15
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-assets
           path: dist
-      - name: Verify the checksums and run the packaged CLI without a checkout
+      - name: Verify the checksums, SBOM and provenance
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          sha256() { if [[ "$RUNNER_OS" == macOS ]]; then shasum -a 256 "$@"; else sha256sum "$@"; fi; }
+          (cd dist && sha256 -c SHA256SUMS.txt)
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            ruby -c dist/archway-data.rb
+          fi
+          grep -q -- " archway-data-$TAG-sbom.spdx.json\$" dist/SHA256SUMS.txt
+          jq -e '.spdxVersion == "SPDX-2.3" and (.packages | length) > 50' "dist/archway-data-$TAG-sbom.spdx.json"
+          provenance="archway-data-$TAG-provenance.json"
+          grep -q -- " $provenance\$" dist/SHA256SUMS.txt
+          jq -e --arg sha "$GITHUB_SHA" '
+            ._type == "https://in-toto.io/Statement/v1" and
+            .predicateType == "https://slsa.dev/provenance/v1" and
+            (.predicate.buildDefinition.internalParameters.git_commit | test("^[0-9a-f]{40}$")) and
+            .predicate.buildDefinition.internalParameters.git_commit == $sha' "dist/$provenance"
+          # Every subject digest matches, and every release file except SHA256SUMS.txt and
+          # the provenance itself is a subject.
+          diff <(jq -r '.subject[] | "\(.digest.sha256)  \(.name)"' "dist/$provenance") \
+            <(cd dist && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt ! -name "$provenance" |
+              sed 's|^\./||' | LC_ALL=C sort | while read -r f; do sha256 "$f"; done)
+      - name: Run the packaged CLI without a checkout
         env:
           TARGET: ${{ matrix.target }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            (cd dist && shasum -a 256 -c SHA256SUMS.txt)
-            ruby -c dist/archway-data.rb
-          else
-            (cd dist && sha256sum -c SHA256SUMS.txt)
-          fi
-          grep -q -- " archway-data-$TAG-sbom.spdx.json\$" dist/SHA256SUMS.txt
-          jq -e '.spdxVersion == "SPDX-2.3" and (.packages | length) > 50' "dist/archway-data-$TAG-sbom.spdx.json"
-          TMP=$(mktemp -d "$RUNNER_TEMP/verify.XXXXXXXX")
+          # Canonical path: the CLI refuses spec paths that traverse symlinks.
+          mkdir -p "$RUNNER_TEMP/pkg"
+          TMP=$(cd "$RUNNER_TEMP/pkg" && pwd -P)
           tar -xzf "dist/archway-data-$TAG-$TARGET.tar.gz" -C "$TMP"
           cd "$TMP"
           [[ "$(./archway-data --version)" == "archway-data ${TAG#v}" ]]
-          env -i ./archway-data demo --dir "$TMP/demo" | jq -e '.status == "ok" and .kpis.reconcile_status == "ok"'
-          env -i ./archway-data doctor --manifest "$TMP/demo/store-manifest.json" | jq -e '.summary.fail == 0'
-          env -i ./archway-data reconcile --manifest "$TMP/demo/store-manifest.json" | jq -e '.status == "ok"'
+          env -i ./archway-data demo --dir "$TMP/demo" > demo.json
+          jq -e '.status == "ok" and .kpis.reconcile_status == "ok" and .kpis.orders > 0' demo.json
+          M="$TMP/demo/store-manifest.json"
+          RAW="$TMP/demo/work/duckdb"
+          env -i ./archway-data doctor --manifest "$M" | jq -e '.summary.fail == 0'
+          env -i ./archway-data reconcile --manifest "$M" | jq -e '.status == "ok"'
           env -i ./archway-data estimate-savings --mar 5000000 --format json |
             jq -e '.schema == "archway.savings/1" and .total_mar == 5000000'
-          test -f skills/archway-data/SKILL.md
-          test -f python/archway_data_worker/__init__.py
-          python3 -c "import py_compile; py_compile.compile('python/archway_data_worker/server.py', doraise=True)"
-          # The documented quickstart against the packaged binary.
+          env -i ./archway-data verify-contents --manifest "$M" --json |
+            jq -e '.schema == "archway.content-verification/1" and .status == "ok" and
+              (.connectors | length) == 5 and all(.connectors[]; .status == "ok" and .generation_matches)'
+          # Raw reads agree with the demo report.
+          orders=$(jq -r '.kpis.orders' demo.json)
+          env -i ./archway-data sql --manifest "$M" --connector shopify \
+            --query 'SELECT count(*) FROM src_shopify.orders' --format json |
+            jq -e --argjson n "$orders" '.status == "ok" and .database == "raw" and .rows == [[$n]]'
+          env -i ./archway-data tables --manifest "$M" --connector shopify --format json |
+            jq -e --argjson n "$orders" '.status == "ok" and .skipped == [] and
+              any(.tables[]; .schema == "src_shopify" and .name == "orders" and .rows == $n) and
+              any(.tables[]; .compat_view and .schema == "shopify_fivetran")'
+          env -i ./archway-data generations --manifest "$M" --format json |
+            jq -e '.status == "ok" and (.generations | length) == 5 and .connectors_without_generation == [] and
+              all(.generations[]; .complete_sync_verified)'
+          # A byte-identical reference proves every Fivetran-compatible preset table matches.
+          cp "$RAW/shopify_raw.duckdb" "$TMP/reference.duckdb"
+          env -i ./archway-data shadow-diff --preset shopify-fivetran --archway-db "$RAW/shopify_raw.duckdb" \
+            --reference-db "$TMP/reference.duckdb" --reference-schema shopify_fivetran --format json |
+            jq -e '.schema == "archway.shadow-diff/1" and .verdict == "ready_to_cutover" and
+              .tables_compared == 6 and all(.tables[]; .status == "match")'
+          # Read-only Fivetran assessment of a synthetic, credential-free inventory.
+          cat > "$TMP/sources.yml" <<'YML'
+          data:
+            items:
+              - service: shopify
+                schema: shopify
+                paused: false
+                schemas:
+                  shopify:
+                    enabled: true
+                    tables:
+                      order: {enabled: true, sync_mode: SOFT_DELETE}
+                      order_line: {enabled: true, sync_mode: SOFT_DELETE}
+                      customer: {enabled: true, sync_mode: SOFT_DELETE}
+                      product: {enabled: true, sync_mode: SOFT_DELETE}
+                      refund: {enabled: true, sync_mode: SOFT_DELETE}
+          YML
+          env -i ./archway-data migrate --assess --from fivetran --input "$TMP/sources.yml" --format json |
+            jq -e '.schema == "archway.migration-assessment/1" and .readiness == "ready" and .read_only and
+              .files_written == 0 and .summary.native_rust == 1 and .summary.tables_supported == 5'
+          # Recovery drill: a crash after the promotion rename but before the ledger write
+          # leaves <stem>.promote-intent.json; the next publish must roll it forward.
+          umask 077
+          intent="$RAW/shopify_raw.promote-intent.json"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            sha=$(shasum -a 256 "$RAW/shopify_raw.duckdb" | cut -d' ' -f1)
+          else
+            sha=$(sha256sum "$RAW/shopify_raw.duckdb" | cut -d' ' -f1)
+          fi
+          env -i ./archway-data generations --manifest "$M" --connector shopify --format json |
+            jq -c --arg sha "$sha" '.generations[0] | {connector, source: "sync", run_id: "release-drill",
+              sha256: $sha, account_id, spec_sha256, complete_sync_verified: true}' > "$intent"
+          env -i ./archway-data publish --manifest "$M" --connector shopify --allow-unverified-generation |
+            jq -e '.schema == "archway.destination-publish/1" and .connector_name == "shopify"'
+          test ! -e "$intent"
+          env -i ./archway-data generations --manifest "$M" --connector shopify --format json |
+            jq -e --arg sha "$sha" '.generations[0] | .run_id == "release-drill" and .generation_sha256 == $sha'
+          # A stale intent whose rename never happened is discarded without touching the ledger.
+          jq -n '{connector: "shopify", source: "sync", run_id: "release-drill-stale", sha256: ("0" * 64),
+            account_id: null, spec_sha256: null, complete_sync_verified: false}' > "$intent"
+          env -i ./archway-data publish --manifest "$M" --connector shopify --allow-unverified-generation |
+            jq -e '.schema == "archway.destination-publish/1"'
+          test ! -e "$intent"
+          env -i ./archway-data generations --manifest "$M" --connector shopify --format json |
+            jq -e --arg sha "$sha" '.generations[0] | .run_id == "release-drill" and .generation_sha256 == $sha'
+          env -i ./archway-data verify-contents --manifest "$M" --json | jq -e '.status == "ok"'
+          env -i ./archway-data sql --manifest "$M" --connector shopify \
+            --query 'SELECT count(*) FROM src_shopify.orders' --format json | jq -e --argjson n "$orders" '.rows == [[$n]]'
+          # The documented quickstarts against the packaged binary.
           env -i ./archway-data init --dir "$TMP/shop" --bundle shopify-growth >/dev/null
           env -i ./archway-data validate --manifest "$TMP/shop/store-manifest.json" | jq -e '.status == "ok"'
           env -i ./archway-data plan --manifest "$TMP/shop/store-manifest.json" |
-            jq -e '.command == "plan" and (.connectors | length) > 0'
+            jq -e '.command == "plan" and (.connectors | length) == 5'
+          env -i ./archway-data init --dir "$TMP/dtc" --bundle shopify-dtc >/dev/null
+          env -i ./archway-data validate --manifest "$TMP/dtc/store-manifest.json" |
+            jq -e '.status == "ok" and .connectors == 16'
+          env -i ./archway-data plan --manifest "$TMP/dtc/store-manifest.json" |
+            jq -e '.command == "plan" and (.connectors | length) == 16'
+      - name: Round-trip the packaged Python worker
+        run: |
+          set -euo pipefail
+          cd "$(cd "$RUNNER_TEMP/pkg" && pwd -P)"
+          test -f python/archway_data_worker/__init__.py
+          python3 -I -B - python <<'PY'
+          # archway.worker-rpc/1 against the packaged worker, launched as the Rust supervisor
+          # does (`python -I -B server.py`, cleared environment). The job is a synthetic
+          # dlt_source script, so the dlt package is not needed.
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+
+          pkg = os.path.realpath(sys.argv[1])
+          server = os.path.join(pkg, "archway_data_worker", "server.py")
+          RPC, RESULT = "archway.worker-rpc/1", "archway.worker-result/1"
+          SECRET = "release-verify-secret-7f3a9c"
+
+          # -I drops PYTHONPATH and the script dir, so import the package via sys.path.
+          subprocess.run(
+              [sys.executable, "-I", "-B", "-c",
+               "import sys; sys.path.insert(0, sys.argv[1]); import archway_data_worker.server as s; "
+               "assert (s.RPC_SCHEMA, s.RESULT_SCHEMA) == ('archway.worker-rpc/1', 'archway.worker-result/1')",
+               pkg],
+              check=True, env={},
+          )
+
+          work = os.path.realpath(tempfile.mkdtemp(prefix="worker-rt-"))
+          scripts = {
+              "job.py": (
+                  "import json, os, sys\n"
+                  "token = os.environ['ARCHWAY_VERIFY_TOKEN']\n"
+                  "print('connector chatter', token)\n"
+                  "rows = int(sys.argv[sys.argv.index('--rows') + 1])\n"
+                  "fd = os.open(os.environ['RESULT_PATH'], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n"
+                  "with os.fdopen(fd, 'w') as out:\n"
+                  "    json.dump({'schema': 'archway.worker-result/1', 'status': 'loaded', 'rows_loaded': rows,\n"
+                  "               'tables_touched': ['verify_orders'], 'cursor_after': {'token': token}}, out)\n"
+              ),
+              "isolation.py": "import os, sys\nsys.exit(7 if 'ARCHWAY_VERIFY_TOKEN' in os.environ else 0)\n",
+              "boom.py": "import os\nraise RuntimeError('upstream rejected ' + os.environ['ARCHWAY_VERIFY_TOKEN'])\n",
+          }
+          for name, body in scripts.items():
+              with open(os.path.join(work, name), "w") as f:
+                  f.write(body)
+          result_path = os.path.join(work, "result.json")
+
+          proc = subprocess.Popen(
+              [sys.executable, "-I", "-B", server], env={}, cwd=work,
+              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+          )
+
+
+          def call(request):
+              proc.stdin.write((json.dumps(request) + "\n").encode())
+              proc.stdin.flush()
+              line = proc.stdout.readline().decode()
+              assert SECRET not in line, "secret leaked into an RPC frame"
+              frame = json.loads(line)
+              assert frame["id"] == request["id"] and frame["schema"] == RPC, frame
+              return frame
+
+
+          def dlt(request_id, script, env, args=(), result=None):
+              config = {"entrypoint": {"mode": "script", "path": os.path.join(work, script)}}
+              if result:
+                  config["result_path"] = result
+              return call({"id": request_id, "schema": RPC, "op": "run", "kind": "dlt_source",
+                           "args": list(args), "env": env, "runtime_config": config})
+
+
+          frame = call({"id": 1, "schema": RPC, "op": "ping"})
+          assert frame["ok"] is True and frame["error"] is None, frame
+          frame = call({"id": 2, "schema": RPC, "op": "preload", "modules": ["json", "decimal"]})
+          assert frame["ok"] is True and frame["loaded"] == ["json", "decimal"], frame
+          frame = dlt(3, "job.py", {"ARCHWAY_VERIFY_TOKEN": SECRET, "RESULT_PATH": result_path},
+                      ["--rows", "3"], result_path)
+          assert frame["ok"] is True and frame["returncode"] == 0 and frame["error"] is None, frame
+          result = frame["result"]
+          assert result["schema"] == RESULT and result["status"] == "loaded", result
+          assert result["rows_loaded"] == 3 and result["tables_touched"] == ["verify_orders"], result
+          assert result["cursor_after"] == {"token": "[REDACTED]"}, result
+          # Per-job env must not survive into the next job on the same warm process.
+          frame = dlt(4, "isolation.py", {})
+          assert frame["ok"] is True and frame["returncode"] == 0 and frame["result"] is None, frame
+          frame = dlt(5, "boom.py", {"ARCHWAY_VERIFY_TOKEN": SECRET})
+          assert frame["ok"] is False and frame["returncode"] == 1, frame
+          assert frame["error"] == "RuntimeError: upstream rejected [REDACTED]", frame
+          frame = call({"id": 6, "schema": RPC, "op": "shutdown"})
+          assert frame["ok"] is True, frame
+          assert proc.wait(timeout=30) == 0 and proc.stdout.read() == b"", "worker did not exit cleanly"
+          print("worker roundtrip ok")
+          PY
+          test ! -e python/archway_data_worker/__pycache__
+      - name: Check the packaged SKILL.md against the MCP tool list
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd "$(cd "$RUNNER_TEMP/pkg" && pwd -P)"
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"release-verify","version":"1"}}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' |
+            env -i ./archway-data mcp --manifest "$PWD/demo/store-manifest.json" > mcp.jsonl
+          jq -e --arg v "${TAG#v}" 'select(.id == 1) | .result.serverInfo.version == $v' mcp.jsonl
+          jq -r 'select(.id == 2) | .result.tools[].name' mcp.jsonl > mcp-tools.txt
+          python3 -I -B - skills/archway-data/SKILL.md "${TAG#v}" mcp-tools.txt <<'PY'
+          import re
+          import sys
+
+          text = open(sys.argv[1], encoding="utf-8").read()
+          version = sys.argv[2]
+          tools = open(sys.argv[3]).read().split()
+          errors = []
+          match = re.match(r"---\n(.*?)\n---\n", text, re.S)
+          if not match:
+              sys.exit("SKILL.md has no YAML frontmatter")
+          front = dict(
+              (k.strip(), v.strip()) for k, _, v in
+              (line.partition(":") for line in match.group(1).splitlines()) if k.strip()
+          )
+          if front.get("name") != "archway-data":
+              errors.append(f"frontmatter name is {front.get('name')!r}")
+          # The skill states its version in the frontmatter description ("archway-data vX.Y.Z CLI").
+          description = front.get("description", "")
+          if f"archway-data v{version} " not in description:
+              errors.append(f"frontmatter description does not name archway-data v{version}")
+          if front.get("version", version) != version:
+              errors.append(f"frontmatter version {front['version']} != {version}")
+          stale = sorted(set(re.findall(r"v\d+\.\d+\.\d+", match.group(1))) - {f"v{version}"})
+          if stale:
+              errors.append(f"frontmatter names other versions {stale}")
+          count = re.search(r"(\d+)-tool MCP server", description)
+          if not count or int(count.group(1)) != len(tools):
+              errors.append(f"description tool count does not match the {len(tools)} MCP tools")
+          pinned = sorted(set(re.findall(r"/(?:blob|tree)/([^/\s)]+)/", text)) - {f"v{version}"})
+          if pinned:
+              errors.append(f"links pinned to other refs {pinned}")
+          if len(tools) < 10:
+              errors.append(f"only {len(tools)} MCP tools listed")
+          missing = [t for t in tools if not re.search(rf"\b{re.escape(t)}\b", text)]
+          if missing:
+              errors.append(f"MCP tools missing from SKILL.md: {missing}")
+          if "../" in text:
+              errors.append("SKILL.md contains ../ paths")
+          relative = [t for t in re.findall(r"\]\(([^)\s]+)", text) if not t.startswith(("https://", "#"))]
+          if relative:
+              errors.append(f"relative links do not resolve once installed: {relative}")
+          if errors:
+              sys.exit("SKILL.md check failed:\n- " + "\n- ".join(errors))
+          print(f"SKILL.md ok: v{version}, {len(tools)} MCP tools")
+          PY
       - name: Install, test and uninstall the Homebrew formula from the verified archive
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -361,6 +677,8 @@ jobs:
     permissions:
       contents: write
       actions: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -385,12 +703,24 @@ jobs:
           gh api --paginate --slurp "repos/$GH_REPO/actions/runs/$run_id/jobs?filter=latest&per_page=100" |
             jq -e --arg sha "$GITHUB_SHA" '
               ["workflow-validation", "secret-scan", "rust-test-and-clippy (ubuntu-24.04)",
-               "rust-test-and-clippy (macos-15)", "postgres-integration", "dbt-compat", "docker-smoke"] as $required |
+               "rust-test-and-clippy (macos-15)", "postgres-integration", "iceberg-external-reader", "dbt-compat", "docker-smoke"] as $required |
               [.[].jobs[]] as $jobs |
               ($required - [$jobs[].name]) as $missing |
               [$jobs[] | select(.head_sha != $sha or .status != "completed" or .conclusion != "success") | .name] as $failed |
               if $missing == [] and $failed == [] then true
               else error("Missing CI jobs \($missing), unsuccessful or mismatched jobs \($failed)") end'
+      - name: Verify the release assets before attesting them
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS.txt
+      - name: Attest build provenance for every release asset
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/archway-data-*.tar.gz
+            dist/SHA256SUMS.txt
+            dist/archway-data-*.spdx.json
+            dist/archway-data.rb
+            dist/archway-data-*-provenance.json
       - name: Publish verified assets for the built commit
         working-directory: dist
         env:
@@ -409,4 +739,5 @@ jobs:
           if [[ "$TAG" == *-* ]]; then
             flags+=("--prerelease")
           fi
-          gh release create "$TAG" "${flags[@]}" archway-data-*.tar.gz "archway-data-$TAG-sbom.spdx.json" SHA256SUMS.txt archway-data.rb
+          gh release create "$TAG" "${flags[@]}" archway-data-*.tar.gz "archway-data-$TAG-sbom.spdx.json" \
+            "archway-data-$TAG-provenance.json" SHA256SUMS.txt archway-data.rb

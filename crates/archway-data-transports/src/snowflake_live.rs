@@ -115,31 +115,44 @@ impl LiveSnowflakeTransport {
         self
     }
 
+    /// Before Snowflake returns a statement handle, a 401 or 403 proves the request was
+    /// refused unexecuted. Once a handle is held the statement was accepted and may have
+    /// run, so any failure to read its outcome is `CommitUncertain`; only an explicit
+    /// non-success `sqlState` on a 200 response confirms a failure.
     async fn submit(&self, session: &Session, body: Value) -> Result<Value> {
         let (kind, token) = session.identity.token()?;
         let mut request = self.client.post(&session.url).json(&body);
-        let mut handle = None;
+        let mut handle: Option<String> = None;
         let mut delay = Duration::from_millis(100);
         loop {
+            let accepted = handle.is_some();
+            let unconfirmed = |error: Error| {
+                if accepted {
+                    Error::new(CommitUncertain)
+                } else {
+                    error
+                }
+            };
             let response = request
                 .bearer_auth(&token)
                 .header("X-Snowflake-Authorization-Token-Type", kind)
                 .header("Accept", "application/json")
                 .send()
                 .await
-                .map_err(http_error)?;
+                .map_err(|error| unconfirmed(http_error(error)))?;
             match response.status() {
                 StatusCode::OK => {
-                    let value = json_response(response).await?;
-                    if value.get("sqlState").is_some_and(|s| s != "00000")
-                        || !(value["data"].is_array() || value["statementHandles"].is_array())
-                    {
+                    let value = json_response(response).await.map_err(unconfirmed)?;
+                    if value.get("sqlState").is_some_and(|s| s != "00000") {
                         return Err(Error::new(InvalidResponse));
+                    }
+                    if !(value["data"].is_array() || value["statementHandles"].is_array()) {
+                        return Err(unconfirmed(Error::new(InvalidResponse)));
                     }
                     return Ok(value);
                 }
                 StatusCode::ACCEPTED | StatusCode::TOO_MANY_REQUESTS => {
-                    let value = json_response(response).await?;
+                    let value = json_response(response).await.map_err(unconfirmed)?;
                     let id = value["statementHandle"]
                         .as_str()
                         .filter(|id| {
@@ -147,16 +160,15 @@ impl LiveSnowflakeTransport {
                                 && id
                                     .bytes()
                                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                                && handle.as_deref().is_none_or(|existing| existing == *id)
                         })
-                        .ok_or_else(|| Error::new(InvalidResponse))?;
-                    if handle.as_deref().is_some_and(|existing| existing != id) {
-                        return Err(Error::new(InvalidResponse));
-                    }
+                        .ok_or_else(|| unconfirmed(Error::new(InvalidResponse)))?;
                     handle = Some(id.to_string());
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(Duration::from_secs(2));
                     request = self.client.get(format!("{}/{id}", session.url));
                 }
+                _ if accepted => return Err(Error::new(CommitUncertain)),
                 StatusCode::UNAUTHORIZED => return Err(Error::new(AuthFailed)),
                 StatusCode::FORBIDDEN => return Err(Error::new(PermissionDenied)),
                 _ => return Err(Error::new(TransportFailed)),

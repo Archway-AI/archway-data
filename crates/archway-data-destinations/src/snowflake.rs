@@ -7,8 +7,9 @@ use crate::export::{TextRow, for_each_text_batch};
 use crate::util::{derive_uuid, publish_token, quote_ident, require_env, require_identifier};
 use crate::{
     DestinationBackend, DestinationCapability, DestinationError, DestinationPublishReceipt,
-    DestinationPublishRequest, FingerprintTable, Result, SharedTransport, SourceTable,
-    TransportError, TransportErrorCode, WriteMode, inspect_source, request_fingerprint,
+    DestinationPublishRequest, FingerprintTable, PostPublishVerification, PublishProgress, Result,
+    SharedTransport, SourceTable, TransportError, TransportErrorCode, WriteMode, inspect_source,
+    request_fingerprint, settle_verification,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -44,6 +45,7 @@ pub struct SnowflakeStatement<'a> {
 
 enum Operation<'a> {
     Setup,
+    StageDdl(&'a str),
     Lookup(&'a str),
     Insert(&'a str),
     Commit {
@@ -71,6 +73,9 @@ impl<'a> SnowflakeStatement<'a> {
     pub fn is_commit(&self) -> bool {
         matches!(self.op, Operation::Commit { .. })
     }
+    pub fn is_compat_view(&self) -> bool {
+        matches!(self.op, Operation::CompatView)
+    }
 }
 
 pub trait SnowflakeTransport: Send {
@@ -80,6 +85,10 @@ pub trait SnowflakeTransport: Send {
         auth: SnowflakeAuth<'_>,
     ) -> Result<(), TransportError>;
     /// Only a journal lookup returns data, the committed request fingerprint.
+    ///
+    /// `AuthFailed` and `PermissionDenied` mean Snowflake refused the statement before
+    /// executing it. After Snowflake accepts a statement, a failure to confirm its outcome,
+    /// including a 401 or 403 while polling, must be `CommitUncertain`.
     fn execute(
         &mut self,
         statement: SnowflakeStatement<'_>,
@@ -116,6 +125,14 @@ pub fn snowflake_type(duckdb_type: &str) -> Result<String> {
         _ => "VARCHAR",
     }
     .into())
+}
+
+/// Uppercase token scoping stage names to one connector and publish_id. Each stage also
+/// gets a per-attempt suffix, so no publish can `CREATE OR REPLACE` a stage retained by an
+/// earlier attempt, and the name stays a valid unquoted Snowflake identifier
+/// (`[A-Z0-9_]`, well under 255 characters).
+fn stage_run_token(connector: &str, publish_id: &str) -> String {
+    publish_token(&format!("{connector}:{publish_id}")).to_ascii_uppercase()
 }
 
 struct Stage<'a> {
@@ -156,6 +173,7 @@ impl<'a> Stage<'a> {
     fn plan(
         table: &'a SourceTable,
         scope: &str,
+        run: &str,
         path: &std::path::Path,
         schema: &str,
     ) -> Result<Self> {
@@ -175,8 +193,8 @@ impl<'a> Stage<'a> {
             fields.push(format!("{name} {ty}{constraint}"));
             names.push(name);
         }
-        let id = publish_token(&derive_uuid(&table.name));
-        let name = format!("{scope}.{STAGE_PREFIX}{id}");
+        let id = publish_token(&derive_uuid(&table.name)).to_ascii_uppercase();
+        let name = format!("{scope}.{STAGE_PREFIX}{run}_{id}");
         let columns = names.join(", ");
         let mut digest = Sha256::new();
         let mut bytes = 0;
@@ -211,7 +229,10 @@ impl<'a> Stage<'a> {
             self.name, self.ddl
         );
         client
-            .execute(SnowflakeStatement::new(&ddl, Operation::Setup))
+            .execute(SnowflakeStatement::new(
+                &ddl,
+                Operation::StageDdl(&self.name),
+            ))
             .map_err(transport("stage_ddl"))?;
         Ok(())
     }
@@ -244,6 +265,7 @@ pub struct SnowflakeDestination {
     config: SnowflakeConfig,
     credentials: BTreeMap<String, String>,
     transport: Option<SharedTransport<dyn SnowflakeTransport>>,
+    last_verification: Option<PostPublishVerification>,
 }
 
 impl SnowflakeDestination {
@@ -272,6 +294,7 @@ impl SnowflakeDestination {
             config,
             credentials,
             transport,
+            last_verification: None,
         })
     }
 
@@ -303,7 +326,11 @@ impl SnowflakeDestination {
         }
     }
 
-    fn publish_inner(&self, req: &DestinationPublishRequest) -> Result<DestinationPublishReceipt> {
+    fn publish_inner(
+        &self,
+        req: &DestinationPublishRequest,
+        progress: &mut PublishProgress,
+    ) -> Result<DestinationPublishReceipt> {
         let started = Instant::now();
         req.validate()?;
         let auth = self.auth()?;
@@ -315,10 +342,13 @@ impl SnowflakeDestination {
         let tables = inspect_source(pinned.path(), &req.source_schema, req.tables.as_deref())?;
         let (database, schema) = target_schema(&self.config);
         let scope = format!("{}.{}", quote_ident(&database), quote_ident(&schema));
+        let run = stage_run_token(&req.connector_name, &req.publish_id);
         let stages = tables
             .iter()
-            .map(|t| Stage::plan(t, &scope, pinned.path(), &req.source_schema))
+            .map(|t| Stage::plan(t, &scope, &run, pinned.path(), &req.source_schema))
             .collect::<Result<Vec<_>>>()?;
+        progress.plan(stages.iter().map(|stage| stage.table.name.as_str()));
+        progress.write_mode(req.write_mode);
         let fingerprint = request_fingerprint(
             req.write_mode,
             &stages
@@ -361,12 +391,14 @@ impl SnowflakeDestination {
                 ));
             }
             receipt.replayed = true;
+            progress.all_visible();
         } else {
             let mut created = Vec::new();
+            let mut commit_sent = false;
             let load = (|| -> Result<()> {
                 for stage in &stages {
                     stage.prepare(client.as_mut())?;
-                    created.push(&stage.name);
+                    created.push(stage);
                     stage.load(client.as_mut(), pinned.path(), &req.source_schema)?;
                 }
                 // SQL API transactions must fit one HTTP request. Bind variables
@@ -407,7 +439,15 @@ impl SnowflakeDestination {
                     },
                 );
                 commit.statement_count = statements.len();
-                client.execute(commit).map_err(|err| {
+                commit_sent = true;
+                let committed = client.execute(commit);
+                if committed.is_err() && req.write_mode == WriteMode::Replace {
+                    // Each SWAP commits on its own, so any of them may already be visible.
+                    for stage in &stages {
+                        progress.uncertain(&stage.table.name);
+                    }
+                }
+                committed.map_err(|err| {
                     if err.code == TransportErrorCode::CommitUncertain {
                         DestinationError::CommitUncertain {
                             publish_id: req.publish_id.clone(),
@@ -418,26 +458,42 @@ impl SnowflakeDestination {
                 })?;
                 Ok(())
             })();
-            // A swapped stage now holds the previous live table. Preserve it for recovery.
+            // Any SWAP in a failed commit request may have committed, leaving the previous
+            // live table in its stage. Keep every stage until an operator reconciles them.
             if req.write_mode == WriteMode::Replace
-                && let Err(error @ DestinationError::CommitUncertain { .. }) = load
+                && commit_sent
+                && let Err(error) = load
             {
+                for stage in &created {
+                    progress.stage_retained(&stage.table.name);
+                }
                 return Err(error);
             }
-            for name in created {
-                let sql = format!("DROP TABLE IF EXISTS {name}");
-                if client
-                    .execute(SnowflakeStatement::new(&sql, Operation::Cleanup(name)))
-                    .is_err()
-                {
-                    receipt
-                        .warnings
-                        .push("Snowflake stage cleanup failed".into());
+            for stage in created {
+                let sql = format!("DROP TABLE IF EXISTS {}", stage.name);
+                let Err(err) = client.execute(SnowflakeStatement::new(
+                    &sql,
+                    Operation::Cleanup(&stage.name),
+                )) else {
+                    continue;
+                };
+                receipt
+                    .warnings
+                    .push("Snowflake stage cleanup failed".into());
+                // After a swap the leftover stage holds the previous table data.
+                if req.write_mode == WriteMode::Replace && load.is_ok() {
+                    if drop_rejected_before_execution(err.code) {
+                        progress.stage_retained(&stage.table.name);
+                    } else {
+                        progress.stage_cleanup_uncertain(&stage.table.name);
+                    }
                 }
             }
             load?;
+            progress.all_visible();
         }
         if let Some(plan) = req.compat_views_plan() {
+            progress.views_pending();
             for sql in plan.statements() {
                 client
                     .execute(SnowflakeStatement::new(sql, Operation::CompatView))
@@ -466,6 +522,24 @@ impl SnowflakeDestination {
     }
 }
 
+/// True when Snowflake refused a statement before running it, so a failed `DROP TABLE`
+/// left its stage in place. [`SnowflakeTransport::execute`] returns `AuthFailed` and
+/// `PermissionDenied` only for that pre-execution rejection. Any other failure may have
+/// arrived after the drop executed.
+fn drop_rejected_before_execution(code: TransportErrorCode) -> bool {
+    match code {
+        TransportErrorCode::AuthFailed | TransportErrorCode::PermissionDenied => true,
+        TransportErrorCode::ConnectionFailed
+        | TransportErrorCode::ConstraintViolation
+        | TransportErrorCode::TableNotFound
+        | TransportErrorCode::CommitUncertain
+        | TransportErrorCode::Timeout
+        | TransportErrorCode::IoFailed
+        | TransportErrorCode::InvalidResponse
+        | TransportErrorCode::TransportFailed => false,
+    }
+}
+
 impl DestinationBackend for SnowflakeDestination {
     fn kind(&self) -> &'static str {
         "snowflake"
@@ -481,13 +555,25 @@ impl DestinationBackend for SnowflakeDestination {
         self.auth().map(|_| ())
     }
     fn publish(&mut self, req: &DestinationPublishRequest) -> Result<DestinationPublishReceipt> {
-        let secrets = self
+        let mut progress = PublishProgress::default();
+        let mut result = self.publish_inner(req, &mut progress);
+        let verification = settle_verification("snowflake", &progress, &mut result);
+        let secrets: Vec<&String> = self
             .config
             .secret_env_names()
             .into_iter()
             .flatten()
-            .filter_map(|name| self.credentials.get(name));
-        crate::util::scrub_publish(self.publish_inner(req), secrets)
+            .filter_map(|name| self.credentials.get(name))
+            .collect();
+        self.last_verification = Some(crate::util::scrub_verification(
+            verification,
+            secrets.iter().copied(),
+        ));
+        crate::util::scrub_publish(result, secrets.into_iter())
+    }
+
+    fn post_publish_verification(&self) -> Option<PostPublishVerification> {
+        self.last_verification.clone()
     }
 }
 
@@ -509,6 +595,10 @@ impl InMemorySnowflakeTransport {
     }
     pub fn tables(&self) -> BTreeMap<String, u64> {
         self.0.lock().unwrap().tables.clone()
+    }
+    /// Staging tables that still exist, with their loaded row counts.
+    pub fn stages(&self) -> BTreeMap<String, u64> {
+        self.0.lock().unwrap().stages.clone()
     }
     /// Schema and view DDL in execution order.
     pub fn compat_view_statements(&self) -> Vec<String> {
@@ -533,6 +623,10 @@ impl SnowflakeTransport for InMemorySnowflakeTransport {
         let mut state = self.0.lock().unwrap();
         match statement.op {
             Operation::Setup => (),
+            // CREATE OR REPLACE empties any stage that already has this name.
+            Operation::StageDdl(name) => {
+                state.stages.insert(name.into(), 0);
+            }
             Operation::Lookup(key) => return Ok(state.journal.get(key).cloned()),
             Operation::Insert(name) => {
                 if let Some(err) = state.fail_next.take() {

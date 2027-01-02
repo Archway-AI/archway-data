@@ -445,3 +445,82 @@ fn live_ducklake_validates_postgres_options_and_keeps_sqlite_local() {
     assert_eq!(run(invalid, true).code, 2);
     assert_eq!(run("sqlite:", true).code, 0);
 }
+
+const PG_PASSWORD: &str = "Synthetic-Pg-Pw-4c1e";
+
+/// The production `AutoPublisher` on a live PostgreSQL target whose COMMIT acknowledgement
+/// is lost: the target reports an uncertain commit that needs an operator, never a rollback.
+#[test]
+fn auto_publish_reports_a_lost_postgres_commit_ack_as_uncertain_and_manual() {
+    use archway_data_destinations::InMemoryPostgresTransport;
+    use archway_data_manifest::PublishTargetSpec;
+    let mut t = Tenant::new();
+    let connector = &mut t.manifest.connectors[0];
+    connector.publish_targets = vec![PublishTargetSpec {
+        name: "warehouse".into(),
+        live: true,
+        required: true,
+        apply_compat_views: false,
+        destination: DestinationSpec::Postgres {
+            dsn_env: "M3_PG_DSN".into(),
+            schema_prefix: "analytics".into(),
+        },
+        write_mode: Default::default(),
+        tables: None,
+    }];
+    let (raw, _) = source_paths(&t.manifest, &t.manifest.connectors[0]);
+    fs::create_dir_all(raw.parent().unwrap()).unwrap();
+    duckdb::Connection::open(&raw)
+        .unwrap()
+        .execute_batch(
+            "CREATE SCHEMA src_m3;
+             CREATE TABLE src_m3.customers AS SELECT * FROM range(2) t(id);
+             CREATE TABLE src_m3.orders AS SELECT * FROM range(2) t(id);",
+        )
+        .unwrap();
+    let pg = InMemoryPostgresTransport::new();
+    pg.lose_next_commit_ack();
+    let seams = LiveTestOverrides {
+        postgres_transport: Some(pg.clone()),
+        ..Default::default()
+    };
+    let env = HashMap::from([(
+        "M3_PG_DSN".to_string(),
+        format!("postgres://loader:{PG_PASSWORD}@db.internal:5432/warehouse?sslmode=require"),
+    )]);
+    let mut publisher = AutoPublisher {
+        manifest: &t.manifest,
+        connector: &t.manifest.connectors[0],
+        seams: &seams,
+        last_verification: None,
+    };
+    let report = auto_publish_with(&env, "run-1", None, &mut publisher);
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(!json.contains(PG_PASSWORD), "{json}");
+    let outcome = &report.results[0];
+    assert!(!outcome.ok, "{outcome:?}");
+    assert!(
+        outcome
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("commit outcome unknown")),
+        "{outcome:?}"
+    );
+    let v = outcome
+        .post_publish_verification
+        .as_ref()
+        .expect("a failed target reports its verification");
+    assert_eq!(v.verification_mode, "unverified_partial");
+    assert!(v.verified_tables.is_empty());
+    assert!(v.visible_before_failure.is_empty());
+    assert_eq!(v.uncommitted_or_pending, ["customers", "orders"]);
+    assert!(v.manual_intervention_required);
+    assert_eq!(
+        v.recovery_steps,
+        [
+            "the commit outcome of customers, orders is unknown; inspect the destination before any other publish",
+            "the COMMIT acknowledgement was lost: the transaction applied every table, view and journal change or none of them",
+            "look up this publish_id in _archway_publish_journal before retrying or rolling back; a retry with the same publish_id replays a committed publish",
+        ]
+    );
+}

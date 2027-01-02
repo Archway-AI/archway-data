@@ -3,11 +3,11 @@
 
 use crate::{
     DestinationBackend, DestinationCapability, DestinationError, DestinationPublishReceipt,
-    DestinationPublishRequest, Result, SharedTransport, TransportError, TransportErrorCode,
-    WriteMode,
+    DestinationPublishRequest, PostPublishVerification, PublishProgress, Result, SharedTransport,
+    TransportError, TransportErrorCode, WriteMode,
     error::{io_err, transport},
     export::{ExportPlan, ExportedFile, export_parquet_compressed},
-    inspect_source,
+    inspect_source, settle_verification,
     util::{
         create_dir_0700_all, fsync_dir, open_nofollow, path_from_file_uri, require_env,
         require_identifier, sha256_file, sha256_hex,
@@ -202,6 +202,7 @@ pub struct ParquetLakeDestination {
     config: ParquetLakeConfig,
     env: BTreeMap<String, String>,
     transport: Option<SharedTransport<dyn ParquetObjectTransport>>,
+    last_verification: Option<PostPublishVerification>,
 }
 
 impl ParquetLakeDestination {
@@ -234,6 +235,7 @@ impl ParquetLakeDestination {
             config,
             env,
             transport,
+            last_verification: None,
         })
     }
 
@@ -268,6 +270,7 @@ impl ParquetLakeDestination {
     fn publish_inner(
         &self,
         request: &DestinationPublishRequest,
+        progress: &mut PublishProgress,
     ) -> Result<DestinationPublishReceipt> {
         let started = Instant::now();
         request.validate()?;
@@ -288,6 +291,7 @@ impl ParquetLakeDestination {
             }
         }
         tables.sort_by(|a, b| a.name.cmp(&b.name));
+        progress.plan(tables.iter().map(|t| t.name.as_str()));
         let staging = tempfile::Builder::new()
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(crate::util::canonical_temp_root()?)
@@ -336,6 +340,9 @@ impl ParquetLakeDestination {
         }
         let mut receipt = DestinationPublishReceipt::new(self.kind(), request, id.clone());
         receipt.replayed = previous.is_some();
+        if receipt.replayed {
+            progress.all_visible();
+        }
         for (part, file) in manifest.tables.iter().zip(&files) {
             if !receipt.replayed
                 && store
@@ -369,9 +376,14 @@ impl ParquetLakeDestination {
                     TransportErrorCode::CommitUncertain
                     | TransportErrorCode::Timeout
                     | TransportErrorCode::IoFailed
-                    | TransportErrorCode::TransportFailed => DestinationError::CommitUncertain {
-                        publish_id: id.clone(),
-                    },
+                    | TransportErrorCode::TransportFailed => {
+                        for table in progress.planned().to_vec() {
+                            progress.uncertain(&table);
+                        }
+                        DestinationError::CommitUncertain {
+                            publish_id: id.clone(),
+                        }
+                    }
                     _ => transport("commit_manifest")(error),
                 })?
             {
@@ -389,6 +401,7 @@ impl ParquetLakeDestination {
                 ));
             }
         }
+        progress.all_visible();
         for table in &receipt.tables_published {
             let status = if receipt.replayed {
                 "already_committed"
@@ -427,6 +440,17 @@ impl DestinationBackend for ParquetLakeDestination {
         &mut self,
         request: &DestinationPublishRequest,
     ) -> Result<DestinationPublishReceipt> {
-        crate::util::scrub_publish(self.publish_inner(request), self.env.values())
+        let mut progress = PublishProgress::default();
+        let mut result = self.publish_inner(request, &mut progress);
+        let verification = settle_verification("parquet_lake", &progress, &mut result);
+        self.last_verification = Some(crate::util::scrub_verification(
+            verification,
+            self.env.values(),
+        ));
+        crate::util::scrub_publish(result, self.env.values())
+    }
+
+    fn post_publish_verification(&self) -> Option<PostPublishVerification> {
+        self.last_verification.clone()
     }
 }

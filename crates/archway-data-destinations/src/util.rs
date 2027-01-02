@@ -8,9 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use archway_data_core::pyfmt::{py_quote, py_unquote};
-use archway_data_core::{
-    OperationLock, atomic_write_0600, refuse_symlink, refuse_symlink_components,
-};
+use archway_data_core::{OperationLock, refuse_symlink, refuse_symlink_components};
 use sha2::{Digest, Sha256};
 
 use crate::error::{DestinationError, Result, io_err};
@@ -241,11 +239,75 @@ pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> Result<()> {
 
 /// Atomically replace `path` with `data` (`0600`), then `fsync` the parent (errors propagate).
 pub(crate) fn atomic_replace_0600(path: &Path, data: &[u8]) -> Result<()> {
-    atomic_write_0600(path, data)?;
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => fsync_dir(parent),
-        _ => Ok(()),
+    atomic_replace_0600_then(path, data, || Ok(()))
+}
+
+/// [`atomic_replace_0600`] that runs `replaced` as soon as the rename makes `data` visible.
+///
+/// The steps run in this order: write a unique `O_EXCL | O_NOFOLLOW` temp file, `chmod`
+/// it `0600`, `fsync` it, rename it over `path`, call `replaced`, then `fsync` the parent
+/// directory once. No directory sync runs before `replaced`, so a durability failure can
+/// never hide a replacement that readers may already see.
+pub(crate) fn atomic_replace_0600_then(
+    path: &Path,
+    data: &[u8],
+    replaced: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    refuse_symlink(path)?;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.file_type().is_file()
+    {
+        return Err(DestinationError::Io(format!(
+            "refusing to replace non-regular file {}",
+            path.display()
+        )));
     }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let name = path.file_name().ok_or_else(|| {
+        DestinationError::Io(format!("path has no file name: {}", path.display()))
+    })?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".tmp-{}", derive_uuid("atomic_replace")));
+    let tmp = parent.join(tmp_name);
+    rename_through_new_temp(&tmp, path, data)?;
+    replaced()?;
+    fsync_dir(parent)
+}
+
+/// Write `data` to the new file `tmp`, then rename it over `path`. `tmp` is removed on
+/// failure only after `create_new` succeeded, so a preexisting file there is never touched.
+fn rename_through_new_temp(tmp: &Path, path: &Path, data: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(tmp)
+        .map_err(|e| {
+            let parent = tmp.parent().unwrap_or(Path::new("."));
+            io_err(
+                format!("cannot create temp file in {}", parent.display()),
+                &e,
+            )
+        })?;
+    let staged = (|| -> Result<()> {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| io_err("cannot chmod temp file", &e))?;
+        file.write_all(data)
+            .map_err(|e| io_err("cannot write temp file", &e))?;
+        file.sync_all()
+            .map_err(|e| io_err("cannot fsync temp file", &e))?;
+        fs::rename(tmp, path)
+            .map_err(|e| io_err(format!("cannot rename into {}", path.display()), &e))
+    })();
+    if staged.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    staged
 }
 
 /// Write a new immutable `0600` file atomically; refuses to replace an existing path.
@@ -640,6 +702,14 @@ pub(crate) fn credential_secrets<'a>(values: impl Iterator<Item = &'a String>) -
     secrets.into_iter().collect()
 }
 
+pub(crate) fn scrub_verification<'a>(
+    mut verification: crate::PostPublishVerification,
+    values: impl Iterator<Item = &'a String>,
+) -> crate::PostPublishVerification {
+    verification.scrub(&credential_secrets(values));
+    verification
+}
+
 pub(crate) fn scrub_publish<'a>(
     result: Result<crate::DestinationPublishReceipt>,
     values: impl Iterator<Item = &'a String>,
@@ -653,6 +723,30 @@ pub(crate) fn scrub_publish<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temp_cleanup_never_removes_a_preexisting_file() {
+        let dir = std::env::temp_dir().join(derive_uuid("util_temp_cleanup_test"));
+        fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join(".target.tmp");
+        let target = dir.join("target");
+        fs::write(&tmp, b"foreign").unwrap();
+        rename_through_new_temp(&tmp, &target, b"new").unwrap_err();
+        assert_eq!(
+            fs::read(&tmp).unwrap(),
+            b"foreign",
+            "a file the helper did not create stays"
+        );
+        assert!(!target.exists());
+
+        // A temp file the helper created is removed when a later step fails.
+        let fresh = dir.join(".fresh.tmp");
+        let blocked = dir.join("blocked");
+        fs::create_dir_all(blocked.join("child")).unwrap();
+        rename_through_new_temp(&fresh, &blocked, b"new").unwrap_err();
+        assert!(!fresh.exists(), "the helper's own temp file is cleaned up");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn identifiers_and_locations() {

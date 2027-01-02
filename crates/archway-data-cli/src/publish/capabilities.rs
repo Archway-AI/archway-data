@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use archway_data_destinations::{
     CompatViewsPlan, DestinationCapabilities, DestinationError, DestinationPublishReceipt,
-    DestinationPublishRequest, DestinationRouter, auto_publish::TargetPublisher,
-    bigquery::target_dataset, capabilities_for_spec, postgres, snowflake,
+    DestinationPublishRequest, DestinationRouter, PostPublishVerification,
+    auto_publish::TargetPublisher, bigquery::target_dataset, capabilities_for_spec, postgres,
+    snowflake,
 };
 use archway_data_manifest::{ConnectorKind, ConnectorSpec, DestinationSpec, StoreManifest};
 use archway_data_ops::NativeSpec;
@@ -127,9 +128,23 @@ impl<'a> ScopedDestination<'a> {
         &self,
         manifest: &StoreManifest,
         connector: &ConnectorSpec,
-        mut request: DestinationPublishRequest,
+        request: DestinationPublishRequest,
         seams: Seams<'_>,
     ) -> Result<DestinationPublishReceipt, DestinationError> {
+        self.publish_with_evidence(manifest, connector, request, seams, &mut None)
+    }
+
+    /// [`Self::publish`] that also hands back what the routed backend verifiably left
+    /// visible in `evidence`, so a failure keeps its attempt-specific evidence.
+    pub(super) fn publish_with_evidence(
+        &self,
+        manifest: &StoreManifest,
+        connector: &ConnectorSpec,
+        mut request: DestinationPublishRequest,
+        seams: Seams<'_>,
+        evidence: &mut Option<PostPublishVerification>,
+    ) -> Result<DestinationPublishReceipt, DestinationError> {
+        *evidence = None;
         if self.apply_compat_views {
             let plan = build_compat_views_plan(connector, self.spec, self.views)
                 .map_err(|e| DestinationError::InvalidConfig(e.message))?;
@@ -137,9 +152,11 @@ impl<'a> ScopedDestination<'a> {
         }
         let router = DestinationRouter::new(self.env.clone());
         let receipt = if self.live {
-            publish_live(manifest, self.spec, &self.env, router, &request, seams)
+            publish_live(
+                manifest, self.spec, &self.env, router, &request, seams, evidence,
+            )
         } else {
-            publish_routed(router, self.spec, &request)
+            publish_routed(router, self.spec, &request, evidence)
         }?;
         // `publish` and every automatic target pass through here. A receipt replayed
         // from a journal written before capabilities were recorded carries none.
@@ -152,6 +169,8 @@ pub(super) struct AutoPublisher<'a> {
     pub(super) connector: &'a ConnectorSpec,
     #[cfg(test)]
     pub(super) seams: Seams<'a>,
+    /// What the last target's routed backend verifiably left visible.
+    pub(super) last_verification: Option<PostPublishVerification>,
 }
 
 impl<'a> TargetPublisher for AutoPublisher<'a> {
@@ -179,6 +198,16 @@ impl<'a> TargetPublisher for AutoPublisher<'a> {
         let seams = self.seams;
         #[cfg(not(test))]
         let seams = ();
-        spec.publish(self.manifest, self.connector, request, seams)
+        spec.publish_with_evidence(
+            self.manifest,
+            self.connector,
+            request,
+            seams,
+            &mut self.last_verification,
+        )
+    }
+
+    fn last_verification(&self) -> Option<PostPublishVerification> {
+        self.last_verification.clone()
     }
 }

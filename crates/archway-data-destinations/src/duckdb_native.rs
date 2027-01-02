@@ -89,6 +89,7 @@ impl DestinationBackend for DuckDbDestination {
         );
         receipt.checksums.insert(name, sha);
         receipt.wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        receipt.ensure_verification();
         Ok(receipt)
     }
 }

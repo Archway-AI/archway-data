@@ -9,9 +9,9 @@ use crate::export::{ExportPlan, ExportedFile, export_parquet_compressed};
 use crate::util::{publish_token, require_env, require_identifier};
 use crate::{
     DestinationBackend, DestinationCapability, DestinationError, DestinationPublishReceipt,
-    DestinationPublishRequest, FingerprintTable, ParquetCompression, Result, SharedTransport,
-    SourceColumn, TransportError, TransportErrorCode, WriteMode, inspect_source,
-    request_fingerprint,
+    DestinationPublishRequest, FingerprintTable, ParquetCompression, PostPublishVerification,
+    PublishProgress, Result, SharedTransport, SourceColumn, TransportError, TransportErrorCode,
+    WriteMode, inspect_source, request_fingerprint, settle_verification,
 };
 
 const JOURNAL: &str = "_archway_publish_journal";
@@ -153,6 +153,7 @@ pub struct ClickHouseDestination {
     config: ClickHouseConfig,
     credentials: BTreeMap<String, String>,
     transport: Option<SharedTransport<dyn ClickHouseTransport>>,
+    last_verification: Option<PostPublishVerification>,
 }
 
 impl ClickHouseDestination {
@@ -180,6 +181,7 @@ impl ClickHouseDestination {
             config,
             credentials,
             transport,
+            last_verification: None,
         })
     }
 
@@ -205,7 +207,11 @@ impl ClickHouseDestination {
         Ok((username, password))
     }
 
-    fn publish_inner(&self, req: &DestinationPublishRequest) -> Result<DestinationPublishReceipt> {
+    fn publish_inner(
+        &self,
+        req: &DestinationPublishRequest,
+        progress: &mut PublishProgress,
+    ) -> Result<DestinationPublishReceipt> {
         use ClickHouseOp::*;
         let start = Instant::now();
         req.validate()?;
@@ -278,6 +284,7 @@ impl ClickHouseDestination {
                 })
                 .collect::<Vec<_>>(),
         );
+        progress.plan(files.iter().map(|f| f.table.as_str()));
         let mut receipt = DestinationPublishReceipt::new(self.kind(), req, fingerprint.clone());
         let session = ClickHouseSession {
             config: &self.config,
@@ -310,9 +317,24 @@ impl ClickHouseDestination {
                 .table_outcomes
                 .insert(table.into(), "already_committed".into());
             if committed.contains_key(table) {
+                progress.visible(table);
                 continue;
             }
-            session.publish_table(client.as_mut(), req.write_mode, file, columns, &mut receipt)?;
+            match session.publish_table(
+                client.as_mut(),
+                req.write_mode,
+                file,
+                columns,
+                &mut receipt,
+            ) {
+                Ok(()) => progress.visible(table),
+                Err(error) => {
+                    if matches!(error, DestinationError::CommitUncertain { .. }) {
+                        progress.uncertain(table);
+                    }
+                    return Err(error);
+                }
+            }
         }
         receipt.wall_ms = start.elapsed().as_millis() as u64;
         Ok(receipt)
@@ -426,10 +448,21 @@ impl DestinationBackend for ClickHouseDestination {
         self.auth().map(|_| ())
     }
     fn publish(&mut self, req: &DestinationPublishRequest) -> Result<DestinationPublishReceipt> {
+        let mut progress = PublishProgress::default();
+        let mut result = self.publish_inner(req, &mut progress);
+        let verification = settle_verification("clickhouse", &progress, &mut result);
+        self.last_verification = Some(crate::util::scrub_verification(
+            verification,
+            self.credentials.get(&self.config.password_env).into_iter(),
+        ));
         crate::util::scrub_publish(
-            self.publish_inner(req),
+            result,
             self.credentials.get(&self.config.password_env).into_iter(),
         )
+    }
+
+    fn post_publish_verification(&self) -> Option<PostPublishVerification> {
+        self.last_verification.clone()
     }
 }
 

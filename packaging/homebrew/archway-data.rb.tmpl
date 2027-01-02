@@ -50,9 +50,69 @@ class ArchwayData < Formula
     assert_match '"status":"ok"', shell_output("#{bin}/archway-data validate --manifest #{manifest}")
     assert_match '"command":"plan"', shell_output("#{bin}/archway-data plan --manifest #{manifest}")
 
-    # Paths installed by `def install`.
-    assert_path_exists pkgshare/"SKILL.md"
-    assert_path_exists libexec/"python/archway_data_worker/__init__.py"
-    assert_path_exists libexec/"python/archway_data_worker/server.py"
+    # The 16-connector DTC bundle scaffolds, validates and plans offline.
+    shell_output("#{bin}/archway-data init --dir #{testpath}/dtc --bundle shopify-dtc")
+    dtc = testpath/"dtc/store-manifest.json"
+    assert_equal 16, JSON.parse(shell_output("#{bin}/archway-data validate --manifest #{dtc}"))["connectors"]
+    assert_equal 16, JSON.parse(shell_output("#{bin}/archway-data plan --manifest #{dtc}"))["connectors"].length
+
+    # The installed SKILL.md names this version and every MCP tool, with no relative links.
+    requests = [
+      { jsonrpc: "2.0", id: 1, method: "initialize",
+        params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "brew", version: "1" } } },
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { jsonrpc: "2.0", id: 2, method: "tools/list" },
+    ].map { |request| "#{JSON.generate(request)}\n" }.join
+    frames = pipe_output("#{bin}/archway-data mcp --manifest #{manifest}", requests, 0).lines.map { |l| JSON.parse(l) }
+    tools = frames.find { |f| f["id"] == 2 }["result"]["tools"].map { |t| t["name"] }
+    assert_operator tools.length, :>=, 10
+    skill = (pkgshare/"SKILL.md").read
+    front = skill[/\A---\n(.*?)\n---\n/m, 1]
+    refute_nil front
+    assert_match(/^name: archway-data$/, front)
+    assert_match(/^description: .*archway-data v#{Regexp.escape(version.to_s)} .*\b#{tools.length}-tool MCP server/, front)
+    tools.each { |tool| assert_match(/\b#{tool}\b/, skill) }
+    refute_includes skill, "../"
+    skill.scan(/\]\(([^)\s]+)/).flatten.each { |target| assert_match(%r{\A(https://|#)}, target) }
+
+    # archway.worker-rpc/1 round trip against the installed worker, launched like the
+    # Rust supervisor (`python -I -B server.py`, cleared environment). No dlt needed.
+    python = which("python3")
+    refute_nil python, "python3 is required to test the packaged worker"
+    (testpath/"job.py").write <<~'PY'
+      import json, os
+      fd = os.open(os.environ["RESULT_PATH"], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+      with os.fdopen(fd, "w") as out:
+          json.dump({"schema": "archway.worker-result/1", "status": "loaded", "rows_loaded": 3,
+                     "cursor_after": {"token": os.environ["VERIFY_TOKEN"]}}, out)
+    PY
+    (testpath/"roundtrip.py").write <<~'PY'
+      import json, os, subprocess, sys
+      server, work = sys.argv[1], os.path.realpath(sys.argv[2])
+      result_path = os.path.join(work, "result.json")
+      proc = subprocess.Popen([sys.executable, "-I", "-B", server], env={}, cwd=work,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+      def call(request):
+          proc.stdin.write((json.dumps(request) + "\n").encode())
+          proc.stdin.flush()
+          frame = json.loads(proc.stdout.readline())
+          assert frame["id"] == request["id"] and frame["schema"] == "archway.worker-rpc/1", frame
+          return frame
+      assert call({"id": 1, "op": "ping"})["ok"] is True
+      frame = call({"id": 2, "op": "run", "kind": "dlt_source",
+                    "env": {"VERIFY_TOKEN": "brew-secret-token", "RESULT_PATH": result_path},
+                    "runtime_config": {"entrypoint": {"mode": "script", "path": os.path.join(work, "job.py")},
+                                       "result_path": result_path}})
+      assert frame["ok"] is True and frame["returncode"] == 0, frame
+      result = frame["result"]
+      assert result["schema"] == "archway.worker-result/1" and result["rows_loaded"] == 3, result
+      assert result["cursor_after"] == {"token": "[REDACTED]"}, result
+      assert call({"id": 3, "op": "shutdown"})["ok"] is True
+      assert proc.wait(timeout=30) == 0
+      print("worker roundtrip ok")
+    PY
+    worker = libexec/"python/archway_data_worker/server.py"
+    assert_equal "worker roundtrip ok",
+                 shell_output("#{python} -I -B #{testpath}/roundtrip.py #{worker} #{testpath}").strip
   end
 end

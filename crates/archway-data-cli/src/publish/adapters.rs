@@ -5,7 +5,8 @@ use std::path::Path;
 use archway_data_core::secret_variants;
 use archway_data_destinations::{
     DestinationBackend, DestinationError, DestinationPublishReceipt, DestinationPublishRequest,
-    DestinationRouter, DuckLakeDestination, TransportError, postgres::validate_postgres_dsn,
+    DestinationRouter, DuckLakeDestination, PostPublishVerification, TransportError,
+    postgres::validate_postgres_dsn,
 };
 use archway_data_lakehouse::{
     HttpOptions, PublishJournal, RemoteIcebergBackend, RemoteIcebergCredentials,
@@ -60,14 +61,18 @@ fn bigquery_transport(
     archway_data_transports::LiveBigQueryTransport::new(credentials)
 }
 
+/// Publish through the backend `spec` routes to. `evidence` receives what the attempt
+/// verifiably left visible, also after a failure.
 pub(super) fn publish_routed(
     mut router: DestinationRouter,
     spec: &DestinationSpec,
     request: &DestinationPublishRequest,
+    evidence: &mut Option<PostPublishVerification>,
 ) -> Result<DestinationPublishReceipt, DestinationError> {
-    router
-        .route(spec)
-        .and_then(|mut destination| destination.publish(request))
+    let mut destination = router.route(spec)?;
+    let result = destination.publish(request);
+    *evidence = destination.post_publish_verification();
+    result
 }
 
 /// Secret values inside a remote Iceberg credential document (with encoded variants), so
@@ -111,7 +116,13 @@ pub(super) fn publish_live(
     mut router: DestinationRouter,
     request: &DestinationPublishRequest,
     seams: Seams<'_>,
+    evidence: &mut Option<PostPublishVerification>,
 ) -> Result<DestinationPublishReceipt, DestinationError> {
+    #[cfg(test)]
+    if let (DestinationSpec::Postgres { .. }, Some(pg)) = (spec, &seams.postgres_transport) {
+        router = router.with_postgres_transport(Box::new(pg.clone()));
+        return publish_routed(router, spec, request, evidence);
+    }
     match spec {
         DestinationSpec::ClickHouse(_) => {
             let client = LiveClickHouseTransport::new().map_err(transport_error("clickhouse"))?;
@@ -135,7 +146,7 @@ pub(super) fn publish_live(
                 if catalog {
                     let lake = DuckLakeDestination::from_spec(spec, scoped)?;
                     if !lake.uses_postgres_catalog() {
-                        return publish_routed(router, spec, request);
+                        return publish_routed(router, spec, request, evidence);
                     }
                     archway_data_core::refuse_symlink_components(lake.data_root()?)?;
                     dsn = dsn.trim();
@@ -199,9 +210,11 @@ pub(super) fn publish_live(
                 .map_err(|e| e.into_destination_error(&request.publish_id))?;
             let mut backend =
                 RemoteIcebergBackend::from_spec(spec, scoped, http_options(seams), journal)?;
-            return backend.publish(request);
+            let result = backend.publish(request);
+            *evidence = backend.post_publish_verification();
+            return result;
         }
         DestinationSpec::DuckDb { .. } | DestinationSpec::Iceberg { .. } => {}
     }
-    publish_routed(router, spec, request)
+    publish_routed(router, spec, request, evidence)
 }
