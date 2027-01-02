@@ -91,11 +91,12 @@ jobs:
           install -m 755 target/release/archway-data stage/archway-data
           stage/archway-data --help
           cp LICENSE NOTICE README.md stage/
-          cp python/archway_data_worker/server.py stage/python/archway_data_worker/
+          cp python/archway_data_worker/__init__.py python/archway_data_worker/server.py \
+            stage/python/archway_data_worker/
           cp skills/archway-data/SKILL.md stage/skills/archway-data/
           tar -czf "archway-data-$TAG-$TARGET.tar.gz" -C stage \
-            archway-data LICENSE NOTICE README.md python/archway_data_worker/server.py \
-            skills/archway-data/SKILL.md
+            archway-data LICENSE NOTICE README.md python/archway_data_worker/__init__.py \
+            python/archway_data_worker/server.py skills/archway-data/SKILL.md
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: archive-${{ matrix.target }}
@@ -125,11 +126,12 @@ jobs:
           install -m 755 "target/$TARGET/release/archway-data" stage/archway-data
           stage/archway-data --help
           cp LICENSE NOTICE README.md stage/
-          cp python/archway_data_worker/server.py stage/python/archway_data_worker/
+          cp python/archway_data_worker/__init__.py python/archway_data_worker/server.py \
+            stage/python/archway_data_worker/
           cp skills/archway-data/SKILL.md stage/skills/archway-data/
           COPYFILE_DISABLE=1 tar --no-xattrs -czf "archway-data-$TAG-$TARGET.tar.gz" -C stage \
-            archway-data LICENSE NOTICE README.md python/archway_data_worker/server.py \
-            skills/archway-data/SKILL.md
+            archway-data LICENSE NOTICE README.md python/archway_data_worker/__init__.py \
+            python/archway_data_worker/server.py skills/archway-data/SKILL.md
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: archive-${{ env.TARGET }}
@@ -174,6 +176,101 @@ jobs:
           Path("archway-data.rb").write_text(formula)
           PY
           ruby -c archway-data.rb
+      # Cargo.lock comes from the checkout above (read-only, credentials not persisted).
+      - name: Generate the deterministic SPDX 2.3 SBOM from Cargo.lock
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct "$GITHUB_SHA")
+          export SOURCE_DATE_EPOCH
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          raw = Path("Cargo.lock").read_bytes()
+          lock_sha = hashlib.sha256(raw).hexdigest()
+          created = datetime.datetime.fromtimestamp(
+              int(os.environ["SOURCE_DATE_EPOCH"]), datetime.timezone.utc
+          ).strftime("%Y-%m-%dT%H:%M:%SZ")
+          crates = "registry+https://github.com/rust-lang/crates.io-index"
+          sparse = "sparse+https://index.crates.io/"
+
+          entries = sorted(
+              tomllib.loads(raw.decode())["package"],
+              key=lambda p: (p["name"], p["version"], p.get("source", "")),
+          )
+          packages, used, describes = [], set(), []
+          for entry in entries:
+              name, version = entry["name"], entry["version"]
+              base = "SPDXRef-Package-" + re.sub(r"[^A-Za-z0-9.-]", "-", f"{name}-{version}")
+              spdx_id, n = base, 1
+              while spdx_id in used:
+                  n += 1
+                  spdx_id = f"{base}-{n}"
+              used.add(spdx_id)
+              source = entry.get("source", "")
+              package = {
+                  "SPDXID": spdx_id,
+                  "name": name,
+                  "versionInfo": version,
+                  "downloadLocation": (
+                      f"https://crates.io/api/v1/crates/{name}/{version}/download"
+                      if source in (crates, sparse)
+                      else "NOASSERTION"
+                  ),
+                  "filesAnalyzed": False,
+                  "licenseConcluded": "NOASSERTION",
+                  "licenseDeclared": "NOASSERTION",
+                  "copyrightText": "NOASSERTION",
+                  "externalRefs": [{
+                      "referenceCategory": "PACKAGE-MANAGER",
+                      "referenceType": "purl",
+                      "referenceLocator": f"pkg:cargo/{name}@{version}",
+                  }],
+              }
+              if "checksum" in entry:
+                  package["checksums"] = [
+                      {"algorithm": "SHA256", "checksumValue": entry["checksum"]}
+                  ]
+              packages.append(package)
+              if name.startswith("archway-data") and not source:
+                  describes.append(spdx_id)
+
+          if not describes:
+              raise SystemExit("No archway-data workspace packages in Cargo.lock")
+          document = {
+              "spdxVersion": "SPDX-2.3",
+              "dataLicense": "CC0-1.0",
+              "SPDXID": "SPDXRef-DOCUMENT",
+              "name": f"archway-data-{tag}",
+              "documentNamespace": f"https://spdx.org/spdxdocs/archway-data-{tag}-{lock_sha}",
+              "creationInfo": {
+                  "created": created,
+                  "creators": ["Tool: archway-data-release-sbom"],
+              },
+              "packages": packages,
+              "relationships": [
+                  {
+                      "spdxElementId": "SPDXRef-DOCUMENT",
+                      "relationshipType": "DESCRIBES",
+                      "relatedSpdxElement": spdx_id,
+                  }
+                  for spdx_id in describes
+              ],
+          }
+          out = Path("dist") / f"archway-data-{tag}-sbom.spdx.json"
+          with out.open("w") as handle:
+              json.dump(document, handle, sort_keys=True, indent=2)
+              handle.write("\n")
+          PY
+          (cd dist && sha256sum "archway-data-$TAG-sbom.spdx.json" >> SHA256SUMS.txt)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-assets
@@ -212,6 +309,8 @@ jobs:
           else
             (cd dist && sha256sum -c SHA256SUMS.txt)
           fi
+          grep -q -- " archway-data-$TAG-sbom.spdx.json\$" dist/SHA256SUMS.txt
+          jq -e '.spdxVersion == "SPDX-2.3" and (.packages | length) > 50' "dist/archway-data-$TAG-sbom.spdx.json"
           TMP=$(mktemp -d "$RUNNER_TEMP/verify.XXXXXXXX")
           tar -xzf "dist/archway-data-$TAG-$TARGET.tar.gz" -C "$TMP"
           cd "$TMP"
@@ -222,7 +321,38 @@ jobs:
           env -i ./archway-data estimate-savings --mar 5000000 --format json |
             jq -e '.schema == "archway.savings/1" and .total_mar == 5000000'
           test -f skills/archway-data/SKILL.md
+          test -f python/archway_data_worker/__init__.py
           python3 -c "import py_compile; py_compile.compile('python/archway_data_worker/server.py', doraise=True)"
+          # The documented quickstart against the packaged binary.
+          env -i ./archway-data init --dir "$TMP/shop" --bundle shopify-growth >/dev/null
+          env -i ./archway-data validate --manifest "$TMP/shop/store-manifest.json" | jq -e '.status == "ok"'
+          env -i ./archway-data plan --manifest "$TMP/shop/store-manifest.json" |
+            jq -e '.command == "plan" and (.connectors | length) > 0'
+      - name: Install, test and uninstall the Homebrew formula from the verified archive
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_ANALYTICS: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            ruby -c dist/archway-data.rb
+            # Point the release URL at the checksummed local archive; the sha256 stanzas
+            # stay exactly as rendered, so Homebrew still verifies every byte.
+            sed -E "s|^  base = \".*\"\$|  base = \"file://$PWD/dist/archway-data-$TAG\"|" \
+              dist/archway-data.rb > "$RUNNER_TEMP/archway-data.rb"
+            grep -q "file://$PWD/dist/archway-data-$TAG" "$RUNNER_TEMP/archway-data.rb"
+            diff <(grep sha256 dist/archway-data.rb) <(grep sha256 "$RUNNER_TEMP/archway-data.rb")
+            ruby -c "$RUNNER_TEMP/archway-data.rb"
+            # Homebrew only loads formulae from taps, so stage it in a throwaway local tap.
+            brew tap-new --no-git archway-verify/local
+            cp "$RUNNER_TEMP/archway-data.rb" "$(brew --repository archway-verify/local)/Formula/archway-data.rb"
+            brew install --formula archway-verify/local/archway-data
+            brew test archway-verify/local/archway-data
+            brew uninstall --formula archway-data
+            brew untap archway-verify/local
+          fi
 
   publish-release:
     needs: [prepare, assemble, verify-artifacts]
@@ -279,4 +409,4 @@ jobs:
           if [[ "$TAG" == *-* ]]; then
             flags+=("--prerelease")
           fi
-          gh release create "$TAG" "${flags[@]}" archway-data-*.tar.gz SHA256SUMS.txt archway-data.rb
+          gh release create "$TAG" "${flags[@]}" archway-data-*.tar.gz "archway-data-$TAG-sbom.spdx.json" SHA256SUMS.txt archway-data.rb

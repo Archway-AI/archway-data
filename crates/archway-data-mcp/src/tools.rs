@@ -1,4 +1,4 @@
-//! The thirteen governed agent tools of `archway.agent-surface.v1`.
+//! The fourteen governed agent tools of `archway.agent-surface.v1`.
 //!
 //! Every tool resolves its files from the pinned manifest only. Read-only tools open the
 //! ledger with [`SyncLedger::open_read_only`] and never create or modify a file. Every
@@ -31,7 +31,7 @@ use chrono::{NaiveDate, Utc};
 use serde_json::{Map, Value, json};
 
 use crate::paths::{confine, is_plain_file_name};
-use crate::{AGENT_SURFACE_CONTRACT, McpServerConfig, commerce, query};
+use crate::{AGENT_SURFACE_CONTRACT, McpServerConfig, commerce, query, shadow};
 
 /// A tool failure: a stable code and a message free of secret values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +69,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "data_scaffold_source",
     "data_commerce_metrics",
     "data_generate_from_openapi",
+    "data_shadow_diff",
 ];
 
 /// Largest `summary.json` receipt read (256 KiB, matching manifest reads).
@@ -179,6 +180,7 @@ pub fn descriptors(config: &McpServerConfig) -> Vec<Value> {
                 "force": {"type": "boolean", "description": "Replace the generated files in a non-empty output_dir (never the input document)."}
             }, "required": ["openapi_path"], "additionalProperties": false}
         }),
+        shadow::descriptor(),
     ]
 }
 
@@ -299,6 +301,7 @@ pub fn call_tool(
             pinned().and_then(|m| commerce::data_commerce_metrics(m, &budget, arguments))
         }
         "data_generate_from_openapi" => data_generate_from_openapi(config, &budget, arguments),
+        "data_shadow_diff" => pinned().and_then(|m| shadow::data_shadow_diff(m, arguments)),
         _ => return None,
     };
     Some(finish(&budget, name, result))

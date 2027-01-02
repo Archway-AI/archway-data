@@ -21,6 +21,7 @@ mod setup;
 mod shadow_diff;
 mod transform;
 mod util;
+mod verify_contents;
 mod webhooks;
 
 use std::collections::{HashMap, VecDeque};
@@ -94,6 +95,8 @@ enum Command {
     Migrate(migrate::Args),
     /// Compare two read-only DuckDB snapshots and issue a cutover certificate.
     ShadowDiff(shadow_diff::Args),
+    /// Verify raw DuckDB contents read-only: row digests, key uniqueness, history and money.
+    VerifyContents(verify_contents::Args),
     /// Sync 30 days of synthetic commerce data offline and report sales and ad spend.
     Demo(demo::Args),
     /// Estimate monthly and annual savings against hosted ELT pricing (estimates only).
@@ -460,6 +463,7 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
     match command {
         Command::Sources(cmd) => commands::run(cmd, env),
         Command::ShadowDiff(args) => shadow_diff::run(args),
+        Command::VerifyContents(args) => verify_contents::run(args, env),
         Command::Demo(args) => demo::run(args),
         Command::EstimateSavings(args) => savings::run_estimate_savings(&args),
         Command::WebhookServe(args) => {
@@ -640,6 +644,8 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
                 None if selected.is_empty() => &["hubspot"],
                 None => &selected,
             };
+            // Expand macOS `/tmp` and `/var` before any symlink check, write or ledger open.
+            let dir = archway_data_core::trusted_system_root(&dir);
             let report = init_project(&dir, &merchant_id, packs, force).map_err(cli_error)?;
             SyncLedger::open(dir.join("state")).map_err(cli_error)?;
             print(&json!(report));

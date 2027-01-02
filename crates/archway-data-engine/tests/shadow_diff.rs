@@ -1,6 +1,6 @@
 use archway_data_engine::{
-    EngineError, SHADOW_DIFF_SCHEMA, ShadowDiffOptions, ShadowDiffPreset, ShadowTableSpec,
-    render_shadow_diff_markdown, shadow_diff,
+    EngineError, FileIdentity, SHADOW_DIFF_SCHEMA, ShadowDiffOptions, ShadowDiffPreset,
+    ShadowTableSpec, render_shadow_diff_markdown, shadow_diff,
 };
 use duckdb::{Config, Connection};
 use rust_decimal::Decimal;
@@ -558,4 +558,41 @@ fn one_sided_table_reports_its_uncompared_amounts() {
     assert_eq!(table.status, "missing_archway");
     assert_eq!(table.one_sided_money_columns, ["amount"]);
     assert!(table.spec.money_columns.is_empty());
+}
+
+#[test]
+fn pinned_identities_must_match_both_files_before_and_after() {
+    for side in ["archway", "reference"] {
+        let (dir, mut opts) = setup(ROWS, ROWS);
+        money(&mut opts);
+        let pins = [
+            FileIdentity::capture(&opts.archway_db).unwrap(),
+            FileIdentity::capture(&opts.reference_db).unwrap(),
+        ];
+        opts.pinned_archway = Some(pins[0].clone());
+        opts.pinned_reference = Some(pins[1].clone());
+        assert_eq!(shadow_diff(&opts).unwrap().verdict, "ready_to_cutover");
+
+        // Replace one pinned file with different bytes at the same path.
+        let target = if side == "archway" {
+            opts.archway_db.clone()
+        } else {
+            opts.reference_db.clone()
+        };
+        let swapped = dir.path().join("swapped.duckdb");
+        fs::copy(&target, &swapped).unwrap();
+        Connection::open(&swapped)
+            .unwrap()
+            .execute_batch("CREATE TABLE extra AS SELECT 1 AS x; CHECKPOINT;")
+            .unwrap();
+        fs::rename(&swapped, &target).unwrap();
+        assert!(
+            matches!(shadow_diff(&opts), Err(EngineError::Changed)),
+            "{side}"
+        );
+        // Without pins the same files compare normally.
+        opts.pinned_archway = None;
+        opts.pinned_reference = None;
+        shadow_diff(&opts).unwrap();
+    }
 }

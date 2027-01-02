@@ -4,8 +4,8 @@
 //! * [`protocol`] — JSON-RPC 2.0 / MCP `2024-11-05` dispatcher ([`McpServer`]).
 //! * [`stdio`] — newline-delimited transport over any `BufRead` / `Write` pair.
 //! * [`http`] — loopback-only Axum transport (`POST /mcp`, `GET /healthz`).
-//! * [`tools`] — the thirteen governed agent tools. Eleven are strictly read-only
-//!   (including `data_commerce_metrics` and the dry-run preview of
+//! * [`tools`] — the fourteen governed agent tools. Twelve are strictly read-only
+//!   (including `data_commerce_metrics`, `data_shadow_diff` and the dry-run preview of
 //!   `data_generate_from_openapi`); `data_scaffold_source` and `data_generate_from_openapi`
 //!   with an `output_dir` only write files when scaffolding is explicitly enabled.
 //! * [`resources`] — read-only `archway://schema/*`, `archway://erd-audit/*` and
@@ -20,6 +20,7 @@ mod paths;
 pub mod protocol;
 mod query;
 pub mod resources;
+mod shadow;
 pub mod stdio;
 pub mod tools;
 

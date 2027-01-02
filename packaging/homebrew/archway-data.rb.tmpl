@@ -1,9 +1,13 @@
-# Download archway-data.rb from the release and run `brew install --formula ./archway-data.rb`.
+# Homebrew installs formulae from taps only. Download archway-data.rb from the release, then:
+#   brew tap-new --no-git "$USER/local"
+#   cp archway-data.rb "$(brew --repository "$USER/local")/Formula/"
+#   brew install "$USER/local/archway-data"
 # Linux binaries require glibc 2.36 or later (Debian 12+, Ubuntu 24.04+).
 class ArchwayData < Formula
   desc "Single-binary Rust ELT for Shopify and commerce into DuckDB and warehouses"
   homepage "https://github.com/Archway-AI/archway-data"
   license "Apache-2.0"
+  version "@VERSION@"
 
   base = "https://github.com/Archway-AI/archway-data/releases/download/v@VERSION@/archway-data-v@VERSION@"
 
@@ -36,6 +40,19 @@ class ArchwayData < Formula
   end
 
   test do
+    assert_equal "archway-data #{version}", shell_output("#{bin}/archway-data --version").strip
     assert_match "archway-data", shell_output("#{bin}/archway-data --help")
+
+    # The documented quickstart, offline: scaffold, validate and plan a Shopify project.
+    shell_output("#{bin}/archway-data init --dir #{testpath}/shop --bundle shopify-growth")
+    manifest = testpath/"shop/store-manifest.json"
+    assert_predicate manifest, :exist?
+    assert_match '"status":"ok"', shell_output("#{bin}/archway-data validate --manifest #{manifest}")
+    assert_match '"command":"plan"', shell_output("#{bin}/archway-data plan --manifest #{manifest}")
+
+    # Paths installed by `def install`.
+    assert_path_exists pkgshare/"SKILL.md"
+    assert_path_exists libexec/"python/archway_data_worker/__init__.py"
+    assert_path_exists libexec/"python/archway_data_worker/server.py"
   end
 end

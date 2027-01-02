@@ -100,18 +100,6 @@ fn snapshot(value: &str) -> Result<CdcSnapshotMode, &'static str> {
     }
 }
 
-// Expand only the two macOS system links. Leave all user components for symlink checks.
-#[cfg(any(target_os = "macos", test))]
-fn macos_duckdb_path(path: PathBuf) -> PathBuf {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    if bytes.starts_with(b"/tmp/") || bytes.starts_with(b"/var/") {
-        let mut expanded = std::ffi::OsString::from("/private");
-        expanded.push(path);
-        return expanded.into();
-    }
-    path
-}
-
 fn cdc_staging() -> Result<tempfile::TempDir, CliError> {
     let dir = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -273,8 +261,7 @@ pub(super) fn run(command: Commands, env: &HashMap<String, String>) -> Result<i3
                 .filter(|v| !v.trim().is_empty())
                 .ok_or_else(|| CliError::missing("missing CDC DSN environment variable"))?;
             let scoped = BTreeMap::from([(spec.dsn_env.clone(), dsn.clone())]);
-            #[cfg(target_os = "macos")]
-            let duckdb = macos_duckdb_path(duckdb);
+            let duckdb = archway_data_core::trusted_system_root(&duckdb);
             let path = std::path::absolute(duckdb)
                 .map_err(|_| CliError::failure("invalid DuckDB path"))?;
             refuse_symlink_components(&path)
@@ -396,31 +383,6 @@ pub(super) fn run(command: Commands, env: &HashMap<String, String>) -> Result<i3
 mod tests {
     use super::*;
     use clap::Parser;
-
-    #[test]
-    fn macos_duckdb_path_preserves_every_component_below_the_system_root() {
-        for root in ["/tmp", "/var"] {
-            let input = format!("{root}/link/../data.duckdb");
-            assert_eq!(
-                macos_duckdb_path(input.clone().into()),
-                PathBuf::from(format!("/private{input}"))
-            );
-        }
-    }
-
-    #[test]
-    fn macos_duckdb_path_requires_a_literal_root_prefix() {
-        for path in [
-            "/tmpdata/db",
-            "/variable/db",
-            "/private/tmp/db",
-            "/home/tmp/db",
-            "var/db",
-            "/./tmp/db",
-        ] {
-            assert_eq!(macos_duckdb_path(path.into()), PathBuf::from(path));
-        }
-    }
 
     #[test]
     fn cdc_snapshot_mode_accepts_only_the_cli_spellings() {
