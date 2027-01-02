@@ -135,7 +135,8 @@ Use `--markdown` for tables of timings, exact expected totals, and individual
 reconciliation checks. The JSON schema `archway.bench-shopify-e2e/1` adds a
 backward-compatible `host` object with `os`, `arch`, `cpu`, `available_parallelism`,
 and the build `profile`. The `cpu` value is `null` if the model is unavailable.
-Readers of older reports should allow `host` to be absent.
+Readers of older reports should allow `host` to be absent. Both formats
+include [build and binary provenance](#report-provenance).
 
 The quick run serves 1,000 orders in ten GraphQL pages, including 2,000
 line items and 150 refunds. The server returns HTTP 429 once on page two
@@ -175,47 +176,155 @@ directly and includes Parquet export.
 
 ## Operational soak and SIGKILL recovery (`--soak --markdown`)
 
-The soak mode of `archway-data-bench` (`archway.soak-bench/1`) runs repeated `archway-data sync` cycles against a synthetic loopback GraphQL server while the store grows and mutates between and during pages. It injects HTTP 429 and HTTP 500 faults, kills the sync subprocess with `SIGKILL` on two separate cycles (cycles 2 and 4), verifies rollback with a snapshot and ledger restore, and times a forward re-sync back to the current store state.
-
-Build both the CLI binary and the benchmark binary before running `--soak`, because the benchmark invokes a sibling `archway-data` executable (or the path given to `--binary PATH`).
+Build both binaries from the workspace root. Each invocation runs a new
+synthetic Shopify store on loopback. The soak accepts `--binary PATH`.
+Both benchmarks default to the CLI beside `archway-data-bench`.
 
 ```sh
 cargo build --release --locked -p archway-data-cli --bin archway-data -p archway-data-bench --bin archway-data-bench
-./target/release/archway-data-bench --soak --binary ./target/release/archway-data --markdown
-./target/release/archway-data-bench --soak --binary ./target/release/archway-data --json
+./target/release/archway-data-bench --soak --extended --binary ./target/release/archway-data --markdown
+./target/release/archway-data-bench --soak --extended --binary ./target/release/archway-data --json
+./target/release/archway-data-bench --shopify-e2e --markdown
+./target/release/archway-data-bench --shopify-e2e --json
 ```
 
-The server is synthetic. It runs on loopback with no TLS, Internet latency, or real Shopify quotas.
+| Profile | Cycles | New orders per cycle | Final orders | SIGKILL cycles |
+| --- | ---: | ---: | ---: | --- |
+| `--soak --quick` | 4 | 60 | 240 | 2, 4 |
+| `--soak` | 6 | 500 | 3,000 | 2, 4 |
+| `--soak --extended` | 24 | 500 | 12,000 | 4, 10, 16, 22 |
 
-### Linux release results (commit `4e2a53b`)
+`--extended` requires `--soak`. Combining it with `--quick`,
+`--cycles` or `--orders-per-cycle` exits with code 2.
 
-Two release runs on Linux x86-64 at revision `4e2a53b` (one `--markdown` run and one `--json` run, using the release `archway-data 0.4.0` CLI binary) completed 6 cycles each. The table below reports the `--markdown` run first and the `--json` run second where timings or sampled peaks vary between runs.
+Each cycle adds customers and orders. After the first cycle, the store also
+edits an earlier order, updates a customer and adds a late refund. Two edits
+occur during pagination. The extended profile retries HTTP 429 on cycles
+1, 7, 13 and 19. Persistent HTTP 500 responses fail staged syncs on cycles
+3, 9, 15 and 21. The benchmark retries each failed cycle.
 
-| Metric | Result |
+On kill cycles, the server pauses the second order page after staged writes.
+The benchmark sends SIGKILL, checks for signal 9 and compares the production
+DuckDB SHA-256 with the previous verified generation. A production WAL file
+fails the check even when the database bytes match.
+
+### Disk pressure and recovery
+
+Cycle 2 sets the staging directory mode to `0500`. If the process can still
+write there, the benchmark occupies the staging filename with a directory.
+The sync must exit 1 with a staging error. The CLI records the failure in
+SQLite. The benchmark checks SQLite integrity, the verified generation and
+the production DuckDB bytes. It restores write access before retrying.
+
+After rollback, the benchmark puts a regular file at the staging directory
+path. The sync must reject that path before it writes to SQLite. The
+benchmark restores the directory and verifies that both the ledger and
+DuckDB are byte-identical. The next forced sync must restore the final
+order count and advance the verified generation. These checks simulate
+an unwritable path without filling the host disk.
+
+A clean sync into a separate directory supplies the reference. All four
+tables must match on row counts and SHA-256 digests and have unique keys.
+The soak also checks exact totals by currency against the synthetic store
+for `orders` and `refunds` only.
+
+### Resource budgets
+
+Each `cycle_metrics` entry records the cycle number, cumulative order count,
+wall time, peak child RSS and final sizes of DuckDB, the ledger and the
+work directory. Cycle time includes fault attempts and verification.
+The ledger size includes any SQLite WAL. The benchmark exits with code 1
+and names the metric and limit if a resource check fails.
+
+| Check in `resource_budgets` | Limit |
+| --- | ---: |
+| Peak child RSS, including the clean sync | 256 MiB |
+| Mean cycle peak RSS in the last half divided by the first half | 1.6x |
+| Peak work directory bytes divided by final DuckDB bytes | 3.5x |
+| Largest ledger increase between consecutive cycles | 65,536 bytes |
+| Largest ledger size at a cycle boundary | 1,048,576 bytes |
+| Longest successful recovery sync | 5,000 ms in release, 15,000 ms in debug |
+
+The RSS ratio skips the middle cycle when the count is odd. Each sync
+starts a new CLI process. Linux samples `VmHWM`. macOS samples `ps` RSS.
+Sampling can miss short peaks. These limits cover the measured children
+and cycles. They cannot establish a long-running daemon's memory use.
+
+For rollback with the v0.5.0 CLI, the benchmark keeps one verified database
+in memory and restores its ledger record. Child RSS excludes the benchmark.
+Disk usage includes staged files and the temporary file for atomic restore.
+Total wall time includes fault injection, rollback, forward restore, the
+clean sync and parity checks. The recovery limit covers the successful
+sync after each fault, including the forward restore. `recovery_ms` lists
+only the SIGKILL recoveries.
+
+### Report provenance
+
+Both `archway.soak-bench/1` and `archway.bench-shopify-e2e/1` include
+`provenance` in JSON and the same values as Markdown rows. `git_commit`
+and `git_dirty` identify the benchmark source at build time. A source
+archive without Git metadata reports `unknown`. A full 40-digit hexadecimal
+`ARCHWAY_GIT_SHA` can supply the commit at build time.
+
+Before timing, the benchmark hashes the selected CLI and its own executable.
+`cli_binary_sha256` and `bench_binary_sha256` identify the two files even
+when the CLI comes from another build. `recorded_at_utc` uses RFC 3339.
+`workload_id` distinguishes profiles such as `shopify-soak-extended-24c`
+and `shopify-e2e-10000`. Older reports can omit these fields.
+
+### Linux release results for v0.5.0
+
+On 2027-01-02, both binaries came from clean commit
+`90a958d076d2bdfe2010dc73f4f6de00e1c19935` on top of `0959834`.
+The shared Linux x86-64 host had 8 logical CPUs. The build used
+`rustc 1.95.0`. Each column represents a separate invocation. The synthetic
+loopback server excludes Internet latency, TLS and real Shopify quotas.
+
+| Executable | SHA-256 |
 | --- | --- |
-| Final store size | 3,000 orders, 10,055 rows across 4 tables (`orders`, `order_line_items`, `refunds`, `customers`) |
-| Upstream mutations applied | 3,017 (5 subsequent cycles of 603 mutations plus 2 mid-pagination concurrent edits) |
-| Fault injections | 1 HTTP 429 recovered and 5 HTTP 500 responses |
-| `SIGKILL` recoveries (cycles 2 and 4) | 2 of 2; recovery times 461.40 ms and 578.42 ms (`--markdown`), 461.39 ms and 472.74 ms (`--json`) |
-| Production DuckDB after kills and HTTP 500 | Byte-identical before and after every kill and failed staging cycle |
-| Rollback verification | Passed (`bench snapshot and ledger restore`, 6 verified generations) |
-| Forward re-sync after rollback (`restore_drill_ms`) | 510.33 ms (`--markdown`), 422.75 ms (`--json`); timer starts after rollback verification and excludes rollback itself |
-| Total wall time and throughput | 9,723.48 ms / 1,034.10 rows/s (`--markdown`), 9,036.99 ms / 1,112.65 rows/s (`--json`) |
-| Peak child RSS (`VmHWM`) | 74.14 MiB (`--markdown`), 77.57 MiB (`--json`) |
-| Storage amplification | 2.648x (`11,833,803 / 4,468,736` bytes, `--markdown`), 2.675x (`11,953,282 / 4,468,736` bytes, `--json`) |
-| Request amplification | 1.972x (`71 / 36` requests) |
-| `exact_dataset_equality` | `true` for all 4 tables (matching row counts, unique keys, and SHA-256 digests across all 4 tables, plus exact money totals on `orders` and `refunds`) |
+| `archway-data` | `bf8fb4f38cb6c0572a9f7c03ce478af4a9fcb818d403b57e9ce421df417f74f1` |
+| `archway-data-bench` | `cd665a4c7da5f3a57ee0f9cd4cc39ee862974e0175c271a73028b9261c946c5c` |
 
-### macOS quick soak
+Both extended runs verified 24 generations, recovered all 4 SIGKILLs
+and passed the disk and rollback checks. Each run applied 13,871 upstream
+mutations, retried 4 HTTP 429 responses and received 20 HTTP 500 responses.
+All 40,223 rows matched the reference across 12,000 orders, 24,000 line
+items, 1,823 refunds and 2,400 customers. Exact money totals matched on
+`orders` and `refunds`.
 
-A quick soak (`--soak --quick --markdown`) also passed on Apple Silicon. macOS has no `VmHWM`, so the benchmark samples child RSS with `ps -o rss=`. Sampling can miss short peaks, so macOS RSS figures are not comparable with the Linux value.
+| Extended soak | Markdown | JSON |
+| --- | ---: | ---: |
+| Wall time in ms | 34,383.949 | 33,291.962 |
+| Final rows per wall second | 1,169.819 | 1,208.190 |
+| SIGKILL recoveries in ms, in cycle order | 398.604, 425.719, 521.076, 568.642 | 429.216, 487.036, 533.983, 427.680 |
+| Forward restore in ms | 508.002 | 459.951 |
+| Peak child RSS in MiB | 84.059 | 84.004 |
+| Late to early RSS ratio | 1.011x | 1.026x |
+| First and last ledger sizes in bytes | 65,536 and 73,728 | 65,536 and 73,728 |
+| Largest ledger increase in bytes | 8,192 | 8,192 |
+| Peak work directory bytes | 14,040,911 | 14,041,863 |
+| Final DuckDB bytes | 7,352,320 | 7,352,320 |
+| Storage amplification | 1.910x | 1.910x |
+| Requests versus clean sync | 250 vs 144 | 250 vs 144 |
+| All budgets passed | Yes | Yes |
+
+Both end-to-end runs loaded 31,500 rows from 100 pages and recovered one
+HTTP 429. All three row counts and five exact sums passed reconciliation,
+including 3,677,457.0600 in net sales and 124,725.7000 in refunds.
+
+| Shopify end-to-end | Markdown | JSON |
+| --- | ---: | ---: |
+| Sync in ms | 1,247.667 | 1,209.136 |
+| Reconciliation in ms | 164.373 | 151.880 |
+| Total wall time in ms | 1,412.040 | 1,361.016 |
+| Rows per second | 22,308.150 | 23,144.472 |
 
 ## Shopify-scale load benchmark
 
 This benchmark loads 100,000 synthetic Shopify orders, 200,000 line items
 and 15,000 refunds, 315,000 rows in total. It then publishes them to a
 local Parquet lake and checks exact-decimal parity. Run it from the
-workspace root:
+workspace root.
 
 ```sh
 cargo run --release --locked -p archway-data-bench -- --shopify-100k --markdown
@@ -239,19 +348,17 @@ parity failure still prints the full report, then exits with code 3.
   records to temp stage tables as text, with `_archway_pk`,
   `_archway_cursor`, `_archway_extracted_at` and `_archway_raw_json`. It
   then casts them into typed tables, committing once per 10,000-order
-  batch. The DuckDB file opens with the loader's settings: one thread,
-  external access disabled, no extension autoload and
-  `storage_compatibility_version = 'v1.4.0'`. HTTP, pagination and response
-  parsing are not part of this benchmark.
-- `wall_ms` is the end-to-end time of one run: generating and loading the
-  data, an explicit `CHECKPOINT`, and a ZSTD publish of the three tables
-  through the `parquet_lake` destination. Every run starts in a fresh
-  directory and is kept in the report, including the first, cold run.
+  batch. DuckDB uses one thread with external access and extension
+  autoload disabled. The loader sets `storage_compatibility_version = 'v1.4.0'`.
+  The benchmark excludes HTTP, pagination and response parsing.
+- `wall_ms` covers data generation, loading, an explicit `CHECKPOINT`, and a
+  ZSTD publish of the three tables through the `parquet_lake` destination.
+  Every run starts in a fresh directory. The report includes the first cold run.
 - Parity runs after each timed run. It compares row counts and exact sums
-  across three copies: the Rust generator's running totals, the DuckDB
+  across the Rust generator's running totals, the DuckDB
   tables and the re-read Parquet parts. The sums are gross sales,
   discounts, merchandise, shipping and tax refunds, net sales and total
-  price. Net sales follows Shopify's definition: gross sales minus
+  price. Shopify defines net sales as gross sales minus
   discounts minus merchandise returns. Shipping and tax are excluded.
 - `peak_rss_bytes` covers the whole benchmark process. On Linux it reads
   `VmHWM` from `/proc/self/status`. On macOS it samples `ps -o rss=` every
@@ -268,7 +375,7 @@ SSD. The build used `rustc 1.100.1`, the release profile and the bundled
 average was 4.5 to 4.6 during the runs. Expect lower wall times on an idle
 machine.
 
-This is the Markdown run's output:
+The table shows the Markdown run.
 
 | Metric | Value |
 | --- | ---: |
@@ -306,8 +413,8 @@ bytes for the JSON run. That bounds the sampled figures from above.
 
 The explicit `CHECKPOINT` takes about 0.1 ms. In every measured run the
 `.wal` file was absent right before the explicit `CHECKPOINT`, so each run
-reported `wal_bytes_before_checkpoint: 0`. A missing `.wal` file is recorded as 0 bytes;
-any other error reading its metadata fails the run instead of reporting 0. Parquet bytes vary by a few bytes between
+reported `wal_bytes_before_checkpoint: 0`. A missing `.wal` file counts as
+0 bytes. Any other metadata error fails the run. Parquet sizes vary between
 runs because `_archway_extracted_at` records the actual load time.
 
 ## Compare operating costs
@@ -374,7 +481,7 @@ The rolling 30-day window approximates Fivetran's calendar-month MAR
 ([usage-based pricing](https://fivetran.com/docs/core-concepts/usage-based-pricing)).
 Airbyte billing units vary by source and plan
 ([manage credits](https://docs.airbyte.com/platform/cloud/managing-airbyte-cloud/manage-credits)).
-On row-based Airbyte plans, rows synced more than once are billed again;
+On row-based Airbyte plans, rows synced more than once are billed again.
 GB-based and capacity-based Airbyte plans bill differently. The JSON `assumptions`
 and `disclaimer` fields and the table output state the same caveats.
 
@@ -466,18 +573,18 @@ cargo run --release --locked -p archway-data-bench -- --json
 | Host | Apple M6, 12 cores (`available_parallelism` 12), 32 GiB RAM, macOS 27.3 (26C62), local SSD |
 | Toolchain | rustc 1.100.1, release profile (thin LTO, `codegen-units = 1`), bundled `duckdb` crate 1.20001.0 |
 | Trials | 5 per variant, competing variants interleaved, every sample retained in the report |
-| Result | Exit `0`; `parity_ok: true` in all four sections; `parity_failures: []` |
+| Result | Exit `0` with `parity_ok: true` in all four sections and `parity_failures: []` |
 
 Ratios divide the baseline median by the candidate median, so values above
 one favor the candidate. The suite labels `faster` (≥ 1.05×), `flat`
-(0.95×–1.05×) and `slower` (< 0.95×). All results are kept below, including
+(0.95× to 1.05×) and `slower` (< 0.95×). All results are kept below, including
 the slower ones.
 
 ### Compiled DAG
 
-`baseline_legacy` replays the pre-M3 profile through the current crate: a
-second SQL verification, one DuckDB thread and per-statement auto-commit.
-`optimized` is the M3 build: one transaction, 4 DuckDB threads. The
+`baseline_legacy` replays the pre-M3 profile in the current crate. It verifies SQL
+twice and uses one DuckDB thread and per-statement auto-commit.
+`optimized` runs one transaction with 4 DuckDB threads. The
 `single_transaction_1_thread` ablation pins the optimized build to one thread.
 `optimized_with_stamp` adds hashing the raw database, its WAL and the
 published output to write the skip stamp. `skip_if_unchanged` is a tick on
@@ -537,14 +644,13 @@ touched tables matched in both scenarios.
 
 | Measurement | Median | Notes |
 | --- | ---: | --- |
-| Store views, `bootstrap_sql` (3 connectors × 20,000 orders) | 15.982 ms | 1.058× vs `snapshot_copy`; 798,720-byte catalog |
+| Store views, `bootstrap_sql` (3 connectors × 20,000 orders) | 15.982 ms | 1.058× vs `snapshot_copy`, 798,720-byte catalog |
 | Store views, `snapshot_copy` | 16.913 ms | 3,158,016-byte snapshot |
-| Local Iceberg export, 10,000 rows | 151.223 ms | 115,467 bytes; 66,128 rows/s |
-| Local Iceberg export, 50,000 rows | 148.161 ms | 464,279 bytes; 337,471 rows/s |
+| Local Iceberg export, 10,000 rows | 151.223 ms | 115,467 bytes, 66,128 rows/s |
+| Local Iceberg export, 50,000 rows | 148.161 ms | 464,279 bytes, 337,471 rows/s |
 | Iceberg parity re-read, 10,000 / 50,000 rows | 53.508 / 52.293 ms | Untimed in the export figure |
 
 Both store-view modes produced identical row counts and revenue sums for
 every relation. The Iceberg export has no pre-M3 baseline. Its time is
 mostly fixed per publish, so throughput rises with row count. These figures
-exclude network transports: `publish --live` against remote warehouses and
-object stores is not benchmarked here.
+exclude `publish --live` against remote warehouses and object stores.
