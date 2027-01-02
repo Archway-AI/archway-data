@@ -61,6 +61,8 @@ pub(super) struct ResourceBudgets {
     pub max_recovery_ms: f64,
     pub disk_pressure_drill_passed: bool,
     pub all_budgets_passed: bool,
+    #[serde(skip)]
+    pub failure: Option<String>,
 }
 
 impl ResourceBudgets {
@@ -70,7 +72,7 @@ impl ResourceBudgets {
         storage: f64,
         max_recovery_ms: f64,
         disk_pressure_drill_passed: bool,
-    ) -> Result<Self, String> {
+    ) -> Self {
         let half = samples.len() / 2;
         let sum = |rows: &[CycleMetrics]| rows.iter().map(|m| m.child_rss_mib).sum::<f64>();
         let rss_growth_ratio = sum(&samples[samples.len() - half..]) / sum(&samples[..half]);
@@ -92,12 +94,14 @@ impl ResourceBudgets {
             } else {
                 5000.
             },
-            max_recovery_ms,
+            max_recovery_ms: round3(max_recovery_ms),
             disk_pressure_drill_passed,
             all_budgets_passed: false,
+            failure: None,
         };
         if !disk_pressure_drill_passed {
-            return Err("disk pressure recovery failed".into());
+            limits.failure = Some("disk pressure recovery failed".into());
+            return limits;
         }
         let peak_ledger = samples.iter().map(|m| m.ledger_bytes).max().unwrap_or(0);
         for (metric, observed, limit) in [
@@ -129,14 +133,14 @@ impl ResourceBudgets {
             ),
         ] {
             if !observed.is_finite() || observed > limit {
-                return Err(format!(
+                limits.failure = Some(format!(
                     "resource budget exceeded for {metric}: observed {observed}, limit {limit}"
                 ));
+                return limits;
             }
         }
-        limits.max_recovery_ms = round3(max_recovery_ms);
         limits.all_budgets_passed = true;
-        Ok(limits)
+        limits
     }
 }
 
@@ -157,43 +161,26 @@ mod tests {
                 work_dir_bytes: 1,
             })
             .collect();
-        let check = ResourceBudgets::check;
-        let limits = check(&rows, 256., 3.5, 5000., true).unwrap();
+        let limits = ResourceBudgets::check(&rows, 256., 3.5, 5000., true);
+        assert!(limits.all_budgets_passed && limits.failure.is_none());
+        let check = |rows: &[CycleMetrics], rss, storage, recovery, disk| {
+            let report = ResourceBudgets::check(rows, rss, storage, recovery, disk);
+            assert!(!report.all_budgets_passed);
+            report.failure.unwrap()
+        };
+        assert!(check(&rows, 257., 3., 1., true).contains("peak RSS"));
+        assert!(check(&rows, 100., 3.51, 1., true).contains("storage"));
         assert!(
-            check(&rows, 257., 3., 1., true)
-                .unwrap_err()
-                .contains("peak RSS")
+            check(&rows, 100., 3., limits.max_recovery_ms_budget + 1., true).contains("recovery")
         );
-        assert!(
-            check(&rows, 100., 3.51, 1., true)
-                .unwrap_err()
-                .contains("storage")
-        );
-        assert!(
-            check(&rows, 100., 3., limits.max_recovery_ms_budget + 1., true)
-                .unwrap_err()
-                .contains("recovery")
-        );
-        assert!(check(&rows, 100., 3., 1., false).is_err());
+        assert!(check(&rows, 100., 3., 1., false).contains("disk pressure"));
         rows[3].ledger_bytes += limits.ledger_bytes_per_cycle_budget + 1;
-        assert!(
-            check(&rows, 100., 3., 1., true)
-                .unwrap_err()
-                .contains("ledger growth")
-        );
+        assert!(check(&rows, 100., 3., 1., true).contains("ledger growth"));
         rows[3].ledger_bytes = 1;
         rows[0].ledger_bytes = limits.max_ledger_bytes_budget + 1;
-        assert!(
-            check(&rows, 100., 3., 1., true)
-                .unwrap_err()
-                .contains("ledger size")
-        );
+        assert!(check(&rows, 100., 3., 1., true).contains("ledger size"));
         rows[0].ledger_bytes = 1;
         rows[2].child_rss_mib = 225.;
-        assert!(
-            check(&rows, 225., 3., 1., true)
-                .unwrap_err()
-                .contains("RSS growth")
-        );
+        assert!(check(&rows, 225., 3., 1., true).contains("RSS growth"));
     }
 }

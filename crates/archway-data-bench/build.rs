@@ -18,8 +18,11 @@ fn valid_sha(value: &str) -> bool {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=ARCHWAY_GIT_SHA");
+    println!("cargo:rerun-if-env-changed=ARCHWAY_GIT_DIRTY");
     let mut commit = env::var("ARCHWAY_GIT_SHA").ok().filter(|s| valid_sha(s));
-    let mut dirty = "unknown";
+    let mut dirty = env::var("ARCHWAY_GIT_DIRTY")
+        .ok()
+        .filter(|s| matches!(s.as_str(), "true" | "false" | "unknown"));
     if Path::new("../../.git").exists() {
         let branch = git(&["symbolic-ref", "-q", "HEAD"]);
         for name in ["HEAD", "index", "packed-refs"]
@@ -38,12 +41,19 @@ fn main() {
                 println!("cargo:rerun-if-changed=../../{path}");
             }
         }
-        commit =
-            commit.or_else(|| git(&["rev-parse", "--verify", "HEAD"]).filter(|s| valid_sha(s)));
-        if let Some(status) = git(&["status", "--porcelain", "--untracked-files=normal"]) {
-            dirty = if status.is_empty() { "false" } else { "true" };
+        let head = git(&["rev-parse", "--verify", "HEAD"]).filter(|s| valid_sha(s));
+        if dirty.is_none()
+            && let Some(local) = &head
+            && commit
+                .as_ref()
+                .is_none_or(|sha| sha.eq_ignore_ascii_case(local))
+            && let Some(status) = git(&["status", "--porcelain", "--untracked-files=normal"])
+        {
+            dirty = Some((!status.is_empty()).to_string());
         }
+        commit = commit.or(head);
     }
+    let dirty = dirty.as_deref().unwrap_or("unknown");
     println!(
         "cargo:rustc-env=ARCHWAY_BENCH_GIT_COMMIT={}",
         commit.as_deref().unwrap_or("unknown")

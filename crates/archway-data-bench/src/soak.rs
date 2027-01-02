@@ -224,6 +224,7 @@ pub(super) struct Report {
     provenance: Provenance,
     cycle_metrics: Vec<CycleMetrics>,
     resource_budgets: ResourceBudgets,
+    /// Read-only staging and blocked-directory write failures, not literal ENOSPC.
     disk_pressure_drill_passed: bool,
     http_500_cycles: &'static [usize],
     cycles_completed: usize,
@@ -258,6 +259,10 @@ pub(super) struct Report {
 }
 
 impl Report {
+    pub(super) fn budget_failure(&self) -> Option<&str> {
+        self.resource_budgets.failure.as_deref()
+    }
+
     pub(super) fn failures(&self) -> Vec<String> {
         self.table_parity
             .iter()
@@ -436,6 +441,8 @@ pub(super) fn run(profile: Profile, binary: Option<PathBuf>) -> Result<Report, S
     let mut requests = 0;
     let mut throttles = 0;
     let mut http_500_responses = 0;
+    let mut preserved_failure_cycles = Vec::new();
+    let mut read_only_stage_passed = false;
     let mut cycle_metrics = Vec::with_capacity(cycles);
     let mut max_recovery_ms: f64 = 0.;
     let mut sigkill_cycles = Vec::new();
@@ -449,7 +456,10 @@ pub(super) fn run(profile: Profile, binary: Option<PathBuf>) -> Result<Report, S
         server.store.write().map_err(err)?.advance(cycle, n);
         let disk_failure = cycle == 2;
         if disk_failure {
+            // Native sync copies production to the resume stage before making
+            // any HTTP request, so this failure queues nothing on the listener.
             cli.verify_stage_failure_preserves_generation(root)?;
+            read_only_stage_passed = true;
         }
         let failed_stage = profile.failures.contains(&cycle);
         if failed_stage {
@@ -460,6 +470,7 @@ pub(super) fn run(profile: Profile, binary: Option<PathBuf>) -> Result<Report, S
             if cli.generation(root)? != before {
                 return Err("failed stage changed production generation".into());
             }
+            preserved_failure_cycles.push(cycle);
         }
         let kill = profile.kills.contains(&cycle);
         if kill {
@@ -546,7 +557,10 @@ pub(super) fn run(profile: Profile, binary: Option<PathBuf>) -> Result<Report, S
     if !rolled_back {
         return Err("rollback did not restore the previous verified bytes".into());
     }
-    cli.verify_preflight_preserves_files(root)?;
+    let blocked_directory_passed = cli.preflight_preserves_files(root)?;
+    if !blocked_directory_passed {
+        return Err("disk pressure changed production DuckDB or SQLite ledger".into());
+    }
     let restore_start = Instant::now();
     requests += cli
         .sync(root, &server, Attempt::Normal, timestamp(cycles - 1))?
@@ -554,13 +568,15 @@ pub(super) fn run(profile: Profile, binary: Option<PathBuf>) -> Result<Report, S
     let restore_ms = ms_since(restore_start);
     let restore_drill_ms = round3(restore_ms);
     let restored = cli.generation(root)?;
-    let disk_pressure_drill_passed = restored.generation_sha256 != previous.generation_sha256
+    let forward_restore_passed = restored.generation_sha256 != previous.generation_sha256
         && parity::open(&db)?
             .query_row("SELECT count(*) FROM src_shopify.orders", [], |r| {
                 r.get::<_, usize>(0)
             })
             .map_err(err)?
             == cycles * n;
+    let disk_pressure_drill_passed =
+        read_only_stage_passed && blocked_directory_passed && forward_restore_passed;
     SyncLedger::open_read_only(root.join("state"))
         .map_err(err)?
         .quick_check()
@@ -598,7 +614,7 @@ pub(super) fn run(profile: Profile, binary: Option<PathBuf>) -> Result<Report, S
         storage_amplification_ratio,
         max_recovery_ms.max(restore_ms),
         disk_pressure_drill_passed,
-    )?;
+    );
     let bench_build_profile = if cfg!(debug_assertions) {
         "debug"
     } else {
@@ -624,7 +640,8 @@ pub(super) fn run(profile: Profile, binary: Option<PathBuf>) -> Result<Report, S
         sigkills_recovered: recovery_ms.len(),
         production_preserved_on_kill: sigkill_cycles == profile.kills,
         sigkill_cycles,
-        failed_stage_preserved_production: http_500_responses >= profile.failures.len(),
+        failed_stage_preserved_production: read_only_stage_passed
+            && preserved_failure_cycles == profile.failures,
         verified_generations: generations.len(),
         rollback_drill_passed: rolled_back,
         rollback_method,
@@ -649,6 +666,15 @@ pub(super) fn run(profile: Profile, binary: Option<PathBuf>) -> Result<Report, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_profile_keeps_its_fault_schedule() {
+        let profile = Profile::new(false, true, None, None);
+        assert_eq!((profile.cycles, profile.batch), (24, 500));
+        assert_eq!(profile.kills, [4, 10, 16, 22]);
+        assert_eq!(profile.failures, [3, 9, 15, 21]);
+        assert_eq!(profile.throttles, [1, 7, 13, 19]);
+    }
 
     #[test]
     fn a_wal_fails_preservation_even_when_database_bytes_match() {

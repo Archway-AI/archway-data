@@ -1,36 +1,17 @@
 use crate::fixtures::err;
-use archway_data_core::pyfmt::{py_isoformat_utc_z, sha256_hex};
+use archway_data_core::pyfmt::py_isoformat_utc_z;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::fmt::Write;
 use std::path::Path;
-use std::process::Command;
 use std::time::SystemTime;
 
 fn binary_sha256(path: &Path) -> Result<String, String> {
-    let file =
-        std::fs::File::open(path).map_err(|e| format!("cannot hash {}: {e}", path.display()))?;
-    #[cfg(target_os = "linux")]
-    let mut command = Command::new("/usr/bin/sha256sum");
-    #[cfg(target_os = "macos")]
-    let mut command = Command::new("/usr/bin/shasum");
-    #[cfg(target_os = "macos")]
-    command.args(["-a", "256"]);
-    match command.env_clear().stdin(file).output() {
-        Ok(output) if output.status.success() => {
-            let text = std::str::from_utf8(&output.stdout).map_err(err)?;
-            if let Some(hash) = text.split_whitespace().next()
-                && hash.len() == 64
-                && hash.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                return Ok(hash.into());
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(sha256_hex(&std::fs::read(path).map_err(err)?));
-        }
-        _ => {}
-    }
-    Err(format!("cannot hash {}", path.display()))
+    let hash_error = |e| format!("cannot hash {}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(hash_error)?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).map_err(hash_error)?;
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 #[derive(Debug, Serialize)]

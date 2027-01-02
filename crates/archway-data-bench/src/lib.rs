@@ -236,7 +236,7 @@ fn parse_count(value: Option<String>, flag: &str, max: usize) -> Result<usize, S
 /// The whole CLI: parse `args`, run with `faults`, write the report to `out` and
 /// diagnostics to `diag`, and return the process exit status: `0` when every parity
 /// check passed, `3` when the full report was written but a parity check failed, `1` when
-/// the benchmark could not run, `2` for a usage error.
+/// the benchmark could not run or exceeded a soak budget, `2` for a usage error.
 ///
 /// `--shopify-100k` runs only the Shopify-scale load benchmark ([`shopify_100k`]):
 /// `--orders` defaults to 100,000 (10,000 with `--quick`).
@@ -371,6 +371,9 @@ pub fn cli_main(
                 ),
                 Format::Text | Format::Markdown => report.markdown(),
             };
+            if let Some(reason) = report.budget_failure() {
+                return Ok((text, 1, vec![reason.to_owned()]));
+            }
             let failures = report.failures();
             Ok((text, if failures.is_empty() { 0 } else { 3 }, failures))
         })
@@ -436,7 +439,7 @@ pub fn cli_main(
             return 1;
         }
     };
-    // The full report is always emitted first; a parity failure then fails the run.
+    // The full report is always emitted first; budget and parity diagnostics follow.
     if out
         .write_all(text.as_bytes())
         .and_then(|()| out.flush())
@@ -444,7 +447,11 @@ pub fn cli_main(
     {
         return 1;
     }
-    if code != 0 {
+    if code == 1 {
+        for reason in failures {
+            let _ = writeln!(diag, "benchmark failed: {reason}");
+        }
+    } else if code != 0 {
         let _ = writeln!(diag, "parity check failed: {failures:?}");
     }
     code
