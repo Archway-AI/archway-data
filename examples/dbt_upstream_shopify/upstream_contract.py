@@ -409,6 +409,12 @@ def provider_permissions(provider):
 
 
 LOCATIONS_PREFLIGHT = re.compile(r'"locations"\s*=>\s*"read_locations"')
+RUST_LINE_COMMENT = re.compile(r"//[^\n]*")
+RUST_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+
+
+def strip_rust_comments(source):
+    return RUST_LINE_COMMENT.sub("", RUST_BLOCK_COMMENT.sub("", source))
 
 
 def base_discrepancies(provider):
@@ -417,8 +423,8 @@ def base_discrepancies(provider):
         return []
     requirement = "read_orders with the manage_abandoned_checkouts user permission"
     entries = []
-    probes = read_text(REPO / PROBES)
-    if LOCATIONS_PREFLIGHT.search(probes) and "read_markets_home" not in probes:
+    probes = strip_rust_comments(read_text(REPO / PROBES))
+    if LOCATIONS_PREFLIGHT.search(probes):
         entries.append(
             (
                 "Locations scope preflight",
@@ -800,11 +806,22 @@ def structure_errors(contract):
             if not columns or not is_sorted(columns):
                 errors.append(f"{label}: columns must be a non-empty list sorted by unique name")
             for column in columns:
-                if set(column) != {"name", "type", "nullable"} or not column["type"] or not isinstance(column["nullable"], bool):
+                if (
+                    set(column) != {"name", "type", "nullable"}
+                    or not isinstance(column["name"], str)
+                    or not column["name"].strip()
+                    or not isinstance(column["type"], str)
+                    or not column["type"].strip()
+                    or not isinstance(column["nullable"], bool)
+                ):
                     errors.append(f"{label}: malformed column {column}")
             if relation["status"] not in ("populated", "intentionally_empty"):
                 errors.append(f"{label}: unknown status {relation['status']!r}")
-            if (relation["status"] == "intentionally_empty") != bool(relation.get("empty_reason")):
+            empty_reason = relation.get("empty_reason")
+            valid_empty_reason = isinstance(empty_reason, str) and bool(empty_reason.strip())
+            if (relation["status"] == "intentionally_empty") != valid_empty_reason or (
+                "empty_reason" in relation and not valid_empty_reason
+            ):
                 errors.append(f"{label}: empty_reason is required for, and only for, intentionally_empty")
             if relation["history_semantics"] not in HISTORY_MODES:
                 errors.append(f"{label}: unknown history_semantics {relation['history_semantics']!r}")

@@ -121,7 +121,7 @@ class CommittedContract(unittest.TestCase):
         differences = package(self.contract, "shopify")["known_semantic_differences"]
         disclosed = [entry for entry in differences if entry["topic"] == "Locations scope preflight"]
         # The disclosure exists exactly while the scope preflight asks for read_locations alone.
-        strict = bool(re.search(r'"locations"\s*=>\s*"read_locations"', probes)) and "read_markets_home" not in probes
+        strict = bool(re.search(r'"locations"\s*=>\s*"read_locations"', uc.strip_rust_comments(probes)))
         self.assertEqual(len(disclosed), int(strict))
         for entry in disclosed:
             self.assertEqual(entry["evidence"], uc.PROBES)
@@ -252,9 +252,20 @@ class StaticDrift(unittest.TestCase):
         strict = 'match name {\n    "locations" => "read_locations",\n    _ => continue,\n}\n'
         self.assertEqual(self.preflight_topics(strict), ["Locations scope preflight"])
         self.assertEqual(self.preflight_topics(strict.replace("=> ", "=>\n        ")), ["Locations scope preflight"])
-        # Accepting read_markets_home anywhere in the scope check clears the disclosure.
-        accepting = strict + 'const LOCATION_SCOPES: [&str; 2] = ["read_locations", "read_markets_home"];\n'
-        self.assertEqual(self.preflight_topics(accepting), [])
+        # Comments or unrelated text mentioning read_markets_home must NOT hide the narrow arm.
+        self.assertEqual(
+            self.preflight_topics(strict + "// TODO accept read_markets_home\n"),
+            ["Locations scope preflight"],
+        )
+        self.assertEqual(
+            self.preflight_topics(strict + "/* read_markets_home */\n"),
+            ["Locations scope preflight"],
+        )
+        # Replacing the single-scope arm clears the disclosure.
+        self.assertEqual(
+            self.preflight_topics('"locations" => &["read_locations", "read_markets_home"],\n'),
+            [],
+        )
         self.assertEqual(self.preflight_topics('"locations" => "read_locations|read_markets_home",\n'), [])
         self.assertEqual(self.preflight_topics("fn required_shopify_scopes() {}\n"), [])
         both = strict + '"abandoned_checkouts" | "checkouts" => "read_checkouts",\n'
@@ -262,6 +273,19 @@ class StaticDrift(unittest.TestCase):
             self.preflight_topics(both), ["Locations scope preflight", "Abandoned checkout scope preflight"]
         )
         self.assertEqual(uc.base_discrepancies("stripe"), [])
+
+    def test_non_string_column_type_or_empty_reason_fails_static_verification(self):
+        base = copy.deepcopy(self.contract)
+        for label, mutate, expected in [
+            ("list column type", lambda c: c["packages"][0]["relations"][0]["columns"][0].__setitem__("type", ["VARCHAR"]), "malformed column"),
+            ("blank column type", lambda c: c["packages"][0]["relations"][0]["columns"][0].__setitem__("type", "   "), "malformed column"),
+            ("blank column name", lambda c: c["packages"][0]["relations"][0]["columns"][0].__setitem__("name", "  "), "malformed column"),
+            ("non-string empty_reason", lambda c: c["packages"][0]["relations"][0].update({"status": "intentionally_empty", "empty_reason": ["x"]}), "empty_reason is required"),
+        ]:
+            with self.subTest(label):
+                self.contract = copy.deepcopy(base)
+                mutate(self.contract)
+                self.assert_reports(expected)
 
     def test_stale_locations_disclosure_is_drift(self):
         differences = package(self.contract, "shopify")["known_semantic_differences"]
