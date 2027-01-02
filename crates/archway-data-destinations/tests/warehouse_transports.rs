@@ -3,7 +3,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use archway_data_destinations::bigquery::{
     BigQueryJobJournal, BigQueryJobOutcome, BigQueryJobPhase, BigQueryJobRecord, BigQueryJobTarget,
@@ -15,11 +15,13 @@ use archway_data_destinations::postgres::{
 use archway_data_destinations::snowflake::{SnowflakeAuth, SnowflakeStatement};
 use archway_data_destinations::{
     BigQueryCopyJob, BigQueryDestination, BigQueryLoadJob, BigQueryTransport, CompatViewsPlan,
-    DestinationBackend, DestinationCapability, DestinationError, DestinationPublishReceipt,
-    DestinationPublishRequest, DestinationRouter, InMemoryBigQueryTransport,
+    DESTINATION_KINDS, DestinationBackend, DestinationCapabilities, DestinationCapability,
+    DestinationError, DestinationPublishReceipt, DestinationPublishRequest, DestinationRouter,
+    IcebergFaultPoint, IcebergParquetDestination, InMemoryBigQueryTransport,
     InMemoryPostgresTransport, InMemorySnowflakeTransport, PostgresDestination, PostgresOp,
     PostgresTableNames, RoutedDestination, SnowflakeConfig, SnowflakeTransport, TransportError,
-    TransportErrorCode, TransportFailure, WriteDisposition, WriteMode, inspect_source,
+    TransportErrorCode, TransportFailure, WriteDisposition, WriteMode, capabilities_for_kind,
+    inspect_source,
 };
 use archway_data_manifest::DestinationSpec;
 use common::{scratch, shop_db};
@@ -2564,8 +2566,260 @@ fn independent_parquet_reader_checks_manifest_part_schema_rows_and_money() {
     verify_orders_part(path, 4, "153.75");
 }
 
+/// Avro object container reader written from the Avro 1.11 spec. It decodes every record
+/// against the writer schema embedded in the file header.
+struct AvroCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> AvroCursor<'a> {
+    fn take(&mut self, n: usize) -> &'a [u8] {
+        let out = &self.bytes[self.pos..self.pos + n];
+        self.pos += n;
+        out
+    }
+
+    fn long(&mut self) -> i64 {
+        let mut zigzag = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = self.take(1)[0];
+            zigzag |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return (zigzag >> 1) as i64 ^ -((zigzag & 1) as i64);
+            }
+        }
+        panic!("Avro varint longer than 64 bits");
+    }
+
+    fn len(&mut self) -> usize {
+        usize::try_from(self.long()).unwrap()
+    }
+
+    fn string(&mut self) -> String {
+        let n = self.len();
+        String::from_utf8(self.take(n).to_vec()).unwrap()
+    }
+
+    fn block_count(&mut self) -> usize {
+        let count = self.long();
+        if count < 0 {
+            self.long();
+        }
+        usize::try_from(count.unsigned_abs()).unwrap()
+    }
+
+    fn blocks(&mut self, mut item: impl FnMut(&mut Self)) {
+        loop {
+            let count = self.block_count();
+            if count == 0 {
+                return;
+            }
+            (0..count).for_each(|_| item(self));
+        }
+    }
+
+    fn datum(&mut self, schema: &Value) -> Value {
+        let ty = match schema {
+            Value::Array(branches) => {
+                let branch = self.len();
+                return self.datum(&branches[branch]);
+            }
+            Value::Object(object) => &object["type"],
+            primitive => primitive,
+        };
+        match ty.as_str() {
+            Some("null") => Value::Null,
+            Some("boolean") => match self.take(1)[0] {
+                0 => json!(false),
+                1 => json!(true),
+                other => panic!("Avro boolean byte {other}"),
+            },
+            Some("int" | "long") => json!(self.long()),
+            Some("float") => json!(f32::from_le_bytes(self.take(4).try_into().unwrap())),
+            Some("double") => json!(f64::from_le_bytes(self.take(8).try_into().unwrap())),
+            Some("string") => json!(self.string()),
+            Some("bytes") => {
+                let n = self.len();
+                json!(self.take(n))
+            }
+            Some("fixed") => json!(self.take(schema["size"].as_u64().unwrap() as usize)),
+            Some("enum") => schema["symbols"][self.len()].clone(),
+            Some("record") => Value::Object(
+                schema["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|f| (f["name"].as_str().unwrap().into(), self.datum(&f["type"])))
+                    .collect(),
+            ),
+            Some("array") => {
+                let mut items = Vec::new();
+                self.blocks(|r| items.push(r.datum(&schema["items"])));
+                Value::Array(items)
+            }
+            Some("map") => {
+                let mut entries = serde_json::Map::new();
+                self.blocks(|r| {
+                    let key = r.string();
+                    entries.insert(key, r.datum(&schema["values"]));
+                });
+                Value::Object(entries)
+            }
+            _ if !ty.is_string() => self.datum(ty),
+            _ => panic!("unsupported Avro schema {schema}"),
+        }
+    }
+}
+
+fn read_avro_ocf(path: &Path) -> (BTreeMap<String, String>, Vec<Value>) {
+    let bytes = fs::read(path).unwrap();
+    let mut r = AvroCursor {
+        bytes: &bytes,
+        pos: 0,
+    };
+    assert_eq!(r.take(4), b"Obj\x01", "{}", path.display());
+    let mut meta = BTreeMap::new();
+    r.blocks(|r| {
+        let key = r.string();
+        meta.insert(key, r.string());
+    });
+    let sync = r.take(16);
+    assert_eq!(
+        meta.get("avro.codec").map_or("null", String::as_str),
+        "null"
+    );
+    let schema: Value = serde_json::from_str(&meta["avro.schema"]).unwrap();
+    let mut records = Vec::new();
+    while r.pos < bytes.len() {
+        let count = r.len();
+        let size = r.len();
+        let end = r.pos + size;
+        (0..count).for_each(|_| records.push(r.datum(&schema)));
+        assert_eq!(r.pos, end, "Avro block size");
+        assert_eq!(r.take(16), sync, "Avro sync marker");
+    }
+    (meta, records)
+}
+
+fn local_path(uri: &Value) -> PathBuf {
+    let path = uri.as_str().unwrap().strip_prefix("file://").unwrap();
+    assert!(!path.contains('%'), "percent-encoded URI {path}");
+    path.into()
+}
+
+/// One snapshot as a standard Iceberg v2 reader resolves it, with no Archway metadata.
+#[derive(Debug)]
+struct StandardSnapshot {
+    snapshot_id: i64,
+    parent_snapshot_id: Option<i64>,
+    operation: String,
+    field_ids: String,
+    data_files: Vec<PathBuf>,
+    manifest_records: i64,
+}
+
+fn metadata_versions(table: &Path) -> Vec<u64> {
+    let mut versions: Vec<u64> = fs::read_dir(table.join("metadata"))
+        .unwrap()
+        .filter_map(|e| {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            name.strip_prefix('v')?
+                .strip_suffix(".metadata.json")?
+                .parse()
+                .ok()
+        })
+        .collect();
+    versions.sort_unstable();
+    versions
+}
+
+fn version_hint(table: &Path) -> u64 {
+    fs::read_to_string(table.join("metadata/version-hint.text"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+fn standard_snapshot(table: &Path, version: u64, snapshot_id: Option<i64>) -> StandardSnapshot {
+    let metadata = read_json(table.join(format!("metadata/v{version}.metadata.json")));
+    assert_eq!(metadata["format-version"], 2);
+    let snapshot_id =
+        snapshot_id.unwrap_or_else(|| metadata["current-snapshot-id"].as_i64().unwrap());
+    let snapshot = metadata["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["snapshot-id"] == snapshot_id)
+        .unwrap();
+    let schema = metadata["schemas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["schema-id"] == snapshot["schema-id"])
+        .unwrap();
+    let field_ids = schema["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| format!("{}={}", f["id"], f["name"].as_str().unwrap()))
+        .collect::<Vec<_>>()
+        .join(",");
+    let (_, manifests) = read_avro_ocf(&local_path(&snapshot["manifest-list"]));
+    let mut data_files = Vec::new();
+    let mut manifest_records = 0;
+    for manifest in &manifests {
+        assert_eq!(
+            manifest["content"], 0,
+            "this reader applies no delete files"
+        );
+        let (_, entries) = read_avro_ocf(&local_path(&manifest["manifest_path"]));
+        for entry in entries.iter().filter(|e| e["status"] != 2) {
+            let file = &entry["data_file"];
+            assert_eq!(file["content"], 0);
+            assert!(
+                file["file_format"]
+                    .as_str()
+                    .unwrap()
+                    .eq_ignore_ascii_case("parquet")
+            );
+            data_files.push(local_path(&file["file_path"]));
+            manifest_records += file["record_count"].as_i64().unwrap();
+        }
+    }
+    StandardSnapshot {
+        snapshot_id,
+        parent_snapshot_id: snapshot["parent-snapshot-id"].as_i64(),
+        operation: snapshot["summary"]["operation"].as_str().unwrap().into(),
+        field_ids,
+        data_files,
+        manifest_records,
+    }
+}
+
+fn parquet_field_ids(path: &Path) -> String {
+    common::scalar_string(&format!(
+        "SELECT string_agg(field_id || '=' || name, ',' ORDER BY field_id)
+         FROM parquet_schema({}) WHERE field_id IS NOT NULL",
+        common::sql_path(path)
+    ))
+}
+
+fn assert_orders_snapshot(snap: &StandardSnapshot, table: &Path, rows: i64, amount: &str) {
+    const FIELD_IDS: &str = "1=order_id,2=customer,3=amount,4=ordered_at";
+    assert_eq!(snap.field_ids, FIELD_IDS);
+    assert_eq!(snap.manifest_records, rows);
+    let [part] = snap.data_files.as_slice() else {
+        panic!("one data file per snapshot: {:?}", snap.data_files);
+    };
+    assert!(part.starts_with(table.join("data")), "{}", part.display());
+    assert_eq!(parquet_field_ids(part), FIELD_IDS);
+    verify_orders_part(part, rows, amount);
+}
+
 #[test]
-fn independent_iceberg_reader_follows_committed_snapshot_to_exact_orders() {
+fn standard_iceberg_reader_traverses_avro_manifests_with_time_travel_and_a_faulted_publish() {
     let s = scratch();
     let source = s.root.join("shop.duckdb");
     shop_db(&source);
@@ -2578,54 +2832,256 @@ fn independent_iceberg_reader_follows_committed_snapshot_to_exact_orders() {
         })
         .unwrap();
     let req = DestinationPublishRequest::new("shop", &source).with_tables(["orders"]);
-    dest.publish(&req).unwrap();
-    common::exec(&source, "INSERT INTO orders VALUES (5, NULL, 1.25, NULL)");
-    dest.publish(&req.with_publish_id("batch-2")).unwrap();
-
-    let ns = warehouse.join("shop");
-    let pointer = read_json(ns.join("_archway_namespace_commits/current.json"));
-    let commit = read_json(ns.join(pointer["commit_file"].as_str().unwrap()));
-    assert_eq!(commit["publish_id"], "batch-2");
-    let entry = &commit["tables"]["orders"];
-    assert_eq!(entry["record_count"], 5);
-    let metadata = read_json(ns.join(entry["metadata_file"].as_str().unwrap()));
-    assert_eq!(metadata["format-version"], 2);
-    let current = metadata["current-snapshot-id"].as_i64().unwrap();
-    assert_eq!(entry["snapshot_id"], current);
-    assert_eq!(metadata["refs"]["main"]["snapshot-id"], current);
-    let snapshots = metadata["snapshots"].as_array().unwrap();
-    assert_eq!(snapshots.len(), 2);
-    let snapshot = snapshots
-        .iter()
-        .find(|s| s["snapshot-id"] == current)
-        .unwrap();
-    assert_eq!(metadata["current-schema-id"], 0);
-    assert_eq!(snapshot["schema-id"], 0);
+    let receipt = dest.publish(&req).unwrap();
     assert_eq!(
-        metadata["schemas"],
-        json!([{
-            "type": "struct", "schema-id": 0, "fields": [
-                {"id":1,"name":"order_id","type":"int","required":true},
-                {"id":2,"name":"customer","type":"string","required":false},
-                {"id":3,"name":"amount","type":"decimal(12, 2)","required":true},
-                {"id":4,"name":"ordered_at","type":"timestamp","required":false}
-            ]
-        }])
+        receipt.destination_capabilities,
+        Some(capabilities_for_kind("iceberg"))
     );
-    let summary = &snapshot["summary"];
-    assert_eq!(summary["operation"], "overwrite");
-    assert_eq!(summary["archway.publish-id"], "batch-2");
-    assert_eq!(summary["total-data-files"], "1");
-    assert_eq!(summary["total-records"], "5");
-    let part = ns
-        .join("orders")
-        .join(summary["archway.data-file"].as_str().unwrap());
-    assert!(part.starts_with(ns.join("orders/data")));
-    verify_orders_part(&part, 5, "155.00");
-    let field_ids = common::scalar_string(&format!(
-        "SELECT string_agg(field_id || '=' || name, ',' ORDER BY field_id)
-         FROM parquet_schema({}) WHERE field_id IS NOT NULL",
-        common::sql_path(&part)
-    ));
-    assert_eq!(field_ids, "1=order_id,2=customer,3=amount,4=ordered_at");
+    common::exec(&source, "INSERT INTO orders VALUES (5, NULL, 1.25, NULL)");
+    dest.publish(&req.clone().with_publish_id("batch-2"))
+        .unwrap();
+
+    let orders = warehouse.join("shop/orders");
+    assert_eq!(metadata_versions(&orders), [1, 2]);
+    assert_eq!(version_hint(&orders), 2);
+    let current = standard_snapshot(&orders, 2, None);
+    assert_eq!(current.operation, "overwrite");
+    assert_orders_snapshot(&current, &orders, 5, "155.00");
+    // Time travel: the first snapshot through the current metadata, then through the
+    // first metadata file, where it is the current snapshot.
+    let first_id = current.parent_snapshot_id.unwrap();
+    let first = standard_snapshot(&orders, 2, Some(first_id));
+    assert_eq!(
+        (first.operation.as_str(), first.parent_snapshot_id),
+        ("append", None)
+    );
+    assert_orders_snapshot(&first, &orders, 4, "153.75");
+    assert_ne!(first.data_files, current.data_files);
+    let historical = standard_snapshot(&orders, 1, None);
+    assert_eq!(historical.snapshot_id, first_id);
+    assert_eq!(historical.data_files, first.data_files);
+    assert_orders_snapshot(&historical, &orders, 4, "153.75");
+
+    // A publish interrupted before its commit point leaves the version hint on the
+    // committed metadata, so a reader that follows the hint still sees batch-2 intact.
+    common::exec(
+        &source,
+        "INSERT INTO orders VALUES (6, 'synthetic-f', 2.00, NULL)",
+    );
+    let faulted = IcebergParquetDestination::local(&warehouse)
+        .unwrap()
+        .with_fault_point(IcebergFaultPoint::BeforeNamespaceCommit)
+        .publish(&req.clone().with_publish_id("batch-3"));
+    assert!(faulted.is_err());
+    assert_eq!(version_hint(&orders), 2);
+    let after_fault = standard_snapshot(&orders, version_hint(&orders), None);
+    assert_eq!(after_fault.snapshot_id, current.snapshot_id);
+    assert_eq!(after_fault.data_files, current.data_files);
+    assert_orders_snapshot(&after_fault, &orders, 5, "155.00");
+    // The interrupted publish does leave its uncommitted metadata file behind. A reader
+    // that takes the highest metadata version instead of the hint would read it.
+    assert_eq!(metadata_versions(&orders), [1, 2, 3]);
+    let orphan = standard_snapshot(&orders, 3, None);
+    assert_eq!(orphan.parent_snapshot_id, Some(current.snapshot_id));
+    assert_eq!(orphan.manifest_records, 6);
+
+    // The next publish commits past the orphan and the hint follows it.
+    dest.publish(&req.with_publish_id("batch-4")).unwrap();
+    assert_eq!(metadata_versions(&orders), [1, 2, 3, 4]);
+    assert_eq!(version_hint(&orders), 4);
+    let recovered = standard_snapshot(&orders, 4, None);
+    assert_eq!(recovered.parent_snapshot_id, Some(current.snapshot_id));
+    assert_orders_snapshot(&recovered, &orders, 6, "157.00");
+}
+
+/// `(kind, atomicity_scope, visible_steps, recovery_mode, idempotent retry, compat views)`
+/// as the atomicity matrix in docs/destinations.md describes each destination.
+type Capabilities = (
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+    &'static str,
+    bool,
+    bool,
+);
+
+const CAPABILITIES: [Capabilities; 8] = [
+    (
+        "duckdb",
+        "resident_database_no_swap",
+        &["resident_tables_reported"],
+        "rerun_publish",
+        true,
+        false,
+    ),
+    (
+        "postgres",
+        "single_transaction_tables_and_views",
+        &["tables_views_and_journal_commit"],
+        "rolled_back_retry_same_publish_id",
+        true,
+        true,
+    ),
+    (
+        "bigquery",
+        "per_table_load_then_views",
+        &["table_copy_per_table", "dataset_and_view_statements"],
+        "retry_same_publish_id",
+        true,
+        true,
+    ),
+    (
+        "snowflake",
+        "staged_copy_then_views",
+        &[
+            "replacement_swap_per_table",
+            "append_and_journal_transaction",
+            "view_statements",
+        ],
+        "retry_same_publish_id",
+        true,
+        true,
+    ),
+    (
+        "clickhouse",
+        "data_and_journal_separate_commits",
+        &["table_exchange_or_insert", "journal_entry_per_table"],
+        "inspect_destination_then_retry_same_publish_id",
+        false,
+        false,
+    ),
+    (
+        "iceberg",
+        "atomic_metadata_swap_per_table",
+        &[
+            "data_and_metadata_files",
+            "namespace_commit_pointer",
+            "version_hint_per_table",
+        ],
+        "next_publish_rolls_forward_version_hints",
+        false,
+        false,
+    ),
+    (
+        "ducklake",
+        "single_catalog_transaction",
+        &["immutable_data_files", "catalog_snapshot_transaction"],
+        "retry_publish",
+        false,
+        false,
+    ),
+    (
+        "parquet_lake",
+        "immutable_publish_manifest",
+        &["parquet_parts", "publish_manifest"],
+        "retry_same_publish_id_unreferenced_parts_may_remain",
+        true,
+        false,
+    ),
+];
+
+#[test]
+fn every_destination_kind_reports_its_documented_capabilities() {
+    let docs = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/destinations.md"),
+    )
+    .unwrap();
+    assert_eq!(CAPABILITIES.map(|c| c.0), DESTINATION_KINDS);
+    for (kind, atomicity_scope, visible_steps, recovery_mode, retry, views) in CAPABILITIES {
+        let capabilities = capabilities_for_kind(kind);
+        assert_eq!(
+            capabilities,
+            DestinationCapabilities {
+                atomicity_scope,
+                visible_steps: visible_steps.to_vec(),
+                recovery_mode,
+                supports_idempotent_retry: retry,
+                supports_compat_views: views,
+            },
+            "{kind}"
+        );
+        assert_eq!(
+            serde_json::to_value(&capabilities).unwrap(),
+            json!({"atomicity_scope": atomicity_scope, "visible_steps": visible_steps,
+                   "recovery_mode": recovery_mode, "supports_idempotent_retry": retry,
+                   "supports_compat_views": views}),
+            "{kind}"
+        );
+        let steps: Vec<String> = visible_steps.iter().map(|s| format!("`{s}`")).collect();
+        let row = format!(
+            "| `{kind}` | `{atomicity_scope}` | {} | `{recovery_mode}` | {retry} | {views} |",
+            steps.join(", ")
+        );
+        assert!(docs.contains(&row), "docs/destinations.md lacks {row}");
+    }
+    assert_eq!(
+        capabilities_for_kind("parquet"),
+        capabilities_for_kind("parquet_lake")
+    );
+    // Only the publishers that take `apply_compat_views` claim compatibility views.
+    let with_views: Vec<&str> = DESTINATION_KINDS
+        .into_iter()
+        .filter(|kind| capabilities_for_kind(kind).supports_compat_views)
+        .collect();
+    assert_eq!(with_views, ["postgres", "bigquery", "snowflake"]);
+    let unknown = capabilities_for_kind("mystery");
+    assert_eq!(
+        (unknown.atomicity_scope, unknown.supports_idempotent_retry),
+        ("unknown", false)
+    );
+    assert!(unknown.visible_steps.is_empty() && !unknown.supports_compat_views);
+}
+
+#[test]
+fn publish_receipts_carry_the_capabilities_of_their_destination_kind() {
+    let s = scratch();
+    let source = s.root.join("shop.duckdb");
+    shop_db(&source);
+    let req = DestinationPublishRequest::new("shop", &source).with_tables(["orders"]);
+    let mut router = DestinationRouter::new(env1(PG_ENV, &pg_dsn()))
+        .with_postgres_transport(Box::new(InMemoryPostgresTransport::new()));
+    let duckdb = DestinationSpec::DuckDb {
+        raw_subdir: "duckdb".into(),
+        analytics_subdir: "analytics".into(),
+    };
+    let receipts = [duckdb, pg_spec("analytics")].map(|spec| {
+        let receipt = router.route(&spec).unwrap().publish(&req).unwrap();
+        assert_eq!(receipt.destination_kind, spec.kind());
+        receipt
+    });
+
+    for receipt in receipts {
+        let kind = receipt.destination_kind.clone();
+        assert_eq!(
+            receipt.destination_capabilities,
+            Some(capabilities_for_kind(&kind)),
+            "{kind}"
+        );
+        let json = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(json["schema"], "archway.destination-publish/1");
+        assert_eq!(
+            json["destination_capabilities"],
+            serde_json::to_value(capabilities_for_kind(&kind)).unwrap()
+        );
+        // A journaled receipt reads back unchanged.
+        let journaled: DestinationPublishReceipt = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(journaled, receipt);
+
+        // A receipt journaled before capabilities existed still reads, and is completed
+        // from its destination kind.
+        let mut legacy = json.clone();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("destination_capabilities");
+        let legacy: DestinationPublishReceipt = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.destination_capabilities, None);
+        assert_eq!(legacy.with_destination_capabilities(), receipt);
+
+        // Capabilities this version does not define are dropped, not trusted.
+        let mut foreign = json;
+        foreign["destination_capabilities"]["atomicity_scope"] = json!("fully_atomic");
+        let foreign: DestinationPublishReceipt = serde_json::from_value(foreign).unwrap();
+        assert_eq!(foreign.destination_capabilities, None);
+    }
 }

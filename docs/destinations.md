@@ -22,10 +22,27 @@ A failed publish can leave visible changes. For a retry, keep the same publish I
 | Snowflake | Each replacement swap commits separately. Append and journal writes share a transaction. View statements run after the journal commit. | The mock retains both swapped tables and the first view statement on failure. Retry reapplies both views without reloading the tables. | `SnowflakeConfig`, `with_snowflake_transport` |
 | ClickHouse | A table exchange or insert commits separately from its journal entry. A missing acknowledgement can require manual inspection. | Transport tests cover the protocol. No compatibility views or independent live reader here. | `ClickHouseConfig`, `with_clickhouse_transport` |
 | Parquet Lake | The immutable publish manifest commits the set of parts. Unreferenced files can remain after failure. | A fresh DuckDB connection reads the local manifest's Parquet part and checks the schema, four distinct orders and a total of 153.75. | `ParquetLakeConfig`, `with_parquet_lake_transport` for object storage |
-| Apache Iceberg v2 | Local readers follow the atomic namespace pointer in `current.json`. Per-table version hints can lag. | The test follows the commit and snapshot JSON to the Parquet file via `archway.data-file`. It checks field IDs, schema, five distinct orders and 155.00 after replacement. This leaves Avro traversal, external Iceberg engines and remote catalogs untested by this reader. | `catalog_uri`, `warehouse`, `credential_env` |
+| Apache Iceberg v2 | Local readers follow the atomic namespace pointer in `current.json`. Per-table version hints can lag. A publish interrupted before that pointer moves leaves its `v<N>.metadata.json` behind as an orphan. | The test reads the table as a standard Iceberg v2 reader, without `current.json` or any `archway.*` property. It takes the metadata version from `version-hint.text`, picks the snapshot, decodes the Avro manifest list and each manifest, and queries only the Parquet files they list. It checks field IDs, row counts and `DECIMAL(12,2)` totals for the first snapshot (four orders, 153.75) and the replacement (five orders, 155.00). After an interrupted publish the hint still resolves the replacement. A reader that takes the highest metadata file instead of the hint would read the uncommitted snapshot. The Avro decoder is test code. External Iceberg engines and remote catalogs remain untested. | `catalog_uri`, `warehouse`, `credential_env` |
 | Archway Parquet snapshot catalog (`ducklake`) | One SQLite or PostgreSQL transaction registers references to immutable files. SQLite creates a snapshot on each call. PostgreSQL replays a matching ID. | [Archway catalog tests](../crates/archway-data-destinations/tests/ducklake.rs) check snapshot visibility and time travel. Upstream DuckLake attachment is unsupported. | `catalog_dsn_env`, `data_path`, `with_ducklake_catalog_transport` for PostgreSQL |
 
 Both mock failures return `apply_compat_views` with `PermissionDenied`. Check the tables and earlier views before assuming that a failed publish left the destination unchanged.
+
+### Machine-readable capabilities
+
+Each `archway.destination-publish/1` receipt carries `destination_capabilities` for its destination kind. `capabilities_for_kind` in `archway_data_destinations` returns the same values without a publish. `visible_steps` lists the steps of one publish that become visible separately, in order. A failure can leave every earlier step visible. `supports_idempotent_retry` is true only when repeating a committed publish ID with the same input never duplicates rows. `supports_compat_views` is true for the publishers that accept `apply_compat_views`.
+
+| Kind | `atomicity_scope` | `visible_steps` | `recovery_mode` | `supports_idempotent_retry` | `supports_compat_views` |
+| --- | --- | --- | --- | --- | --- |
+| `duckdb` | `resident_database_no_swap` | `resident_tables_reported` | `rerun_publish` | true | false |
+| `postgres` | `single_transaction_tables_and_views` | `tables_views_and_journal_commit` | `rolled_back_retry_same_publish_id` | true | true |
+| `bigquery` | `per_table_load_then_views` | `table_copy_per_table`, `dataset_and_view_statements` | `retry_same_publish_id` | true | true |
+| `snowflake` | `staged_copy_then_views` | `replacement_swap_per_table`, `append_and_journal_transaction`, `view_statements` | `retry_same_publish_id` | true | true |
+| `clickhouse` | `data_and_journal_separate_commits` | `table_exchange_or_insert`, `journal_entry_per_table` | `inspect_destination_then_retry_same_publish_id` | false | false |
+| `iceberg` | `atomic_metadata_swap_per_table` | `data_and_metadata_files`, `namespace_commit_pointer`, `version_hint_per_table` | `next_publish_rolls_forward_version_hints` | false | false |
+| `ducklake` | `single_catalog_transaction` | `immutable_data_files`, `catalog_snapshot_transaction` | `retry_publish` | false | false |
+| `parquet_lake` | `immutable_publish_manifest` | `parquet_parts`, `publish_manifest` | `retry_same_publish_id_unreferenced_parts_may_remain` | true | false |
+
+ClickHouse reports no idempotent retry because a table can commit without its journal row. Iceberg adds a snapshot on every publish. The `ducklake` SQLite catalog also adds a snapshot on every call, and only its PostgreSQL catalog replays a publish ID.
 
 [Hosted CI](../.github/workflows/ci.yml) runs five compatibility tests and the [lease test](../crates/archway-data-ledger/tests/leases.rs) on PostgreSQL 17. Cargo ignores them by default. To run them locally, use a disposable server on loopback with the `lease_test` role and the `postgres` database. Adjust the port if needed.
 

@@ -211,6 +211,113 @@ pub struct StreamSyncReceipt {
     pub requests_made: u64,
     pub pages_fetched: u64,
     pub truncated: bool,
+    /// The report days this run replaced. Present only for a `replace_window` stream.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replace_window: Option<ReplaceWindowReceipt>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// The half-open local report days `[window_start, window_end)` a `replace_window` stream
+/// replaced, and the time zone they were computed in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReplaceWindowReceipt {
+    /// The configured IANA time zone, or `UTC` when none is configured.
+    pub effective_timezone: String,
+    #[serde(serialize_with = "display")]
+    pub window_start: chrono::NaiveDate,
+    #[serde(serialize_with = "display")]
+    pub window_end: chrono::NaiveDate,
+    pub include_today: bool,
+    /// The single time zone in `<dataset>.accounts.time_zone`, when that column exists
+    /// and names exactly one zone.
+    pub discovered_account_timezone: Option<String>,
+    /// The account's days differ from the replaced days: the discovered zone keeps other
+    /// UTC offsets than the effective zone, or the accounts name several zones.
+    pub timezone_mismatch: bool,
+}
+
+fn display<S: serde::Serializer>(
+    date: &chrono::NaiveDate,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_str(date)
+}
+
+/// Whether two zones keep the same UTC offset for every hour of the 400 days around `now`.
+fn same_offsets(a: &str, b: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    use chrono::{Offset, TimeZone};
+    let (Ok(a), Ok(b)) = (
+        archway_data_core::parse_iana_timezone(a),
+        archway_data_core::parse_iana_timezone(b),
+    ) else {
+        return false;
+    };
+    (-400 * 24..=400 * 24).all(|hour| {
+        let at = (now + chrono::Duration::hours(hour)).naive_utc();
+        a.offset_from_utc_datetime(&at).fix() == b.offset_from_utc_datetime(&at).fix()
+    })
+}
+
+impl ReplaceWindowReceipt {
+    /// The window `stream` replaces as of `now`, before any account time zone is
+    /// discovered. `None` when the stream has no `replace_window`.
+    pub fn at(stream: &RestStreamSpec, now: chrono::DateTime<chrono::Utc>) -> Result<Option<Self>> {
+        let Some(window) = &stream.replace_window else {
+            return Ok(None);
+        };
+        let (window_start, window_end) = stream.window_dates(window, now)?;
+        // A `{{var.timezone}}` window is bound through a query entry no request sends.
+        let sent = stream.request_query();
+        let effective_timezone = stream
+            .query_params
+            .iter()
+            .find(|(key, _)| !sent.contains_key(*key))
+            .map(|(_, zone)| zone.clone())
+            .or_else(|| window.timezone.clone())
+            .unwrap_or_else(|| "UTC".into());
+        Ok(Some(Self {
+            effective_timezone,
+            window_start,
+            window_end,
+            include_today: window.include_today,
+            discovered_account_timezone: None,
+            timezone_mismatch: false,
+        }))
+    }
+
+    /// Compare against the distinct time zones the dataset's `accounts` table holds and
+    /// return the warning for a mismatch.
+    fn check_accounts(
+        &mut self,
+        zones: Vec<String>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<String> {
+        let effective = &self.effective_timezone;
+        match <[String; 1]>::try_from(zones) {
+            Ok([account]) => {
+                self.timezone_mismatch = !same_offsets(effective, &account, now);
+                let warning = self.timezone_mismatch.then(|| {
+                    format!(
+                        "replace_window uses {effective} calendar days but accounts.time_zone \
+                         is {account}; set the replace_window timezone to {account} so the \
+                         replaced days match the account's report days"
+                    )
+                });
+                self.discovered_account_timezone = Some(account);
+                warning
+            }
+            Err(zones) if zones.is_empty() => None,
+            Err(_) => {
+                self.timezone_mismatch = true;
+                Some(format!(
+                    "replace_window uses {effective} calendar days but accounts.time_zone \
+                     lists several time zones; sync each account with its own replace_window \
+                     timezone"
+                ))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -802,8 +909,15 @@ impl RestSourceExecutor {
             let writer = tokio::task::spawn_blocking(move || {
                 let saved = loader::cursor(&db, &dataset, &target.name)?;
                 resume.send(saved).map_err(|_| RestError::Database)?;
-                let stats = loader::load(&mut db, &dataset, &target, rx, v2, legacy)?;
-                Ok::<_, RestError>((db, stats))
+                let (rows, bytes, started_at) =
+                    loader::load(&mut db, &dataset, &target, rx, v2, legacy)?;
+                let mut window = ReplaceWindowReceipt::at(&target, started_at)?;
+                let warning = match &mut window {
+                    Some(window) => window
+                        .check_accounts(loader::account_time_zones(&db, &dataset)?, started_at),
+                    None => None,
+                };
+                Ok::<_, RestError>((db, (rows, bytes), window, warning))
             });
             let saved = cursor.await.map_err(|_| RestError::Database)?;
             let result = session.stream(stream, saved, tx).await;
@@ -814,7 +928,7 @@ impl RestSourceExecutor {
                 }
                 other => other?,
             };
-            let (conn, (rows_loaded, bytes_written)) = loaded?;
+            let (conn, (rows_loaded, bytes_written), replace_window, warning) = loaded?;
             db = conn;
             any_resumed |= resumed;
             if let Some(cursor) = candidate {
@@ -827,6 +941,8 @@ impl RestSourceExecutor {
                 pages_fetched,
                 truncated,
                 requests_made: session.http.requests_made - requests,
+                replace_window,
+                warnings: warning.into_iter().collect(),
             });
         }
         // A truncated stream leaves a gap (and its ancestors must replay their keys), so no

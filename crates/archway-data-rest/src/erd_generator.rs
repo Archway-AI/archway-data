@@ -662,6 +662,7 @@ mod matrix {
     pub struct PackCompatibility {
         pub provider: String,
         pub certification: &'static str,
+        pub capabilities: PackCapabilities,
         pub source_schema: String,
         pub fivetran_erd_baseline: Option<String>,
         /// `None` for raw `archway.rest-source/1` packs without compatibility views.
@@ -720,6 +721,175 @@ mod matrix {
         /// computed column or a column of a derived view.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub source: Option<String>,
+    }
+
+    #[derive(Clone, Debug, Serialize)]
+    pub struct PackCapabilities {
+        pub schema_replay: SchemaReplay,
+        pub provider_contract: ProviderContract,
+        pub complete_extraction: CompleteExtraction,
+        pub upstream_dbt: UpstreamDbt,
+        pub scd2_history: Scd2History,
+        /// The provider API version the pack's requests send, or `None` when it pins none.
+        pub api_revision: Option<String>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SchemaReplay {
+        DuckdbVerifiedTyped,
+        OfflineRaw,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ProviderContract {
+        LiveVerified,
+        OfflineFixture,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum CompleteExtraction {
+        LiveUncappedVerified,
+        LivePreviewVerified,
+        OfflineOnly,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum UpstreamDbt {
+        #[serde(rename = "ci_2cycle_verified")]
+        Ci2CycleVerified,
+        NotApplicable,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Scd2History {
+        OptInAvailable,
+        CurrentStateOnly,
+    }
+
+    /// Where a pack's requests pin the provider API version.
+    #[derive(Clone, Copy)]
+    enum Pin {
+        Header(&'static str),
+        /// This segment of every stream request path, counting the base URL's path.
+        Segment(usize),
+    }
+
+    const API_PINS: &[(&str, Pin)] = &[
+        ("asana", Pin::Segment(1)),
+        ("ga4", Pin::Segment(0)),
+        ("github", Pin::Header("X-GitHub-Api-Version")),
+        ("gong", Pin::Segment(0)),
+        ("google_ads", Pin::Segment(0)),
+        ("google_search_console", Pin::Segment(1)),
+        ("hubspot", Pin::Segment(1)),
+        ("intercom", Pin::Header("Intercom-Version")),
+        ("jira", Pin::Segment(2)),
+        ("klaviyo", Pin::Header("revision")),
+        ("loop_returns", Pin::Segment(1)),
+        ("meta_ads", Pin::Segment(0)),
+        ("notion", Pin::Header("Notion-Version")),
+        ("postscript", Pin::Segment(1)),
+        ("recharge", Pin::Header("X-Recharge-Version")),
+        ("salesforce", Pin::Segment(2)),
+        ("shipbob", Pin::Segment(0)),
+        ("shopify", Pin::Segment(2)),
+        ("shopify_bulk", Pin::Segment(2)),
+        ("stripe", Pin::Header("Stripe-Version")),
+        ("tiktok_ads", Pin::Segment(1)),
+        ("zendesk", Pin::Segment(1)),
+    ];
+
+    /// The pinned version, read from the spec. Fails when the spec no longer carries it.
+    fn api_revision(spec: &RestSourceSpec) -> Result<Option<String>> {
+        let Some(&(_, pin)) = API_PINS.iter().find(|(name, _)| *name == spec.name) else {
+            return Ok(None);
+        };
+        let pinned = match pin {
+            Pin::Header(name) => spec.default_headers.get(name).cloned(),
+            Pin::Segment(index) => {
+                let base = spec
+                    .base_url
+                    .split_once("://")
+                    .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
+                    .unwrap_or_default();
+                let mut segments = spec
+                    .streams
+                    .iter()
+                    .flat_map(|s| {
+                        [
+                            Some(&s.path).filter(|p| !p.is_empty()),
+                            s.async_job.as_ref().map(|j| &j.submit_path),
+                        ]
+                    })
+                    .flatten()
+                    .map(|path| {
+                        format!("{base}{path}")
+                            .split('/')
+                            .filter(|s| !s.is_empty())
+                            .nth(index)
+                            .map(str::to_owned)
+                    });
+                let first = segments.next().flatten();
+                first.filter(|v| segments.all(|s| s.as_ref() == Some(v)))
+            }
+        };
+        pinned
+            .map(Some)
+            .ok_or(Invalid("pack does not pin its API revision"))
+    }
+
+    /// Packs whose requests and responses were checked against the live provider API.
+    const LIVE_CONTRACT: &[&str] = &[
+        "google_ads",
+        "klaviyo",
+        "meta_ads",
+        "recharge",
+        "shopify",
+        "stripe",
+    ];
+    /// Packs with a complete live extraction run without record or page caps.
+    const LIVE_UNCAPPED: &[&str] = &["google_ads", "stripe"];
+    /// Packs whose live extraction has so far run only as a capped preview.
+    const LIVE_PREVIEW: &[&str] = &["klaviyo", "meta_ads", "recharge"];
+
+    /// Live claims are maintainer-run results and are listed by name above. Every other
+    /// value is derived from the pack itself.
+    fn capabilities(
+        spec: &RestSourceSpec,
+        schema_replay: SchemaReplay,
+    ) -> Result<PackCapabilities> {
+        let provider = spec.name.as_str();
+        Ok(PackCapabilities {
+            schema_replay,
+            provider_contract: if LIVE_CONTRACT.contains(&provider) {
+                ProviderContract::LiveVerified
+            } else {
+                ProviderContract::OfflineFixture
+            },
+            complete_extraction: if LIVE_UNCAPPED.contains(&provider) {
+                CompleteExtraction::LiveUncappedVerified
+            } else if LIVE_PREVIEW.contains(&provider) {
+                CompleteExtraction::LivePreviewVerified
+            } else {
+                CompleteExtraction::OfflineOnly
+            },
+            upstream_dbt: if builtin_pack_certification(provider) == "upstream_dbt_ci" {
+                UpstreamDbt::Ci2CycleVerified
+            } else {
+                UpstreamDbt::NotApplicable
+            },
+            scd2_history: if scd2_history_tables(provider).is_empty() {
+                Scd2History::CurrentStateOnly
+            } else {
+                Scd2History::OptInAvailable
+            },
+            api_revision: api_revision(spec)?,
+        })
     }
 
     impl PackCompatibility {
@@ -1084,6 +1254,7 @@ mod matrix {
             return Ok(PackCompatibility {
                 provider: provider.into(),
                 certification,
+                capabilities: capabilities(&pack.spec, SchemaReplay::DuckdbVerifiedTyped)?,
                 source_schema: pack.spec.schema.clone(),
                 fivetran_erd_baseline: Some(pack.erd_audit.fivetran_erd_baseline.clone()),
                 view_schema: Some(pack.compat_view_options.view_schema.clone()),
@@ -1094,6 +1265,7 @@ mod matrix {
             });
         }
         let spec = builtin_pack(provider).ok_or(Invalid("unknown pack"))?;
+        let capabilities = capabilities(&spec, SchemaReplay::OfflineRaw)?;
         let tables = spec
             .streams
             .iter()
@@ -1116,6 +1288,7 @@ mod matrix {
         Ok(PackCompatibility {
             provider: provider.into(),
             certification,
+            capabilities,
             source_schema: spec.schema,
             fivetran_erd_baseline: None,
             view_schema: None,
@@ -1188,6 +1361,36 @@ mod matrix {
                         .map_or("-".to_owned(), |v| format!("`{v}`")),
                     p.tables.len(),
                     code(&p.scd2_history_tables),
+                ));
+            }
+            fn tag(value: impl Serialize) -> String {
+                serde_json::to_value(value)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            }
+            out.extend([
+                String::new(),
+                "## Capabilities".to_owned(),
+                String::new(),
+                "A `duckdb_verified_typed` pack replays its fixtures into typed DuckDB tables and compatibility views. An `offline_raw` pack replays them into raw tables. A `live_verified` provider contract means the maintainers checked the pack's requests and responses against the provider's API. Complete extraction is `live_uncapped_verified` after a maintainer run read every stream without record or page caps, and `live_preview_verified` when the live run was a capped preview. The live runs happen outside this repository, so its offline tests do not reproduce them. A `ci_2cycle_verified` pack builds its upstream Fivetran dbt package in hosted CI over two sync cycles. `opt_in_available` means the pack has an SCD2 history profile. The API revision is the provider API version that the pack's requests send.".to_owned(),
+                String::new(),
+                "| Pack | Schema replay | Provider contract | Complete extraction | Upstream dbt | SCD2 history | API revision |".to_owned(),
+                "| --- | --- | --- | --- | --- | --- | --- |".to_owned(),
+            ]);
+            for p in &self.packs {
+                let c = &p.capabilities;
+                out.push(format!(
+                    "| [{0}](#{0}) | {1} | {2} | {3} | {4} | {5} | {6} |",
+                    p.provider,
+                    tag(c.schema_replay),
+                    tag(c.provider_contract),
+                    tag(c.complete_extraction),
+                    tag(c.upstream_dbt),
+                    tag(c.scd2_history),
+                    c.api_revision
+                        .as_deref()
+                        .map_or("-".to_owned(), |v| format!("`{v}`")),
                 ));
             }
             for p in &self.packs {

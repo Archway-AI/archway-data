@@ -106,6 +106,152 @@ pub enum DestinationCapability {
     PreflightOnly,
 }
 
+/// Every destination kind [`capabilities_for_kind`] describes.
+pub const DESTINATION_KINDS: [&str; 8] = [
+    "duckdb",
+    "postgres",
+    "bigquery",
+    "snowflake",
+    "clickhouse",
+    "iceberg",
+    "ducklake",
+    "parquet_lake",
+];
+
+/// What a failed or repeated publish to one destination kind can leave visible, and how
+/// to recover. The values restate the atomicity matrix in `docs/destinations.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DestinationCapabilities {
+    /// The largest unit that becomes visible atomically.
+    pub atomicity_scope: &'static str,
+    /// The separately visible steps of one publish, in order. A failure can leave every
+    /// step before it visible.
+    pub visible_steps: Vec<&'static str>,
+    /// What to do after a failed publish.
+    pub recovery_mode: &'static str,
+    /// Repeating a committed `publish_id` with the same input never duplicates rows.
+    pub supports_idempotent_retry: bool,
+    /// The publisher can apply compatibility views (`apply_compat_views`).
+    pub supports_compat_views: bool,
+}
+
+impl DestinationCapabilities {
+    fn matches(&self, other: &CapabilitiesWire) -> bool {
+        self.atomicity_scope == other.atomicity_scope
+            && self.visible_steps == other.visible_steps
+            && self.recovery_mode == other.recovery_mode
+            && self.supports_idempotent_retry == other.supports_idempotent_retry
+            && self.supports_compat_views == other.supports_compat_views
+    }
+}
+
+#[derive(Deserialize)]
+struct CapabilitiesWire {
+    atomicity_scope: String,
+    visible_steps: Vec<String>,
+    recovery_mode: String,
+    supports_idempotent_retry: bool,
+    supports_compat_views: bool,
+}
+
+/// Read back journaled capabilities. A value this version does not define is dropped
+/// instead of failing the journaled receipt it belongs to.
+fn known_capabilities<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<DestinationCapabilities>, D::Error> {
+    let wire = Option::<CapabilitiesWire>::deserialize(deserializer)?;
+    Ok(wire.and_then(|wire| {
+        DESTINATION_KINDS
+            .into_iter()
+            .map(capabilities_for_kind)
+            .find(|known| known.matches(&wire))
+    }))
+}
+
+/// The atomicity and recovery contract of a destination kind. `parquet` is accepted for
+/// `parquet_lake`. An unknown kind promises nothing.
+pub fn capabilities_for_kind(kind: &str) -> DestinationCapabilities {
+    let (atomicity_scope, visible_steps, recovery_mode, retry, views): (_, &[_], _, _, _) =
+        match kind {
+            // The tables are already resident, so a publish moves no data.
+            "duckdb" => (
+                "resident_database_no_swap",
+                &["resident_tables_reported"],
+                "rerun_publish",
+                true,
+                false,
+            ),
+            "postgres" => (
+                "single_transaction_tables_and_views",
+                &["tables_views_and_journal_commit"],
+                "rolled_back_retry_same_publish_id",
+                true,
+                true,
+            ),
+            "bigquery" => (
+                "per_table_load_then_views",
+                &["table_copy_per_table", "dataset_and_view_statements"],
+                "retry_same_publish_id",
+                true,
+                true,
+            ),
+            "snowflake" => (
+                "staged_copy_then_views",
+                &[
+                    "replacement_swap_per_table",
+                    "append_and_journal_transaction",
+                    "view_statements",
+                ],
+                "retry_same_publish_id",
+                true,
+                true,
+            ),
+            // A table can commit without its journal row, so a retry can repeat an insert.
+            "clickhouse" => (
+                "data_and_journal_separate_commits",
+                &["table_exchange_or_insert", "journal_entry_per_table"],
+                "inspect_destination_then_retry_same_publish_id",
+                false,
+                false,
+            ),
+            // Every publish adds a snapshot, also when it repeats a publish ID.
+            "iceberg" => (
+                "atomic_metadata_swap_per_table",
+                &[
+                    "data_and_metadata_files",
+                    "namespace_commit_pointer",
+                    "version_hint_per_table",
+                ],
+                "next_publish_rolls_forward_version_hints",
+                false,
+                false,
+            ),
+            // Only the PostgreSQL catalog replays a publish ID. SQLite adds a snapshot.
+            "ducklake" => (
+                "single_catalog_transaction",
+                &["immutable_data_files", "catalog_snapshot_transaction"],
+                "retry_publish",
+                false,
+                false,
+            ),
+            "parquet" | "parquet_lake" => (
+                "immutable_publish_manifest",
+                &["parquet_parts", "publish_manifest"],
+                "retry_same_publish_id_unreferenced_parts_may_remain",
+                true,
+                false,
+            ),
+            _ => ("unknown", &[], "inspect_destination", false, false),
+        };
+    DestinationCapabilities {
+        atomicity_scope,
+        visible_steps: visible_steps.to_vec(),
+        recovery_mode,
+        supports_idempotent_retry: retry,
+        supports_compat_views: views,
+    }
+}
+
 pub use archway_data_manifest::PublishWriteMode as WriteMode;
 
 /// Trusted, dialect-specific DDL compiled by the caller. The table journal and
@@ -273,6 +419,14 @@ pub struct PublishReceiptHeader {
     /// Views created by this invocation, excluding schema and DROP statements.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub compat_views_applied: usize,
+    /// [`capabilities_for_kind`] of the receipt's destination kind. `None` on a receipt
+    /// journaled before capabilities were recorded.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_capabilities"
+    )]
+    pub destination_capabilities: Option<DestinationCapabilities>,
 }
 
 impl From<&str> for PublishReceiptHeader {
@@ -280,6 +434,7 @@ impl From<&str> for PublishReceiptHeader {
         Self {
             schema: schema.into(),
             compat_views_applied: 0,
+            destination_capabilities: None,
         }
     }
 }
@@ -379,13 +534,22 @@ impl DestinationPublishReceipt {
         }
     }
 
+    /// Record [`capabilities_for_kind`] of this receipt's destination kind.
+    pub fn with_destination_capabilities(mut self) -> Self {
+        self.destination_capabilities = Some(capabilities_for_kind(&self.destination_kind));
+        self
+    }
+
     pub(crate) fn new(
         kind: &str,
         request: &DestinationPublishRequest,
         snapshot_id: String,
     ) -> Self {
         DestinationPublishReceipt {
-            schema: DESTINATION_PUBLISH_SCHEMA.into(),
+            schema: PublishReceiptHeader {
+                destination_capabilities: Some(capabilities_for_kind(kind)),
+                ..DESTINATION_PUBLISH_SCHEMA.into()
+            },
             destination_kind: kind.into(),
             connector_name: request.connector_name.clone(),
             snapshot_id,

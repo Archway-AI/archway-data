@@ -46,9 +46,55 @@ fn stripe_created(name: &str, table: EntityBlueprint, rows: Value) -> StreamBlue
 
 // Stripe settles most balance transactions within days, but account reserves and some
 // countries hold funds for weeks. Every other Stripe object is read in full each sync.
-const BALANCE_LOOKBACK_SECONDS: u64 = 90 * 86_400;
+const DEFAULT_BALANCE_LOOKBACK_DAYS: u64 = 90;
+const MAX_BALANCE_LOOKBACK_DAYS: u64 = 3650;
 
 pub(super) fn stripe() -> ErdBlueprint {
+    stripe_with_lookback(DEFAULT_BALANCE_LOOKBACK_DAYS)
+}
+
+impl ErdBlueprint {
+    /// The Stripe pack with `balance_transactions` revisiting the last `days` days
+    /// (`1..=3650`) instead of the default 90. A wider sweep over an existing database
+    /// merges late settlements in place.
+    pub fn stripe_with_balance_lookback_days(days: u64) -> Result<ErdBlueprint> {
+        if !(1..=MAX_BALANCE_LOOKBACK_DAYS).contains(&days) {
+            return Err(Invalid("Stripe balance lookback must be 1 to 3650 days"));
+        }
+        Ok(stripe_with_lookback(days))
+    }
+
+    /// Read-only DuckDB SQL with one row per financial object type: `object_type`,
+    /// `unresolved_count` and `oldest_created_at` (`NULL` when nothing is unresolved).
+    /// A balance transaction is unresolved until `available`, a payout until `paid` or
+    /// `canceled`, and a dispute until `won` or `lost`. A missing status is unresolved.
+    pub fn stripe_unresolved_financial_objects_sql(source_schema: &str) -> String {
+        let schema = format!("\"{}\"", source_schema.replace('"', "\"\""));
+        [
+            (
+                "balance_transactions",
+                "status IS DISTINCT FROM 'available'",
+            ),
+            (
+                "payouts",
+                "(status IS NULL OR status NOT IN ('paid', 'canceled'))",
+            ),
+            (
+                "disputes",
+                "(status IS NULL OR status NOT IN ('won', 'lost'))",
+            ),
+        ]
+        .map(|(table, unresolved)| {
+            format!(
+                "SELECT '{table}' AS object_type, count(*) AS unresolved_count, \
+                 min(created_at) AS oldest_created_at FROM {schema}.\"{table}\" WHERE {unresolved}"
+            )
+        })
+        .join(" UNION ALL ")
+    }
+}
+
+fn stripe_with_lookback(lookback_days: u64) -> ErdBlueprint {
     let customers = stripe_created(
         "customers",
         projected(
@@ -144,9 +190,9 @@ pub(super) fn stripe() -> ErdBlueprint {
             ],
         )
         .alias("txn_type", "type")
-        .deletes(
-            "Revisit transactions created in the last 90 days so pending funds converge to available. A status change more than 90 days after creation needs a full resync.",
-        ),
+        .deletes(&format!(
+            "Revisit transactions created in the last {lookback_days} days so pending funds converge to available. A status change more than {lookback_days} days after creation needs a full resync."
+        )),
         json!([{"id":"txn_demo","source":"ch_demo","type":"charge","status":"available","currency":"usd",
                "amount":900,"fee":56,"net":844,"reporting_category":"charge","description":"Subscription",
                "created":1735776000,"available_on":1735948800,"fee_details":[
@@ -159,7 +205,7 @@ pub(super) fn stripe() -> ErdBlueprint {
                 "created":1736121600,"available_on":1736121600,"fee_details":[]}]),
     )
     .incremental(IncrementalSpec {
-        lookback_seconds: BALANCE_LOOKBACK_SECONDS,
+        lookback_seconds: lookback_days * 86_400,
         ..since("created", "created[gte]", CursorFormat::EpochSeconds)
     })
     .child(
@@ -514,7 +560,9 @@ pub(super) fn stripe() -> ErdBlueprint {
             improvement(
                 "Filtering mutable Stripe objects by creation time",
                 "Invoice and subscription records include status and line items that can change after creation.",
-                "Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions uses created[gte], with a 90-day lookback for late settlement.",
+                &format!(
+                    "Archway merges mutable objects and their items on every sync to capture later payments, refunds and cancellations. Only balance_transactions uses created[gte], with a {lookback_days}-day lookback for late settlement."
+                ),
             ),
             improvement(
                 "Wide billing records",

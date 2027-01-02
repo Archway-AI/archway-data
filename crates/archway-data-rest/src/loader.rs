@@ -1889,6 +1889,41 @@ fn write_table(
     Ok(())
 }
 
+/// The distinct IANA time zones in `<dataset>.accounts.time_zone`, as Google Ads fills it
+/// from `customer.timeZone`. Empty when the table or column is absent. Blank values and
+/// values that are not IANA zone names are ignored. At most two zones are returned,
+/// enough to tell one account zone from several.
+pub(crate) fn account_time_zones(conn: &Connection, dataset: &str) -> Result<Vec<String>> {
+    let has_column: bool = conn.query_row(
+        "SELECT count(*) > 0 FROM information_schema.columns
+         WHERE table_catalog = current_database() AND table_schema = ?
+           AND table_name = 'accounts' AND column_name = 'time_zone'",
+        [dataset],
+        |r| r.get(0),
+    )?;
+    if !has_column {
+        return Ok(Vec::new());
+    }
+    let schema = schema(conn, dataset)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT DISTINCT trim(CAST(time_zone AS VARCHAR)) AS zone
+         FROM {schema}.accounts WHERE time_zone IS NOT NULL ORDER BY zone"
+    ))?;
+    let mut zones = Vec::new();
+    for zone in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        let zone = zone?;
+        if archway_data_core::parse_iana_timezone(&zone).is_ok() {
+            zones.push(zone);
+            if zones.len() == 2 {
+                break;
+            }
+        }
+    }
+    Ok(zones)
+}
+
+/// Returns the rows loaded, the bytes written and the instant the load's report window
+/// was fixed at.
 pub(crate) fn load(
     conn: &mut Connection,
     dataset: &str,
@@ -1896,7 +1931,7 @@ pub(crate) fn load(
     mut pages: Receiver<Batch>,
     v2: bool,
     legacy_key: Option<LegacyErasureKey>,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64, DateTime<Utc>)> {
     let schema = schema(conn, dataset)?;
     let target = format!("{schema}.{}", quote(&stream.name));
     let started_at = Utc::now();
@@ -2013,7 +2048,7 @@ pub(crate) fn load(
         rows_loaded += rows;
         bytes_written += bytes;
         if finished {
-            return Ok((rows_loaded, bytes_written));
+            return Ok((rows_loaded, bytes_written, started_at));
         }
         tx = conn.transaction()?;
     }
@@ -2088,7 +2123,7 @@ mod tests {
         tx.blocking_send(Batch::Drained).unwrap();
         tx.blocking_send(Batch::Commit(None)).unwrap();
         drop(tx);
-        load(conn, "src", stream, rx, true, None)
+        load(conn, "src", stream, rx, true, None).map(|(rows, bytes, _)| (rows, bytes))
     }
 
     fn stored(conn: &Connection) -> Vec<String> {

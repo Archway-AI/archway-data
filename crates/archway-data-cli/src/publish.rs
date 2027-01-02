@@ -507,7 +507,9 @@ fn run_publish(
     let result = destination.publish(manifest, connector, request, seams);
     drop(snapshot);
     match result {
-        Ok(mut receipt) => {
+        Ok(receipt) => {
+            // A remote Iceberg publish and a replayed older journal entry carry none yet.
+            let mut receipt = receipt.with_destination_capabilities();
             // Report the database the operator named, not the private snapshot.
             if receipt.manifest_path.as_deref() == Some(&*published.to_string_lossy()) {
                 receipt.manifest_path = Some(source.to_string_lossy().into_owned());
@@ -1586,6 +1588,13 @@ mod tests {
         assert_eq!(receipt["schema"], "archway.destination-publish/1");
         assert_eq!(receipt["destination_kind"], "bigquery");
         assert_eq!(receipt["rows_exported"], 2);
+        assert_eq!(
+            receipt["destination_capabilities"],
+            json!({"atomicity_scope": "per_table_load_then_views",
+                   "visible_steps": ["table_copy_per_table", "dataset_and_view_statements"],
+                   "recovery_mode": "retry_same_publish_id",
+                   "supports_idempotent_retry": true, "supports_compat_views": true})
+        );
         let mock = state.lock().unwrap();
         assert_eq!(mock.tokens, 1);
         assert_eq!(mock.uploads, 1);
@@ -1911,6 +1920,15 @@ mod tests {
         assert_eq!(receipt["destination_kind"], "iceberg");
         assert_eq!(receipt["rows_exported"], 2);
         assert_eq!(receipt["table_outcomes"]["orders"], "created_committed");
+        assert_eq!(
+            receipt["destination_capabilities"],
+            serde_json::to_value(archway_data_destinations::capabilities_for_kind("iceberg"))
+                .unwrap()
+        );
+        assert_eq!(
+            receipt["destination_capabilities"]["atomicity_scope"],
+            "atomic_metadata_swap_per_table"
+        );
         assert_eq!(lake.lock().unwrap().commits, 1);
 
         // One durable, owner-only journal per destination inside state_root/publish-journals.
