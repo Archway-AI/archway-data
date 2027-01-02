@@ -322,7 +322,8 @@ fn shopify_projects_enable_three_working_reconcile_checks() {
         CREATE TABLE src_shopify.order_line_items AS SELECT 1 order_id, 50.00 price, 2 quantity
             UNION ALL SELECT 2, 50.00, 1;
         CREATE TABLE src_shopify.refunds AS SELECT 3 id, 1 order_id;
-        CREATE TABLE src_shopify.order_line_refunds AS SELECT 3 refund_id, 20.00 subtotal"
+        CREATE TABLE src_shopify.order_line_refunds AS SELECT 3 refund_id, 20.00 subtotal;
+        CREATE TABLE src_shopify.order_adjustments (refund_id BIGINT, reason VARCHAR, amount DECIMAL(18,4))"
     ).unwrap();
     let scalar = |sql: &Value| -> i64 {
         let sql = sql.as_str().unwrap();

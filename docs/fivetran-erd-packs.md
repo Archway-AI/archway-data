@@ -114,7 +114,7 @@ vars:
   shopify_api: rest
 ```
 
-The 18 canonical tables keep legacy IDs as `BIGINT` and GraphQL IDs as strings. The DuckDB, PostgreSQL, BigQuery, and Snowflake views expose the numeric part of each line ID as text in both `order_line.id` and `order_line_refund.order_line_id`. They lowercase enum values, including `order_line_refund.restock_type`. Seven extra views expand JSON arrays into `discount_allocation`, `tax_line`, `order_shipping_tax_line`, `inventory_quantity`, `order_tag`, `customer_tag`, and `product_tag`. The package can build empty staging models for data outside this pack, such as shop metadata and media.
+The 20 canonical tables keep legacy IDs as `BIGINT` and GraphQL IDs as strings. The DuckDB, PostgreSQL, BigQuery, and Snowflake views expose the numeric part of each line ID as text in both `order_line.id` and `order_line_refund.order_line_id`. They lowercase enum values, including `order_line_refund.restock_type`. Seven extra views expand JSON arrays into `discount_allocation`, `tax_line`, `order_shipping_tax_line`, `inventory_quantity`, `order_tag`, `customer_tag`, and `product_tag`. The package can build empty staging models for data outside this pack, such as shop metadata and media.
 
 Join order lines to product variants on `variant_id`, then to inventory items on `inventory_item_id`. The unit cost is the current value, so it can differ from the cost at the time of sale.
 

@@ -254,14 +254,16 @@ async fn shopify(Json(body): Json<Value>) -> Result<Json<Value>, StatusCode> {
     if vars.get("order_id").is_some() {
         let order = order()?;
         let id = order.id;
-        let row = match root {
-            "lineItems" => order.line(),
-            "shippingLines" => json!({"id":format!("gid://shopify/ShippingLine/{id}"),
+        let rows = match root {
+            "lineItems" => vec![order.line()],
+            "shippingLines" => vec![json!({"id":format!("gid://shopify/ShippingLine/{id}"),
                 "title":"Standard","code":"STD","source":"shopify","taxLines":zero_rate_tax(),
-                "originalPriceSet":money(500),"discountedPriceSet":money(500)}),
+                "originalPriceSet":money(500),"discountedPriceSet":money(500)})],
+            // Like a store synced before sales agreements existed: reports use the legacy estimate.
+            "agreements" => vec![],
             _ => return Err(StatusCode::NOT_FOUND),
         };
-        return Ok(Json(json!({"data":{"order":connection(vec![row])}})));
+        return Ok(Json(json!({"data":{"order":connection(rows)}})));
     }
     if vars.get("refund_id").is_some() {
         let id = parent("refund_id", "Refund")?;
