@@ -1,0 +1,73 @@
+name: Bug report
+description: Report a reproducible bug in Archway Data.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not open a public issue for security vulnerabilities. Report them privately through the repository's **Security** tab (**Advisories**, then **Report a vulnerability**) or email `security@archwayai.com`. See [SECURITY.md](https://github.com/Archway-AI/archway-data/blob/main/SECURITY.md) for disclosure timelines.
+
+        Remove credentials, tokens, secrets, and customer data before submitting.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Describe what broke and name the affected crate, connector pack, CLI command, or transport.
+      placeholder: Concise summary of the failure.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Provide the smallest command sequence, manifest snippet, or fixture that reproduces the bug.
+      placeholder: |
+        1. Install or build archway-data ...
+        2. Run archway-data ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: State what should happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: State what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include relevant versions (archway-data release or commit SHA, OS, Rust/Cargo, PostgreSQL, Docker, or Python if using dlt_source).
+      placeholder: |
+        - Release or commit: archway-data@0.4.0 or main@abc1234
+        - OS: macOS 15.3 or Ubuntu 24.04
+        - Rust and Cargo: rustc 1.85.0 (or prebuilt binary)
+        - PostgreSQL: PostgreSQL 17.x / 18.x (or N/A)
+        - Docker: Docker 27.x (or N/A)
+        - Python: Python 3.12 (or N/A)
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or stack traces
+      description: Paste terminal output, receipt JSON, or error messages. Remove secrets and personal data first.
+      render: text
+    validations:
+      required: false
