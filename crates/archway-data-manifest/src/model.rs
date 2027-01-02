@@ -273,6 +273,21 @@ pub struct ReconcileCheckSpec {
     pub reference_sql: Option<String>,
     /// Finite non-negative tolerance (always a float, as in Python).
     pub tolerance: Option<f64>,
+    /// Read-only query to run instead of `duckdb_sql` only when the named raw table is
+    /// genuinely absent. Errors from `duckdb_sql` never trigger it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_if_table_missing: Option<ReconcileTableFallback>,
+}
+
+/// Alternate local query for a raw database that predates `schema.table`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReconcileTableFallback {
+    /// Schema of the table whose absence selects the fallback (safe identifier).
+    pub schema: String,
+    /// Table whose absence selects the fallback (safe identifier).
+    pub table: String,
+    /// DuckDB-side SQL run when the table is absent.
+    pub duckdb_sql: String,
 }
 
 /// Reconciliation configuration.

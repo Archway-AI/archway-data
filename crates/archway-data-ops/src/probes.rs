@@ -352,6 +352,10 @@ async fn probe_native(
                         let mut report = shopify_scope_report(conn, Some(spec), handles, proven);
                         report["requests_made"] = json!(requests);
                         report["readonly_proven"] = report["readonly_verified"].clone();
+                        if report["ok"] == Value::Bool(true) {
+                            shopify_capability_checks(spec, &scoped, options, timeout, &mut report)
+                                .await;
+                        }
                         report
                     }
                     Ok(Err(RestError::Response("invalid Shopify access scopes"))) => {
@@ -385,36 +389,97 @@ async fn probe_native(
     }
 }
 
-fn required_shopify_scopes(
+/// Shopify `2026-10` Admin GraphQL access contract for one stream.
+///
+/// `any_of` lists OAuth scopes that each grant the stream on their own. Some roots are also
+/// gated at runtime by a staff/admin permission or a field-level grant that
+/// `access_scopes.json` cannot show. Those carry a read-only `first: 1` capability query.
+#[derive(Clone, Copy)]
+struct ShopifyCapability {
+    any_of: &'static [&'static str],
+    admin_permission: Option<&'static str>,
+    check: Option<CapabilityQuery>,
+}
+
+#[derive(Clone, Copy)]
+struct CapabilityQuery {
+    root: &'static str,
+    query: &'static str,
+}
+
+const SHOPIFY_GRAPHQL_PATH: &str = "/admin/api/2026-10/graphql.json";
+const ORDERS: &[&str] = &["read_orders"];
+const ALL_ORDERS: &[&str] = &["read_all_orders"];
+// Shopify 2026-10: "Required access: read_locations access scope or read_markets_home
+// access scope."
+const LOCATIONS: &[&str] = &["read_locations", "read_markets_home"];
+const ABANDONED_CHECKOUTS_CHECK: CapabilityQuery = CapabilityQuery {
+    root: "abandonedCheckouts",
+    query: "query ArchwayCapabilityAbandonedCheckouts { abandonedCheckouts(first: 1) { nodes { id } } }",
+};
+const LOCATIONS_CHECK: CapabilityQuery = CapabilityQuery {
+    root: "locations",
+    query: "query ArchwayCapabilityLocations { locations(first: 1) { nodes { legacyResourceId name } } }",
+};
+
+fn shopify_stream_capability(stream: &str) -> Option<ShopifyCapability> {
+    let plain = |any_of| ShopifyCapability {
+        any_of,
+        admin_permission: None,
+        check: None,
+    };
+    Some(match stream {
+        "orders"
+        | "order_line_items"
+        | "order_shipping_lines"
+        | "order_sales_agreements"
+        | "order_sales"
+        | "refunds"
+        | "order_line_refunds"
+        | "order_adjustments"
+        | "refund_shipping_lines"
+        | "transactions"
+        | "fulfillments"
+        | "order_discount_codes" => plain(ORDERS),
+        "customers" => plain(&["read_customers"]),
+        "products" | "product_variants" | "collections" => plain(&["read_products"]),
+        "inventory_items" | "inventory_levels" => plain(&["read_inventory"]),
+        "locations" => ShopifyCapability {
+            check: Some(LOCATIONS_CHECK),
+            ..plain(LOCATIONS)
+        },
+        // abandonedCheckouts needs read_orders. Shopify has no read_checkouts scope.
+        "abandoned_checkouts" | "checkouts" => ShopifyCapability {
+            any_of: ORDERS,
+            admin_permission: Some("manage_abandoned_checkouts"),
+            check: Some(ABANDONED_CHECKOUTS_CHECK),
+        },
+        _ => return None,
+    })
+}
+
+/// Every `(stream, capability)` the connector needs, in a stable order.
+fn required_shopify_capabilities(
     conn: &ConnectorSpec,
     source: Option<&RestSourceSpec>,
-) -> BTreeSet<&'static str> {
-    let mut required = BTreeSet::new();
+) -> Vec<(String, ShopifyCapability)> {
+    let mut required: Vec<(String, ShopifyCapability)> = Vec::new();
     if let Some(spec) = source {
         for stream in &spec.streams {
-            let scope = match stream.name.as_str() {
-                "orders"
-                | "order_line_items"
-                | "order_shipping_lines"
-                | "refunds"
-                | "order_line_refunds"
-                | "order_adjustments"
-                | "refund_shipping_lines"
-                | "transactions"
-                | "fulfillments"
-                | "order_discount_codes" => "read_orders",
-                "customers" => "read_customers",
-                "products" | "product_variants" | "collections" => "read_products",
-                "inventory_items" | "inventory_levels" => "read_inventory",
-                "locations" => "read_locations",
-                "abandoned_checkouts" | "checkouts" => "read_checkouts",
-                _ => continue,
-            };
-            required.insert(scope);
+            let names = std::iter::once(stream.name.as_str())
+                .chain(stream.child_tables.iter().map(|c| c.name.as_str()));
+            for name in names {
+                if let Some(capability) = shopify_stream_capability(name) {
+                    required.push((name.to_owned(), capability));
+                }
+            }
         }
     } else {
         // The packaged connector exposes order windows but no stream list.
-        required.insert("read_orders");
+        required.push((
+            "orders".into(),
+            shopify_stream_capability("orders").unwrap(),
+        ));
     }
     let bulk = conn.provider == "shopify_bulk"
         || source.is_some_and(|spec| {
@@ -447,8 +512,21 @@ fn required_shopify_scopes(
         .flatten()
         .any(|start| today.signed_duration_since(start).num_days() > 60);
     if bulk || historical {
-        required.extend(["read_orders", "read_all_orders"]);
+        // Orders older than 60 days need both read_orders and read_all_orders.
+        for any_of in [ORDERS, ALL_ORDERS] {
+            required.push((
+                "orders".into(),
+                ShopifyCapability {
+                    any_of,
+                    admin_permission: None,
+                    check: None,
+                },
+            ));
+        }
     }
+    let mut seen = BTreeSet::new();
+    required.retain(|(stream, capability)| seen.insert((stream.clone(), capability.any_of)));
+    required.sort_by(|a, b| (&a.0, a.1.any_of).cmp(&(&b.0, b.1.any_of)));
     required
 }
 
@@ -460,10 +538,31 @@ fn shopify_scope_report(
 ) -> Value {
     let records_found = handles.len();
     let granted: BTreeSet<_> = handles.into_iter().collect();
-    let missing: Vec<_> = required_shopify_scopes(conn, source)
-        .into_iter()
-        .filter(|scope| !granted.contains(*scope))
-        .collect();
+    let mut missing_capabilities = Vec::new();
+    let mut satisfied_alternatives = Vec::new();
+    let mut missing_scopes = BTreeSet::new();
+    for (stream, capability) in required_shopify_capabilities(conn, source) {
+        let satisfied_by: Vec<_> = capability
+            .any_of
+            .iter()
+            .filter(|scope| granted.contains(**scope))
+            .collect();
+        if satisfied_by.is_empty() {
+            // Older callers read missing_scopes. Report the primary scope of each gap.
+            missing_scopes.insert(capability.any_of[0]);
+            missing_capabilities.push(json!({
+                "stream": stream,
+                "required_any_of": capability.any_of,
+                "admin_permission": capability.admin_permission,
+            }));
+        } else if capability.any_of.len() > 1 {
+            satisfied_alternatives.push(json!({
+                "stream": stream,
+                "required_any_of": capability.any_of,
+                "satisfied_by": satisfied_by,
+            }));
+        }
+    }
     let writes: Vec<_> = granted
         .iter()
         .filter(|handle| {
@@ -472,19 +571,118 @@ fn shopify_scope_report(
         })
         .collect();
     let mut report = json!({
-        "ok": missing.is_empty(),
+        "ok": missing_capabilities.is_empty(),
         "http_status": 200,
         "readonly_verified": readonly_methods && writes.is_empty(),
         "write_scopes": writes,
         "granted_scopes": granted,
-        "missing_scopes": missing,
+        "missing_scopes": missing_scopes,
+        "missing_capabilities": missing_capabilities,
+        "satisfied_alternatives": satisfied_alternatives,
+        "capability_checks": [],
         "total_scopes": granted.len(),
         "records_found": records_found,
     });
-    if !missing.is_empty() {
+    if !missing_capabilities.is_empty() {
         report["error"] = json!("missing_shopify_scopes");
     }
     report
+}
+
+/// Run the read-only `first: 1` GraphQL capability queries for streams whose access
+/// depends on an admin permission or field grant that `access_scopes.json` cannot show.
+/// Each query is a fixed `query` literal (never a mutation) sent through the source's own
+/// transport, so auth, URL guards and the response cap match the real sync.
+async fn shopify_capability_checks(
+    spec: &RestSourceSpec,
+    env: &std::collections::BTreeMap<String, String>,
+    options: archway_data_rest::ExecutionOptions,
+    timeout: Duration,
+    report: &mut Value,
+) {
+    let mut checks: Vec<(&str, ShopifyCapability, CapabilityQuery)> = Vec::new();
+    for stream in &spec.streams {
+        if let Some(capability) = shopify_stream_capability(&stream.name)
+            && let Some(check) = capability.check
+            && !checks.iter().any(|(_, _, c)| c.root == check.root)
+        {
+            checks.push((stream.name.as_str(), capability, check));
+        }
+    }
+    checks.sort_by_key(|(stream, ..)| *stream);
+    let mut results = Vec::new();
+    let mut requests = 0;
+    let mut verdict: Option<&str> = None;
+    for (stream, capability, check) in checks {
+        debug_assert!(check.query.starts_with("query ") && !check.query.contains("mutation"));
+        let mut probe_spec = spec.clone();
+        probe_spec.probe = Some(archway_data_rest::ProbeSpec {
+            path: SHOPIFY_GRAPHQL_PATH.into(),
+            method: HttpMethod::Post,
+            body: Some(json!({"query": check.query})),
+            records_path: format!("data.{}.nodes", check.root),
+            ..Default::default()
+        });
+        let outcome = tokio::time::timeout(
+            timeout,
+            RestSourceExecutor::probe(&probe_spec, env, options),
+        )
+        .await;
+        let error = match outcome {
+            Ok(Ok(probe)) => {
+                requests += probe.requests_made;
+                None
+            }
+            // Shopify answers a missing grant with HTTP 200 and GraphQL `ACCESS_DENIED`. Only
+            // that allowlisted code is a denial; throttling and other errors are failures.
+            Ok(Err(RestError::Response("GraphQL ACCESS_DENIED"))) => {
+                requests += 1;
+                Some("access_denied")
+            }
+            Ok(Err(RestError::Response("GraphQL THROTTLED"))) => {
+                requests += 1;
+                Some("graphql_throttled")
+            }
+            Ok(Err(RestError::Response("API returned errors"))) => {
+                requests += 1;
+                Some("graphql_error")
+            }
+            Ok(Err(RestError::Response(_))) => {
+                requests += 1;
+                Some("invalid_graphql_response")
+            }
+            Ok(Err(RestError::Http(_))) => {
+                requests += 1;
+                Some("http_status")
+            }
+            Ok(Err(_)) => Some("graphql_probe_failed"),
+            Err(_) => Some("probe_timeout"),
+        };
+        let mut result = json!({
+            "stream": stream,
+            "query_root": check.root,
+            "admin_permission": capability.admin_permission,
+            "ok": error.is_none(),
+        });
+        if let Some(error) = error {
+            result["error"] = json!(error);
+            verdict = match (verdict, error) {
+                (_, "access_denied") | (Some("shopify_capability_denied"), _) => {
+                    Some("shopify_capability_denied")
+                }
+                _ => Some("shopify_capability_probe_failed"),
+            };
+        }
+        results.push(result);
+    }
+    report["capability_checks"] = Value::Array(results);
+    if let Some(total) = report["requests_made"].as_u64() {
+        report["requests_made"] = json!(total + requests);
+    }
+    if let Some(error) = verdict {
+        report["ok"] = json!(false);
+        report["error"] = json!(error);
+    }
 }
 
 /// Why a probe could not produce a provider verdict.
