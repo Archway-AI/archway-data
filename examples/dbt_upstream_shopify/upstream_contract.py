@@ -548,58 +548,67 @@ EXEMPT_READ_CHECKOUTS_SENTENCE = re.compile(
 )
 
 
-NON_PROSE_LINE_RE = re.compile(r"^(?:[|#>]|[-*+]\s+|\d+[.)]\s+|```|~~~)")
+FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:\s|$)")
+NON_PROSE_STRUCT_RE = re.compile(r"^(?:>|[-*+]\s+|\d+[.)]\s+|(?:=+|-+)\s*$)")
 
 
 def guide_requires_read_checkouts(guide_text):
     """Fail-closed check: return True if docs/shopify-guide.md mentions `read_checkouts`
-    anywhere outside an unambiguous standalone prose sentence stating Shopify has no such scope."""
-    prose_blocks = []
-    paragraph = []
-    in_fence = False
-    in_list = False
-    for raw_line in guide_text.splitlines():
-        stripped = raw_line.strip()
-        if stripped.startswith(("```", "~~~")):
-            if paragraph:
-                prose_blocks.append(" ".join(paragraph))
-                paragraph = []
-            in_fence = not in_fence
-            in_list = False
-            if "`read_checkouts`" in stripped:
-                return True
-            continue
-        if in_fence:
-            if "`read_checkouts`" in stripped:
-                return True
-            continue
-        if not stripped:
-            if paragraph:
-                prose_blocks.append(" ".join(paragraph))
-                paragraph = []
-            in_list = False
-            continue
-        if NON_PROSE_LINE_RE.match(stripped) or (not paragraph and raw_line.startswith(("    ", "\t"))):
-            if paragraph:
-                prose_blocks.append(" ".join(paragraph))
-                paragraph = []
-            if re.match(r"^(?:[-*+]\s+|\d+[.)]\s+)", stripped):
-                in_list = True
-            if "`read_checkouts`" in stripped:
-                return True
-            continue
-        if in_list:
-            if "`read_checkouts`" in stripped:
-                return True
-            continue
-        paragraph.append(stripped)
-    if paragraph:
-        prose_blocks.append(" ".join(paragraph))
+    anywhere outside a top-level plain prose paragraph's standalone disclaimer sentence."""
+    blocks = []
+    current = []
+    fence = None  # (char, length)
 
-    for block in prose_blocks:
-        if "`read_checkouts`" not in block:
+    def flush():
+        nonlocal current
+        if current:
+            blocks.append(current)
+            current = []
+
+    for raw_line in guide_text.splitlines():
+        if fence is not None:
+            fchar, flen = fence
+            if re.match(rf"^ {{0,3}}{re.escape(fchar)}{{{flen},}}\s*$", raw_line):
+                fence = None
+            elif "`read_checkouts`" in raw_line:
+                return True
             continue
-        for sentence in re.split(r"(?<=[.!?])\s+", block):
+
+        m = FENCE_OPEN_RE.match(raw_line)
+        if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+            flush()
+            fence = (m.group(1)[0], len(m.group(1)))
+            if "`read_checkouts`" in raw_line:
+                return True
+            continue
+
+        if not raw_line.strip():
+            flush()
+            continue
+
+        if ATX_HEADING_RE.match(raw_line):
+            flush()
+            if "`read_checkouts`" in raw_line:
+                return True
+            continue
+
+        current.append(raw_line)
+    flush()
+
+    for block in blocks:
+        joined = " ".join(line.strip() for line in block)
+        if "`read_checkouts`" not in joined:
+            continue
+        is_plain_prose = all(
+            not line[0].isspace()
+            and "|" not in line
+            and not NON_PROSE_STRUCT_RE.match(line)
+            for line in block
+        )
+        if not is_plain_prose:
+            return True
+        for sentence in re.split(r"(?<=[.!?])\s+", joined):
             if "`read_checkouts`" not in sentence:
                 continue
             if not EXEMPT_READ_CHECKOUTS_SENTENCE.fullmatch(sentence.strip()):
