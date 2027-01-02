@@ -176,6 +176,101 @@ jobs:
           Path("archway-data.rb").write_text(formula)
           PY
           ruby -c archway-data.rb
+      # Cargo.lock comes from the checkout above (read-only, credentials not persisted).
+      - name: Generate the deterministic SPDX 2.3 SBOM from Cargo.lock
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct "$GITHUB_SHA")
+          export SOURCE_DATE_EPOCH
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          raw = Path("Cargo.lock").read_bytes()
+          lock_sha = hashlib.sha256(raw).hexdigest()
+          created = datetime.datetime.fromtimestamp(
+              int(os.environ["SOURCE_DATE_EPOCH"]), datetime.timezone.utc
+          ).strftime("%Y-%m-%dT%H:%M:%SZ")
+          crates = "registry+https://github.com/rust-lang/crates.io-index"
+          sparse = "sparse+https://index.crates.io/"
+
+          entries = sorted(
+              tomllib.loads(raw.decode())["package"],
+              key=lambda p: (p["name"], p["version"], p.get("source", "")),
+          )
+          packages, used, describes = [], set(), []
+          for entry in entries:
+              name, version = entry["name"], entry["version"]
+              base = "SPDXRef-Package-" + re.sub(r"[^A-Za-z0-9.-]", "-", f"{name}-{version}")
+              spdx_id, n = base, 1
+              while spdx_id in used:
+                  n += 1
+                  spdx_id = f"{base}-{n}"
+              used.add(spdx_id)
+              source = entry.get("source", "")
+              package = {
+                  "SPDXID": spdx_id,
+                  "name": name,
+                  "versionInfo": version,
+                  "downloadLocation": (
+                      f"https://crates.io/api/v1/crates/{name}/{version}/download"
+                      if source in (crates, sparse)
+                      else "NOASSERTION"
+                  ),
+                  "filesAnalyzed": False,
+                  "licenseConcluded": "NOASSERTION",
+                  "licenseDeclared": "NOASSERTION",
+                  "copyrightText": "NOASSERTION",
+                  "externalRefs": [{
+                      "referenceCategory": "PACKAGE-MANAGER",
+                      "referenceType": "purl",
+                      "referenceLocator": f"pkg:cargo/{name}@{version}",
+                  }],
+              }
+              if "checksum" in entry:
+                  package["checksums"] = [
+                      {"algorithm": "SHA256", "checksumValue": entry["checksum"]}
+                  ]
+              packages.append(package)
+              if name.startswith("archway-data") and not source:
+                  describes.append(spdx_id)
+
+          if not describes:
+              raise SystemExit("No archway-data workspace packages in Cargo.lock")
+          document = {
+              "spdxVersion": "SPDX-2.3",
+              "dataLicense": "CC0-1.0",
+              "SPDXID": "SPDXRef-DOCUMENT",
+              "name": f"archway-data-{tag}",
+              "documentNamespace": f"https://spdx.org/spdxdocs/archway-data-{tag}-{lock_sha}",
+              "creationInfo": {
+                  "created": created,
+                  "creators": ["Tool: archway-data-release-sbom"],
+              },
+              "packages": packages,
+              "relationships": [
+                  {
+                      "spdxElementId": "SPDXRef-DOCUMENT",
+                      "relationshipType": "DESCRIBES",
+                      "relatedSpdxElement": spdx_id,
+                  }
+                  for spdx_id in describes
+              ],
+          }
+          out = Path("dist") / f"archway-data-{tag}-sbom.spdx.json"
+          with out.open("w") as handle:
+              json.dump(document, handle, sort_keys=True, indent=2)
+              handle.write("\n")
+          PY
+          (cd dist && sha256sum "archway-data-$TAG-sbom.spdx.json" >> SHA256SUMS.txt)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-assets
@@ -214,6 +309,8 @@ jobs:
           else
             (cd dist && sha256sum -c SHA256SUMS.txt)
           fi
+          grep -q -- " archway-data-$TAG-sbom.spdx.json\$" dist/SHA256SUMS.txt
+          jq -e '.spdxVersion == "SPDX-2.3" and (.packages | length) > 50' "dist/archway-data-$TAG-sbom.spdx.json"
           TMP=$(mktemp -d "$RUNNER_TEMP/verify.XXXXXXXX")
           tar -xzf "dist/archway-data-$TAG-$TARGET.tar.gz" -C "$TMP"
           cd "$TMP"
@@ -312,4 +409,4 @@ jobs:
           if [[ "$TAG" == *-* ]]; then
             flags+=("--prerelease")
           fi
-          gh release create "$TAG" "${flags[@]}" archway-data-*.tar.gz SHA256SUMS.txt archway-data.rb
+          gh release create "$TAG" "${flags[@]}" archway-data-*.tar.gz "archway-data-$TAG-sbom.spdx.json" SHA256SUMS.txt archway-data.rb

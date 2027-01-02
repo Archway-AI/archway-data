@@ -1,10 +1,12 @@
 //! `archway-data verify-contents`: read-only destination-content and primary-key
 //! uniqueness receipt (`archway.content-verification/1`).
 //!
-//! Exit `0` when every table verifies, `1` for duplicate keys, history anomalies or an
-//! unverifiable table, `2` for invalid input, a missing database or an active WAL.
+//! Exit `0` when every table verifies, `1` for any anomaly (duplicate or NULL keys,
+//! history anomalies, malformed or lossy money, an unverifiable table, or a database that
+//! is not the generation the ledger promoted), `2` for invalid input, a missing database,
+//! an active WAL or a database that changed during verification.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use archway_data_core::json_strict::parse_strict_json;
@@ -15,7 +17,7 @@ use archway_data_manifest::{
     ConnectorKind, ConnectorSpec, DestinationSpec, StoreManifest, connector_db_path,
     ensure_destination_enabled,
 };
-use archway_data_rest::{RestSourceSpec, builtin_pack};
+use archway_data_rest::{RestSourceSpec, WriteDisposition, builtin_pack};
 use serde_json::json;
 
 use crate::util::collect_secrets;
@@ -24,16 +26,59 @@ use crate::{CliError, load, print};
 /// Same cap as the native loader's spec read.
 const MAX_SPEC_BYTES: usize = 256 * 1024;
 
+const PROJECT_MANIFEST: &str = "store-manifest.json";
+
 #[derive(clap::Args)]
 pub struct Args {
-    #[arg(long)]
-    manifest: PathBuf,
+    /// Store manifest to verify.
+    #[arg(long, conflicts_with = "project", required_unless_present = "project")]
+    manifest: Option<PathBuf>,
+    /// Project directory holding `store-manifest.json` (instead of `--manifest`).
+    #[arg(long, value_name = "DIR")]
+    project: Option<PathBuf>,
     /// Restrict to one connector (default: every enabled connector).
     #[arg(long)]
     connector: Option<String>,
+    /// Emit the JSON receipt (the default output; accepted explicitly for scripts).
+    #[arg(long)]
+    json: bool,
     /// Indent the JSON receipt.
     #[arg(long)]
     pretty: bool,
+}
+
+/// The manifest path from `--manifest`, or `<DIR>/store-manifest.json` from `--project`.
+fn manifest_path(args: &Args) -> Result<PathBuf, CliError> {
+    if let Some(path) = &args.manifest {
+        return Ok(path.clone());
+    }
+    let dir = args
+        .project
+        .as_deref()
+        .ok_or_else(|| CliError::failure("pass --manifest or --project"))?;
+    let dir = archway_data_core::trusted_system_root(dir);
+    refuse_symlink_components(&dir)
+        .map_err(|_| CliError::failure("project directory must not be symlinked"))?;
+    if !dir.is_dir() {
+        return Err(CliError::failure("project directory does not exist"));
+    }
+    Ok(dir.join(PROJECT_MANIFEST))
+}
+
+/// Table names (lower case) a spec loads with `write_disposition: scd2`, children included.
+fn spec_scd2_tables(spec: &RestSourceSpec) -> BTreeSet<String> {
+    spec.streams
+        .iter()
+        .filter(|stream| stream.write_disposition == WriteDisposition::Scd2)
+        .flat_map(|stream| {
+            std::iter::once(stream.name.to_ascii_lowercase()).chain(
+                stream
+                    .child_tables
+                    .iter()
+                    .map(|c| c.name.to_ascii_lowercase()),
+            )
+        })
+        .collect()
 }
 
 /// Table name (lower case) to declared key, from every stream and child table.
@@ -49,21 +94,25 @@ fn spec_keys(spec: &RestSourceSpec) -> BTreeMap<String, Vec<String>> {
     keys
 }
 
-/// Keys from the connector's declarative `rest_source` spec, else its built-in pack.
-fn primary_keys(connector: &ConnectorSpec) -> Result<BTreeMap<String, Vec<String>>, CliError> {
-    if connector.kind == ConnectorKind::RestSource {
+type Declared = (BTreeMap<String, Vec<String>>, BTreeSet<String>);
+
+/// Keys and history tables from the connector's declarative `rest_source` spec, else its
+/// built-in pack.
+fn declared(connector: &ConnectorSpec) -> Result<Declared, CliError> {
+    let spec = if connector.kind == ConnectorKind::RestSource {
         let invalid = || CliError::failure(format!("invalid source spec for {}", connector.name));
         let path = connector.spec_path.as_deref().ok_or_else(invalid)?;
         refuse_symlink_components(path).map_err(|_| invalid())?;
         let bytes = read_regular_file_bounded(path, MAX_SPEC_BYTES).map_err(|_| invalid())?;
         let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
         let doc = parse_strict_json(text).map_err(|_| invalid())?;
-        let spec: RestSourceSpec = serde_json::from_value(doc).map_err(|_| invalid())?;
-        return Ok(spec_keys(&spec));
-    }
-    Ok(builtin_pack(&connector.provider)
-        .map(|spec| spec_keys(&spec))
-        .unwrap_or_default())
+        Some(serde_json::from_value::<RestSourceSpec>(doc).map_err(|_| invalid())?)
+    } else {
+        builtin_pack(&connector.provider)
+    };
+    Ok(spec.map_or_else(Default::default, |spec| {
+        (spec_keys(&spec), spec_scd2_tables(&spec))
+    }))
 }
 
 /// `work_root/<raw_subdir>/<database_filename>`, plain names only, inside `work_root`.
@@ -109,14 +158,15 @@ fn engine_error(connector: &str, error: &EngineError) -> CliError {
         EngineError::InvalidInput => {
             "raw database is missing, not a regular file, symlinked or has an unsafe schema name"
         }
-        EngineError::File => "raw database could not be read or changed during verification",
+        EngineError::Changed => "database changed during read-only verification",
+        EngineError::File => "raw database could not be read",
         _ => "raw database could not be verified",
     };
     CliError::failure(format!("connector {connector}: {reason}"))
 }
 
 pub fn run(args: Args, env: &HashMap<String, String>) -> Result<i32, CliError> {
-    let manifest = load(&args.manifest)?;
+    let manifest = load(&manifest_path(&args)?)?;
     let secrets = collect_secrets(&manifest, env);
     let selected: Vec<&ConnectorSpec> = match args.connector.as_deref() {
         Some(name) => vec![
@@ -140,12 +190,14 @@ pub fn run(args: Args, env: &HashMap<String, String>) -> Result<i32, CliError> {
             skipped.push(json!({"connector": connector.name, "reason": "destination_not_duckdb"}));
             continue;
         }
+        let (primary_keys, scd2_tables) = declared(connector)?;
         targets.push(ContentTarget {
             connector: connector.name.clone(),
             provider: connector.provider.clone(),
             dataset_name: connector.dataset_name.clone(),
             db_path: raw_path(&manifest, connector)?,
-            primary_keys: primary_keys(connector)?,
+            primary_keys,
+            scd2_tables,
             generation_sha256: generation(&manifest.state_root, &connector.name)?,
         });
     }
@@ -164,11 +216,13 @@ pub fn run(args: Args, env: &HashMap<String, String>) -> Result<i32, CliError> {
     let mut receipt = json!({
         "schema": archway_data_engine::CONTENT_VERIFICATION_SCHEMA,
         "command": "verify-contents",
-        "status": if ok { "ok" } else { "failed" },
+        "status": if ok { "ok" } else { "anomaly" },
         "connectors": report,
         "skipped": skipped,
     });
     scrub_json(&mut receipt, &secrets);
+    // JSON is the only output format; `--json` states it explicitly.
+    let _ = args.json;
     if args.pretty {
         let text = serde_json::to_string_pretty(&crate::util::sort_keys(receipt))
             .map_err(|_| CliError::failure("cannot render receipt"))?;

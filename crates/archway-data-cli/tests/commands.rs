@@ -839,3 +839,67 @@ fn openapi_view_options_and_strict_readonly_probe_use_the_generated_pack() {
     assert_eq!(probe["records_found"], 1);
     server.join().unwrap();
 }
+
+/// macOS `/tmp` and `/var` are OS symlinks into `/private`: `init --dir` under them (and
+/// under the per-user `$TMPDIR` in `/var/folders`) succeeds, while a symlink of the
+/// user's own below them is still refused without writing through it.
+#[cfg(target_os = "macos")]
+#[test]
+fn init_accepts_macos_system_temp_roots_but_refuses_links_below_them() {
+    use std::os::unix::fs::symlink;
+    let cwd = tempfile::tempdir().unwrap();
+    let cwd = cwd.path().canonicalize().unwrap();
+    let env_tmp = std::env::temp_dir();
+    let mut bases = vec![
+        tempfile::Builder::new()
+            .prefix("archway-init-")
+            .tempdir_in("/tmp")
+            .unwrap(),
+        tempfile::Builder::new()
+            .prefix("archway-init-")
+            .tempdir_in("/var/tmp")
+            .unwrap(),
+    ];
+    if env_tmp.starts_with("/var/folders") {
+        bases.push(tempfile::tempdir().unwrap());
+    }
+    for base in &bases {
+        // The un-canonicalized spelling a user types: `/tmp/...`, `/var/...`.
+        let base = base.path();
+        assert!(
+            base.starts_with("/tmp") || base.starts_with("/var"),
+            "{}",
+            base.display()
+        );
+        let project = base.join("project");
+        let report = cli(&cwd, &["init", "--dir", project.to_str().unwrap()], &[], 0);
+        assert!(report["manifest_path"].as_str().is_some(), "{report}");
+        assert!(project.join("store-manifest.json").is_file());
+        assert!(project.join("state").is_dir());
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(project.join("store-manifest.json")).unwrap())
+                .unwrap();
+        let work_root = manifest["work_root"].as_str().unwrap();
+        assert!(work_root.starts_with("/private/"), "{work_root}");
+
+        let real = base.join("real");
+        fs::create_dir(&real).unwrap();
+        symlink(&real, base.join("evil_link")).unwrap();
+        let through = base.join("evil_link/project");
+        let error = cli(&cwd, &["init", "--dir", through.to_str().unwrap()], &[], 2);
+        assert_eq!(error["status"], "error", "{error}");
+        assert_eq!(
+            fs::read_dir(&real).unwrap().count(),
+            0,
+            "wrote through a link"
+        );
+        let private = Path::new("/private").join(base.strip_prefix("/").unwrap());
+        let through = private.join("evil_link/project");
+        cli(&cwd, &["init", "--dir", through.to_str().unwrap()], &[], 2);
+        assert_eq!(
+            fs::read_dir(&real).unwrap().count(),
+            0,
+            "wrote through a link"
+        );
+    }
+}

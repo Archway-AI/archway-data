@@ -644,6 +644,8 @@ fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError>
                 None if selected.is_empty() => &["hubspot"],
                 None => &selected,
             };
+            // Expand macOS `/tmp` and `/var` before any symlink check, write or ledger open.
+            let dir = archway_data_core::trusted_system_root(&dir);
             let report = init_project(&dir, &merchant_id, packs, force).map_err(cli_error)?;
             SyncLedger::open(dir.join("state")).map_err(cli_error)?;
             print(&json!(report));

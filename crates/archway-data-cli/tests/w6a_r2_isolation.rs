@@ -1495,6 +1495,7 @@ struct Inventory {
     items: AtomicU64,
     hang_from: AtomicU64,
     levels_seen: Mutex<Vec<u64>>,
+    pages_seen: Mutex<Vec<u64>>,
 }
 
 impl Inventory {
@@ -1507,6 +1508,7 @@ impl Inventory {
                 .as_str()
                 .and_then(|s| s.strip_prefix("page-"))
                 .map_or(0, |n| n.parse().unwrap());
+            self.pages_seen.lock().unwrap().push(page);
             let first = page * SHOPIFY_ITEMS_PER_PAGE + 1;
             let last = items.min(first + SHOPIFY_ITEMS_PER_PAGE - 1);
             let nodes: Vec<Value> = (first..=last)
@@ -1599,6 +1601,72 @@ impl Inventory {
     fn take_levels(&self) -> Vec<u64> {
         std::mem::take(&mut self.levels_seen.lock().unwrap())
     }
+
+    /// Parent `inventoryItems(` page indexes requested since the last call.
+    fn take_pages(&self) -> Vec<u64> {
+        std::mem::take(&mut self.pages_seen.lock().unwrap())
+    }
+}
+
+/// Kills and reaps an unfinished child on drop, so a panic never orphans a process.
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn spawn(mut cmd: Command) -> Self {
+        Self(Some(cmd.spawn().unwrap()))
+    }
+
+    fn child(&mut self) -> &mut std::process::Child {
+        self.0.as_mut().unwrap()
+    }
+
+    /// Wait for the child under a deadline, draining piped stdout/stderr on reader threads.
+    /// On expiry the child is killed and reaped and the test panics.
+    fn wait_bounded(mut self, limit: Duration, what: &str) -> std::process::Output {
+        use std::io::Read;
+        fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut buf);
+                }
+                buf
+            })
+        }
+        let child = self.child();
+        let out = drain(child.stdout.take());
+        let err = drain(child.stderr.take());
+        let deadline = Instant::now() + limit;
+        let status = loop {
+            if let Some(status) = self.child().try_wait().unwrap() {
+                break Ok(status);
+            }
+            if Instant::now() >= deadline {
+                break Err(());
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        if status.is_err() {
+            let mut child = self.0.take().unwrap();
+            let _ = child.kill();
+            let _ = child.wait();
+        } else {
+            self.0 = None;
+        }
+        let stdout = out.join().unwrap();
+        let stderr = err.join().unwrap();
+        match status {
+            Ok(status) => std::process::Output {
+                status,
+                stdout,
+                stderr,
+            },
+            Err(()) => panic!(
+                "{what} exceeded its {limit:?} deadline and was killed; stderr: {}",
+                String::from_utf8_lossy(&stderr)
+            ),
+        }
+    }
 }
 
 /// The generated Shopify pack cut down to the inventory fan-out, pointed at `url`.
@@ -1640,10 +1708,10 @@ fn shop_command(root: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-fn shop_sync(root: &Path) -> Value {
-    let output = shop_command(root, &["sync", "--manifest", MANIFEST, "--force"])
-        .output()
-        .unwrap();
+fn shop_sync(root: &Path, limit: Duration) -> Value {
+    let mut cmd = shop_command(root, &["sync", "--manifest", MANIFEST, "--force"]);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let output = ChildGuard::spawn(cmd).wait_bounded(limit, "shop sync");
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(
         output.status.code(),
@@ -1663,6 +1731,16 @@ fn scalar(path: &Path, sql: &str) -> u64 {
         .unwrap()
 }
 
+fn assert_no_repeats(pages: &[u64], run: &str) {
+    let mut seen = std::collections::BTreeSet::new();
+    for page in pages {
+        assert!(
+            seen.insert(*page),
+            "{run} requested parent page {page} twice: {pages:?}"
+        );
+    }
+}
+
 #[test]
 fn a_sigkilled_12001_parent_generated_shopify_inventory_fan_out_resumes_durably() {
     const ITEMS: u64 = 12_001;
@@ -1672,6 +1750,7 @@ fn a_sigkilled_12001_parent_generated_shopify_inventory_fan_out_resumes_durably(
         items: AtomicU64::new(3),
         hang_from: AtomicU64::new(u64::MAX),
         levels_seen: Mutex::new(Vec::new()),
+        pages_seen: Mutex::new(Vec::new()),
     });
     let url = api.serve();
     let (_tmp, root) = shopify_inventory_project(&url);
@@ -1679,33 +1758,37 @@ fn a_sigkilled_12001_parent_generated_shopify_inventory_fan_out_resumes_durably(
     let prod = dir.join("shop.duckdb");
 
     // Generation 0: a small, complete production database.
-    shop_sync(&root);
+    shop_sync(&root, Duration::from_secs(120));
     let generation_zero = sha256(&prod);
     api.take_levels();
+    assert_eq!(
+        api.take_pages(),
+        vec![0],
+        "generation 0 must fetch exactly 1 page"
+    );
 
     // The shop grows to 12,001 items (49 pages of 250). The level requests for item
     // 6,001 onwards block, and once the fan-out reaches it the process is SIGKILLed.
     api.items.store(ITEMS, Ordering::SeqCst);
     api.hang_from.store(KILL_AT, Ordering::SeqCst);
-    let mut child = shop_command(&root, &["sync", "--manifest", MANIFEST, "--force"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut killed = shop_command(&root, &["sync", "--manifest", MANIFEST, "--force"]);
+    killed.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = ChildGuard::spawn(killed);
     let deadline = Instant::now() + Duration::from_secs(300);
     while !api.levels_seen.lock().unwrap().contains(&KILL_AT) {
         assert!(
             Instant::now() < deadline,
             "the fan-out never reached item {KILL_AT}"
         );
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = child.child().try_wait().unwrap() {
             panic!("sync exited before the kill: {status}");
         }
         thread::sleep(Duration::from_millis(10));
     }
     // `Child::kill` delivers SIGKILL on Unix: no destructor, no cleanup, no promotion.
-    child.kill().unwrap();
-    let status = child.wait().unwrap();
+    child.child().kill().unwrap();
+    let status = child.child().wait().unwrap();
+    child.0 = None;
     assert_eq!(
         std::os::unix::process::ExitStatusExt::signal(&status),
         Some(9)
@@ -1713,6 +1796,15 @@ fn a_sigkilled_12001_parent_generated_shopify_inventory_fan_out_resumes_durably(
     api.hang_from.store(u64::MAX, Ordering::SeqCst);
     let first_run = api.take_levels();
     assert!(first_run.contains(&(KILL_AT - 1)));
+    let max_pages = ITEMS.div_ceil(SHOPIFY_ITEMS_PER_PAGE);
+    assert_eq!(max_pages, 49);
+    let first_pages = api.take_pages();
+    assert_no_repeats(&first_pages, "killed run");
+    assert!(
+        !first_pages.is_empty() && first_pages.len() as u64 <= max_pages,
+        "the killed run fetched {} parent pages",
+        first_pages.len()
+    );
 
     // Production is exactly generation 0: no partial generation was promoted.
     assert_eq!(
@@ -1729,8 +1821,15 @@ fn a_sigkilled_12001_parent_generated_shopify_inventory_fan_out_resumes_durably(
     assert!(dir.join("shop.resume.json").is_file());
 
     // A second real process resumes from the durable worklist and promotes atomically.
-    shop_sync(&root);
+    shop_sync(&root, Duration::from_secs(600));
     let second_run = api.take_levels();
+    let second_pages = api.take_pages();
+    assert_no_repeats(&second_pages, "resumed run");
+    assert!(
+        second_pages.len() as u64 <= max_pages,
+        "the resumed run fetched {} parent pages (max {max_pages})",
+        second_pages.len()
+    );
     let total = (first_run.len() + second_run.len()) as u64;
     assert!(
         (second_run.len() as u64) < ITEMS - (KILL_AT - 1) + 1_000,
@@ -1768,9 +1867,11 @@ fn a_sigkilled_12001_parent_generated_shopify_inventory_fan_out_resumes_durably(
         assert_eq!(scalar(&prod, sql), expected, "{sql}");
     }
     eprintln!(
-        "12,001-parent SIGKILL resume: first run {} level requests, resumed run {}, {:?} total",
+        "12,001-parent SIGKILL resume: first run {} level requests / {} parent pages, resumed run {} level requests / {} parent pages, {:?} total",
         first_run.len(),
+        first_pages.len(),
         second_run.len(),
+        second_pages.len(),
         started.elapsed()
     );
 }

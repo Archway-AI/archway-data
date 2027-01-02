@@ -7,7 +7,7 @@ use std::{
 
 use archway_data_core::{
     atomic_write_0600, read_regular_file_bounded, refuse_symlink, refuse_symlink_components,
-    secret_variants,
+    secret_variants, trusted_system_root,
 };
 use axum::{
     Json, Router,
@@ -443,6 +443,9 @@ pub fn init_project(
     {
         return Err(RestError::Invalid("merchant ID or empty pack list"));
     }
+    // macOS `/tmp` and `/var` are OS-owned symlinks into `/private`; expand them before
+    // the symlink checks so a temp-dir project works while links below them still fail.
+    let dir = &trusted_system_root(dir);
     let mut files = Vec::new();
     let mut all = BTreeSet::new();
     let mut required = BTreeSet::new();

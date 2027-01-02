@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use archway_data_ledger::{RawGeneration, SyncLedger};
 use serde_json::{Value, json};
@@ -14,6 +15,54 @@ use serde_json::{Value, json};
 const SECRET: &str = "sk_test_SYNTHETIC_sqlcli_secret_0123456789";
 const GEN: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
 const SPEC: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+/// Run `cmd` with piped output under a hard deadline. Both pipes are drained on reader
+/// threads; on expiry the child is killed and reaped, the readers are joined and the test
+/// panics with the captured stderr, so a hang fails fast instead of stalling the suite.
+fn run_with_watchdog(mut cmd: Command, limit: Duration) -> std::process::Output {
+    use std::io::Read;
+    fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = drain(child.stdout.take());
+    let err = drain(child.stderr.take());
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stdout = out.join().unwrap();
+    let stderr = err.join().unwrap();
+    let Some(status) = status else {
+        panic!(
+            "command exceeded its {limit:?} watchdog and was killed; stderr: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+    };
+    std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
 
 struct Fx {
     _tmp: tempfile::TempDir,
@@ -25,14 +74,27 @@ impl Fx {
         self.root.join("work/duckdb").join(file)
     }
 
-    fn run(&self, args: &[&str]) -> Out {
-        let out = Command::new(env!("CARGO_BIN_EXE_archway-data"))
-            .current_dir(&self.root)
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_archway-data"));
+        cmd.current_dir(&self.root)
             .env_clear()
             .env("SHOP_TOKEN", SECRET)
-            .args(args)
-            .output()
-            .unwrap();
+            .args(args);
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Out {
+        let out = self.command(args).output().unwrap();
+        self.checked(args, out)
+    }
+
+    /// Like `run`, but killed and failed if it outlives `limit`.
+    fn run_watched(&self, args: &[&str], limit: Duration) -> Out {
+        let out = run_with_watchdog(self.command(args), limit);
+        self.checked(args, out)
+    }
+
+    fn checked(&self, args: &[&str], out: std::process::Output) -> Out {
         let out = Out {
             code: out.status.code().unwrap(),
             stdout: String::from_utf8(out.stdout).unwrap(),
@@ -656,15 +718,18 @@ fn tables_stops_at_its_deadline_and_reports_the_timeout() {
         )
         .unwrap();
     let started = std::time::Instant::now();
-    let out = fx.run(&[
-        "tables",
-        "--manifest",
-        "manifest.json",
-        "--timeout-seconds",
-        "3",
-        "--format",
-        "json",
-    ]);
+    let out = fx.run_watched(
+        &[
+            "tables",
+            "--manifest",
+            "manifest.json",
+            "--timeout-seconds",
+            "3",
+            "--format",
+            "json",
+        ],
+        Duration::from_secs(30),
+    );
     assert!(started.elapsed() < std::time::Duration::from_secs(30));
     assert_eq!(out.code, 2, "{out:?}");
     let doc: Value = serde_json::from_str(&out.stdout).unwrap();
@@ -715,15 +780,18 @@ fn tables_times_out_when_the_deadline_passes_during_the_final_count() {
              CHECKPOINT;",
         )
         .unwrap();
-    let out = fx.run(&[
-        "tables",
-        "--manifest",
-        "manifest.json",
-        "--timeout-seconds",
-        "3",
-        "--format",
-        "json",
-    ]);
+    let out = fx.run_watched(
+        &[
+            "tables",
+            "--manifest",
+            "manifest.json",
+            "--timeout-seconds",
+            "3",
+            "--format",
+            "json",
+        ],
+        Duration::from_secs(30),
+    );
     assert_eq!(out.code, 2, "{out:?}");
     let doc: Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(doc["status"], "timed_out");
@@ -736,15 +804,18 @@ fn tables_times_out_when_the_deadline_passes_during_the_final_count() {
     assert!(counted.iter().all(|t| t["rows"].is_i64()), "{doc}");
 
     // Restricted to that one connector, it is the only count left to fail.
-    let out = fx.run(&[
-        "tables",
-        "--manifest",
-        "manifest.json",
-        "--connector",
-        "pay",
-        "--timeout-seconds",
-        "3",
-    ]);
+    let out = fx.run_watched(
+        &[
+            "tables",
+            "--manifest",
+            "manifest.json",
+            "--connector",
+            "pay",
+            "--timeout-seconds",
+            "3",
+        ],
+        Duration::from_secs(30),
+    );
     assert_eq!(out.code, 2, "{out:?}");
     assert!(
         out.stdout

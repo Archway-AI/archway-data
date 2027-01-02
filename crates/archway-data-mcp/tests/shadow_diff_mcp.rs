@@ -167,40 +167,97 @@ fn matching_snapshots_are_ready_to_cutover_and_mismatches_are_reported() {
     assert_eq!(tree(&fx.root), before, "the tool wrote or changed a file");
 }
 
+const SIDES: [&str; 2] = ["archway_db", "reference_db"];
+
+/// Valid arguments with `path` on `side` (the other side stays a valid database).
+fn args_on(side: &str, path: &str) -> Value {
+    let mut value = args("shadow/same.duckdb");
+    value[side] = json!(path);
+    value
+}
+
 #[test]
-fn paths_outside_work_root_symlinks_and_active_wals_are_refused() {
+fn paths_outside_work_root_are_refused_on_both_sides() {
     let fx = fixture();
     let outside = fx.root.join("outside.duckdb");
     let before = tree(&fx.root);
-    for reference in [
-        "../outside.duckdb",
-        "shadow/../../outside.duckdb",
-        outside.to_str().unwrap(),
-        "/etc/passwd",
-    ] {
-        let (error, is_error) = call(&fx.server, args(reference));
-        assert!(is_error, "{reference}: {error}");
-        assert_eq!(error["error"], "path_refused", "{reference}: {error}");
+    for side in SIDES {
+        for path in [
+            "../outside.duckdb",
+            "shadow/../../outside.duckdb",
+            outside.to_str().unwrap(),
+            "/etc/passwd",
+        ] {
+            let (error, is_error) = call(&fx.server, args_on(side, path));
+            assert!(is_error, "{side} {path}: {error}");
+            assert_eq!(error["error"], "path_refused", "{side} {path}: {error}");
+        }
     }
+    assert_eq!(tree(&fx.root), before);
+}
 
+#[test]
+fn final_and_intermediate_symlinks_are_refused_on_both_sides() {
+    let fx = fixture();
+    let outside = fx.root.join("outside.duckdb");
     symlink(&outside, fx.root.join("work/shadow/link.duckdb")).unwrap();
-    let (error, is_error) = call(&fx.server, args("shadow/link.duckdb"));
-    assert!(is_error);
-    assert_eq!(error["error"], "symlink_refused", "{error}");
     symlink(fx.root.join("work/shadow"), fx.root.join("work/alias")).unwrap();
-    let (error, _) = call(&fx.server, args("alias/same.duckdb"));
-    assert_eq!(error["error"], "symlink_refused", "{error}");
+    let before = tree(&fx.root);
+    for side in SIDES {
+        for path in [
+            "shadow/link.duckdb",
+            "alias/same.duckdb",
+            "alias/archway.duckdb",
+        ] {
+            let (error, is_error) = call(&fx.server, args_on(side, path));
+            assert!(is_error, "{side} {path}: {error}");
+            assert_eq!(error["error"], "symlink_refused", "{side} {path}: {error}");
+        }
+    }
+    assert_eq!(tree(&fx.root), before);
+}
 
-    let (error, _) = call(&fx.server, args("shadow/absent.duckdb"));
-    assert_eq!(error["error"], "database_missing", "{error}");
+#[test]
+fn missing_databases_are_refused_on_both_sides() {
+    let fx = fixture();
+    fs::create_dir(fx.root.join("work/shadow/dir.duckdb")).unwrap();
+    for side in SIDES {
+        for path in [
+            "shadow/absent.duckdb",
+            "shadow/dir.duckdb",
+            "nowhere/x.duckdb",
+        ] {
+            let (error, is_error) = call(&fx.server, args_on(side, path));
+            assert!(is_error, "{side} {path}: {error}");
+            assert_eq!(error["error"], "database_missing", "{side} {path}: {error}");
+            assert!(!fx.root.join("work").join(path).is_file());
+        }
+    }
+}
 
-    let wal = fx.root.join("work/shadow/same.duckdb.wal");
-    fs::write(&wal, b"pending").unwrap();
-    let (error, _) = call(&fx.server, args("shadow/same.duckdb"));
-    assert_eq!(error["error"], "active_wal", "{error}");
-    assert_eq!(fs::read(&wal).unwrap(), b"pending");
-    fs::remove_file(&wal).unwrap();
+#[test]
+fn active_wals_are_refused_on_both_sides() {
+    let fx = fixture();
+    for (side, database) in [
+        ("archway_db", "shadow/archway.duckdb"),
+        ("reference_db", "shadow/same.duckdb"),
+    ] {
+        let wal = fx.root.join("work").join(format!("{database}.wal"));
+        fs::write(&wal, b"pending").unwrap();
+        let (error, is_error) = call(&fx.server, args_on(side, database));
+        assert!(is_error, "{side}: {error}");
+        assert_eq!(error["error"], "active_wal", "{side}: {error}");
+        assert_eq!(fs::read(&wal).unwrap(), b"pending");
+        fs::remove_file(&wal).unwrap();
+    }
+    // Both databases clean again: the comparison runs.
+    let (report, is_error) = call(&fx.server, args("shadow/same.duckdb"));
+    assert!(!is_error, "{report}");
+}
 
+#[test]
+fn unknown_arguments_and_missing_tables_are_refused() {
+    let fx = fixture();
     let mut unknown = args("shadow/same.duckdb");
     unknown["out_md"] = json!("cert.md");
     let (error, _) = call(&fx.server, unknown);
@@ -210,8 +267,4 @@ fn paths_outside_work_root_symlinks_and_active_wals_are_refused() {
         json!({"archway_db": "shadow/archway.duckdb", "reference_db": "shadow/same.duckdb"}),
     );
     assert_eq!(error["error"], "invalid_arguments", "{error}");
-
-    fs::remove_file(fx.root.join("work/shadow/link.duckdb")).unwrap();
-    fs::remove_file(fx.root.join("work/alias")).unwrap();
-    assert_eq!(tree(&fx.root), before);
 }

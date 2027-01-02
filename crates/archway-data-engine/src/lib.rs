@@ -44,6 +44,8 @@ pub enum EngineError {
     File,
     #[error("refusing database with outstanding WAL")]
     ActiveWal,
+    #[error("database changed during read-only verification")]
+    Changed,
     #[error("destination is not enabled")]
     Destination,
 }

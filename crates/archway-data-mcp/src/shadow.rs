@@ -1,8 +1,10 @@
 //! `data_shadow_diff`: the read-only `archway.shadow-diff/1` cutover comparison, with both
 //! databases confined inside the pinned manifest's `work_root`.
 
+use std::path::{Path, PathBuf};
+
 use archway_data_engine::{
-    EngineError, ShadowDiffOptions, ShadowDiffPreset, ShadowTableSpec, shadow_diff,
+    EngineError, FileIdentity, ShadowDiffOptions, ShadowDiffPreset, ShadowTableSpec, shadow_diff,
 };
 use archway_data_manifest::StoreManifest;
 use serde_json::{Value, json};
@@ -140,19 +142,13 @@ pub(crate) fn data_shadow_diff(
     let root = archway_data_core::trusted_system_root(&manifest.work_root)
         .canonicalize()
         .map_err(|_| ToolError::new("database_missing", "work_root does not exist yet"))?;
-    let database = |key: &str| -> Result<std::path::PathBuf, ToolError> {
-        let path = confine(&root, args.str(key, MAX_PATH_LEN)?)?;
-        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            return Err(ToolError::new(
-                "database_missing",
-                format!("{key} is not an existing regular file inside work_root"),
-            ));
-        }
-        Ok(path)
-    };
+    let archway = pin(&root, "archway_db", args.str("archway_db", MAX_PATH_LEN)?)?;
+    let reference = pin(
+        &root,
+        "reference_db",
+        args.str("reference_db", MAX_PATH_LEN)?,
+    )?;
     let mut options = ShadowDiffOptions {
-        archway_db: database("archway_db")?,
-        reference_db: database("reference_db")?,
         archway_schema: schema("archway_schema", "shopify_fivetran")?,
         reference_schema: schema("reference_schema", "shopify")?,
         preset,
@@ -165,16 +161,166 @@ pub(crate) fn data_shadow_diff(
             .set_tolerance(tolerance)
             .map_err(|_| invalid("tolerance must be a nonnegative decimal"))?;
     }
+    run(&root, options, &archway, &reference)
+}
+
+/// A confined database path and the identity pinned for it at confinement.
+#[derive(Debug)]
+struct Pinned {
+    key: &'static str,
+    path: PathBuf,
+    identity: FileIdentity,
+}
+
+fn changed() -> ToolError {
+    ToolError::new(
+        "database_changed",
+        "a database was modified, replaced or moved during the comparison",
+    )
+}
+
+/// Confine `raw` inside the canonical `root` and pin the file's device, inode, length,
+/// timestamps and full SHA-256.
+fn pin(root: &Path, key: &'static str, raw: &str) -> Result<Pinned, ToolError> {
+    let path = confine(root, raw)?;
+    let missing = || {
+        ToolError::new(
+            "database_missing",
+            format!("{key} is not an existing regular file inside work_root"),
+        )
+    };
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err(missing());
+    }
+    let identity = FileIdentity::capture(&path).map_err(|_| missing())?;
+    Ok(Pinned {
+        key,
+        path,
+        identity,
+    })
+}
+
+/// The pinned file is still inside the canonical root, unlinked and unchanged.
+fn still_pinned(root: &Path, pinned: &Pinned) -> Result<(), ToolError> {
+    let relative = pinned.path.strip_prefix(root).map_err(|_| changed())?;
+    let again = confine(root, relative.to_str().ok_or_else(changed)?).map_err(|_| changed())?;
+    let canonical = again.canonicalize().map_err(|_| changed())?;
+    if canonical != pinned.path || !canonical.starts_with(root) {
+        return Err(changed());
+    }
+    match FileIdentity::capture(&canonical) {
+        Ok(identity) if identity == pinned.identity => Ok(()),
+        _ => Err(changed()),
+    }
+}
+
+/// Run the engine against both pinned files. Each pin is re-checked here before and
+/// after the run (still confined, unlinked and byte-identical), the engine re-checks it
+/// around its own read, and the report's digests must be the pinned ones.
+fn run(
+    root: &Path,
+    mut options: ShadowDiffOptions,
+    archway: &Pinned,
+    reference: &Pinned,
+) -> Result<Value, ToolError> {
+    debug_assert_eq!((archway.key, reference.key), ("archway_db", "reference_db"));
+    still_pinned(root, archway)?;
+    still_pinned(root, reference)?;
+    options.archway_db = archway.path.clone();
+    options.reference_db = reference.path.clone();
+    options.pinned_archway = Some(archway.identity.clone());
+    options.pinned_reference = Some(reference.identity.clone());
     let report = shadow_diff(&options).map_err(|e| match e {
         EngineError::ActiveWal => {
             ToolError::new("active_wal", "refusing a database with an outstanding WAL")
         }
+        EngineError::Changed => changed(),
         EngineError::InvalidInput => ToolError::new(
             "invalid_arguments",
             "invalid schema, table or column, or a key column holds NULL",
         ),
         _ => ToolError::new("shadow_diff_failed", "databases could not be compared"),
     })?;
+    if report.archway_db_sha256 != archway.identity.sha256
+        || report.reference_db_sha256 != reference.identity.sha256
+    {
+        return Err(changed());
+    }
+    still_pinned(root, archway)?;
+    still_pinned(root, reference)?;
     serde_json::to_value(&report)
         .map_err(|_| ToolError::new("shadow_diff_failed", "report could not be rendered"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn snapshot(path: &Path, total: &str) {
+        duckdb::Connection::open(path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE SCHEMA s; CREATE TABLE s.p AS SELECT 'k' AS id, {total}::DECIMAL(18,4) AS amount;
+                 CHECKPOINT;"
+            ))
+            .unwrap();
+    }
+
+    fn options() -> ShadowDiffOptions {
+        let mut spec = ShadowTableSpec::new("p", vec!["id".into()]);
+        spec.money_columns = vec!["amount".into()];
+        ShadowDiffOptions {
+            archway_schema: "s".into(),
+            reference_schema: "s".into(),
+            tables: vec![spec],
+            ..Default::default()
+        }
+    }
+
+    fn fixture() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        snapshot(&root.join("a.duckdb"), "1.0");
+        snapshot(&root.join("b.duckdb"), "1.0");
+        snapshot(&root.join("evil.duckdb"), "2.0");
+        (tmp, root)
+    }
+
+    #[test]
+    fn pinned_files_compare_and_a_swap_on_either_side_is_refused() {
+        for side in ["archway_db", "reference_db"] {
+            let (_tmp, root) = fixture();
+            let a = pin(&root, "archway_db", "a.duckdb").unwrap();
+            let b = pin(&root, "reference_db", "b.duckdb").unwrap();
+            let report = run(&root, options(), &a, &b).unwrap();
+            assert_eq!(report["verdict"], "ready_to_cutover", "{report}");
+
+            // Swap the pinned file after confinement, before the engine reads it.
+            let victim = if side == "archway_db" {
+                "a.duckdb"
+            } else {
+                "b.duckdb"
+            };
+            fs::rename(root.join("evil.duckdb"), root.join(victim)).unwrap();
+            let error = run(&root, options(), &a, &b).unwrap_err();
+            assert_eq!(error.code, "database_changed", "{side}");
+        }
+    }
+
+    #[test]
+    fn a_pinned_file_that_moved_behind_a_symlink_is_refused() {
+        for side in ["archway_db", "reference_db"] {
+            let (_tmp, root) = fixture();
+            fs::create_dir(root.join("real")).unwrap();
+            let a = pin(&root, "archway_db", "a.duckdb").unwrap();
+            let b = pin(&root, "reference_db", "b.duckdb").unwrap();
+            let victim = if side == "archway_db" { &a } else { &b };
+            let moved = root.join("real").join(victim.path.file_name().unwrap());
+            fs::rename(&victim.path, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, &victim.path).unwrap();
+            let error = run(&root, options(), &a, &b).unwrap_err();
+            assert_eq!(error.code, "database_changed", "{side}");
+        }
+    }
 }
