@@ -307,8 +307,8 @@ fn fivetran_inventory_supports_all_packs_and_adapters() {
     let items = services.map(|service| json!({"service":service,"config":{"password":MARKER}}));
     let (r, m) = migrate("fivetran", &json!({"data":{"items":items}}).to_string());
     assert_eq!(r["scrubbed_secret_fields"], 30);
-    assert_eq!(r["native_rust_count"], 25);
-    assert_eq!(r["dlt_adapter_count"], 5);
+    assert_eq!(r["native_rust_count"], 26);
+    assert_eq!(r["dlt_adapter_count"], 4);
     assert_eq!(r["stub_count"], 0);
     for (i, service) in services.iter().enumerate() {
         let connector = &m["connectors"][i];
@@ -317,7 +317,7 @@ fn fivetran_inventory_supports_all_packs_and_adapters() {
             connector["kind"],
             match *service {
                 "postgres" | "mysql" | "mariadb" => "sql_source",
-                "okendo" | "search_console" | "bigquery_export" | "judgeme" | "richpanel" => {
+                "search_console" | "bigquery_export" | "judgeme" | "richpanel" => {
                     "archway_package"
                 }
                 _ => "rest_source",
