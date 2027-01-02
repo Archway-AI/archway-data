@@ -5,7 +5,7 @@ description: Use the archway-data v0.5.0 CLI or its 14-tool MCP server to load R
 
 # archway-data
 
-`archway-data` v0.5.0 is a single Rust binary. It loads sources into local DuckDB files, tracks runs in a SQLite ledger and reconciles money to the cent. [Agents and ecosystem guide](../../docs/agent-and-ecosystem.md)
+`archway-data` v0.5.0 is a single Rust binary. It loads sources into local DuckDB files, tracks runs in a SQLite ledger and reconciles money to the cent. [Agents and ecosystem guide](https://github.com/Archway-AI/archway-data/blob/v0.5.0/docs/agent-and-ecosystem.md)
 
 ## Ground rules
 
@@ -17,13 +17,13 @@ description: Use the archway-data v0.5.0 CLI or its 14-tool MCP server to load R
 ## Quickstart
 
 ```sh
-archway-data demo                                        # offline synthetic store, no credentials
-archway-data demo --open                                 # same, then open the /studio cockpit
+archway-data demo                                        # print JSON report and exit (no credentials)
+archway-data demo --open                                 # or serve dashboard and open /studio (--open implies --serve)
 archway-data init --dir shop --bundle shopify-growth     # manifest plus 5 native REST packs
 archway-data init --dir crm --pack hubspot --pack linear # or pick packs one by one
 ```
 
-Choose from 31 native packs that run without Python. They include 26 `archway.rest-source/2` ERD packs and 5 `archway.rest-source/1` raw packs. Use `sql_source` for PostgreSQL or MySQL and `dlt_source` for a Python connector you maintain. For browser setup, run `archway-data setup --dir shop` instead of `init`. The wizard listens on `127.0.0.1:4120` by default.
+Run `archway-data demo` or `archway-data demo --open` as alternatives. Both write to `./archway-demo` by default, so repeat runs need a fresh `--dir` or `--force`. Choose from 31 native packs that run without Python. They include 26 `archway.rest-source/2` ERD packs and 5 `archway.rest-source/1` raw packs. Use `sql_source` for PostgreSQL or MySQL and `dlt_source` or `archway_package` for optional Python connectors. For browser setup, run `archway-data setup --dir shop` instead of `init`. The wizard listens on `127.0.0.1:4120` by default.
 
 | Bundle | Connectors | Packs |
 | --- | ---: | --- |
@@ -36,16 +36,16 @@ Verify preview endpoints, authentication, pagination, and response fields agains
 
 ## Assess and prove a migration
 
-All three commands are read-only. `migrate --assess` reports pack matches and cutover steps. Use `--from airbyte` for an Airbyte export. `estimate-savings` estimates costs from monthly active rows. Replace `--mar 5000000` with `--manifest store-manifest.json` to measure local data.
+All three commands below are read-only and print to stdout. `migrate --assess` reports pack matches and cutover steps. Use `--from airbyte` for an Airbyte export. `estimate-savings` estimates costs from monthly active rows. Replace `--mar 5000000` with `--manifest store-manifest.json` to measure local data.
 
 ```sh
 archway-data migrate --assess --from fivetran --input connectors.json --format text
 archway-data estimate-savings --mar 5000000 --format table
 archway-data shadow-diff --preset shopify-fivetran --archway-db work/duckdb/shopify_raw.duckdb \
-  --reference-db fivetran_export.duckdb --format markdown --out-md cutover-cert.md
+  --reference-db fivetran_export.duckdb --format markdown
 ```
 
-`shadow-diff` compares keys and daily money totals per currency against a reference export. Its verdict is `ready_to_cutover`, `mismatch`, `incomplete` or `unverified_empty`. Follow the [7-day runbook](../../docs/migrating-from-fivetran.md).
+`shadow-diff` compares keys and daily money totals per currency against a reference export. Add `--out-md cutover-cert.md` when you want to write the Markdown cutover certificate to a file. Its verdict is `ready_to_cutover`, `mismatch`, `incomplete` or `unverified_empty`. Follow the [7-day runbook](https://github.com/Archway-AI/archway-data/blob/v0.5.0/docs/migrating-from-fivetran.md).
 
 ## Author a connector without Python
 
@@ -83,7 +83,7 @@ archway-data status    --manifest store-manifest.json
   - For `rest_source`, the probe and every stream must use GET. Meta Ads has a GET account probe but submits insights jobs by POST. Use `connect --live-probe` without `--require-readonly` for that pack after verifying read-only scopes.
   - Native SQL sources (`sql_source`) run their own database-side read-only check instead of the HTTP-method rule.
   - Some legacy provider adapters do not support a read-only audit. For those, `--require-readonly` proves nothing, so check their credentials by hand.
-- `reconcile` reports `ok`, `skipped`, `mismatch` or `error` and records parity in the ledger. Its `verification_level` is `financially_verified`, `coverage_verified`, `internally_consistent` or `unverified`. The MCP `data_reconcile` tool runs the same checks and writes nothing.
+- `reconcile` reports receipt `status` `ok`, `skipped`, `unverified` (empty checked tables, stale or malformed reference timestamp, or strict mode without financial verification), `mismatch` or `error`. Separately, its `verification_level` enum is `financially_verified`, `coverage_verified`, `internally_consistent` or `unverified`. CLI `reconcile` opens the ledger writable to record parity status and dispatches an alert webhook if `alert_webhook_url_env` is configured. It exits 0 for `ok` or `skipped`, 1 for `mismatch` or `failed`, 2 for `unverified` or `error`, and 3 for missing `reconcile.reference_env` or a disabled destination. The MCP `data_reconcile` tool runs the same checks read-only, writes nothing to the ledger, and sends no webhook.
 
 ## Inspect data from the CLI
 
@@ -127,7 +127,7 @@ For any other MCP client, register the server by hand.
 {"mcpServers": {"archway-data": {"command": "/abs/path/archway-data", "args": ["mcp", "--manifest", "/abs/path/store-manifest.json"]}}}
 ```
 
-Add `--allow-scaffold-root /abs/drafts` to the args to let `data_scaffold_source` and `data_generate_from_openapi` write drafts.
+Add `--allow-scaffold-root /abs/path/to/project/drafts` to the args to let `data_scaffold_source` and `data_generate_from_openapi` write drafts. For `data_generate_from_openapi` with `output_dir`, the output path must stay inside both the manifest directory and the configured scaffold root.
 
 ## Query data safely
 
@@ -155,13 +155,13 @@ FROM shopify_fivetran."order" GROUP BY 1 ORDER BY 1 DESC LIMIT 30
 
 Other tools:
 
-- `data_commerce_metrics {"start_date"?, "end_date"?, "currency"?, "granularity"?}` returns exact Shopify sales, refunds, ad spend, ROAS and MER per event date and currency (`archway.commerce-metrics/1`). Currencies are never summed together.
-- `data_shadow_diff {"archway_db", "reference_db", "preset"?}` returns `archway.shadow-diff/1`. Both paths must be regular files inside `work_root`, with no symlinks and no outstanding WAL.
-- `data_generate_from_openapi {"openapi_path", "output_dir"?}` previews a native REST pack from a local OpenAPI file. It writes only with `output_dir`.
+- `data_commerce_metrics {"start_date"?, "end_date"?, "currency"?, "granularity"?}` returns exact `DECIMAL(18,4)` Shopify sales, refunds, ad spend and MER per event date and currency (`archway.commerce-metrics/1`). Currencies are never summed together. When a Google Ads source is blended, `attributed_ad_revenue` and `blended_roas` include upstream `DOUBLE` `conversions_value` cast per row, and the response lists `google_ads.conversions_value` in `approximate_source_fields`.
+- `data_shadow_diff {"archway_db", "reference_db", "preset"? | "tables"?, "archway_schema"?, "reference_schema"?}` returns `archway.shadow-diff/1`. Provide `preset` (`"shopify_fivetran"`) or explicit `tables`; without `preset`, both `archway_schema` and `reference_schema` are required. Both database paths must be regular files inside `work_root`, with no symlinks and no outstanding WAL.
+- `data_generate_from_openapi {"openapi_path", "output_dir"?}` previews a native REST pack from a local OpenAPI file relative to the manifest directory. It writes only with `output_dir`, which must be a relative path inside both the manifest directory and `--allow-scaffold-root`.
 - `data_scaffold_source {"name", "template"?}` takes `rest` (the default), a pack name or `dlt`.
 - `data_status`, `data_healthcheck`, `data_plan`, `data_validate_manifest`, `data_reconcile_summary`, `data_doctor`, `data_list_packs {"bundle"?}` and `data_reconcile {"connector"?}` cover status, health, planning and parity.
 
-Resources are `archway://schema/<target>`, `archway://erd-audit/<connector>` and `archway://freshness`. The [agents and ecosystem guide](../../docs/agent-and-ecosystem.md) lists every argument and the safety guarantees.
+Resources are `archway://schema/<target>`, `archway://erd-audit/<connector>` and `archway://freshness`. The [agents and ecosystem guide](https://github.com/Archway-AI/archway-data/blob/v0.5.0/docs/agent-and-ecosystem.md) lists every argument and the safety guarantees.
 
 ## Troubleshooting
 

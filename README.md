@@ -14,7 +14,7 @@ Open [the dashboard](http://127.0.0.1:4120). Five connectors load 557 rows from 
 
 The sample store sold $1,844.00 in merchandise. Subtract $43.00 in discounts and $162.00 in returns to get $1,639.00 in net sales. The JSON report lists shipping and tax refunds separately. [Shopify refund accounting](docs/shopify-guide.md#check-extraction-and-reconcile-sales)
 
-Run `archway-data demo --open` to serve the same dashboard and open the `/studio` cockpit in your browser. Omit `--serve` to print the JSON report and exit. The demo keeps its files in `./archway-demo`. Run it again with a fresh `--dir` or use `--force` to reset the previous sample.
+Run `archway-data demo --open` instead to serve the dashboard and open the `/studio` cockpit in your browser, because `--open` implies `--serve`. Run `archway-data demo` with neither `--serve` nor `--open` to print the JSON report and exit. Each run defaults to `./archway-demo`, so repeat runs need a fresh `--dir` or `--force` to reset the previous sample.
 
 To run the demo in Docker, use the following command from the repository root. Compose keeps the sample in a temporary filesystem.
 
@@ -29,7 +29,7 @@ docker compose -f docker-compose.quickstart.yml up
 - **Graded reconciliation.** Each receipt reports one of four `verification_level` values, from `financially_verified` down to `unverified`. A stale reference count fails closed. Refund adjustments beyond the first 100 load from a paginated stream.
 - **Read-only Fivetran cutover proof.** `shadow-diff` compares keys and daily money totals against a Fivetran export. The [7-day migration runbook](docs/migrating-from-fivetran.md) uses it as the cutover gate.
 - **Destination content verification.** `verify-contents` writes `archway.content-verification/1`. It pins the database SHA-256 before and after reading and checks key uniqueness and SCD2 history for native and Fivetran layouts at UTC nanosecond precision. It totals money as `DECIMAL(38,6)` and prints no row values.
-- **Agent surface.** The MCP server has 14 tools, and the CLI adds read-only `sql`, `tables`, and `generations`. [`SKILL.md`](skills/archway-data/SKILL.md) teaches agents the workflow. [Agents and ecosystem guide](docs/agent-and-ecosystem.md)
+- **Agent interface.** The MCP server has 14 tools, and the CLI adds read-only `sql`, `tables`, and `generations`. [`SKILL.md`](skills/archway-data/SKILL.md) teaches agents the workflow. [Agents and ecosystem guide](docs/agent-and-ecosystem.md)
 - **Release supply chain.** Releases ship a deterministic SPDX 2.3 SBOM and checksums. CI runs the packaged quickstart on each target and installs the Homebrew formula through a local tap on macOS.
 
 ## Reproduce the Shopify benchmark

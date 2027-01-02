@@ -24,10 +24,10 @@ The server exposes 14 tools. Twelve are read-only. Two can write files, and only
 | `data_doctor` | Read-only | none | The scrubbed `archway.doctor/1` host audit |
 | `data_list_packs` | Read-only | `bundle`? | Built-in packs and named bundles |
 | `data_reconcile` | Read-only | `connector`? | A live `archway.reconcile-receipt/1`. Writes nothing to the ledger or disk. |
-| `data_commerce_metrics` | Read-only | `start_date`?, `end_date`?, `currency`?, `granularity`? (`daily` or `summary`), `shopify_connector`?, `include_sql`? | `archway.commerce-metrics/1` with exact `DECIMAL(18,4)` strings per event date and currency |
-| `data_shadow_diff` | Read-only | `archway_db`, `reference_db`, `archway_schema`?, `reference_schema`?, `preset`? (`shopify_fivetran`), `tables`?, `tolerance`?, `sample_limit`? (0 to 50) | `archway.shadow-diff/1` with verdict `ready_to_cutover`, `mismatch`, `incomplete`, or `unverified_empty` |
+| `data_commerce_metrics` | Read-only | `start_date`?, `end_date`?, `currency`?, `granularity`? (`daily` or `summary`), `shopify_connector`?, `include_sql`? | `archway.commerce-metrics/1` per event date and currency with exact `DECIMAL(18,4)` Shopify totals, ad spend, and MER; `attributed_ad_revenue` and `blended_roas` report `google_ads.conversions_value` in `approximate_source_fields` when Google Ads is blended |
+| `data_shadow_diff` | Read-only | `archway_db`, `reference_db`, `preset`? (`shopify_fivetran`), `tables`?, `archway_schema`?, `reference_schema`?, `tolerance`?, `sample_limit`? (0 to 50). Provide `preset` or explicit `tables`; without `preset`, both `archway_schema` and `reference_schema` are required. | `archway.shadow-diff/1` with verdict `ready_to_cutover`, `mismatch`, `incomplete`, or `unverified_empty` |
 | `data_scaffold_source` | Writes drafts | `name`, `template`? (`rest`, `dlt`, or a pack name), `force`? | A connector starter kit under the scaffold root. Disabled without `--allow-scaffold-root`. |
-| `data_generate_from_openapi` | Preview, or writes with `output_dir` | `openapi_path`, `name`?, `output_dir`?, `dialect`?, `verify`?, `force`? | A native REST pack generated from a local OpenAPI 3.0 or 3.1 file. Without `output_dir` it writes nothing. |
+| `data_generate_from_openapi` | Preview, or writes with `output_dir` | `openapi_path`, `name`?, `output_dir`?, `dialect`?, `verify`?, `force`? | A native REST pack generated from a local OpenAPI 3.0 or 3.1 file relative to the manifest directory. Without `output_dir` it writes nothing. With `output_dir`, the relative path must lie inside both the manifest directory and `--allow-scaffold-root`. |
 
 A `?` marks an optional argument. Each tool rejects unknown arguments. `tools/list` returns the exact JSON Schema for every tool.
 
@@ -99,7 +99,7 @@ args = ["mcp", "--manifest", "/abs/path/store-manifest.json"]
 
 **Antigravity.** `mcp install` does not edit Antigravity settings. Open the MCP server settings in the agent panel, choose the raw config view, and add the same `mcpServers` entry that Cursor uses.
 
-To let an agent write connector drafts, add `"--allow-scaffold-root", "/abs/path/drafts"` to `args`. Restart the client after any change.
+To let an agent write connector drafts, add `"--allow-scaffold-root", "/abs/path/to/project/drafts"` to `args`. For `data_generate_from_openapi` with `output_dir`, the output directory must lie inside both the manifest directory and the configured scaffold root, so choose a scaffold root that intersects the manifest directory. Restart the client after any change.
 
 ### Install the bundled skill
 
@@ -116,7 +116,7 @@ For other agents, place the file where the agent loads skills or reference it fr
 
 ### JSON CLI commands for agents
 
-Agents without MCP can call the CLI. Each command below is read-only and prints one JSON document.
+Agents without MCP can call the CLI. Each command in the first block is read-only and prints one JSON document (omit `--out-md` on `shadow-diff` to write nothing to disk).
 
 ```sh
 archway-data sql --manifest store-manifest.json --connector shopify \
@@ -127,7 +127,6 @@ archway-data verify-contents --manifest store-manifest.json --json
 archway-data shadow-diff --preset shopify-fivetran \
   --archway-db work/duckdb/shopify_raw.duckdb --reference-db fivetran_export.duckdb --format json
 archway-data estimate-savings --manifest store-manifest.json --format json
-archway-data reconcile --manifest store-manifest.json
 archway-data doctor --manifest store-manifest.json
 ```
 
@@ -136,11 +135,18 @@ archway-data doctor --manifest store-manifest.json
 - `generations` lists the raw DuckDB generations the ledger recorded, with digests and account IDs.
 - `verify-contents` emits `archway.content-verification/1`. It exits 0 when every table passes, 1 on anomalies, and 2 on invalid input, a missing database, or an active WAL.
 - `shadow-diff` emits `archway.shadow-diff/1`. See [the Fivetran migration runbook](migrating-from-fivetran.md).
-- `reconcile` exits 0 for ok or skipped, 1 for a mismatch, 2 for an error, and 3 for missing reference variables. Unlike the MCP tool, it records parity in the ledger.
+
+`reconcile` also prints one JSON document, but it is not read-only.
+
+```sh
+archway-data reconcile --manifest store-manifest.json
+```
+
+CLI `reconcile` opens the SQLite ledger writable to record each connector's parity status (`ok`, `skipped`, `unverified`, `mismatch`, or `error`), and if `alert_webhook_url_env` is set in the manifest it dispatches an alert webhook. It exits 0 for `ok` or `skipped`, 1 for `mismatch` or `failed`, 2 for `unverified` or `error`, and 3 for missing `reconcile.reference_env` or a disabled destination. Use the MCP `data_reconcile` tool when you want a read-only parity check that writes nothing to the ledger and sends no webhook.
 
 ## Standalone commerce data app
 
-`archway-data` runs as a single binary with no service dependencies. Python is needed only for optional `dlt_source` connectors.
+`archway-data` runs as a single binary with no service dependencies. Python is needed only for optional `dlt_source` and `archway_package` connectors.
 
 ### Try it without credentials
 
@@ -203,7 +209,7 @@ The [quickstart](quickstart.md) covers release archives with checksum verificati
 | `archway.content-verification/1` | `verify-contents` | Prove destination contents by row digest, key uniqueness, history integrity, and money totals |
 | `archway.shadow-diff/1` | `shadow-diff`, `data_shadow_diff` | Compare Archway output with a reference export before cutover |
 | `archway.destination-publish/1` | `publish`, publish targets | Read what a publish made visible and its `destination_capabilities` |
-| `archway.commerce-metrics/1` | `data_commerce_metrics` | Read exact daily sales, refunds, ad spend, and MER per currency |
+| `archway.commerce-metrics/1` | `data_commerce_metrics` | Read exact daily sales, refunds, ad spend, and MER per currency, plus `attributed_ad_revenue` and `blended_roas` with `approximate_source_fields` when Google Ads is blended |
 | `archway.compatibility-matrix/1` | [compatibility-matrix.json](compatibility-matrix.json) | Look up table and view columns, types, keys, and delete behavior for all 31 packs |
 
 Receipts hold counts, digests, and check results. They never hold DuckDB files, raw customer rows, or secret values.
