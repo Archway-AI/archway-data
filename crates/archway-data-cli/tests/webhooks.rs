@@ -1877,3 +1877,426 @@ fn a_symlinked_erasure_stage_is_unlinked_without_touching_its_target() {
     assert_targets_untouched("publish");
     assert_no_erasure_leftovers(&shop, "publish");
 }
+
+// ---------------------------------------------------------------------------------------
+// Wave 8B: `erasure verify-legacy-key` shares the native loader's strict recovery.
+
+/// `archway-data erasure verify-legacy-key` for customer 301 under [`LEGACY_SECRET`].
+fn verify_legacy_key_cli(shop: &Shop) -> (i32, String, String) {
+    run_archway(
+        &shop.args.manifest,
+        &[
+            "erasure",
+            "verify-legacy-key",
+            "--connector",
+            "shopify",
+            "--customer-id",
+            "301",
+        ],
+        &[("SHOPIFY_WEBHOOK_SECRET", LEGACY_SECRET)],
+    )
+}
+
+/// The command failed operationally (exit 2, a JSON error, nothing on stdout) and left
+/// the raw database byte-for-byte as it was.
+fn assert_verify_fails_closed(shop: &Shop, before: &str, label: &str) {
+    let (code, stdout, stderr) = verify_legacy_key_cli(shop);
+    assert_eq!(code, 2, "{label}: {stdout} {stderr}");
+    assert!(stdout.is_empty(), "{label}: reported success: {stdout}");
+    let error: Value = serde_json::from_str(&stderr).unwrap();
+    assert_eq!(error["status"], "error", "{label}");
+    assert_private(&stdout, &stderr);
+    assert_eq!(file_sha256(&shop.db), before, "{label}: wrote the database");
+}
+
+#[test]
+fn verify_legacy_key_fails_closed_on_an_unremovable_stage_left_before_its_intent() {
+    let shop = legacy_shop();
+    let before = file_sha256(&shop.db);
+    let stage = erasure_stage(&shop);
+    let stage_wal = stage.with_extension("duckdb.wal");
+    for blocked in [&stage, &stage_wal] {
+        let label = format!("unremovable {}", blocked.display());
+        crash_before_erasure_rename(&shop, false);
+        make_unremovable(blocked);
+        assert_verify_fails_closed(&shop, &before, &label);
+        assert_eq!(key_verifiers(&shop.db), 0, "{label}");
+        assert!(!intent_path(&shop).exists(), "{label}");
+        assert!(blocked.is_dir(), "{label}: the blocker was removed");
+        fs::remove_dir_all(blocked).unwrap();
+    }
+    // Once the stage is removable the verification sweeps it and completes.
+    crash_before_erasure_rename(&shop, false);
+    let (code, stdout, stderr) = verify_legacy_key_cli(&shop);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(key_verifiers(&shop.db), 1);
+    assert_no_erasure_leftovers(&shop, "verify after the stage became removable");
+}
+
+#[test]
+fn verify_legacy_key_keeps_the_intent_of_an_unremovable_stage_left_before_its_rename() {
+    let shop = verified_legacy_shop();
+    let before = file_sha256(&shop.db);
+    let stage = erasure_stage(&shop);
+    let stage_wal = stage.with_extension("duckdb.wal");
+    for blocked in [&stage, &stage_wal] {
+        let label = format!("unremovable {}", blocked.display());
+        crash_before_erasure_rename(&shop, true);
+        let intent = fs::read(intent_path(&shop)).unwrap();
+        make_unremovable(blocked);
+        assert_verify_fails_closed(&shop, &before, &label);
+        assert_eq!(
+            fs::read(intent_path(&shop)).unwrap(),
+            intent,
+            "{label}: the recovery intent was cleared or rewritten"
+        );
+        assert_eq!(key_verifiers(&shop.db), 0, "{label}");
+        fs::remove_dir_all(blocked).unwrap();
+    }
+}
+
+#[test]
+fn verify_legacy_key_of_a_recorded_key_fails_closed_on_an_unremovable_stale_stage() {
+    let shop = verified_legacy_shop();
+    let (code, stdout, stderr) = verify_legacy_key_cli(&shop);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(key_verifiers(&shop.db), 1);
+    let verified = file_sha256(&shop.db);
+    let stage = erasure_stage(&shop);
+    let stage_wal = stage.with_extension("duckdb.wal");
+    for with_intent in [false, true] {
+        for blocked in [&stage, &stage_wal] {
+            let label = format!("intent {with_intent}, unremovable {}", blocked.display());
+            crash_before_erasure_rename(&shop, with_intent);
+            make_unremovable(blocked);
+            assert_verify_fails_closed(&shop, &verified, &label);
+            assert_eq!(intent_path(&shop).exists(), with_intent, "{label}");
+            fs::remove_dir_all(blocked).unwrap();
+        }
+    }
+    // Removable again: the already-recorded key verifies and nothing is left behind.
+    let (code, stdout, stderr) = verify_legacy_key_cli(&shop);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(file_sha256(&shop.db), verified);
+    assert_no_erasure_leftovers(&shop, "recorded key after the stage became removable");
+}
+
+#[test]
+fn verify_legacy_key_recovers_a_crash_before_its_rename_and_completes() {
+    for with_intent in [false, true] {
+        let shop = verified_legacy_shop();
+        crash_before_erasure_rename(&shop, with_intent);
+        let (code, stdout, stderr) = verify_legacy_key_cli(&shop);
+        assert_eq!(code, 0, "intent {with_intent}: {stdout} {stderr}");
+        assert_no_erasure_leftovers(&shop, &format!("verify, intent {with_intent}"));
+        assert_eq!(key_verifiers(&shop.db), 1);
+        assert!(!shop.db.with_extension("duckdb.wal").exists());
+        let ledger = archway_data_ledger::SyncLedger::open_read_only(&shop.state).unwrap();
+        let generation = ledger.raw_generation("shopify").unwrap().unwrap();
+        assert_eq!(generation.source, "erasure");
+        assert_eq!(generation.generation_sha256, file_sha256(&shop.db));
+        // The stale intent vouched for nothing: verification is inherited from the
+        // recorded generation the verifier was written on top of.
+        assert!(generation.complete_sync_verified);
+    }
+}
+
+#[test]
+fn a_webhook_flush_fails_closed_on_an_unremovable_erasure_stage_and_keeps_its_deliveries() {
+    let shop = Shop::new();
+    let server = shop.start();
+    server.deliver("orders/updated", "change", ORDER);
+    fs::create_dir_all(shop.db.parent().unwrap()).unwrap();
+    let stage = erasure_stage(&shop);
+    let stage_wal = stage.with_extension("duckdb.wal");
+    for blocked in [&stage, &stage_wal] {
+        make_unremovable(blocked);
+        assert!(server.receiver.flush().is_err());
+        let health = server.health();
+        assert_eq!(health["last_flush_error"], "promotion_recovery_failed");
+        assert_eq!(health["spool_pending"], 1);
+        assert!(!shop.db.exists(), "a delivery was applied beside the stage");
+        fs::remove_dir_all(blocked).unwrap();
+    }
+    // A removable stale stage is swept before the delivery is applied.
+    fs::write(&stage, b"stale private copy").unwrap();
+    fs::write(&stage_wal, b"orphan").unwrap();
+    server.receiver.flush().unwrap();
+    assert!(!stage.exists() && !stage_wal.exists());
+    assert_eq!(server.health()["events_processed"], 1);
+}
+
+#[test]
+fn an_erasure_stage_never_outlives_an_intent_that_cannot_be_reconciled() {
+    let shop = verified_legacy_shop();
+    let before = file_sha256(&shop.db);
+    crash_before_erasure_rename(&shop, false);
+    fs::write(intent_path(&shop), b"{not an intent").unwrap();
+    let stage = erasure_stage(&shop);
+    // The verification and a sync both fail on the malformed intent and keep it, but
+    // the private copy of the raw data is gone either way.
+    assert_verify_fails_closed(&shop, &before, "malformed intent");
+    assert!(!stage.exists() && !stage.with_extension("duckdb.wal").exists());
+    crash_before_erasure_rename(&shop, false);
+    sync_keeps_the_intent(&shop, "sync, malformed intent");
+    assert!(!stage.exists() && !stage.with_extension("duckdb.wal").exists());
+    assert_eq!(fs::read(intent_path(&shop)).unwrap(), b"{not an intent");
+}
+
+// ---------------------------------------------------------------------------------------
+// Wave 8B round 2: strict token and intent removal after an installed promotion, and
+// cross-source intents through `erasure verify-legacy-key`.
+
+fn make_unremovable_dir(path: &std::path::Path) {
+    fs::create_dir(path).unwrap();
+    fs::write(path.join("keep"), b"keep").unwrap();
+}
+
+#[test]
+fn a_failed_token_or_intent_removal_after_the_ledger_write_keeps_the_intent_and_converges() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let raw = root.join("raw");
+    let state = root.join("state");
+    fs::create_dir(&raw).unwrap();
+    fs::create_dir(&state).unwrap();
+    let prod = raw.join("shop.duckdb");
+    let intent_file = raw.join("shop.promote-intent.json");
+    let ledger = archway_data_ledger::SyncLedger::open(&state).unwrap();
+    let access = generation::LedgerAccess::Open(&ledger);
+    let provenance = generation::Provenance {
+        verified: true,
+        account_id: Some("acct".into()),
+        spec_sha256: Some("a".repeat(64)),
+    };
+    let stage = |source: &str| {
+        let staged = raw.join("shop.staged.duckdb");
+        fs::write(&staged, format!("generation of {source}")).unwrap();
+        staged
+    };
+
+    // 1. The run token cannot be removed once the ledger recorded the generation: the
+    //    promotion fails with the intent kept, a retry while still blocked fails the same
+    //    way, and the first retry after it became removable converges.
+    for (source, token_name) in [
+        ("sync", "shop.resume.json"),
+        ("backfill", "shop.backfill.json"),
+    ] {
+        let run_id = format!("run-{source}");
+        let intent = generation::Intent {
+            connector: "shop",
+            source,
+            run_id: &run_id,
+            provenance: &provenance,
+        };
+        let sha = generation::promote(&stage(source), &prod, &intent).unwrap();
+        let token = raw.join(token_name);
+        make_unremovable_dir(&token);
+        let error =
+            generation::record_promotion(&ledger, &prod, &intent, sha.clone(), Some(&token))
+                .unwrap_err();
+        assert!(error.contains("kept for recovery"), "{source}: {error}");
+        let recorded = ledger.raw_generation("shop").unwrap().unwrap();
+        assert_eq!(
+            (
+                recorded.generation_sha256.as_str(),
+                recorded.source.as_str()
+            ),
+            (sha.as_str(), source),
+            "the ledger write happened before the token removal"
+        );
+        assert!(
+            intent_file.is_file(),
+            "{source}: the intent was removed first"
+        );
+        assert!(generation::recover_interrupted_promotion(&access, "shop", &prod).is_err());
+        assert!(
+            intent_file.is_file(),
+            "{source}: a blocked retry dropped the intent"
+        );
+        fs::remove_dir_all(&token).unwrap();
+        fs::write(&token, b"{}").unwrap();
+        generation::recover_interrupted_promotion(&access, "shop", &prod).unwrap();
+        assert!(!token.exists(), "{source}: the token survived the retry");
+        assert!(
+            !intent_file.exists(),
+            "{source}: the intent survived the retry"
+        );
+        let retried = ledger.raw_generation("shop").unwrap().unwrap();
+        assert_eq!(retried.generation_sha256, sha);
+        assert_eq!(retried.source, source);
+        assert_eq!(retried.run_id, run_id);
+        assert!(retried.complete_sync_verified);
+    }
+
+    // 2. The intent itself cannot be removed (its directory is read-only) after the ledger
+    //    write: the promotion fails, and the retry re-records the same generation and
+    //    removes the intent.
+    let intent = generation::Intent {
+        connector: "shop",
+        source: generation::ERASURE_SOURCE,
+        run_id: "run-erasure",
+        provenance: &provenance,
+    };
+    let sha = generation::promote(&stage("erasure"), &prod, &intent).unwrap();
+    fs::set_permissions(&raw, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = generation::record_promotion(&ledger, &prod, &intent, sha.clone(), None);
+    fs::set_permissions(&raw, fs::Permissions::from_mode(0o700)).unwrap();
+    let error = result.unwrap_err();
+    assert!(error.contains("promotion intent"), "{error}");
+    assert_eq!(
+        ledger
+            .raw_generation("shop")
+            .unwrap()
+            .unwrap()
+            .generation_sha256,
+        sha
+    );
+    assert!(intent_file.is_file());
+    generation::recover_interrupted_promotion(&access, "shop", &prod).unwrap();
+    assert!(!intent_file.exists());
+    let retried = ledger.raw_generation("shop").unwrap().unwrap();
+    assert_eq!(
+        (retried.generation_sha256, retried.source.as_str()),
+        (sha, generation::ERASURE_SOURCE)
+    );
+}
+
+/// The run token and staging copy `<stem>.resume.*` of a sync or `<stem>.backfill.*` of
+/// a backfill.
+fn run_files(shop: &Shop, source: &str) -> (PathBuf, PathBuf) {
+    let suffix = if source == "sync" {
+        "resume"
+    } else {
+        "backfill"
+    };
+    (
+        shop.db.with_file_name(format!("shopify_raw.{suffix}.json")),
+        shop.db
+            .with_file_name(format!("shopify_raw.{suffix}.duckdb")),
+    )
+}
+
+/// Write a `source` promotion intent naming `sha256` with the recorded generation's
+/// account and spec.
+fn write_cross_intent(shop: &Shop, source: &str, sha256: &str, verified: bool) {
+    let recorded = archway_data_ledger::SyncLedger::open_read_only(&shop.state)
+        .unwrap()
+        .raw_generation("shopify")
+        .unwrap()
+        .unwrap();
+    fs::write(
+        intent_path(shop),
+        json!({"connector": "shopify", "source": source, "run_id": format!("crashed-{source}"),
+               "sha256": sha256, "account_id": recorded.account_id,
+               "spec_sha256": recorded.spec_sha256, "complete_sync_verified": verified})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn verify_legacy_key_recovers_installed_and_pre_rename_sync_and_backfill_intents() {
+    let raw_generation = |shop: &Shop| {
+        archway_data_ledger::SyncLedger::open_read_only(&shop.state)
+            .unwrap()
+            .raw_generation("shopify")
+            .unwrap()
+            .unwrap()
+    };
+    for source in ["sync", "backfill"] {
+        let other = if source == "sync" { "backfill" } else { "sync" };
+        // The installed intents alternate provenance so the ledger shows the intent's own.
+        let verified = source == "sync";
+        for recorded_key in [false, true] {
+            for installed in [true, false] {
+                let label = format!("{source}, installed {installed}, recorded {recorded_key}");
+                let shop = verified_legacy_shop();
+                if recorded_key {
+                    let (code, stdout, stderr) = verify_legacy_key_cli(&shop);
+                    assert_eq!(code, 0, "{label}: {stdout} {stderr}");
+                }
+                let before = raw_generation(&shop);
+                let (token, staging) = run_files(&shop, source);
+                let (other_token, other_staging) = run_files(&shop, other);
+                // Unrelated state of the other run kind is never touched.
+                fs::write(&other_token, b"{\"unrelated\": true}").unwrap();
+                fs::write(&other_staging, b"unrelated staging").unwrap();
+                fs::write(&token, b"{\"own\": true}").unwrap();
+                if installed {
+                    // The run's staging copy was renamed onto production as a new
+                    // generation; the ledger still names the previous one.
+                    let db = Connection::open(&shop.db).unwrap();
+                    db.execute_batch(
+                        "CREATE TABLE src_shopify.crash_marker AS SELECT 1 AS id; CHECKPOINT;",
+                    )
+                    .unwrap();
+                    drop(db);
+                    write_cross_intent(&shop, source, &file_sha256(&shop.db), verified);
+                } else {
+                    // Killed before the rename: the staging copy still waits beside its
+                    // token, and the intent names bytes production never became.
+                    fs::write(&staging, b"own staging").unwrap();
+                    write_cross_intent(&shop, source, &"0".repeat(64), true);
+                }
+                let installed_sha = file_sha256(&shop.db);
+
+                let (code, stdout, stderr) = verify_legacy_key_cli(&shop);
+                assert_eq!(code, 0, "{label}: {stdout} {stderr}");
+                assert_private(&stdout, &stderr);
+                assert!(!intent_path(&shop).exists(), "{label}: intent survived");
+                assert_eq!(key_verifiers(&shop.db), 1, "{label}");
+                assert_eq!(
+                    fs::read(&other_token).unwrap(),
+                    b"{\"unrelated\": true}",
+                    "{label}"
+                );
+                assert_eq!(
+                    fs::read(&other_staging).unwrap(),
+                    b"unrelated staging",
+                    "{label}"
+                );
+                let generation = raw_generation(&shop);
+                if installed {
+                    // Recorded from the intent, then its run token removed.
+                    assert!(
+                        !token.exists(),
+                        "{label}: the promoted run's token survived"
+                    );
+                    if recorded_key {
+                        assert_eq!(file_sha256(&shop.db), installed_sha, "{label}");
+                        assert_eq!(generation.source, source, "{label}");
+                        assert_eq!(generation.run_id, format!("crashed-{source}"), "{label}");
+                        assert_eq!(generation.generation_sha256, installed_sha, "{label}");
+                        assert_eq!(generation.complete_sync_verified, verified, "{label}");
+                        assert_eq!(generation.account_id, before.account_id, "{label}");
+                        assert_eq!(generation.spec_sha256, before.spec_sha256, "{label}");
+                    } else {
+                        // The verifier was written on top of the recovered generation and
+                        // inherits exactly its provenance.
+                        assert_eq!(generation.source, "erasure", "{label}");
+                        assert_eq!(
+                            generation.generation_sha256,
+                            file_sha256(&shop.db),
+                            "{label}"
+                        );
+                        assert_eq!(generation.complete_sync_verified, verified, "{label}");
+                    }
+                } else {
+                    // Nothing was recorded from the stale intent; the run's own token and
+                    // staging copy are its run's to resume or discard.
+                    assert_eq!(fs::read(&token).unwrap(), b"{\"own\": true}", "{label}");
+                    assert_eq!(fs::read(&staging).unwrap(), b"own staging", "{label}");
+                    if recorded_key {
+                        assert_eq!(generation, before, "{label}");
+                        assert_eq!(file_sha256(&shop.db), installed_sha, "{label}");
+                    } else {
+                        assert_eq!(generation.source, "erasure", "{label}");
+                        assert!(generation.complete_sync_verified, "{label}");
+                    }
+                    assert_ne!(generation.generation_sha256, "0".repeat(64), "{label}");
+                }
+            }
+        }
+    }
+}

@@ -3,7 +3,7 @@
 //! Exit codes are `0` for success, `1` for a failed run, mismatch, or unhealthy status,
 //! `2` for invalid input or an operational error, and `3` for missing credentials,
 //! a disabled destination, or a missing reference environment.
-//! Results go to stdout as one line of sorted JSON. Errors go to
+//! Results default to one line of sorted JSON on stdout. Errors go to
 //! stderr as `{"status": "error", "error": ...}` with secrets scrubbed.
 #![forbid(unsafe_code)]
 
@@ -18,6 +18,7 @@ mod publish;
 mod savings;
 mod serve;
 mod setup;
+mod shadow_diff;
 mod transform;
 mod util;
 mod webhooks;
@@ -91,6 +92,8 @@ enum Command {
     Sources(commands::Commands),
     /// Convert a JSON or YAML inventory into a disabled, editable v2 project.
     Migrate(migrate::Args),
+    /// Compare two read-only DuckDB snapshots and issue a cutover certificate.
+    ShadowDiff(shadow_diff::Args),
     /// Sync 30 days of synthetic commerce data offline and report sales and ad spend.
     Demo(demo::Args),
     /// Estimate monthly and annual savings against hosted ELT pricing (estimates only).
@@ -456,6 +459,7 @@ fn run_exit(result: &Value) -> i32 {
 fn run(command: Command, env: &HashMap<String, String>) -> Result<i32, CliError> {
     match command {
         Command::Sources(cmd) => commands::run(cmd, env),
+        Command::ShadowDiff(args) => shadow_diff::run(args),
         Command::Demo(args) => demo::run(args),
         Command::EstimateSavings(args) => savings::run_estimate_savings(&args),
         Command::WebhookServe(args) => {

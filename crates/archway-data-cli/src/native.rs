@@ -25,13 +25,15 @@
 //! Before any rename, committed frames of production's own WAL are merged into its file
 //! with `FORCE CHECKPOINT`; if that fails, promotion aborts with production intact. No
 //! WAL is ever set aside, renamed or deleted. Syncs, backfills and `erasure
-//! verify-legacy-key` (intent source `erasure`) then promote the same way: a durable `<stem>.promote-intent.json` (staged digest, connector, account, spec,
-//! verification) is written and fsynced and its directory fsynced (strictly: a failure
-//! aborts), the stage is renamed over production and the directory fsynced, the
-//! generation is recorded in the ledger, and only then are the intent and the run's token
-//! removed. A run (sync, backfill) or standalone `publish` that finds an intent whose
-//! digest is production's records that generation first; an intent production does not
-//! match (a crash before the rename) is dropped, an `erasure` one only after its
+//! verify-legacy-key` (intent source `erasure`) then promote through the one
+//! implementation in [`crate::generation`]: a durable `<stem>.promote-intent.json`
+//! (staged digest, connector, account, spec, verification) is written and fsynced and its
+//! directory fsynced (strictly: a failure aborts), the stage is renamed over production
+//! and the directory fsynced, the generation is recorded in the ledger, and only then are
+//! the intent and the run's token removed. A run (sync, backfill, erasure verification,
+//! webhook flush) or standalone `publish` that finds an intent whose digest is
+//! production's records that generation first; an intent production does not match (a
+//! crash before the rename) is dropped, an `erasure` one only after its
 //! `<stem>.erasure-stage.duckdb` and WAL are removed (a failed unlink keeps the intent
 //! and fails the run). An intent that cannot be read or is not
 //! a complete, exactly typed intent (every key present, no unknown key, 64-digit
@@ -68,7 +70,6 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use archway_data_core::json_strict::{StrictJsonError, parse_unique_json};
 use archway_data_core::{
     OperationLock, read_regular_file_bounded, refuse_symlink_components, resolve_lenient,
 };
@@ -84,9 +85,14 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::runtime::Handle;
 
+use crate::generation::{
+    Intent, LedgerAccess, TokenRead, digest, erasure_stage_path, has_exact_keys, install,
+    intent_path, non_empty, nullable, prepare_promotion, promote, read_token, record_promotion,
+    recover_interrupted_promotion, remove_db_files_strict, remove_file_strict, seal,
+    wal_path as wal,
+};
 pub(crate) use crate::generation::{
-    Provenance, file_sha256, fingerprint, has_wal, inherited_provenance_bound, record_generation,
-    state_fingerprint,
+    Provenance, file_sha256, fingerprint, has_wal, inherited_provenance_bound, state_fingerprint,
 };
 
 pub(crate) struct NativeLoad {
@@ -256,36 +262,13 @@ fn sibling(path: &Path, tag: &str) -> Result<PathBuf, String> {
     Ok(path.with_file_name(format!("{stem}.{tag}.duckdb")))
 }
 
-fn wal(path: &Path) -> PathBuf {
-    suffixed(path, ".wal")
-}
-
-fn suffixed(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
-fn remove_db(path: &Path) {
-    for file in [path.to_path_buf(), wal(path)] {
-        let _ = fs::remove_file(file);
+/// `error`, extended with the failure of the cleanup that followed it (if any), so a
+/// cleanup failure is never lost behind the error that triggered it.
+pub(crate) fn with_cleanup(error: String, cleanup: Result<(), String>) -> String {
+    match cleanup {
+        Ok(()) => error,
+        Err(kept) => format!("{error}; {kept}"),
     }
-}
-
-/// Remove `<stem>.erasure-stage.duckdb` and its WAL, tolerating only absence. A symlink
-/// is unlinked, never followed. Any other failure is returned, so whoever removes the
-/// stage before clearing the state that names it keeps that state on failure.
-fn remove_erasure_stage_strict(prod: &Path) -> Result<(), String> {
-    let stage = erasure_stage(prod)?;
-    for file in [wal(&stage), stage] {
-        match fs::remove_file(&file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(format!("cannot remove the erasure stage ({})", e.kind()));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 fn private_parent(path: &Path) -> Result<(), String> {
@@ -295,20 +278,6 @@ fn private_parent(path: &Path) -> Result<(), String> {
         .mode(0o700)
         .create(path.parent().ok_or("missing raw directory")?)
         .map_err(|_| "cannot create raw directory".into())
-}
-
-/// Removes a partially written stage on every early return.
-struct StageGuard<'p> {
-    path: &'p Path,
-    armed: bool,
-}
-
-impl Drop for StageGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            remove_db(self.path);
-        }
-    }
 }
 
 /// Create `to` as a brand-new `0600` file (never following a symlink) and copy `from`.
@@ -339,58 +308,13 @@ fn copy_db(src: &Path, dst: &Path) -> Result<(), String> {
             Err(_) => return Err("cannot inspect raw database".into()),
         }
     }
-    remove_db(dst);
-    let mut guard = StageGuard {
-        path: dst,
-        armed: true,
-    };
+    remove_db_files_strict(dst)?;
     for (from, to) in &sources {
-        copy_private(from, to)?;
+        if let Err(e) = copy_private(from, to) {
+            return Err(with_cleanup(e, remove_db_files_strict(dst)));
+        }
     }
-    guard.armed = false;
     Ok(())
-}
-
-/// Merge every committed frame of production's WAL into its own file (DuckDB's
-/// `FORCE CHECKPOINT`), so replacing the file never discards or orphans a committed write.
-/// Fails, leaving production as it is, when the checkpoint fails or a WAL survives it.
-fn flush_production_wal(prod: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(wal(prod)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err("cannot inspect the production raw WAL".into()),
-        Ok(meta) if !meta.file_type().is_file() => {
-            return Err("production raw WAL is not a regular file".into());
-        }
-        Ok(_) => {}
-    }
-    if fingerprint(prod)?.is_none() {
-        return Err("production raw WAL has no database; promotion aborted".into());
-    }
-    if has_wal(prod) {
-        RestSourceExecutor::checkpoint(prod)
-            .map_err(|_| "cannot checkpoint the production raw WAL; promotion aborted")?;
-        if has_wal(prod) {
-            return Err("production raw WAL survived its checkpoint; promotion aborted".into());
-        }
-    }
-    // Only an empty WAL (no frame) is left: it carries nothing.
-    match fs::remove_file(wal(prod)) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err("cannot remove the empty production raw WAL".into()),
-    }
-}
-
-/// Flush a closed, checkpointed stage to disk and return its SHA-256.
-fn seal(staged: &Path) -> Result<String, String> {
-    if has_wal(staged) {
-        return Err("staged raw database was not checkpointed".into());
-    }
-    let _ = fs::remove_file(wal(staged));
-    File::open(staged)
-        .and_then(|f| f.sync_all())
-        .map_err(|_| "cannot flush staged raw database")?;
-    file_sha256(staged)
 }
 
 /// `rename(2)` `from` over `to`, then fsync the directory.
@@ -401,23 +325,6 @@ fn replace(from: &Path, to: &Path) -> Result<(), String> {
         .map_err(|_| "cannot flush raw directory".into())
 }
 
-/// What a promotion installs, recorded durably before its rename so a crash between the
-/// rename and the ledger write is reconciled instead of leaving an unrecorded generation.
-struct Intent<'a> {
-    connector: &'a str,
-    /// `sync` or `backfill`: which run's token described the stage.
-    source: &'a str,
-    run_id: &'a str,
-    provenance: &'a Provenance,
-}
-
-/// `<stem>.promote-intent.json` beside production.
-fn intent_path(prod: &Path) -> Result<PathBuf, String> {
-    let path = sibling(prod, "promote-intent")?.with_extension("json");
-    refuse_symlink_components(&path).map_err(|_| "unsafe promotion intent path")?;
-    Ok(path)
-}
-
 /// The resume checkpoint of `prod` and its token.
 fn resume_paths(prod: &Path) -> Result<(PathBuf, PathBuf), String> {
     let db = sibling(prod, "resume")?;
@@ -426,232 +333,15 @@ fn resume_paths(prod: &Path) -> Result<(PathBuf, PathBuf), String> {
     Ok((db, token))
 }
 
-/// Seal the closed stage and merge production's committed WAL frames into its file;
-/// returns the stage's SHA-256. Any failure leaves production as it was.
-fn prepare_promotion(staged: &Path, prod: &Path) -> Result<String, String> {
-    let sha = seal(staged)?;
-    flush_production_wal(prod)?;
-    Ok(sha)
-}
-
-/// Durably write the intent (fsynced), `rename(2)` the stage over production and fsync
-/// the directory. A failed rename removes the intent again; once the rename happened the
-/// intent stays until the generation is recorded.
-fn install(staged: &Path, prod: &Path, intent: &Intent<'_>, sha: &str) -> Result<(), String> {
-    let path = intent_path(prod)?;
-    let doc = json!({
-        "connector": intent.connector,
-        "source": intent.source,
-        "run_id": intent.run_id,
-        "sha256": sha,
-        "account_id": intent.provenance.account_id,
-        "spec_sha256": intent.provenance.spec_sha256,
-        "complete_sync_verified": intent.provenance.verified,
-    });
-    archway_data_core::atomic_write_0600(&path, doc.to_string().as_bytes())
-        .map_err(|_| "cannot write the promotion intent")?;
-    // The intent's directory entry must be durable before production is replaced, or a
-    // crash could leave a renamed generation with no intent to reconcile it.
-    if let Err(e) = sync_parent_dir(&path) {
-        let _ = fs::remove_file(&path);
-        return Err(e);
-    }
-    if fs::rename(staged, prod).is_err() {
-        let _ = fs::remove_file(&path);
-        return Err("cannot promote staged raw database".into());
-    }
-    File::open(prod.parent().ok_or("missing raw directory")?)
-        .and_then(|d| d.sync_all())
-        .map_err(|_| "cannot flush raw directory".into())
-}
-
-/// Record the installed generation in the ledger, then remove the run's `token` (if it
-/// has one) and the intent (in that order: until the ledger write succeeded, the intent
-/// is what lets a restart record it).
-fn record_promotion(
-    ledger: &SyncLedger,
-    prod: &Path,
-    intent: &Intent<'_>,
-    sha: String,
-    token: Option<&Path>,
-) -> Result<(), String> {
-    record_generation(
-        ledger,
-        intent.connector,
-        intent.run_id,
-        intent.source,
-        prod,
-        Some(sha),
-        intent.provenance,
-    )?;
-    if let Some(token) = token {
-        let _ = fs::remove_file(token);
-    }
-    // A leftover intent only ever re-records this same generation.
-    let _ = fs::remove_file(intent_path(prod)?);
-    Ok(())
-}
-
-/// Atomically replace `prod` with the closed, checkpointed `staged` database behind a
-/// durable intent and return the promoted generation's SHA-256. Production's committed
-/// WAL frames are checkpointed into it first; any failure before the rename leaves
-/// production as it was.
-fn promote(staged: &Path, prod: &Path, intent: &Intent<'_>) -> Result<String, String> {
-    let sha = prepare_promotion(staged, prod)?;
-    install(staged, prod, intent, &sha)?;
-    Ok(sha)
-}
-
-/// Finish a promotion a crash interrupted between its rename and its ledger write: when
-/// `prod` is exactly the digest its intent names (and carries no WAL), record that
-/// generation with the intent's provenance, then drop the run's now-promoted token and
-/// the intent. An intent production does not match (a crash before the rename) is
-/// dropped without recording anything. An intent that exists but cannot be read, is not
-/// a complete, exactly typed intent ([`IntentDoc`]), or names another connector is kept
-/// untouched on disk and fails the caller: it is the only provenance of a possibly installed generation. Callers hold
-/// the production write lock.
-fn reconcile_promotion(ledger: &SyncLedger, connector: &str, prod: &Path) -> Result<(), String> {
-    let path = intent_path(prod)?;
-    let doc = match read_token(&path) {
-        TokenRead::Absent => return Ok(()),
-        TokenRead::Unreadable(e) => {
-            return Err(format!(
-                "cannot read the promotion intent ({}); it was kept for recovery",
-                e.kind()
-            ));
-        }
-        TokenRead::Malformed(why) => return Err(format!("{MALFORMED_INTENT} ({why})")),
-        TokenRead::Valid(doc) => doc,
-    };
-    // Validated completely before anything is compared, recorded or deleted.
-    let Some(doc) = IntentDoc::parse(&doc) else {
-        return Err(format!(
-            "{MALFORMED_INTENT} (not a complete promotion intent)"
-        ));
-    };
-    // `erasure`: `erasure verify-legacy-key` installs a staged copy without a run token.
-    let token = match doc.source.as_str() {
-        "sync" => Some(resume_paths(prod)?.1),
-        "backfill" => Some(backfill_paths(prod)?.1),
-        "erasure" => None,
-        _ => return Err(MALFORMED_INTENT.into()),
-    };
-    if doc.connector != connector {
-        return Err(
-            "the promotion intent names another connector; it was kept for recovery".into(),
-        );
-    }
-    if fingerprint(prod)?.is_some() && !has_wal(prod) && file_sha256(prod)? == doc.sha256 {
-        let provenance = Provenance {
-            verified: doc.complete_sync_verified,
-            account_id: doc.account_id,
-            spec_sha256: doc.spec_sha256,
-        };
-        let intent = Intent {
-            connector,
-            source: &doc.source,
-            run_id: &doc.run_id,
-            provenance: &provenance,
-        };
-        return record_promotion(ledger, prod, &intent, doc.sha256, token.as_deref());
-    }
-    // Production is not the generation the intent names: its rename never happened. An
-    // erasure's stage is a full private copy of the raw data: never leave it behind.
-    // Drop the stage first: if it cannot be removed, the intent stays and every later
-    // `publish`, `sync` and `backfill` fails closed here instead of leaving it behind.
-    if doc.source == "erasure" {
-        remove_erasure_stage_strict(prod)?;
-    }
-    fs::remove_file(&path).map_err(|_| "cannot clear the promotion intent")?;
-    Ok(())
-}
-
-/// The stage `erasure verify-legacy-key` installs over `prod`, `<stem>.erasure-stage.duckdb`
-/// (removing it unlinks a symlink, never its target).
-fn erasure_stage(prod: &Path) -> Result<PathBuf, String> {
-    sibling(prod, "erasure-stage")
-}
-
-const MALFORMED_INTENT: &str = "the promotion intent is malformed; it was kept for recovery";
-
-/// Whether `s` is a SHA-256 digest exactly as `{:x}` formats one: 64 lowercase hex digits.
-fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Whether `doc` has exactly the keys `keys`: none missing, none unknown.
-fn has_exact_keys(doc: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> bool {
-    doc.len() == keys.len() && keys.iter().all(|key| doc.contains_key(*key))
-}
-
-/// A required non-empty string.
-fn non_empty(value: &serde_json::Value) -> Option<String> {
-    value.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
-}
-
-/// A required key holding `null` or a value `parse` accepts (`None` when neither).
-fn nullable<T>(
-    value: &serde_json::Value,
-    parse: impl FnOnce(&serde_json::Value) -> Option<T>,
-) -> Option<Option<T>> {
-    if value.is_null() {
-        Some(None)
-    } else {
-        parse(value).map(Some)
-    }
-}
-
-/// A required lowercase hex SHA-256 digest.
-fn digest(value: &serde_json::Value) -> Option<String> {
-    value
-        .as_str()
-        .filter(|s| is_sha256_hex(s))
-        .map(str::to_owned)
-}
-
-/// `<stem>.promote-intent.json`, parsed strictly: every key [`install`] writes, no other,
-/// each with its exact type, and well-formed digests. Anything else is malformed.
-#[derive(Debug)]
-struct IntentDoc {
-    connector: String,
-    source: String,
-    run_id: String,
-    sha256: String,
-    account_id: Option<String>,
-    spec_sha256: Option<String>,
-    complete_sync_verified: bool,
-}
-
-impl IntentDoc {
-    const KEYS: [&str; 7] = [
-        "connector",
-        "source",
-        "run_id",
-        "sha256",
-        "account_id",
-        "spec_sha256",
-        "complete_sync_verified",
-    ];
-
-    fn parse(doc: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
-        if !has_exact_keys(doc, &Self::KEYS) {
-            return None;
-        }
-        Some(Self {
-            connector: non_empty(&doc["connector"])?,
-            source: non_empty(&doc["source"])?,
-            run_id: non_empty(&doc["run_id"])?,
-            sha256: digest(&doc["sha256"])?,
-            account_id: nullable(&doc["account_id"], non_empty)?,
-            spec_sha256: nullable(&doc["spec_sha256"], digest)?,
-            complete_sync_verified: doc["complete_sync_verified"].as_bool()?,
-        })
-    }
-}
-
-/// Reconcile an interrupted promotion of `connector`'s raw database `prod` before a
-/// standalone `publish` verifies its generation. Touches nothing (no ledger write, no
-/// lock) unless an intent is present.
+/// Run the mandatory recovery of `connector`'s raw database `prod` before a standalone
+/// `publish` reads it, whether or not its generation is then verified: under the
+/// exclusive write lock, remove an orphaned erasure stage (`<stem>.erasure-stage.duckdb`
+/// or its WAL, a full private copy of the raw data left by a killed
+/// `erasure verify-legacy-key`) strictly, then reconcile a pending promotion intent
+/// ([`recover_interrupted_promotion`]). A stage that cannot be removed fails the publish.
+/// An unsafe intent path fails the publish only after the stage is swept. Touches nothing
+/// (no lock, no ledger) when neither a stage nor an intent is present, and opens the
+/// ledger only to record an installed generation.
 pub(crate) fn reconcile_pending_promotion(
     manifest: &StoreManifest,
     connector: &ConnectorSpec,
@@ -661,17 +351,30 @@ pub(crate) fn reconcile_pending_promotion(
     if connector.kind != ConnectorKind::RestSource {
         return Ok(());
     }
-    match fs::symlink_metadata(intent_path(prod)?) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err("cannot inspect the promotion intent".into()),
-        Ok(_) => {}
+    let stage = erasure_stage_path(prod)?;
+    // An unsafe intent path must not abort before an orphaned stage is swept: it counts
+    // as pending, and [`recover_interrupted_promotion`] removes the stage before it
+    // validates the intent path (and fails on it) under the lock.
+    let intent = intent_path(prod);
+    let mut pending = intent.is_err();
+    for path in intent.into_iter().chain([wal(&stage), stage]) {
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // Anything but a definite absence is recovered (or fails) under the lock.
+            _ => pending = true,
+        }
+    }
+    if !pending {
+        return Ok(());
     }
     refuse_symlink_components(prod).map_err(|_| "unsafe raw database path")?;
-    let ledger =
-        SyncLedger::open(&manifest.state_root).map_err(|e| format!("ledger error: {e}"))?;
     let _lock = OperationLock::acquire_exclusive(prod, lock_timeout)
         .map_err(|_| "cannot lock raw DuckDB for writing")?;
-    reconcile_promotion(&ledger, &connector.name, prod)
+    recover_interrupted_promotion(
+        &LedgerAccess::StateRoot(&manifest.state_root),
+        &connector.name,
+        prod,
+    )
 }
 
 /// `_archway_rest_state` provenance keys a `rest_source` database records about itself.
@@ -740,17 +443,18 @@ fn rebind_account(
         TokenRead::Unreadable(e) => Err(format!("cannot read a staging token ({})", e.kind())),
     };
     let (resume_db, resume_token) = resume_paths(prod)?;
+    // Each copy is removed strictly before the token that tracks it.
     if !rebuilding(&resume_token)? {
-        let _ = fs::remove_file(&resume_token);
-        remove_db(&resume_db);
+        remove_db_files_strict(&resume_db)?;
+        remove_file_strict(&resume_token, "resume checkpoint token")?;
     }
     let (staged, token) = backfill_paths(prod)?;
     if !rebuilding(&token)? {
         ledger
             .reset_backfill_chunks(&connector.name, "primary", None)
             .map_err(|e| format!("cannot reset backfill chunks: {e}"))?;
-        let _ = fs::remove_file(&token);
-        remove_db(&staged);
+        remove_db_files_strict(&staged)?;
+        remove_file_strict(&token, "backfill staging token")?;
     }
     Ok(true)
 }
@@ -869,7 +573,7 @@ pub(crate) fn sync(
         NativeSpec::Sql(spec) => return sync_sql(connector, env, handle, spec, &prod),
     };
     clean_orphans(&prod)?;
-    reconcile_promotion(ledger, &connector.name, &prod)?;
+    recover_interrupted_promotion(&LedgerAccess::Open(ledger), &connector.name, &prod)?;
     let scoped = source.scoped_env(env);
     let options = rest_options(env)?;
     // Another account's production generation is never the base of this one.
@@ -886,8 +590,10 @@ pub(crate) fn sync(
     let receipt = match result {
         Ok(receipt) => receipt,
         Err(e) => {
-            resume.settle(&connector.dataset_name, false);
-            return Err(e.to_string());
+            return Err(with_cleanup(
+                e.to_string(),
+                resume.settle(&connector.dataset_name, false),
+            ));
         }
     };
     let truncated = receipt.streams.iter().any(|stream| stream.truncated);
@@ -910,16 +616,15 @@ pub(crate) fn sync(
                         .is_some_and(|p| p.stream == s.stream_name)
                 })
         });
-        resume.settle(&connector.dataset_name, parent_truncated);
+        resume.settle(&connector.dataset_name, parent_truncated)?;
         return Ok(load);
     }
     if let Err(e) = stamp(&work, connector, &spec_sha) {
-        resume.discard();
-        return Err(e);
+        return Err(with_cleanup(e, resume.discard()));
     }
     // The schema policy judges the staged generation; a refusal leaves production as is.
     if let Err(reason) = gate(&work) {
-        resume.discard();
+        resume.discard()?;
         load.blocked = Some(reason);
         return Ok(load);
     }
@@ -936,13 +641,11 @@ pub(crate) fn sync(
     };
     let sha = match promote(&work, &prod, &intent) {
         Ok(sha) => sha,
-        Err(e) => {
-            resume.discard();
-            return Err(e);
-        }
+        Err(e) => return Err(with_cleanup(e, resume.discard())),
     };
+    // Removes the token (the checkpoint was renamed onto production) and the intent.
     record_promotion(ledger, &prod, &intent, sha, Some(&resume.meta))?;
-    resume.discard();
+    resume.discard()?;
     Ok(load)
 }
 
@@ -973,31 +676,37 @@ fn sync_sql(
     })
 }
 
-/// Remove per-run scratch copies (`<stem>.staging.<run_id>.duckdb` and their WALs) and an
-/// erasure stage (`<stem>.erasure-stage.duckdb`, a full private copy of the raw data) left
+/// Remove per-run scratch copies (`<stem>.staging.<run_id>.duckdb` and their WALs) left
 /// by a killed run. Callers hold the production write lock, so no live run of this
-/// database owns one, and no recovery ever reads an erasure stage (an installed one was
-/// renamed onto production). Production's own WAL is never touched, and neither are the
-/// durable resume checkpoint and backfill staging database: their tokens keep or discard
-/// them. Failing to remove the erasure stage (other than its absence) fails the run.
+/// database owns one. Production's own WAL is never touched, and neither are the durable
+/// resume checkpoint and backfill staging database: their tokens keep or discard them.
+/// An erasure stage is removed (strictly) by [`recover_interrupted_promotion`]. A scratch
+/// copy that cannot be removed (anything but absence) fails the run.
 fn clean_orphans(prod: &Path) -> Result<(), String> {
-    remove_erasure_stage_strict(prod)?;
     let name = prod
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("invalid raw database name")?;
     let prefix = format!("{}.staging.", name.strip_suffix(".duckdb").unwrap_or(name));
     let dir = prod.parent().ok_or("missing raw directory")?;
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(());
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("cannot list the raw directory".into()),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|_| "cannot list the raw directory")?;
         let file = entry.file_name();
         let Some(file) = file.to_str() else { continue };
         let staged = file.starts_with(&prefix)
             && (file.ends_with(".duckdb") || file.ends_with(".duckdb.wal"));
-        if staged && entry.file_type().is_ok_and(|t| t.is_file()) {
-            let _ = fs::remove_file(entry.path());
+        if staged
+            && entry
+                .file_type()
+                .map_err(|_| "cannot inspect a staged raw database")?
+                .is_file()
+        {
+            remove_file_strict(&entry.path(), "orphaned staged raw database")?;
         }
     }
     Ok(())
@@ -1174,7 +883,7 @@ impl Resume {
         if valid {
             return Ok(self.db.clone());
         }
-        self.discard();
+        self.discard()?;
         if self.fresh {
             seed_fresh(prod, &self.db, &self.dataset)?;
         } else {
@@ -1183,8 +892,10 @@ impl Resume {
         if archway_data_core::atomic_write_0600(&self.meta, self.token().to_string().as_bytes())
             .is_err()
         {
-            self.discard();
-            return Err("cannot write resume checkpoint token".into());
+            return Err(with_cleanup(
+                "cannot write resume checkpoint token".into(),
+                self.discard(),
+            ));
         }
         Ok(self.db.clone())
     }
@@ -1192,16 +903,19 @@ impl Resume {
     /// After an unpromoted run: keep the working copy as the checkpoint while it holds
     /// fan-out progress (or a parent stream stopped early), otherwise discard it.
     /// Production is never touched either way.
-    fn settle(&self, dataset: &str, parent_truncated: bool) {
+    fn settle(&self, dataset: &str, parent_truncated: bool) -> Result<(), String> {
         let progress = RestSourceExecutor::has_resume_progress(&self.db, dataset).unwrap_or(false);
-        if !(progress || parent_truncated) {
-            self.discard();
+        if progress || parent_truncated {
+            return Ok(());
         }
+        self.discard()
     }
 
-    fn discard(&self) {
-        let _ = fs::remove_file(&self.meta);
-        remove_db(&self.db);
+    /// Remove the working copy strictly, and only then its token: a copy that cannot be
+    /// removed keeps the token that tracks it, so no untracked private copy is left.
+    fn discard(&self) -> Result<(), String> {
+        remove_db_files_strict(&self.db)?;
+        remove_file_strict(&self.meta, "resume checkpoint token")
     }
 }
 
@@ -1209,15 +923,13 @@ impl Resume {
 /// removed on failure).
 fn seed_fresh(prod: &Path, db: &Path, dataset: &str) -> Result<(), String> {
     refuse_symlink_components(db).map_err(|_| "unsafe staging path")?;
-    remove_db(db);
-    let mut guard = StageGuard {
-        path: db,
-        armed: true,
-    };
-    RestSourceExecutor::seed_fresh(prod, db, dataset)
-        .map_err(|_| "cannot create a fresh raw database")?;
-    guard.armed = false;
-    Ok(())
+    remove_db_files_strict(db)?;
+    RestSourceExecutor::seed_fresh(prod, db, dataset).map_err(|_| {
+        with_cleanup(
+            "cannot create a fresh raw database".into(),
+            remove_db_files_strict(db),
+        )
+    })
 }
 
 /// The durable backfill staging database of `prod` and its token.
@@ -1302,70 +1014,6 @@ pub(crate) struct BackfillStage {
     _lock: OperationLock,
 }
 
-/// What reading a durable token (staging token, promotion intent) found. Only `Absent`
-/// means "no token"; a token that exists but cannot be read or parsed is never mistaken
-/// for a missing one.
-#[derive(Debug)]
-enum TokenRead<T> {
-    /// No file (`NotFound`).
-    Absent,
-    /// The file exists (or could not even be inspected) but cannot be read: permissions,
-    /// I/O error, a symlink or a non-regular file, or an oversized token.
-    Unreadable(std::io::Error),
-    /// Read, but not the expected JSON document.
-    Malformed(String),
-    Valid(T),
-}
-
-/// Read a JSON object token without ever conflating "unreadable" or "malformed" with
-/// "absent". A key repeated in any object, at any depth and however it is escaped, is
-/// malformed: a last-wins parse would trust whichever copy came last. Diagnostics carry
-/// an error kind or a parse position, never token contents.
-fn read_token(path: &Path) -> TokenRead<serde_json::Map<String, serde_json::Value>> {
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TokenRead::Absent,
-        Err(e) => return TokenRead::Unreadable(e),
-        Ok(_) => {}
-    }
-    let bytes = match read_regular_file_bounded(path, 1 << 20) {
-        Ok(bytes) => bytes,
-        Err(archway_data_core::CoreError::Io { source, .. }) => {
-            return TokenRead::Unreadable(source);
-        }
-        // A symlink, a non-regular file or an oversized token: refused, never read.
-        Err(_) => {
-            return TokenRead::Unreadable(std::io::Error::from(std::io::ErrorKind::InvalidData));
-        }
-    };
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return TokenRead::Malformed("not UTF-8".into());
-    };
-    match parse_unique_json(text) {
-        Ok(serde_json::Value::Object(doc)) => TokenRead::Valid(doc),
-        Ok(_) => TokenRead::Malformed("not a JSON object".into()),
-        Err(StrictJsonError::DuplicateKey(_)) => {
-            TokenRead::Malformed("duplicate object key".into())
-        }
-        Err(StrictJsonError::Syntax(msg)) => TokenRead::Malformed(
-            msg.rsplit_once(" at ")
-                .map_or_else(|| "invalid JSON".into(), |(_, at)| at.to_owned()),
-        ),
-    }
-}
-
-/// Open `path`'s parent directory and `fsync(2)` it, propagating every failure (unlike
-/// the best-effort directory sync of `atomic_write_0600`), so a newly created entry is
-/// durable before anything depends on it.
-fn sync_parent_dir(path: &Path) -> Result<(), String> {
-    let dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    File::open(dir)
-        .and_then(|d| d.sync_all())
-        .map_err(|_| "cannot flush the promotion intent's directory".into())
-}
-
 /// `<stem>.backfill.json`, parsed strictly: every key [`BackfillStage::write_token`]
 /// writes, no other, each with its exact type. Only a complete token's chunk list is
 /// trusted; anything else is malformed.
@@ -1432,7 +1080,7 @@ impl BackfillStage {
             .map_err(|_| "cannot lock raw DuckDB for writing")?;
         clean_orphans(&prod)?;
         // A promotion renamed over production but stopped before recording it: record it.
-        reconcile_promotion(ledger, &connector.name, &prod)?;
+        recover_interrupted_promotion(&LedgerAccess::Open(ledger), &connector.name, &prod)?;
         // After an account change nothing of production (or of the ledger's chunks) counts.
         let fresh = rebind_account(ledger, connector, &prod)?;
         let (staged, token) = backfill_paths(&prod)?;
@@ -1510,8 +1158,9 @@ impl BackfillStage {
                 .reset_backfill_chunks(&stage.connector, "primary", reset)
                 .map_err(|e| format!("cannot reset backfill chunks: {e}"))?;
         }
-        let _ = fs::remove_file(&stage.token);
-        remove_db(&stage.staged);
+        // The staging database strictly first: one that cannot be removed keeps its token.
+        remove_db_files_strict(&stage.staged)?;
+        remove_file_strict(&stage.token, "backfill staging token")?;
         if fresh {
             seed_fresh(&stage.prod, &stage.staged, &stage.dataset)?;
             stage.dirty = true;
@@ -1585,9 +1234,11 @@ impl BackfillStage {
         })
     }
 
-    /// Drop the current unit of work.
-    pub(crate) fn discard(&self) {
-        remove_db(&self.scratch);
+    /// Drop the current unit of work (or confirm none is left), strictly: anything but
+    /// absence of the scratch copy and its WAL afterwards is returned, and the caller
+    /// fails on it.
+    pub(crate) fn discard(&mut self) -> Result<(), String> {
+        remove_db_files_strict(&self.scratch)
     }
 
     /// Commit the current unit into the staging database (never into production). A
@@ -1600,8 +1251,7 @@ impl BackfillStage {
             replace(&self.scratch, &self.staged)
         });
         if let Err(e) = committed {
-            self.discard();
-            return Err(e);
+            return Err(with_cleanup(e, remove_db_files_strict(&self.scratch)));
         }
         self.dirty = true;
         if let Some(id) = chunk
@@ -1634,8 +1284,10 @@ impl BackfillStage {
         ) {
             Ok(n) => n,
             Err(e) => {
-                self.discard();
-                return Err(e.to_string());
+                return Err(with_cleanup(
+                    e.to_string(),
+                    remove_db_files_strict(&self.scratch),
+                ));
             }
         };
         self.commit(None)?;
@@ -1654,8 +1306,10 @@ impl BackfillStage {
         run_id: &str,
         gate: Gate<'_>,
     ) -> Result<Option<String>, String> {
+        // This run's scratch copy is removed explicitly (strictly), never left to `Drop`.
+        self.discard()?;
         if !self.dirty {
-            self.drop_staging();
+            self.drop_staging()?;
             return Ok(None);
         }
         RestSourceExecutor::stamp_meta(
@@ -1685,16 +1339,19 @@ impl BackfillStage {
         Ok(None)
     }
 
-    fn drop_staging(&self) {
-        let _ = fs::remove_file(&self.token);
-        remove_db(&self.staged);
+    /// Remove the staging database strictly, and only then its token.
+    fn drop_staging(&self) -> Result<(), String> {
+        remove_db_files_strict(&self.staged)?;
+        remove_file_strict(&self.token, "backfill staging token")
     }
 }
 
 impl Drop for BackfillStage {
     fn drop(&mut self) {
-        // The staging database is durable; only this run's scratch copy is removed.
-        remove_db(&self.scratch);
+        // Unwind fallback only: every normal path removed the scratch copy strictly (or
+        // failed on it). A failure here is retried strictly by the next run's
+        // `clean_orphans`, which fails closed. The staging database is durable.
+        let _ = remove_db_files_strict(&self.scratch);
     }
 }
 
@@ -1728,7 +1385,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
-    use crate::generation::{GenerationCheck, check_generation, inherited_provenance};
+    use crate::generation::{
+        GenerationCheck, check_generation, flush_production_wal, inherited_provenance,
+        record_generation, sync_parent_dir,
+    };
 
     fn intent(provenance: &Provenance) -> Intent<'_> {
         Intent {
@@ -1759,7 +1419,7 @@ mod tests {
 
         // An unreadable WAL fails the copy after the main file was written: the guard
         // removes the partial stage.
-        remove_db(&dst);
+        remove_db_files_strict(&dst).unwrap();
         fs::set_permissions(wal(&src), fs::Permissions::from_mode(0o000)).unwrap();
         let unreadable = File::open(wal(&src)).is_err();
         if unreadable {
@@ -1831,7 +1491,7 @@ mod tests {
         );
         assert_eq!(fs::read(&prod).unwrap(), db_bytes);
         assert_eq!(fs::read(wal(&prod)).unwrap(), wal_bytes);
-        remove_db(&staged);
+        remove_db_files_strict(&staged).unwrap();
 
         // The checkpoint runs before the rename: if the rename then fails, production's
         // committed rows are all in its own file and nothing was set aside.
@@ -1940,7 +1600,7 @@ mod tests {
             fs::read(spec2().open(&prod).unwrap()).unwrap(),
             b"generation+e"
         );
-        spec2().discard();
+        spec2().discard().unwrap();
         assert!(!work.exists());
     }
 
