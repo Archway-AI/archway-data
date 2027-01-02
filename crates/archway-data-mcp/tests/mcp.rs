@@ -237,7 +237,7 @@ fn stdio_lifecycle_initialize_through_every_tool() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    // initialize, ping, tools/list, 11 tools, parse error, unknown method, unknown tool, bad version.
+    // initialize, ping, tools/list, 11 tool calls, parse error, unknown method, unknown tool, bad version.
     assert_eq!(responses.len(), 3 + calls.len() + 4, "{responses:#?}");
 
     let init = &responses[0];
@@ -263,7 +263,12 @@ fn stdio_lifecycle_initialize_through_every_tool() {
 
     let tools = responses[2]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, calls.iter().map(|(n, _)| *n).collect::<Vec<_>>());
+    // The two commerce tools need Shopify data and an OpenAPI document; they are exercised
+    // end to end in tests/commerce_mcp.rs.
+    let mut expected: Vec<&str> = calls.iter().map(|(n, _)| *n).collect();
+    expected.extend(["data_commerce_metrics", "data_generate_from_openapi"]);
+    assert_eq!(names, expected);
+    assert_eq!(names.len(), 13);
     for t in tools {
         assert_eq!(t["inputSchema"]["type"], "object");
         assert_eq!(t["inputSchema"]["additionalProperties"], false);

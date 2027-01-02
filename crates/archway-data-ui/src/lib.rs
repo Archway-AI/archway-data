@@ -3,6 +3,9 @@
 
 mod receipts;
 pub mod setup;
+pub mod studio;
+
+pub use studio::StudioBackend;
 
 use archway_data_core::secrets::{KNOWN_STATUS_LITERALS, scrub_str, secret_variants};
 use archway_data_ledger::{LedgerError, SyncLedger, parse_iso_utc};
@@ -51,6 +54,7 @@ struct Dashboard {
     secrets: Vec<String>,
     present_env: HashMap<String, String>,
     blocking_slots: Arc<Semaphore>,
+    studio: Option<Arc<dyn StudioBackend>>,
 }
 
 pub fn router(manifest: StoreManifest, options: HealthOptions) -> Router {
@@ -59,6 +63,17 @@ pub fn router(manifest: StoreManifest, options: HealthOptions) -> Router {
 
 /// Use the listener's actual local address, including the assigned port for a port-zero bind.
 pub fn router_at(manifest: StoreManifest, options: HealthOptions, addr: SocketAddr) -> Router {
+    router_at_with_studio(manifest, options, addr, None)
+}
+
+/// [`router_at`] plus the `/studio` cockpit. Without a backend the cockpit page still loads
+/// and its data endpoints answer with a structured `unavailable` status.
+pub fn router_at_with_studio(
+    manifest: StoreManifest,
+    options: HealthOptions,
+    addr: SocketAddr,
+    studio: Option<Arc<dyn StudioBackend>>,
+) -> Router {
     let port = addr.port();
     let bound = addr.to_string();
     let (ip, _) = bound.rsplit_once(':').unwrap();
@@ -117,6 +132,7 @@ pub fn router_at(manifest: StoreManifest, options: HealthOptions, addr: SocketAd
             "/api/receipts",
             get(|state| endpoint(state, Page::Receipts)),
         )
+        .merge(studio::routes())
         .layer(from_fn_with_state(
             Arc::<[String]>::from(authorities),
             guard,
@@ -128,6 +144,7 @@ pub fn router_at(manifest: StoreManifest, options: HealthOptions, addr: SocketAd
             secrets,
             present_env,
             blocking_slots: Arc::new(Semaphore::new(4)),
+            studio,
         }))
 }
 
@@ -175,6 +192,10 @@ async fn headers(mut response: Response) -> Response {
         ),
         ("cache-control", "no-store"),
     ] {
+        // `/studio` sets its own stricter policy. Handlers never set any other header here.
+        if name == "content-security-policy" && response.headers().contains_key(name) {
+            continue;
+        }
         response.headers_mut().insert(name, value.parse().unwrap());
     }
     response

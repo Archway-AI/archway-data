@@ -4,11 +4,11 @@ use std::{collections::BTreeMap, fs, path::PathBuf};
 
 use archway_data_rest::{
     COMPATIBILITY_MATRIX_SCHEMA, CompatibilityMatrix, GeneratedPack, PackCompatibility,
-    TableCompatibility, WriteDisposition, builtin_pack_names, compatibility_matrix,
+    TableCompatibility, WriteDisposition, builtin_pack, builtin_pack_names, compatibility_matrix,
     generate_erd_pack, list_erd_packs, materialize_erd_pack_offline, pack_compatibility,
     pack_table_mapping,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 fn docs() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs")
@@ -26,6 +26,27 @@ fn entry(provider: &str) -> &'static PackCompatibility {
         .iter()
         .find(|p| p.provider == provider)
         .unwrap()
+}
+
+/// Each pack's `capabilities` object as the JSON matrix publishes it, in pack order.
+fn capabilities(json: &Value) -> Vec<(String, Map<String, Value>)> {
+    json["packs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            let provider = p["provider"].as_str().unwrap().to_owned();
+            let capabilities = p["capabilities"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{provider} has no capabilities"))
+                .clone();
+            (provider, capabilities)
+        })
+        .collect()
+}
+
+fn generated_json() -> Value {
+    serde_json::from_str(&matrix().to_json().unwrap()).unwrap()
 }
 
 #[test]
@@ -234,6 +255,194 @@ fn dtc_preview_packs_publish_declared_types() {
 }
 
 #[test]
+fn every_pack_reports_each_capability_from_its_closed_set() {
+    let dimensions: [(&str, &[&str]); 5] = [
+        ("schema_replay", &["duckdb_verified_typed", "offline_raw"]),
+        ("provider_contract", &["live_verified", "offline_fixture"]),
+        (
+            "complete_extraction",
+            &[
+                "live_uncapped_verified",
+                "live_preview_verified",
+                "offline_only",
+            ],
+        ),
+        ("upstream_dbt", &["ci_2cycle_verified", "not_applicable"]),
+        ("scd2_history", &["opt_in_available", "current_state_only"]),
+    ];
+    let committed: Value = serde_json::from_str(
+        &fs::read_to_string(docs().join("compatibility-matrix.json")).unwrap(),
+    )
+    .unwrap();
+    for json in [generated_json(), committed] {
+        let packs = capabilities(&json);
+        assert_eq!(packs.len(), builtin_pack_names().count());
+        for (provider, capabilities) in packs {
+            let mut keys: Vec<&str> = capabilities.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                [
+                    "api_revision",
+                    "complete_extraction",
+                    "provider_contract",
+                    "scd2_history",
+                    "schema_replay",
+                    "upstream_dbt"
+                ],
+                "{provider}"
+            );
+            for (dimension, values) in dimensions {
+                let value = &capabilities[dimension];
+                assert!(
+                    value.as_str().is_some_and(|v| values.contains(&v)),
+                    "{provider} {dimension}: {value}"
+                );
+            }
+            let revision = &capabilities["api_revision"];
+            assert!(
+                revision.is_null() || revision.as_str().is_some_and(|v| !v.is_empty()),
+                "{provider}: {revision}"
+            );
+        }
+    }
+}
+
+/// Live results come from maintainer runs outside the repository, so each claim is pinned
+/// here by pack name. Only Stripe and Google Ads have a complete uncapped live extraction.
+/// Shopify's provider contract is live-verified, but its default streams have no complete
+/// uncapped run yet, so its extraction stays `offline_only`.
+#[test]
+fn capability_claims_are_exactly_the_evidenced_packs() {
+    let packs = capabilities(&generated_json());
+    let claiming = |dimension: &str, value: &str| -> Vec<&str> {
+        packs
+            .iter()
+            .filter(|(_, c)| c[dimension] == value)
+            .map(|(provider, _)| provider.as_str())
+            .collect()
+    };
+    assert_eq!(
+        claiming("provider_contract", "live_verified"),
+        [
+            "google_ads",
+            "klaviyo",
+            "meta_ads",
+            "recharge",
+            "shopify",
+            "stripe"
+        ]
+    );
+    assert_eq!(
+        claiming("complete_extraction", "live_uncapped_verified"),
+        ["google_ads", "stripe"]
+    );
+    assert_eq!(
+        claiming("complete_extraction", "live_preview_verified"),
+        ["klaviyo", "meta_ads", "recharge"]
+    );
+    assert_eq!(
+        packs.len() - 5,
+        claiming("complete_extraction", "offline_only").len()
+    );
+    // Hosted CI builds these upstream Fivetran dbt packages over two sync cycles.
+    assert_eq!(
+        claiming("upstream_dbt", "ci_2cycle_verified"),
+        ["klaviyo", "shopify", "stripe"]
+    );
+    assert_eq!(
+        claiming("scd2_history", "opt_in_available"),
+        [
+            "google_ads",
+            "meta_ads",
+            "pinterest_ads",
+            "recharge",
+            "snapchat_ads",
+            "stripe",
+        ]
+    );
+    assert_eq!(
+        claiming("schema_replay", "offline_raw"),
+        ["github", "hubspot", "linear", "posthog", "tiktok_ads"]
+    );
+}
+
+/// `api_revision` is the provider API version the pack's requests send, in a version header
+/// or as a segment of every stream path, and `null` only when the pack pins none.
+#[test]
+fn api_revision_is_the_version_each_pack_pins() {
+    let expected = BTreeMap::from([
+        ("asana", "1.0"),
+        ("attentive", "v1"),
+        ("ga4", "v1beta"),
+        ("github", "2022-11-28"),
+        ("gong", "v2"),
+        ("google_ads", "v24"),
+        ("google_search_console", "v3"),
+        ("hubspot", "v3"),
+        ("intercom", "2.19"),
+        ("jira", "3"),
+        ("klaviyo", "2026-10-15"),
+        ("loop_returns", "v1"),
+        ("meta_ads", "v27.0"),
+        ("notion", "2026-03-11"),
+        ("okendo", "2025-02-01"),
+        ("pinterest_ads", "v5"),
+        ("postscript", "v2"),
+        ("recharge", "2021-11"),
+        ("salesforce", "v63.0"),
+        ("shipbob", "1.0"),
+        ("shopify", "2026-10"),
+        ("shopify_bulk", "2026-10"),
+        ("snapchat_ads", "v1"),
+        ("stripe", "2024-10-28.acacia"),
+        ("tiktok_ads", "v1.3"),
+        ("yotpo", "v1"),
+        ("zendesk", "v2"),
+    ]);
+    for (provider, capabilities) in capabilities(&generated_json()) {
+        let revision = capabilities["api_revision"].as_str();
+        assert_eq!(
+            revision,
+            expected.get(provider.as_str()).copied(),
+            "{provider}"
+        );
+        let spec = builtin_pack(&provider).unwrap();
+        let Some(revision) = revision else {
+            assert!(
+                !spec.default_headers.keys().any(|h| {
+                    let h = h.to_ascii_lowercase();
+                    h.contains("version") || h.contains("revision")
+                }),
+                "{provider} sends a version header"
+            );
+            continue;
+        };
+        let base = spec
+            .base_url
+            .split_once("://")
+            .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
+            .unwrap_or_default();
+        let segment = format!("/{revision}/");
+        let in_every_path = spec
+            .streams
+            .iter()
+            .flat_map(|s| {
+                [
+                    Some(&s.path).filter(|p| !p.is_empty()),
+                    s.async_job.as_ref().map(|j| &j.submit_path),
+                ]
+            })
+            .flatten()
+            .all(|path| format!("{base}{path}/").contains(&segment));
+        assert!(
+            spec.default_headers.values().any(|v| v == revision) || in_every_path,
+            "{provider} does not pin {revision}"
+        );
+    }
+}
+
+#[test]
 fn dtc_campaign_reports_merge_without_window_deletes() {
     for (provider, daily, group) in [
         ("pinterest_ads", "campaign_analytics_daily", "ad_groups"),
@@ -250,6 +459,21 @@ fn dtc_campaign_reports_merge_without_window_deletes() {
         assert_eq!(report.write_disposition, WriteDisposition::Merge);
         assert_eq!(report.refresh, "Full read every sync");
         assert!(report.delete_semantics.contains("Retain rows absent"));
+    }
+}
+
+#[test]
+fn markdown_lists_the_capabilities_of_each_pack() {
+    let markdown = matrix().to_markdown();
+    for row in [
+        "| Pack | Schema replay | Provider contract | Complete extraction | Upstream dbt | SCD2 history | API revision |",
+        "| [stripe](#stripe) | duckdb_verified_typed | live_verified | live_uncapped_verified | ci_2cycle_verified | opt_in_available | `2024-10-28.acacia` |",
+        "| [klaviyo](#klaviyo) | duckdb_verified_typed | live_verified | live_preview_verified | ci_2cycle_verified | current_state_only | `2026-10-15` |",
+        "| [shopify](#shopify) | duckdb_verified_typed | live_verified | offline_only | ci_2cycle_verified | current_state_only | `2026-10` |",
+        "| [braze](#braze) | duckdb_verified_typed | offline_fixture | offline_only | not_applicable | current_state_only | - |",
+        "| [hubspot](#hubspot) | offline_raw | offline_fixture | offline_only | not_applicable | current_state_only | `v3` |",
+    ] {
+        assert!(markdown.contains(row), "missing {row}");
     }
 }
 

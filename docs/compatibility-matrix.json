@@ -11,6 +11,14 @@
     {
       "provider": "asana",
       "certification": "offline_typed",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "1.0"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/asana/connector-schema",
       "view_schema": "asana_fivetran",
@@ -281,6 +289,14 @@
     {
       "provider": "attentive",
       "certification": "preview",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "v1"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/attentive",
       "view_schema": "attentive_fivetran",
@@ -519,6 +535,14 @@
     {
       "provider": "braze",
       "certification": "offline_typed",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": null
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/braze/connector-schema.md",
       "view_schema": "braze_fivetran",
@@ -804,6 +828,14 @@
     {
       "provider": "ga4",
       "certification": "offline_typed",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "v1beta"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/google-analytics-4/connector-schema.md",
       "view_schema": "ga4_fivetran",
@@ -1330,6 +1362,14 @@
     {
       "provider": "github",
       "certification": "offline_raw",
+      "capabilities": {
+        "schema_replay": "offline_raw",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "2022-11-28"
+      },
       "source_schema": "archway.rest-source/1",
       "fivetran_erd_baseline": null,
       "view_schema": null,
@@ -1406,6 +1446,14 @@
     {
       "provider": "gong",
       "certification": "offline_typed",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "v2"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/gong/connector-schema.md",
       "view_schema": "gong_fivetran",
@@ -1795,6 +1843,14 @@
     {
       "provider": "google_ads",
       "certification": "offline_typed",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "live_verified",
+        "complete_extraction": "live_uncapped_verified",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "opt_in_available",
+        "api_revision": "v24"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/google-ads/connector-schema.md",
       "view_schema": "google_ads_fivetran",
@@ -3003,6 +3059,14 @@
     {
       "provider": "google_search_console",
       "certification": "preview",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "v3"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/google-search-console/connector-schema.md",
       "view_schema": "google_search_console_fivetran",
@@ -3150,6 +3214,14 @@
     {
       "provider": "gorgias",
       "certification": "preview",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": null
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/gorgias/connector-schema",
       "view_schema": "gorgias_fivetran",
@@ -3469,6 +3541,14 @@
     {
       "provider": "hubspot",
       "certification": "offline_raw",
+      "capabilities": {
+        "schema_replay": "offline_raw",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "v3"
+      },
       "source_schema": "archway.rest-source/1",
       "fivetran_erd_baseline": null,
       "view_schema": null,
@@ -3545,6 +3625,14 @@
     {
       "provider": "intercom",
       "certification": "offline_typed",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "2.19"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/intercom/connector-schema",
       "view_schema": "intercom_fivetran",
@@ -4009,6 +4097,14 @@
     {
       "provider": "jira",
       "certification": "offline_typed",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "3"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/jira/connector-schema",
       "view_schema": "jira_fivetran",
@@ -4385,6 +4481,14 @@
     {
       "provider": "klaviyo",
       "certification": "upstream_dbt_ci",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "live_verified",
+        "complete_extraction": "live_preview_verified",
+        "upstream_dbt": "ci_2cycle_verified",
+        "scd2_history": "current_state_only",
+        "api_revision": "2026-10-15"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/klaviyo/connector-schema.md",
       "view_schema": "klaviyo_fivetran",
@@ -5571,6 +5675,14 @@
     {
       "provider": "linear",
       "certification": "offline_raw",
+      "capabilities": {
+        "schema_replay": "offline_raw",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": null
+      },
       "source_schema": "archway.rest-source/1",
       "fivetran_erd_baseline": null,
       "view_schema": null,
@@ -5647,6 +5759,14 @@
     {
       "provider": "loop_returns",
       "certification": "preview",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "v1"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://docs.loopreturns.com/api-reference/latest/return-data/detailed-returns-list",
       "view_schema": "loop_returns_fivetran",
@@ -5937,6 +6057,14 @@
     {
       "provider": "meta_ads",
       "certification": "offline_typed",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "live_verified",
+        "complete_extraction": "live_preview_verified",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "opt_in_available",
+        "api_revision": "v27.0"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/facebook-ads/connector-schema.md",
       "view_schema": "meta_ads_fivetran",
@@ -6835,6 +6963,14 @@
     {
       "provider": "notion",
       "certification": "offline_typed",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "2026-03-11"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/notion/connector-schema",
       "view_schema": "notion_fivetran",
@@ -7194,6 +7330,14 @@
     {
       "provider": "okendo",
       "certification": "preview",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "2025-02-01"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/okendo",
       "view_schema": "okendo_fivetran",
@@ -7481,6 +7625,14 @@
     {
       "provider": "pinterest_ads",
       "certification": "preview",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "opt_in_available",
+        "api_revision": "v5"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/pinterest-ads",
       "view_schema": "pinterest_ads_fivetran",
@@ -7880,6 +8032,14 @@
     {
       "provider": "posthog",
       "certification": "offline_raw",
+      "capabilities": {
+        "schema_replay": "offline_raw",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": null
+      },
       "source_schema": "archway.rest-source/1",
       "fivetran_erd_baseline": null,
       "view_schema": null,
@@ -7940,6 +8100,14 @@
     {
       "provider": "postscript",
       "certification": "preview",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "v2"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://developers.postscript.io/reference/get-subscribers",
       "view_schema": "postscript_fivetran",
@@ -8209,6 +8377,14 @@
     {
       "provider": "recharge",
       "certification": "offline_typed",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "live_verified",
+        "complete_extraction": "live_preview_verified",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "opt_in_available",
+        "api_revision": "2021-11"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/recharge/connector-schema.md",
       "view_schema": "recharge_fivetran",
@@ -9635,6 +9811,14 @@
     {
       "provider": "salesforce",
       "certification": "offline_typed",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "v63.0"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/salesforce/connector-schema",
       "view_schema": "salesforce_fivetran",
@@ -10270,6 +10454,14 @@
     {
       "provider": "shipbob",
       "certification": "preview",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "1.0"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://developer.shipbob.com/v1.0/api/orders/get-orders",
       "view_schema": "shipbob_fivetran",
@@ -10676,6 +10868,14 @@
     {
       "provider": "shopify",
       "certification": "upstream_dbt_ci",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "live_verified",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "ci_2cycle_verified",
+        "scd2_history": "current_state_only",
+        "api_revision": "2026-10"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md",
       "view_schema": "shopify_fivetran",
@@ -13269,6 +13469,14 @@
     {
       "provider": "shopify_bulk",
       "certification": "offline_typed",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "2026-10"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/shopify/connector-schema.md",
       "view_schema": "shopify_bulk_fivetran",
@@ -14543,6 +14751,14 @@
     {
       "provider": "snapchat_ads",
       "certification": "preview",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "opt_in_available",
+        "api_revision": "v1"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/snapchat-ads",
       "view_schema": "snapchat_ads_fivetran",
@@ -14942,6 +15158,14 @@
     {
       "provider": "stripe",
       "certification": "upstream_dbt_ci",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "live_verified",
+        "complete_extraction": "live_uncapped_verified",
+        "upstream_dbt": "ci_2cycle_verified",
+        "scd2_history": "opt_in_available",
+        "api_revision": "2024-10-28.acacia"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/stripe/connector-schema.md",
       "view_schema": "stripe_fivetran",
@@ -17231,6 +17455,14 @@
     {
       "provider": "tiktok_ads",
       "certification": "offline_raw",
+      "capabilities": {
+        "schema_replay": "offline_raw",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "v1.3"
+      },
       "source_schema": "archway.rest-source/1",
       "fivetran_erd_baseline": null,
       "view_schema": null,
@@ -17307,6 +17539,14 @@
     {
       "provider": "yotpo",
       "certification": "preview",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "v1"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/yotpo",
       "view_schema": "yotpo_fivetran",
@@ -17600,6 +17840,14 @@
     {
       "provider": "zendesk",
       "certification": "offline_typed",
+      "capabilities": {
+        "schema_replay": "duckdb_verified_typed",
+        "provider_contract": "offline_fixture",
+        "complete_extraction": "offline_only",
+        "upstream_dbt": "not_applicable",
+        "scd2_history": "current_state_only",
+        "api_revision": "v2"
+      },
       "source_schema": "archway.rest-source/2",
       "fivetran_erd_baseline": "https://fivetran.com/docs/connectors/applications/zendesk/connector-schema",
       "view_schema": "zendesk_fivetran",

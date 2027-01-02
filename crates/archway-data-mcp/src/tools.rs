@@ -1,4 +1,4 @@
-//! The eleven governed agent tools of `archway.agent-surface.v1`.
+//! The thirteen governed agent tools of `archway.agent-surface.v1`.
 //!
 //! Every tool resolves its files from the pinned manifest only. Read-only tools open the
 //! ledger with [`SyncLedger::open_read_only`] and never create or modify a file. Every
@@ -22,14 +22,16 @@ use archway_data_ops::{
     HealthOptions, collect_secret_values, healthcheck, run_doctor, scaffold_new_source_with,
 };
 use archway_data_rest::{
-    builtin_pack, builtin_pack_names, list_bundles, list_erd_packs, resolve_bundle,
-    scaffold_rest_source,
+    CompatViewOptions, GeneratedPack, OfflineTestReport, SqlDialect as ViewDialect, builtin_pack,
+    builtin_pack_names, generate_openapi_pack_with_views, list_bundles, list_erd_packs,
+    resolve_bundle, scaffold_rest_source, studio::test_rest_source_offline_in_dir,
+    write_generated_pack,
 };
 use chrono::{NaiveDate, Utc};
 use serde_json::{Map, Value, json};
 
 use crate::paths::{confine, is_plain_file_name};
-use crate::{AGENT_SURFACE_CONTRACT, McpServerConfig, query};
+use crate::{AGENT_SURFACE_CONTRACT, McpServerConfig, commerce, query};
 
 /// A tool failure: a stable code and a message free of secret values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +67,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "data_list_packs",
     "data_reconcile",
     "data_scaffold_source",
+    "data_commerce_metrics",
+    "data_generate_from_openapi",
 ];
 
 /// Largest `summary.json` receipt read (256 KiB, matching manifest reads).
@@ -162,6 +166,19 @@ pub fn descriptors(config: &McpServerConfig) -> Vec<Value> {
                 "force": {"type": "boolean", "description": "Overwrite the generated files in an existing draft directory."}
             }, "required": ["name"], "additionalProperties": false}
         }),
+        commerce::descriptor(),
+        json!({
+            "name": "data_generate_from_openapi",
+            "description": "Generate a zero-Python native REST source pack (source.rest.json, fixtures, erd-audit.json, compat_views.sql) from a local OpenAPI 3.0/3.1 JSON or YAML document inside the pinned manifest's directory (relative path, no '..', no symlinks, <= 2 MiB). Without output_dir this is a read-only preview: it writes nothing and returns the stream inventory, entity summary and, by default, an offline fixture replay into an ephemeral DuckDB. With output_dir (relative, inside both the manifest directory and the configured allow_scaffold_root) it writes the pack; writing is disabled unless allow_scaffold_root is configured. Never edits the live manifest.",
+            "inputSchema": {"type": "object", "properties": {
+                "openapi_path": {"type": "string", "minLength": 1, "maxLength": 1024, "description": "OpenAPI document path relative to the pinned manifest's directory."},
+                "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{1,48}$", "description": "Optional snake_case connector name (default: inferred from the document)."},
+                "output_dir": {"type": "string", "minLength": 1, "maxLength": 1024, "description": "Optional output directory relative to the pinned manifest's directory; omit for a dry-run preview."},
+                "dialect": {"type": "string", "enum": ["duckdb", "postgres", "bigquery", "snowflake"], "description": "SQL dialect of compat_views.sql (default duckdb)."},
+                "verify": {"type": "boolean", "description": "Replay the generated fixtures offline into an ephemeral DuckDB (default true)."},
+                "force": {"type": "boolean", "description": "Replace the generated files in a non-empty output_dir (never the input document)."}
+            }, "required": ["openapi_path"], "additionalProperties": false}
+        }),
     ]
 }
 
@@ -225,7 +242,7 @@ impl<'a> Args<'a> {
 }
 
 /// Tools that write files. The dispatcher never runs them inside a batch.
-const MUTATING_TOOLS: &[&str] = &["data_scaffold_source"];
+const MUTATING_TOOLS: &[&str] = &["data_scaffold_source", "data_generate_from_openapi"];
 
 /// Whether `name` is a tool that writes files.
 pub fn is_mutating(name: &str) -> bool {
@@ -278,6 +295,10 @@ pub fn call_tool(
         "data_list_packs" => data_list_packs(arguments),
         "data_reconcile" => pinned().and_then(|m| data_reconcile(m, &env, arguments)),
         "data_scaffold_source" => data_scaffold_source(config, &budget, arguments),
+        "data_commerce_metrics" => {
+            pinned().and_then(|m| commerce::data_commerce_metrics(m, &budget, arguments))
+        }
+        "data_generate_from_openapi" => data_generate_from_openapi(config, &budget, arguments),
         _ => return None,
     };
     Some(finish(&budget, name, result))
@@ -459,24 +480,26 @@ fn data_healthcheck(config: &McpServerConfig, arguments: &Value) -> ToolResult {
     Ok(report.to_value())
 }
 
+/// The pinned manifest's directory, canonical: the confinement root of caller paths.
+fn manifest_dir(config: &McpServerConfig) -> Result<PathBuf, ToolError> {
+    let parent = config
+        .manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::canonicalize(parent).map_err(|_| {
+        ToolError::new(
+            "path_refused",
+            "pinned manifest directory cannot be resolved",
+        )
+    })
+}
+
 fn data_validate_manifest(config: &McpServerConfig, arguments: &Value) -> ToolResult {
     let args = Args::new(arguments, &["path"])?;
     let target = match args.opt_str("path", 1024)? {
         None => config.manifest_path.clone(),
-        Some(raw) => {
-            let parent = config
-                .manifest_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let base = std::fs::canonicalize(parent).map_err(|_| {
-                ToolError::new(
-                    "path_refused",
-                    "pinned manifest directory cannot be resolved",
-                )
-            })?;
-            confine(&base, raw)?
-        }
+        Some(raw) => confine(&manifest_dir(config)?, raw)?,
     };
     let shown = target
         .file_name()
@@ -979,6 +1002,27 @@ fn minimal_scaffold_receipt(name: &Value, template: &Value, files_created: usize
     })
 }
 
+fn unsafe_scaffold_root() -> ToolError {
+    ToolError::new(
+        "scaffold_root_unsafe",
+        "scaffold root must be an existing real directory without symlinks",
+    )
+}
+
+/// The canonical form of the configured scaffold root, the write boundary of every
+/// drafting tool: absolute, an existing real directory, no symlinked component.
+fn canonical_scaffold_root(root: &Path) -> Result<PathBuf, ToolError> {
+    if !root.is_absolute() {
+        return Err(unsafe_scaffold_root());
+    }
+    refuse_symlink_components(root).map_err(|_| unsafe_scaffold_root())?;
+    match std::fs::symlink_metadata(root) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+        _ => return Err(unsafe_scaffold_root()),
+    }
+    std::fs::canonicalize(root).map_err(|_| unsafe_scaffold_root())
+}
+
 fn data_scaffold_source(
     config: &McpServerConfig,
     budget: &FrameBudget<'_>,
@@ -1028,24 +1072,10 @@ fn data_scaffold_source(
             ),
         ));
     }
-    let unsafe_root = || {
-        ToolError::new(
-            "scaffold_root_unsafe",
-            "scaffold root must be an existing real directory without symlinks",
-        )
-    };
-    if !root.is_absolute() {
-        return Err(unsafe_root());
-    }
-    refuse_symlink_components(root).map_err(|_| unsafe_root())?;
-    match std::fs::symlink_metadata(root) {
-        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
-        _ => return Err(unsafe_root()),
-    }
+    let canonical_root = canonical_scaffold_root(root)?;
     let target = root.join(name);
     refuse_symlink(&target)
         .map_err(|_| ToolError::new("symlink_refused", "scaffold target must not be a symlink"))?;
-    let canonical_root = std::fs::canonicalize(root).map_err(|_| unsafe_root())?;
     let roots = [root.as_path(), canonical_root.as_path()];
     let confined =
         |dir: &Path| std::fs::canonicalize(dir).is_ok_and(|d| d.starts_with(&canonical_root));
@@ -1053,7 +1083,7 @@ fn data_scaffold_source(
         let report = scaffold_new_source_with(name, root, force)
             .map_err(|e| ToolError::new("scaffold_refused", e.to_string()))?;
         if !confined(&report.dir) {
-            return Err(unsafe_root());
+            return Err(unsafe_scaffold_root());
         }
         return Ok(scaffold_receipt(
             budget,
@@ -1074,7 +1104,7 @@ fn data_scaffold_source(
     let report = scaffold_rest_source(name, Some(template), root, force)
         .map_err(|e| ToolError::new("scaffold_refused", e.to_string()))?;
     if !confined(&report.directory) {
-        return Err(unsafe_root());
+        return Err(unsafe_scaffold_root());
     }
     let required_env = report
         .manifest_snippet
@@ -1101,6 +1131,381 @@ fn data_scaffold_source(
             "note": "Draft only: review the generated files, then add the connector to the manifest through the normal change process.",
         }),
     ))
+}
+
+/// Largest OpenAPI document `data_generate_from_openapi` reads (2 MiB).
+const MAX_OPENAPI_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Every file a pack writes, relative to its output directory.
+fn pack_files(pack: &GeneratedPack) -> Vec<String> {
+    ["source.rest.json", "erd-audit.json", "compat_views.sql"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(pack.fixtures.keys().map(|k| format!("fixtures/{k}")))
+        .collect()
+}
+
+fn dialect_name(dialect: ViewDialect) -> Value {
+    serde_json::to_value(dialect).unwrap_or(Value::Null)
+}
+
+/// A private (`0700`) staging directory under the system temp dir, removed on drop.
+struct Staging(PathBuf);
+
+impl Staging {
+    fn new() -> Result<Self, ToolError> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let failed = || {
+            ToolError::new(
+                "verification_failed",
+                "cannot create a private staging directory",
+            )
+        };
+        let base = std::fs::canonicalize(std::env::temp_dir()).map_err(|_| failed())?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!(
+            "archway-mcp-openapi-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        // `create` (not `create_all`) fails on any pre-existing path, so nothing planted
+        // there is ever reused.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|_| failed())?;
+        Ok(Staging(dir))
+    }
+}
+
+impl Staging {
+    /// Remove the directory now and report whether that worked. `Drop` stays as the
+    /// fallback for an unwind, where nobody can be told.
+    fn close(mut self) -> std::io::Result<()> {
+        // Taking the path leaves `Drop` nothing to remove a second time.
+        std::fs::remove_dir_all(std::mem::take(&mut self.0))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// Replay the pack's fixtures twice into an ephemeral DuckDB (the same check as
+/// `archway-data generate-source --from-openapi --verify`). The staged pack and the
+/// replay's DuckDB both live in one private staging directory, which is removed before
+/// this returns, whether the replay passed or failed; a directory that cannot be removed
+/// is an error.
+fn replay_openapi_pack(pack: &GeneratedPack) -> Result<OfflineTestReport, ToolError> {
+    let staging = Staging::new()?;
+    let replayed = replay_staged_pack(pack, &staging.0);
+    match (replayed, staging.close()) {
+        (replayed, Ok(())) => replayed,
+        (Ok(_), Err(_)) => Err(ToolError::new(
+            "verification_cleanup_failed",
+            "the replay passed but its private staging directory could not be removed; \
+             nothing was written",
+        )),
+        (Err(e), Err(_)) => Err(ToolError::new(
+            e.code,
+            format!(
+                "{}; its private staging directory could not be removed",
+                e.message
+            ),
+        )),
+    }
+}
+
+fn replay_staged_pack(
+    pack: &GeneratedPack,
+    staging: &Path,
+) -> Result<OfflineTestReport, ToolError> {
+    let failed = |message: &str| ToolError::new("verification_failed", message);
+    let root = staging.join("pack");
+    write_generated_pack(pack, &root, false)
+        .map_err(|_| failed("cannot stage the generated pack"))?;
+    // The replay's DuckDB is staged next to the pack, so the one staging directory
+    // holds everything the replay writes.
+    let replay = staging.join("replay");
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&replay)
+            .map_err(|_| failed("cannot stage the offline replay database"))?;
+    }
+    // A dedicated thread and runtime: this may run inside the HTTP transport's runtime.
+    let report = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| failed("cannot start the offline replay runtime"))?
+                    .block_on(test_rest_source_offline_in_dir(
+                        &root.join("source.rest.json"),
+                        &root.join("fixtures"),
+                        &replay,
+                    ))
+                    .map_err(|e| failed(&e.to_string()))
+            })
+            .join()
+            .map_err(|_| failed("offline replay panicked"))?
+    })?;
+    let incomplete = report
+        .first_sync
+        .streams
+        .iter()
+        .chain(&report.second_sync.streams)
+        .any(|stream| stream.truncated || stream.rows_loaded == 0);
+    if !report.passed || incomplete {
+        return Err(failed(
+            "offline fixture replay of the generated pack failed",
+        ));
+    }
+    Ok(report)
+}
+
+fn verification_json(report: &OfflineTestReport) -> Value {
+    json!({
+        "passed": report.passed,
+        "dialect": "duckdb",
+        "database": "ephemeral",
+        // Only reported once the private staging directory of the replay is gone.
+        "staging_removed": true,
+        "table_rows": report.streams.iter()
+            .map(|s| (s.stream_name.clone(), json!(s.rows_after_second)))
+            .collect::<Map<String, Value>>(),
+        "compat_views_applied": report.first_sync.compat_views_applied,
+        "streams": report.streams.iter().map(|s| json!({
+            "stream": s.stream_name,
+            "rows_after_first": s.rows_after_first,
+            "rows_after_second": s.rows_after_second,
+            "duplicate_merge_keys": s.duplicate_merge_keys,
+            "passed": s.passed,
+        })).collect::<Vec<_>>(),
+        "secrets_scrubbed": report.secrets_scrubbed,
+    })
+}
+
+fn pack_report(pack: &GeneratedPack, dialect: ViewDialect) -> Value {
+    json!({
+        "contract": AGENT_SURFACE_CONTRACT,
+        "tool": "data_generate_from_openapi",
+        "provider": pack.spec.name,
+        "dialect": dialect_name(dialect),
+        "source_schema": pack.compat_view_options.source_schema,
+        "view_schema": pack.compat_view_options.view_schema,
+        "streams": pack.spec.streams.iter().map(|s| json!({"name": s.name, "path": s.path})).collect::<Vec<_>>(),
+        "entities": pack.erd_audit.entities.iter().map(|e| json!({
+            "table_name": e.table_name,
+            "grain": e.grain,
+            "primary_key": e.primary_key,
+            "foreign_keys": e.foreign_keys,
+            "cursor_field": e.cursor_field,
+            "compat_view": e.compat_view,
+            "pii_columns": e.pii_columns,
+        })).collect::<Vec<_>>(),
+        "improvements": pack.erd_audit.improvements.len(),
+        "skipped_endpoints": pack.skipped_endpoints,
+        "files": pack_files(pack),
+        "secret_env_names": pack.spec.all_env_names(),
+    })
+}
+
+/// Refuse an output directory in which a generated file would replace the input.
+fn protect_input(input: &Path, dir: &Path, pack: &GeneratedPack) -> Result<(), ToolError> {
+    use std::os::unix::fs::MetadataExt;
+    let refused = || {
+        ToolError::new(
+            "generate_refused",
+            "a generated file would replace the OpenAPI input document",
+        )
+    };
+    let source = std::fs::metadata(input).map_err(|_| refused())?;
+    for file in pack_files(pack) {
+        match std::fs::symlink_metadata(dir.join(&file)) {
+            Ok(m) if (m.dev(), m.ino()) == (source.dev(), source.ino()) => return Err(refused()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(refused()),
+        }
+    }
+    Ok(())
+}
+
+fn data_generate_from_openapi(
+    config: &McpServerConfig,
+    budget: &FrameBudget<'_>,
+    arguments: &Value,
+) -> ToolResult {
+    let args = Args::new(
+        arguments,
+        &[
+            "openapi_path",
+            "name",
+            "output_dir",
+            "dialect",
+            "verify",
+            "force",
+        ],
+    )?;
+    let raw_input = args.str("openapi_path", 1024)?;
+    let name = args.opt_str("name", 64)?;
+    if name.is_some_and(|n| !valid_scaffold_name(n)) {
+        return Err(ToolError::new(
+            "invalid_arguments",
+            "name must match ^[a-z][a-z0-9_]{1,48}$",
+        ));
+    }
+    let dialect = match args.opt_str("dialect", 16)? {
+        None => ViewDialect::DuckDb,
+        Some(raw) => raw.parse().map_err(|_| {
+            ToolError::new(
+                "invalid_arguments",
+                "dialect must be duckdb, postgres, bigquery or snowflake",
+            )
+        })?,
+    };
+    let verify = args.opt_bool("verify")?.unwrap_or(true);
+    let force = args.opt_bool("force")?.unwrap_or(false);
+    let raw_output = args.opt_str("output_dir", 1024)?;
+    if raw_output.is_some() && config.allow_scaffold_root.is_none() {
+        return Err(ToolError::new(
+            "scaffold_disabled",
+            "writing a pack requires allow_scaffold_root; omit output_dir for a read-only preview",
+        ));
+    }
+    let base = manifest_dir(config)?;
+    let input = confine(&base, raw_input)?;
+    match std::fs::symlink_metadata(&input) {
+        Ok(m) if m.is_file() && m.len() <= MAX_OPENAPI_BYTES => {}
+        _ => {
+            return Err(ToolError::new(
+                "openapi_unreadable",
+                "openapi_path must name a regular file of at most 2 MiB",
+            ));
+        }
+    }
+    let output = raw_output.map(|raw| confine(&base, raw)).transpose()?;
+    // A written pack has two boundaries: the manifest directory (`confine`) and, like
+    // every drafting tool, the configured scaffold root. Both hold before generation.
+    let scaffold_root = match (&output, config.allow_scaffold_root.as_ref()) {
+        (Some(dir), Some(root)) => {
+            let canonical_root = canonical_scaffold_root(root)?;
+            if !inside_scaffold_root(dir, &canonical_root) {
+                return Err(outside_scaffold_root());
+            }
+            Some(canonical_root)
+        }
+        _ => None,
+    };
+    // Preflight the compact receipt (longest provider name, widest file count) before
+    // writing: if even that cannot be delivered, refuse while the disk is untouched.
+    let widest_name = "x".repeat(49);
+    if let Some(raw) = raw_output
+        && !budget.fits(&compact_generation_receipt(
+            name.unwrap_or(&widest_name),
+            raw,
+            usize::MAX,
+        ))
+    {
+        return Err(ToolError::new(
+            "response_too_large",
+            format!(
+                "a generation receipt would exceed max_response_bytes ({}) for this request id; \
+                 nothing was written",
+                budget.max
+            ),
+        ));
+    }
+    let pack = generate_openapi_pack_with_views(&input, name, |provider| CompatViewOptions {
+        dialect,
+        ..CompatViewOptions::for_provider(provider)
+    })
+    .map_err(|e| ToolError::new("openapi_invalid", e.to_string()))?;
+    // The replay loads source.rest.json and its fixtures, which do not depend on the
+    // compatibility-view dialect.
+    let verification = if verify {
+        Some(verification_json(&replay_openapi_pack(&pack)?))
+    } else {
+        None
+    };
+    let mut report = pack_report(&pack, dialect);
+    report["verification"] = json!(verification);
+    let (Some(dir), Some(raw_output), Some(scaffold_root)) = (output, raw_output, scaffold_root)
+    else {
+        report["status"] = json!("preview");
+        report["dry_run"] = json!(true);
+        return Ok(report);
+    };
+    let occupied = std::fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_some());
+    if occupied && !force {
+        return Err(ToolError::new(
+            "generate_refused",
+            "output_dir is not empty; pass force to replace the generated files",
+        ));
+    }
+    if force {
+        protect_input(&input, &dir, &pack)?;
+    }
+    write_generated_pack(&pack, &dir, force)
+        .map_err(|e| ToolError::new("generate_refused", e.to_string()))?;
+    let written = std::fs::canonicalize(&dir).map_err(|_| outside_scaffold_root())?;
+    if !written.starts_with(&base) {
+        return Err(ToolError::new(
+            "path_refused",
+            "output_dir left the pinned manifest directory",
+        ));
+    }
+    if !inside_scaffold_root(&written, &scaffold_root) {
+        return Err(outside_scaffold_root());
+    }
+    report["status"] = json!("generated");
+    report["dry_run"] = json!(false);
+    report["output_dir"] = json!(relative_to(&dir, &[base.as_path()]));
+    if budget.fits(&report) {
+        return Ok(report);
+    }
+    // The files exist, so a successful write never turns into a tool error.
+    Ok(compact_generation_receipt(
+        &pack.spec.name,
+        raw_output,
+        pack_files(&pack).len(),
+    ))
+}
+
+/// Whether `dir` is a directory strictly below the canonical scaffold root.
+fn inside_scaffold_root(dir: &Path, canonical_root: &Path) -> bool {
+    dir != canonical_root && dir.starts_with(canonical_root)
+}
+
+fn outside_scaffold_root() -> ToolError {
+    ToolError::new(
+        "path_refused",
+        "output_dir must be a directory inside allow_scaffold_root",
+    )
+}
+
+/// The smallest success receipt of a written OpenAPI pack.
+fn compact_generation_receipt(provider: &str, output_dir: &str, files: usize) -> Value {
+    json!({
+        "contract": AGENT_SURFACE_CONTRACT,
+        "tool": "data_generate_from_openapi",
+        "status": "generated",
+        "compact": true,
+        "provider": provider,
+        "output_dir": output_dir,
+        "files_written": files,
+    })
 }
 
 #[cfg(test)]
@@ -1160,5 +1565,86 @@ mod tests {
 
         let missing = newest_receipt(&root.join("absent"), 3).unwrap();
         assert!(!missing.truncated && missing.newest.is_none());
+    }
+
+    /// This process's replay staging directories still on disk.
+    fn staging_dirs() -> Vec<PathBuf> {
+        let prefix = format!("archway-mcp-openapi-{}-", std::process::id());
+        std::fs::read_dir(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| e.path())
+            .collect()
+    }
+
+    // One test owns every staging directory of this test binary, so the counts are exact.
+    #[test]
+    fn replay_staging_is_removed_after_passed_and_failed_verification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let openapi = std::fs::canonicalize(tmp.path())
+            .unwrap()
+            .join("catalog.json");
+        let document = json!({
+            "openapi": "3.1.0", "info": {"title": "Catalog", "version": "1"},
+            "servers": [{"url": "https://catalog.example.com"}],
+            "paths": {"/parts": {"get": {"responses": {"200": {"description": "Parts",
+                "content": {"application/json": {"schema": {"type": "array", "items": {
+                    "type": "object", "properties": {"id": {"type": "integer"}}}}}}}}}}}
+        });
+        std::fs::write(&openapi, document.to_string()).unwrap();
+        let mut pack =
+            generate_openapi_pack_with_views(&openapi, None, CompatViewOptions::for_provider)
+                .unwrap();
+
+        assert!(replay_openapi_pack(&pack).is_ok_and(|report| report.passed));
+        assert_eq!(staging_dirs(), Vec::<PathBuf>::new());
+
+        // The replay's DuckDB lives inside the one staging directory, next to the staged
+        // pack, so closing that directory removes both.
+        let staged_replay = |pack: &GeneratedPack| {
+            let staging = Staging::new().unwrap();
+            let dir = staging.0.clone();
+            let replayed = replay_staged_pack(pack, &dir);
+            assert!(dir.join("pack/source.rest.json").is_file());
+            assert!(dir.join("replay/offline.duckdb").is_file());
+            staging.close().unwrap();
+            assert!(!dir.exists());
+            assert_eq!(staging_dirs(), Vec::<PathBuf>::new());
+            replayed
+        };
+        assert!(staged_replay(&pack).is_ok_and(|report| report.passed));
+
+        // No input the generator accepts fails its own replay, so break the pack here:
+        // with empty fixture pages the replay creates its database and loads nothing.
+        for page in pack.fixtures.values_mut() {
+            *page = json!([]);
+        }
+        let Err(failure) = replay_openapi_pack(&pack) else {
+            panic!("a pack with empty fixtures passed verification");
+        };
+        assert_eq!(failure.code, "verification_failed");
+        assert_eq!(staging_dirs(), Vec::<PathBuf>::new());
+        assert!(staged_replay(&pack).is_err_and(|e| e.code == "verification_failed"));
+
+        // Without fixtures the replay fails before it creates a database.
+        pack.fixtures.clear();
+        let Err(failure) = replay_openapi_pack(&pack) else {
+            panic!("a pack without fixtures passed verification");
+        };
+        assert_eq!(failure.code, "verification_failed");
+        assert_eq!(staging_dirs(), Vec::<PathBuf>::new());
+
+        // A staging directory that cannot be removed is reported, not swallowed.
+        let staging = Staging::new().unwrap();
+        let dir = staging.0.clone();
+        assert!(dir.is_dir());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(staging.close().is_err());
+        let staging = Staging::new().unwrap();
+        let dir = staging.0.clone();
+        staging.close().unwrap();
+        assert!(!dir.exists());
+        assert_eq!(staging_dirs(), Vec::<PathBuf>::new());
     }
 }
