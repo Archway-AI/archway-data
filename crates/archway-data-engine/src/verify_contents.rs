@@ -157,7 +157,8 @@ pub struct TableContentReport {
     /// The uniqueness key: the declared or loader key, or for history tables the
     /// version key (business key plus the interval start).
     pub primary_key_columns: Vec<String>,
-    /// `spec` (declared), `archway_pk` (loader key column) or `none`.
+    /// `spec` (declared), `duckdb_primary_key` (physical `PRIMARY KEY` constraint),
+    /// `archway_pk` (loader key column) or `none`.
     pub primary_key_source: &'static str,
     /// Rows beyond the first per key (0 means unique). `None` without a usable key.
     pub duplicate_pk_rows: Option<i64>,
@@ -323,9 +324,32 @@ pub fn is_money_column(name: &str) -> bool {
         .any(|t| MONEY_TOKENS.contains(&t.as_str()))
 }
 
-/// Declared key (all columns present), else the loader key, else none.
+/// Columns of the table's physical DuckDB `PRIMARY KEY` constraint, in key order (empty
+/// when it has none), such as the `sql_source` loader's merge-table keys.
+fn physical_primary_key(
+    db: &Connection,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<String>, EngineError> {
+    let mut stmt = db.prepare(
+        "SELECT c FROM (
+           SELECT constraint_index, unnest(constraint_column_names) AS c,
+                  generate_subscripts(constraint_column_names, 1) AS i
+           FROM duckdb_constraints()
+           WHERE database_name = current_database() AND schema_name = ? AND table_name = ?
+             AND constraint_type = 'PRIMARY KEY')
+         ORDER BY constraint_index, i",
+    )?;
+    Ok(stmt
+        .query_map(params![schema, table], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Declared key (all columns present), else the physical DuckDB `PRIMARY KEY`, else the
+/// loader key, else none.
 fn resolve_key(
     declared: Option<&Vec<String>>,
+    physical: &[String],
     columns: &Columns,
 ) -> Result<(Vec<String>, &'static str), &'static str> {
     if let Some(keys) = declared.filter(|k| !k.is_empty()) {
@@ -335,6 +359,14 @@ fn resolve_key(
             resolved.push(name.clone());
         }
         return Ok((resolved, "spec"));
+    }
+    if !physical.is_empty() {
+        let resolved = physical
+            .iter()
+            .map(|key| find(columns, key).map(|(name, _)| name.clone()))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("physical primary key column is missing")?;
+        return Ok((resolved, "duckdb_primary_key"));
     }
     match find(columns, "_archway_pk") {
         Some((name, _)) => Ok((vec![name.clone()], "archway_pk")),
@@ -426,38 +458,57 @@ fn content_digest(
     Ok(hex_lower(&digest.finalize()))
 }
 
-/// SQL for a column's UTC instant in epoch microseconds, NULL when absent or malformed.
-/// Works without the ICU extension: ISO-8601 text with an explicit `Z`/`±HH[:MM]` offset
-/// after a time of day goes through the core `TIMESTAMPTZ` parser (the offset fixes the
-/// instant), offset-less ISO-8601 text and `TIMESTAMP`/`DATE` values are read as UTC wall
-/// time, and any other text or a non-finite value is malformed. Text is never compared
+/// Column alias of the normalized UTC start in the history version-key check.
+const VERSION_START: &str = "_archway_version_start_utc_ns";
+
+/// Largest `HUGEINT`: the end of an open-ended (`+∞`) interval in epoch nanoseconds.
+const OPEN_END_NS: &str = "170141183460469231731687303715884105727::HUGEINT";
+
+/// SQL for a column's exact UTC instant in epoch nanoseconds as `HUGEINT`, NULL when
+/// absent or malformed. `TIMESTAMP_NS` keeps its nanoseconds (`epoch_ns`); `TIMESTAMP`,
+/// `TIMESTAMPTZ`, `TIMESTAMP_S`, `TIMESTAMP_MS` and `DATE` are exact microseconds scaled
+/// by 1,000. Works without the ICU extension: ISO-8601 text with an explicit `Z`/`±HH[:MM]`
+/// offset after a time of day goes through the core `TIMESTAMPTZ` parser (the offset
+/// fixes the instant), offset-less ISO-8601 text is read as UTC wall time. DuckDB's text
+/// casts truncate below a microsecond, so the 0..=9 fractional digits are split off,
+/// right-padded to nine and added as nanoseconds to the whole-second instant; more than
+/// nine digits, any other text or a non-finite value is malformed. Text is never compared
 /// lexically.
-fn utc_micros(name: &str, data_type: &str) -> Option<String> {
+fn utc_nanos(name: &str, data_type: &str) -> Option<String> {
     let col = ident(name);
-    let finite =
-        |value: &str, cast: &str| format!("CASE WHEN isfinite({value}) THEN epoch_us({cast}) END");
+    let finite = |value: &str, ns: &str| format!("CASE WHEN isfinite({value}) THEN {ns} END");
+    let micros = |value: &str| format!("epoch_us({value})::HUGEINT * 1000");
     if data_type.starts_with("TIMESTAMP WITH TIME ZONE") {
-        return Some(finite(&col, &col));
+        return Some(finite(&col, &micros(&col)));
+    }
+    if data_type == "TIMESTAMP_NS" {
+        return Some(finite(&col, &format!("epoch_ns({col})::HUGEINT")));
     }
     if data_type.starts_with("TIMESTAMP") || data_type == "DATE" {
-        return Some(finite(&col, &format!("CAST({col} AS TIMESTAMP)")));
+        return Some(finite(&col, &micros(&format!("CAST({col} AS TIMESTAMP)"))));
     }
     if data_type != "VARCHAR" {
         return None;
     }
     let text = format!("trim({col})");
-    let zoned = format!("TRY_CAST({text} AS TIMESTAMPTZ)");
-    let naive = format!("TRY_CAST({text} AS TIMESTAMP)");
+    // The instant without its fraction, and the fraction as nanoseconds.
+    let whole = format!("regexp_replace({text}, '\\.[0-9]+', '')");
+    let frac_ns =
+        format!("CAST(rpad(regexp_extract({text}, '\\.([0-9]+)', 1), 9, '0') AS HUGEINT)");
+    let instant = |cast: &str| {
+        let parsed = format!("TRY_CAST({whole} AS {cast})");
+        finite(&parsed, &format!("{} + {frac_ns}", micros(&parsed)))
+    };
     // Only full ISO-8601 shapes: DuckDB's core `TIMESTAMP` cast would otherwise ignore a
     // trailing zone name and read `... America/New_York` as UTC.
     let date = "[0-9]{4}-[0-9]{2}-[0-9]{2}";
-    let time = "[T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]+)?)?";
+    let time = "[T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]{1,9})?)?";
     let offset = "\\s*([Zz]|[+-][0-9]{2}(:?[0-9]{2})?)";
     Some(format!(
         "CASE WHEN regexp_full_match({text}, '{date}{time}{offset}') THEN {} \
               WHEN regexp_full_match({text}, '{date}({time})?') THEN {} END",
-        finite(&zoned, &zoned),
-        finite(&naive, &naive)
+        instant("TIMESTAMPTZ"),
+        instant("TIMESTAMP")
     ))
 }
 
@@ -473,9 +524,13 @@ struct HistoryCounts {
 /// - more than one active row per key;
 /// - invalid rows: NULL or malformed start, malformed non-NULL end, `end < start`
 ///   (a zero-length `[t, t)` is allowed, and touching `prev_end == next_start` is valid);
-/// - overlaps among the valid rows: ordered by `(start, end NULLS LAST)`, a row whose
-///   start is before the running maximum end of every earlier row of its key, so a
-///   long interval that contains several later ones flags each of them.
+/// - overlaps among the valid non-empty rows: ordered by `(start, end NULLS LAST)`, a row
+///   whose start is before the running maximum end of every earlier row of its key, so a
+///   long interval that contains several later ones flags each of them. A zero-length
+///   `[t, t)` is the empty set and can neither overlap nor be overlapped; it still counts
+///   for validity, active-row and version-key uniqueness.
+///
+/// Instants are exact UTC epoch nanoseconds (`utc_nanos`).
 fn scd2(
     db: &Connection,
     relation: &str,
@@ -484,7 +539,7 @@ fn scd2(
     end: (&str, &str),
     active: &str,
 ) -> Result<Result<HistoryCounts, &'static str>, EngineError> {
-    let (Some(s), Some(e)) = (utc_micros(start.0, start.1), utc_micros(end.0, end.1)) else {
+    let (Some(s), Some(e)) = (utc_nanos(start.0, start.1), utc_nanos(end.0, end.1)) else {
         return Ok(Err("history interval columns have an unsupported type"));
     };
     let bk = key_list(business);
@@ -497,12 +552,12 @@ fn scd2(
            FROM {relation}),
          v AS (
            SELECT *, s IS NOT NULL AND (open_end OR (e IS NOT NULL AND e >= s)) AS valid,
-                  CASE WHEN open_end THEN 9223372036854775807 ELSE e END AS e_inf
+                  CASE WHEN open_end THEN {OPEN_END_NS} ELSE e END AS e_inf
            FROM n),
          o AS (
            SELECT s, max(e_inf) OVER (PARTITION BY {bk} ORDER BY s, e_inf
                     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_end
-           FROM v WHERE valid)
+           FROM v WHERE valid AND e_inf > s)
          SELECT
            (SELECT coalesce(sum(k - 1), 0)::BIGINT FROM
               (SELECT count(*) AS k FROM v WHERE is_active GROUP BY {bk})),
@@ -653,8 +708,17 @@ fn verify_table(
         content_sha256: content_digest(db, &relation, &columns)?,
         ..Default::default()
     };
-    // Keys first: they are excluded from money aggregation below.
-    let mut keys = match resolve_key(declared, &columns) {
+    // Keys first: they are excluded from money aggregation below. Every declared name and
+    // every physical `PRIMARY KEY` column is excluded whether or not the key resolves, so
+    // a failed resolution never turns a key value into a printed total.
+    let physical = physical_primary_key(db, schema, table)?;
+    let mut excluded: BTreeSet<String> = declared
+        .into_iter()
+        .flatten()
+        .chain(&physical)
+        .map(|k| k.to_ascii_lowercase())
+        .collect();
+    let mut keys = match resolve_key(declared, &physical, &columns) {
         Ok((keys, source)) => {
             report.primary_key_source = source;
             keys
@@ -699,8 +763,24 @@ fn verify_table(
             history = Some((business, start, end, active));
         }
     }
+    excluded.extend(keys.iter().map(|k| k.to_ascii_lowercase()));
     if !keys.is_empty() {
-        let (dups, nulls) = duplicates(db, &relation, &keys)?;
+        let (mut dups, nulls) = duplicates(db, &relation, &keys)?;
+        // A version is unique per business key and UTC start instant, not per start
+        // text: `10:00+02:00` and `08:00Z` are the same version. Rows whose start is NULL
+        // or malformed are already invalid intervals and are left out here.
+        if let Some((business, start, _, _)) = &history
+            && let Some(start_ns) = utc_nanos(&start.0, &start.1)
+        {
+            let version = format!(
+                "(SELECT {}, {start_ns} AS {} FROM {relation} WHERE {start_ns} IS NOT NULL)",
+                key_list(business),
+                ident(VERSION_START)
+            );
+            let mut version_key = business.clone();
+            version_key.push(VERSION_START.to_owned());
+            dups = duplicates(db, &version, &version_key)?.0;
+        }
         report.duplicate_pk_rows = Some(dups);
         report.null_pk_rows = Some(nulls);
     }
@@ -724,7 +804,6 @@ fn verify_table(
             }
         }
     }
-    let excluded: BTreeSet<String> = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
     report.monetary_totals = money(db, &relation, &columns, &excluded)?;
     report.primary_key_columns = keys;
     let clean = |value: Option<i64>| value.unwrap_or(0) == 0;
@@ -1285,6 +1364,190 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].column, "price");
         assert!(totals("CREATE TABLE t AS SELECT 555123456 AS value", &[]).is_empty());
+    }
+
+    /// Nanosecond-precision instants on 2026-01-01T00:00:00 UTC.
+    fn ns(n: u32) -> String {
+        format!("2026-01-01T00:00:00.{n:09}Z")
+    }
+
+    #[test]
+    fn sub_microsecond_intervals_keep_nanosecond_precision() {
+        for ty in ["VARCHAR", "TIMESTAMP_NS"] {
+            let at = |n: u32| {
+                if ty == "VARCHAR" {
+                    ns(n)
+                } else {
+                    format!("2026-01-01 00:00:00.{n:09}")
+                }
+            };
+            let (n1, n2, n5, n8, n9) = (at(1), at(2), at(5), at(8), at(9));
+            // Reversed by 8ns: microsecond truncation would read an empty interval.
+            let reversed = [(1, Some(n9.as_str()), Some(n1.as_str()), false)];
+            assert_eq!(history(ty, &reversed), counts(0, 0, 1), "{ty}");
+            // [2ns, 8ns) and [5ns, 9ns) overlap by 3ns.
+            let overlap = [
+                (1, Some(n2.as_str()), Some(n8.as_str()), false),
+                (1, Some(n5.as_str()), Some(n9.as_str()), false),
+            ];
+            assert_eq!(history(ty, &overlap), counts(0, 1, 0), "{ty}");
+            // [1ns, 5ns) and [5ns, 9ns) touch.
+            let touching = [
+                (1, Some(n1.as_str()), Some(n5.as_str()), false),
+                (1, Some(n5.as_str()), Some(n9.as_str()), true),
+            ];
+            assert_eq!(history(ty, &touching), counts(0, 0, 0), "{ty}");
+        }
+        // More than nine fractional digits is malformed, as a start or as an end.
+        let rows = [
+            (1, Some("2026-01-01T00:00:00.1234567891Z"), None, true),
+            (
+                2,
+                Some("2026-01-01T00:00:00Z"),
+                Some("2026-01-01T00:00:01.1234567891Z"),
+                false,
+            ),
+            (3, Some("2026-01-01T00:00:00.123456789Z"), None, true),
+        ];
+        assert_eq!(history("VARCHAR", &rows), counts(0, 0, 2));
+    }
+
+    #[test]
+    fn every_temporal_type_normalizes_to_exact_utc_nanoseconds() {
+        let db = memory(
+            "CREATE TABLE t (ns TIMESTAMP_NS, us TIMESTAMP, ms TIMESTAMP_MS, s TIMESTAMP_S,
+                             tz TIMESTAMPTZ, d DATE, v VARCHAR);
+             INSERT INTO t VALUES ('2026-01-01 00:00:00.123456789', '2026-01-01 00:00:00.123456',
+               '2026-01-01 00:00:00.123', '2026-01-01 00:00:01', '2026-01-01 02:00:00.5+02',
+               '2026-01-02', '2026-01-01T02:00:00.000000007+02:00');",
+        );
+        let value = |name: &str, ty: &str| -> String {
+            let sql = format!(
+                "SELECT CAST({} AS VARCHAR) FROM t",
+                utc_nanos(name, ty).unwrap()
+            );
+            db.query_row(&sql, [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(value("ns", "TIMESTAMP_NS"), "1767225600123456789");
+        assert_eq!(value("us", "TIMESTAMP"), "1767225600123456000");
+        assert_eq!(value("ms", "TIMESTAMP_MS"), "1767225600123000000");
+        assert_eq!(value("s", "TIMESTAMP_S"), "1767225601000000000");
+        assert_eq!(
+            value("tz", "TIMESTAMP WITH TIME ZONE"),
+            "1767225600500000000"
+        );
+        assert_eq!(value("d", "DATE"), "1767312000000000000");
+        assert_eq!(value("v", "VARCHAR"), "1767225600000000007");
+    }
+
+    #[test]
+    fn an_empty_interval_inside_another_is_not_an_overlap() {
+        let rows = [
+            (
+                1,
+                Some("2026-01-01T01:00:00Z"),
+                Some("2026-01-01T04:00:00Z"),
+                false,
+            ),
+            (
+                1,
+                Some("2026-01-01T02:00:00Z"),
+                Some("2026-01-01T02:00:00Z"),
+                false,
+            ),
+            (1, Some("2026-01-01T04:00:00Z"), None, true),
+        ];
+        assert_eq!(history("VARCHAR", &rows), counts(0, 0, 0));
+        let db = memory(
+            "CREATE TABLE h (id BIGINT, _fivetran_start VARCHAR, _fivetran_end VARCHAR,
+                             _fivetran_active BOOLEAN);
+             INSERT INTO h VALUES
+               (1, '2026-01-01T01:00:00Z', '2026-01-01T04:00:00Z', false),
+               (1, '2026-01-01T02:00:00Z', '2026-01-01T02:00:00Z', false);",
+        );
+        let report = table_report(&db, "h", Some(&["id", "_fivetran_start"]));
+        assert_eq!(report.scd2_overlap_rows, Some(0));
+        assert_eq!(report.scd2_invalid_interval_rows, Some(0));
+        assert_eq!(report.duplicate_pk_rows, Some(0));
+        assert_eq!(report.status, "ok", "{report:?}");
+    }
+
+    fn table_report(db: &Connection, table: &str, declared: Option<&[&str]>) -> TableContentReport {
+        let declared = declared.map(|keys| keys.iter().map(|k| (*k).to_owned()).collect());
+        verify_table(db, "main", table, declared.as_ref(), false).unwrap()
+    }
+
+    #[test]
+    fn history_versions_are_unique_per_utc_start_instant_not_start_text() {
+        let db = memory(
+            "CREATE TABLE h (id BIGINT, _fivetran_start VARCHAR, _fivetran_end VARCHAR,
+                             _fivetran_active BOOLEAN);
+             INSERT INTO h VALUES
+               (1, '2026-01-01T10:00:00+02:00', '2026-01-01T10:00:00+02:00', false),
+               (1, '2026-01-01T08:00:00Z', '2026-01-01T08:00:00Z', false);",
+        );
+        let report = table_report(&db, "h", Some(&["id", "_fivetran_start"]));
+        assert_eq!(report.primary_key_columns, ["id", "_fivetran_start"]);
+        assert_eq!(report.duplicate_pk_rows, Some(1), "{report:?}");
+        assert_eq!(report.scd2_overlap_rows, Some(0));
+        assert_eq!(report.scd2_invalid_interval_rows, Some(0));
+        assert_eq!(report.status, "anomaly");
+        // Distinct instants 1ns apart stay distinct versions.
+        let db = memory(&format!(
+            "CREATE TABLE h (id BIGINT, _fivetran_start VARCHAR, _fivetran_end VARCHAR,
+                             _fivetran_active BOOLEAN);
+             INSERT INTO h VALUES (1, '{}', '{}', false), (1, '{}', NULL, true);",
+            ns(1),
+            ns(2),
+            ns(2)
+        ));
+        let report = table_report(&db, "h", Some(&["id"]));
+        assert_eq!(report.duplicate_pk_rows, Some(0), "{report:?}");
+        assert_eq!(report.status, "ok");
+    }
+
+    #[test]
+    fn a_composite_key_that_fails_to_resolve_still_keeps_its_columns_out_of_money() {
+        let db = memory(
+            "CREATE TABLE t (amount BIGINT, note VARCHAR);
+             INSERT INTO t VALUES (987654321, 'ok');",
+        );
+        let report = table_report(&db, "t", Some(&["AMOUNT", "missing_id"]));
+        assert_eq!(report.error, Some("declared primary key column is missing"));
+        assert_eq!(report.status, "anomaly");
+        assert!(report.monetary_totals.is_empty(), "{report:?}");
+        let text = serde_json::to_string(&report).unwrap();
+        assert!(!text.contains("987654321"), "{text}");
+    }
+
+    #[test]
+    fn physical_duckdb_primary_keys_are_verified_and_never_money() {
+        let db = memory(
+            "CREATE SCHEMA src_sql;
+             CREATE TABLE src_sql.orders (amount BIGINT PRIMARY KEY, note VARCHAR);
+             INSERT INTO src_sql.orders VALUES (987654321, 'ok');",
+        );
+        let report = verify_table(&db, "src_sql", "orders", None, false).unwrap();
+        assert_eq!(report.primary_key_columns, ["amount"]);
+        assert_eq!(report.primary_key_source, "duckdb_primary_key");
+        assert_eq!(report.duplicate_pk_rows, Some(0));
+        assert_eq!(report.null_pk_rows, Some(0));
+        assert!(report.monetary_totals.is_empty(), "{report:?}");
+        assert_eq!(report.status, "ok");
+        assert!(
+            !serde_json::to_string(&report)
+                .unwrap()
+                .contains("987654321")
+        );
+        // A declared key elsewhere still leaves the physical key column out of money.
+        let declared = vec!["note".to_owned()];
+        let report = verify_table(&db, "src_sql", "orders", Some(&declared), false).unwrap();
+        assert_eq!(report.primary_key_source, "spec");
+        assert!(report.monetary_totals.is_empty(), "{report:?}");
+        // Composite physical keys keep their declared order.
+        let db = memory("CREATE TABLE u (x BIGINT, y BIGINT, total BIGINT, PRIMARY KEY (y, x));");
+        assert_eq!(physical_primary_key(&db, "main", "u").unwrap(), ["y", "x"]);
+        assert_eq!(table_report(&db, "u", None).primary_key_columns, ["y", "x"]);
     }
 
     #[test]

@@ -623,3 +623,83 @@ fn project_manifest_connector_json_and_pretty_flags() {
     assert_eq!(output.status.code(), Some(2));
     fs::remove_file(project.join("alias")).unwrap();
 }
+
+#[test]
+fn a_declared_composite_key_that_fails_to_resolve_never_prints_its_values() {
+    let project = project_with(&["ledger"]);
+    // The spec now declares a composite key whose second column the table lacks.
+    let mut spec: Value =
+        serde_json::from_slice(&fs::read(project.join("source.json")).unwrap()).unwrap();
+    for stream in spec["streams"].as_array_mut().unwrap() {
+        if stream["name"] == "ledger" {
+            stream["primary_key"] = json!(["amount", "missing_id"]);
+        }
+    }
+    fs::write(project.join("source.json"), spec.to_string()).unwrap();
+    // `verify_with` asserts 987654321 is on neither stdout nor stderr.
+    let (receipt, _) = verify(&project, 1);
+    let ledger = table(&receipt, "ledger");
+    assert_eq!(ledger["status"], "anomaly", "{ledger}");
+    assert_eq!(ledger["error"], "declared primary key column is missing");
+    assert_eq!(ledger["monetary_totals"], json!([]));
+    assert_eq!(receipt["status"], "anomaly");
+}
+
+/// A `sql_source` connector over a hand-built raw DuckDB: `orders` carries a physical
+/// `PRIMARY KEY` the spec does not declare, `refunds` a spec key with no constraint.
+fn sql_project() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    cli(&root, &["init", "--dir", "."], 0);
+    let spec = json!({
+        "schema": "archway.sql-source/1", "name": "shop", "engine": "postgres",
+        "dsn_env": "SOURCE_PG_DSN",
+        "tables": [{"schema": "public", "table": "refunds", "primary_key": ["amount"],
+                    "cursor_column": "note", "write_disposition": "merge"}]
+    });
+    fs::write(root.join("sql.json"), spec.to_string()).unwrap();
+    let mut doc: Value = serde_json::from_slice(&fs::read(root.join(MANIFEST)).unwrap()).unwrap();
+    doc["connectors"] = json!([{
+        "name": "shop", "kind": "sql_source", "spec_path": "sql.json",
+        "dataset_name": "src_sql", "database_filename": "shop.duckdb",
+        "schedule": {"interval_seconds": 600},
+        "destination": {"kind": "duckdb"}
+    }]);
+    fs::write(root.join(MANIFEST), doc.to_string()).unwrap();
+    fs::create_dir_all(raw(&root).parent().unwrap()).unwrap();
+    let db = Connection::open(raw(&root)).unwrap();
+    db.execute_batch(
+        "CREATE SCHEMA src_sql;
+         CREATE TABLE src_sql.orders (amount BIGINT PRIMARY KEY, note VARCHAR);
+         INSERT INTO src_sql.orders VALUES (987654321, 'ok');
+         CREATE TABLE src_sql.refunds (amount BIGINT, note VARCHAR);
+         INSERT INTO src_sql.refunds VALUES (555123456, 'ok');
+         CHECKPOINT;",
+    )
+    .unwrap();
+    db.close().unwrap();
+    (tmp, root)
+}
+
+#[test]
+fn sql_source_and_physical_duckdb_primary_keys_are_verified_and_never_printed() {
+    let (_tmp, root) = sql_project();
+    // `verify_with` asserts neither 987654321 nor 555123456 is printed on either stream.
+    let (receipt, _) = verify(&root, 0);
+    assert_eq!(receipt["status"], "ok", "{receipt}");
+    let orders = table(&receipt, "orders");
+    assert_eq!(orders["primary_key_columns"], json!(["amount"]));
+    assert_eq!(orders["primary_key_source"], "duckdb_primary_key");
+    assert_eq!(orders["duplicate_pk_rows"], 0);
+    assert_eq!(orders["null_pk_rows"], 0);
+    assert_eq!(orders["monetary_totals"], json!([]));
+    let refunds = table(&receipt, "refunds");
+    assert_eq!(refunds["primary_key_columns"], json!(["amount"]));
+    assert_eq!(refunds["primary_key_source"], "spec");
+    assert_eq!(refunds["monetary_totals"], json!([]));
+    verify_with(
+        &root,
+        &["verify-contents", "--manifest", MANIFEST, "--pretty"],
+        0,
+    );
+}

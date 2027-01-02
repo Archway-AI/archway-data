@@ -1669,6 +1669,15 @@ impl ChildGuard {
     }
 }
 
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// The generated Shopify pack cut down to the inventory fan-out, pointed at `url`.
 fn shopify_inventory_project(url: &str) -> (tempfile::TempDir, PathBuf) {
     let mut spec = archway_data_rest::generate_erd_pack("shopify")

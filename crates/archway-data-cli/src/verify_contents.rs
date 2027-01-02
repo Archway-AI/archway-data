@@ -18,6 +18,7 @@ use archway_data_manifest::{
     ensure_destination_enabled,
 };
 use archway_data_rest::{RestSourceSpec, WriteDisposition, builtin_pack};
+use archway_data_sql_source::SqlSourceSpec;
 use serde_json::json;
 
 use crate::util::collect_secrets;
@@ -96,19 +97,46 @@ fn spec_keys(spec: &RestSourceSpec) -> BTreeMap<String, Vec<String>> {
 
 type Declared = (BTreeMap<String, Vec<String>>, BTreeSet<String>);
 
-/// Keys and history tables from the connector's declarative `rest_source` spec, else its
-/// built-in pack.
+/// Target table name (lower case) to declared key, from every `sql_source` table.
+fn sql_spec_keys(spec: &SqlSourceSpec) -> BTreeMap<String, Vec<String>> {
+    spec.tables
+        .iter()
+        .filter(|table| !table.primary_key.is_empty())
+        .map(|table| {
+            (
+                table.target().to_ascii_lowercase(),
+                table.primary_key.clone(),
+            )
+        })
+        .collect()
+}
+
+/// The connector's declarative spec document, read bounded and parsed strictly.
+fn spec_document(connector: &ConnectorSpec) -> Result<serde_json::Value, CliError> {
+    let invalid = || CliError::failure(format!("invalid source spec for {}", connector.name));
+    let path = connector.spec_path.as_deref().ok_or_else(invalid)?;
+    refuse_symlink_components(path).map_err(|_| invalid())?;
+    let bytes = read_regular_file_bounded(path, MAX_SPEC_BYTES).map_err(|_| invalid())?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    parse_strict_json(text).map_err(|_| invalid())
+}
+
+/// Keys and history tables from the connector's declarative `rest_source` or `sql_source`
+/// spec, else its built-in pack. Physical DuckDB `PRIMARY KEY` constraints are discovered
+/// by the engine on top of these.
 fn declared(connector: &ConnectorSpec) -> Result<Declared, CliError> {
-    let spec = if connector.kind == ConnectorKind::RestSource {
-        let invalid = || CliError::failure(format!("invalid source spec for {}", connector.name));
-        let path = connector.spec_path.as_deref().ok_or_else(invalid)?;
-        refuse_symlink_components(path).map_err(|_| invalid())?;
-        let bytes = read_regular_file_bounded(path, MAX_SPEC_BYTES).map_err(|_| invalid())?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
-        let doc = parse_strict_json(text).map_err(|_| invalid())?;
-        Some(serde_json::from_value::<RestSourceSpec>(doc).map_err(|_| invalid())?)
-    } else {
-        builtin_pack(&connector.provider)
+    let invalid = || CliError::failure(format!("invalid source spec for {}", connector.name));
+    let spec = match connector.kind {
+        ConnectorKind::RestSource => Some(
+            serde_json::from_value::<RestSourceSpec>(spec_document(connector)?)
+                .map_err(|_| invalid())?,
+        ),
+        ConnectorKind::SqlSource => {
+            let spec = serde_json::from_value::<SqlSourceSpec>(spec_document(connector)?)
+                .map_err(|_| invalid())?;
+            return Ok((sql_spec_keys(&spec), BTreeSet::new()));
+        }
+        _ => builtin_pack(&connector.provider),
     };
     Ok(spec.map_or_else(Default::default, |spec| {
         (spec_keys(&spec), spec_scd2_tables(&spec))
